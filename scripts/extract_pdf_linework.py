@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+"""Recover candidate centerlines from filled or stroked vector PDF cable styles."""
+import argparse
+import json
+from collections import defaultdict
+from math import dist, isfinite
+from pathlib import Path
+import sys
+
+from shapely.geometry import LineString, Polygon
+
+from inspect_source import inspect_pdf, source_info
+from linework_chains import endpoint_chains
+
+
+ENCODINGS = ("filled-triangles", "filled-stroked-ribbons", "stroked-polylines")
+
+
+def midpoint(a, b):
+    return tuple((x + y) / 2 for x, y in zip(a, b))
+
+
+def triangle(items, digits):
+    if len(items) != 3 or any(item[0] != "l" for item in items):
+        return None
+    edges = [frozenset(tuple(round(value, digits) for value in point) for point in item[1:])
+             for item in items]
+    vertices = set().union(*edges)
+    if len(vertices) == 3 and len(set(edges)) == 3 and all(len(edge) == 2 for edge in edges):
+        return vertices
+    return None
+
+
+def strip_outline(first, second):
+    if not first or not second or len(first & second) != 2:
+        return None
+    outline = Polygon(sorted(first)).union(Polygon(sorted(second)))
+    if outline.geom_type == "Polygon" and len(outline.exterior.coords) == 5:
+        return outline
+    return None
+
+
+def strip_axis(outline):
+    corners = list(outline.exterior.coords)
+    sizes = [dist(a, b) for a, b in zip(corners, corners[1:])]
+    pair = min((0, 1), key=lambda i: sizes[i] + sizes[i + 2])
+    ends = tuple(midpoint(corners[i], corners[i + 1]) for i in (pair, pair + 2))
+    length = dist(*ends)
+    dx, dy = ((b - a) / length for a, b in zip(*ends))
+    width = max(abs(dx * (corners[i + 1][1] - corners[i][1]) - dy * (corners[i + 1][0] - corners[i][0]))
+                for i in (pair, pair + 2))
+    return ends, width
+
+
+def join_strips(strips, tolerance):
+    points = list(strips[0])
+    if len(strips) > 1:
+        nearest = [min(dist(point, end) for end in (strips[1][0], strips[1][-1]))
+                   for point in (points[0], points[-1])]
+        if nearest[0] == nearest[1]:
+            return None
+        if nearest[0] < nearest[1]:
+            points.reverse()
+    for strip in strips[1:]:
+        start, end = dist(points[-1], strip[0]), dist(points[-1], strip[-1])
+        if min(start, end) > tolerance or start == end:
+            return None
+        segment = strip if start < end else strip[::-1]
+        points[-1] = midpoint(points[-1], segment[0])
+        points.extend(segment[1:])
+    return points
+
+
+def ribbon_axes(items):
+    if not items or len(items) % 6:
+        return []
+    outlines = [strip_outline(triangle(items[i:i + 3], 4), triangle(items[i + 3:i + 6], 4))
+                for i in range(0, len(items), 6)]
+    if any(outline is None for outline in outlines):
+        return []
+    return [strip_axis(outline) for outline in outlines]
+
+
+def ribbon_paths(paths, args):
+    tolerance = getattr(args, "ribbon_join_tolerance", None)
+    unique = defaultdict(dict)
+    for path in paths:
+        if path["type"] != "fs" or path["width_pt"] != 0:
+            continue
+        x0, y0, x1, y1 = path["bbox_pt"]
+        if max(x1 - x0, y1 - y0) < args.min_span:
+            continue
+        axes = ribbon_axes(path["items"])
+        if not axes or not all(args.width_range[0] <= width <= args.width_range[1] for _, width in axes):
+            continue
+        points = join_strips([ends for ends, _ in axes], args.join_tolerance)
+        if points is None or not LineString(points).is_simple:
+            yield path["fill"], [path["seqno"]], points, "ribbon_seam"
+        else:
+            axis = tuple(tuple(round(value, 3) for value in point) for point in points)
+            key = min(axis, axis[::-1])
+            _, seqnos = unique[path["fill"]].setdefault(key, (points, []))
+            seqnos.append(path["seqno"])
+    for fill, by_axis in unique.items():
+        ribbons = list(by_axis.values())
+        if tolerance is None:
+            for points, seqnos in ribbons:
+                yield fill, seqnos, points, "ribbon_seam"
+            continue
+        endpoints = [(points[0], points[-1]) for points, _ in ribbons]
+        for chain, indices in endpoint_chains(endpoints, tolerance):
+            seqnos = [seq for i in indices for seq in ribbons[i][1]]
+            if chain is None:
+                yield fill, seqnos, None, "endpoint_branch_or_loop"
+            else:
+                points = join_strips([ribbons[i][0] for i in indices], tolerance)
+                yield fill, seqnos, points, "ribbon_seam"
+
+
+def triangle_strips(paths):
+    triangles = {}
+    for path in paths:
+        if path["type"] == "f" and (vertices := triangle(path["items"], 2)):
+            triangles[path["seqno"]] = (path["fill"], vertices)
+    for seq, (fill, first) in sorted(triangles.items()):
+        second = triangles.get(seq + 1)
+        if second is None or second[0] != fill:
+            continue
+        outline = strip_outline(first, second[1])
+        if outline is None:
+            continue
+        ends, width = strip_axis(outline)
+        yield seq, fill, ends, width, outline.area
+
+
+def triangle_paths(paths, args):
+    strips_by_fill = {}
+    used = set()
+    for seq, fill, ends, width, area in triangle_strips(paths):
+        length = dist(*ends)
+        if (seq in used or not args.width_range[0] <= width <= args.width_range[1]
+                or length < args.min_span or width * length / area > 1.55):
+            continue
+        used.add(seq + 1)
+        strips_by_fill.setdefault(fill, []).append(
+            (seq, *(tuple(round(value, 3) for value in end) for end in ends)))
+
+    for fill, strips in strips_by_fill.items():
+        segments = [(a, b) for _, a, b in strips]
+        for path, indices in endpoint_chains(segments, args.join_tolerance):
+            seqnos = [seq for i in indices for seq in (strips[i][0], strips[i][0] + 1)]
+            yield fill, seqnos if path else sorted(seqnos), path, "self_intersection" if path else "endpoint_branch_or_loop"
+
+
+def stroked_subpaths(path):
+    """Split the drawing into uninterrupted runs and keep original item offsets."""
+    dashes = (path.get("dashes") or "[] 0").partition("]")[0]
+    if path["type"] != "s" or not path["stroke"] or "".join(dashes.split()) != "[":
+        return
+    points = []
+    linear = True
+    start = 0
+    items = path["items"]
+    for i, (op, *args) in enumerate(items):
+        if points and (op not in ("l", "c") or tuple(args[0]) != points[-1]):
+            if linear and len(points) > 1:
+                yield points, {"seqno": path["seqno"], "start": start, "stop": i}
+            points = []
+        if op in ("l", "c"):
+            a, b = tuple(args[0]), tuple(args[-1])
+            if not points:
+                start = i
+                points = [a]
+                linear = True
+            linear = linear and op == "l"
+            if points[-1] != b:
+                points.append(b)
+    if linear and len(points) > 1:
+        if path.get("close_path") and points[-1] != points[0]:
+            points.append(points[0])
+        yield points, {"seqno": path["seqno"], "start": start, "stop": len(items)}
+
+
+def stroke_axes(page, args):
+    x0, y0, x1, y1 = args.bounds
+    palette = {tuple(color) for color in args.stroke}
+    groups = defaultdict(dict)
+    candidates, unresolved = [], []
+    for path in page["paths"]:
+        color, width = tuple(path.get("stroke") or ()), path["width_pt"]
+        if color not in palette or not args.width_range[0] <= width <= args.width_range[1]:
+            continue
+        for points, ref in stroked_subpaths(path):
+            xs, ys = zip(*points)
+            a, b, c, d = min(xs), min(ys), max(xs), max(ys)
+            if max(c - a, d - b) < args.min_span or c < x0 or a > x1 or d < y0 or b > y1:
+                continue
+            item = {"page": page["page"], "seqnos": [ref["seqno"]], "path_items": [ref], "stroke": color}
+            if not (x0 <= a and c <= x1 and y0 <= b and d <= y1):
+                unresolved.append({**item, "reason": "clipped_by_bounds", "bbox_pt": [a, b, c, d]})
+                continue
+            line = LineString(points)
+            if line.is_ring or not line.is_simple:
+                unresolved.append({**item, "reason": "closed_or_self_intersecting_stroke"})
+                continue
+            axis = tuple(tuple(round(value, 3) for value in point) for point in points)
+            _, refs = groups[color, round(width, 3)].setdefault(min(axis, axis[::-1]), (points, []))
+            refs.append(ref)
+    for (color, _), by_axis in groups.items():
+        paths = list(by_axis.values())
+        endpoints = [(points[0], points[-1]) for points, _ in paths]
+        for chain, indices in endpoint_chains(endpoints, args.join_tolerance):
+            refs = sorted((ref for i in indices for ref in paths[i][1]), key=lambda ref: (ref["seqno"], ref["start"]))
+            item = {"page": page["page"], "seqnos": list(dict.fromkeys(ref["seqno"] for ref in refs)),
+                    "path_items": refs, "stroke": color}
+            points = join_strips([paths[i][0] for i in indices], args.join_tolerance) if chain else None
+            if points and LineString(points).is_simple:
+                candidates.append({**item, "points_pt": points})
+            else:
+                unresolved.append({**item, "reason": "ambiguous_stroke_connection"})
+    return candidates, unresolved
+
+
+def extract(data, args):
+    page, = data["pages"]
+    if args.encoding == "stroked-polylines":
+        candidates, unresolved = stroke_axes(page, args)
+        return {"source": data["source"], "coordinate_frame": data["coordinate_frame"],
+                "page": page["page"], "bounds_pt": args.bounds, "encoding": args.encoding,
+                "width_range_pt": args.width_range, "min_span_pt": args.min_span,
+                "join_tolerance_pt": args.join_tolerance, "strokes": args.stroke,
+                "candidates": candidates, "unresolved": unresolved}
+    x0, y0, x1, y1 = args.bounds
+    fills = {tuple(fill) for fill in args.fill}
+    paths, clipped = [], []
+    for path in page["paths"]:
+        if path["fill"] is None or tuple(path["fill"]) not in fills:
+            continue
+        a, b, c, d = path["bbox_pt"]
+        if c <= x0 or a >= x1 or d <= y0 or b >= y1:
+            continue
+        if not (x0 <= a and c <= x1 and y0 <= b and d <= y1):
+            thickness = min(c - a, d - b)
+            if not args.width_range[0] <= thickness <= args.width_range[1]:
+                continue
+            clipped.append({"page": page["page"], "seqnos": [path["seqno"]],
+                            "fill": tuple(path["fill"]), "reason": "clipped_by_bounds",
+                            "bbox_pt": [a, b, c, d]})
+            continue
+        paths.append({**path, "fill": tuple(path["fill"])})
+
+    recover = triangle_paths if args.encoding == "filled-triangles" else ribbon_paths
+    candidates, unresolved = [], clipped
+    for fill, seqnos, points, reason in recover(paths, args):
+        item = {"page": page["page"], "seqnos": seqnos, "fill": fill}
+        if points is None or len(set(points)) < 2 or not LineString(points).is_simple:
+            unresolved.append({**item, "reason": reason if points is None else "self_intersection"})
+        else:
+            candidates.append({**item, "points_pt": points})
+    return {
+        "source": data["source"], "coordinate_frame": data["coordinate_frame"],
+        "page": page["page"], "bounds_pt": args.bounds, "encoding": args.encoding,
+        "width_range_pt": args.width_range, "min_span_pt": args.min_span,
+        "join_tolerance_pt": args.join_tolerance, "fills": args.fill,
+        "candidates": candidates, "unresolved": unresolved,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path, help="Source PDF or a detailed one-page inspect_source.py export")
+    parser.add_argument("--page", type=int, help="One-based page number for a source PDF")
+    parser.add_argument("--encoding", choices=ENCODINGS, required=True)
+    parser.add_argument("--bounds", type=float, nargs=4, required=True, metavar=("XMIN", "YMIN", "XMAX", "YMAX"))
+    parser.add_argument("--fill", type=float, nargs=3, action="append",
+                        metavar=("R", "G", "B"), help="Fill channels as exported, repeatable")
+    parser.add_argument("--stroke", type=float, nargs=3, action="append",
+                        metavar=("R", "G", "B"), help="Stroke channels, repeatable for stroked-polylines")
+    parser.add_argument("--width-range", type=float, nargs=2, required=True, metavar=("MIN", "MAX"))
+    parser.add_argument("--min-span", type=float, required=True, help="Minimum strip length or ribbon bbox span in pt")
+    parser.add_argument("--join-tolerance", type=float, required=True, help="Endpoint tolerance in pt")
+    parser.add_argument("--ribbon-join-tolerance", type=float, help="Join adjacent ribbon paths within this distance in pt")
+    args = parser.parse_args()
+    x0, y0, x1, y1 = args.bounds
+    lo, hi = args.width_range
+    if not (all(isfinite(v) for v in [*args.bounds, lo, hi, args.min_span, args.join_tolerance])
+            and x0 < x1 and y0 < y1 and 0 <= lo <= hi and hi > 0
+            and args.min_span > 0 and args.join_tolerance > 0):
+        parser.error("Choose finite ordered bounds, a positive maximum width, span, and join tolerance")
+    palette = args.stroke if args.encoding == "stroked-polylines" else args.fill
+    if not palette or any(not 0 <= channel <= 1 for color in palette for channel in color):
+        parser.error("Specify RGB channels in 0..1 with --stroke for stroked-polylines or --fill for filled encodings")
+    if args.ribbon_join_tolerance is not None and not (
+        args.encoding == "filled-stroked-ribbons" and isfinite(args.ribbon_join_tolerance)
+        and args.ribbon_join_tolerance > 0
+    ):
+        parser.error("--ribbon-join-tolerance needs filled-stroked-ribbons and a positive finite distance")
+    if args.source.suffix.lower() == ".pdf":
+        if args.page is None:
+            parser.error("Choose --page when reading a PDF")
+        try:
+            data = {"source": source_info(args.source), **inspect_pdf(args.source, args.page)}
+        except (OSError, ValueError) as exc:
+            parser.exit(1, f"extract_pdf_linework: {exc}\n")
+    else:
+        if args.page is not None:
+            parser.error("--page applies to source PDFs. A one-page export already records the page.")
+        data = json.loads(args.source.read_text(encoding="utf-8"))
+    if (data.get("coordinate_frame") != "pdf_display_pt" or len(data.get("pages", [])) != 1
+            or "paths" not in data["pages"][0]):
+        parser.error("Input must be a detailed PDF --page export from inspect_source.py")
+    json.dump(extract(data, args), sys.stdout, ensure_ascii=False, indent=2, allow_nan=False)
+    print()
+
+
+if __name__ == "__main__":
+    main()

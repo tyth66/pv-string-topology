@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.omx/
+.pytest_cache/
+.ruff_cache/
+.codegraph/
+runs/

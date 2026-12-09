@@ -1,0 +1,882 @@
+"""Exercise the topology tools over a real MCP stdio session."""
+
+from base64 import b64decode
+from contextlib import asynccontextmanager
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+import ezdxf
+import pymupdf
+from PIL import Image
+
+try:
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+except ModuleNotFoundError as exc:
+    if exc.name != "mcp":
+        raise
+    raise unittest.SkipTest("Install requirements-mcp.txt to run the MCP integration tests.") from exc
+
+from test_compile_topology import sample
+
+SERVER = Path(__file__).with_name("topology_mcp.py").resolve()
+
+
+@asynccontextmanager
+async def connected(root):
+    params = StdioServerParameters(command=sys.executable, args=[str(SERVER)], cwd=root)
+    async with stdio_client(params) as (input_stream, output_stream):
+        async with ClientSession(input_stream, output_stream) as session:
+            await session.initialize()
+            yield session
+
+
+async def invoke(session, tool, **arguments):
+    result = await session.call_tool(tool, arguments)
+    if result.isError:
+        raise AssertionError(f"{tool}: {result.content}")
+    return result.structuredContent, [item for item in result.content if item.type == "image"]
+
+
+class TopologyMCPTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pdf_filled_triangle_cable_joins_at_original_mitered_ends(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "drawing.pdf"
+            with pymupdf.open() as doc:
+                page = doc.new_page(width=90, height=60)
+                for y in (20, 35.72):
+                    page.draw_rect((15, y - 3, 25, y + 3), color=(0, 0, 1), width=.12)
+                page.insert_text((16, 16), "A-01(2)", fontsize=6)
+                strips = [
+                    [(10, 19.64), (10, 20.36), (40.16, 20.36), (40.52, 19.64)],
+                    [(40.52, 19.64), (40.16, 20.36), (54.8, 35.36), (56.36, 36.08)],
+                    [(56.36, 36.08), (54.8, 35.36), (10, 35.36), (10, 36.08)],
+                ]
+                for a, b, c, d in strips:
+                    for vertices in ((a, b, c, a), (a, c, d, a)):
+                        shape = page.new_shape()
+                        shape.draw_polyline(vertices)
+                        shape.finish(color=None, fill=(0, 0, 0), closePath=False)
+                        shape.commit()
+                doc.save(source)
+            async with connected(root) as session:
+                found, _ = await invoke(session, "discover", source=source.name)
+                task_id = found["task_id"]
+                await invoke(session, "extract", task_id=task_id, config={
+                    "scope": {"regions": [{"pages": [1], "decision": "extract", "reason": "Wiring",
+                                           "parameters": "view",
+                                           "source_refs": [{"page": 1, "bbox": [0, 0, 90, 60]}]}]},
+                    "extraction": {"parameters": {"view": {
+                        "module": {"size_pt": [6, 10], "size_tolerance_pt": .01, "stroke": [0, 0, 1]},
+                        "cable": {"encoding": "filled-triangles", "fill": [[0, 0, 0]],
+                                  "width_range": [.6, .8], "min_span": 5, "join_tolerance": .2},
+                        "label": {"style": "native_text", "id_pattern": r"(A-\d+)\((\d+)\)",
+                                  "match_distance_pt": 8, "match_margin_pt": 1},
+                    }}},
+                })
+                report, _ = await invoke(session, "read_artifact", task_id=task_id, role="preflight_report",
+                                         section=["regions", 0])
+                region = report["data"]
+                self.assertEqual((region["modules"], region["routes"], region["labels"]), (2, 1, 1))
+                self.assertEqual(region["unassigned"], 0)
+                self.assertEqual(len(region["route_candidates"][0]["source_ref"]["seqnos"]), 6)
+
+    async def test_pdf_geometry_measures_fragmented_separators_and_preflight_filters_strokes(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "drawing.pdf"
+            with pymupdf.open() as doc:
+                page = doc.new_page(width=110, height=80)
+                for x, color in ((10, (0, 0, 1)), (23, (0, 0, 1)), (36, (1, 0, 0))):
+                    corners = [(x, 12), (x + 10, 12), (x + 10, 18), (x, 18)]
+                    for start, stop in zip(corners, corners[1:] + corners[:1], strict=True):
+                        page.draw_line(start, stop, color=color, width=.12)
+                page.draw_line((8, 15), (34, 15), color=(0, .5, 0), width=.6)
+                label_text = "1111-11-11111-11"
+                for index, char in enumerate(label_text):
+                    x = 23 + 3 * index
+                    if char == "-":
+                        shape = page.new_shape()
+                        shape.draw_polyline([(x, 35), (x + 2, 35), (x + 2, 35.25), (x, 35.25), (x, 35)])
+                        shape.finish(color=None, fill=(0, 0, 0), closePath=False)
+                        shape.commit()
+                    else:
+                        for y in (33.25, 35.5):
+                            page.draw_rect((x + .75, y, x + 1.25, y + 1.5), color=(0, 0, 0),
+                                           fill=(0, 0, 0), width=.1)
+                doc.save(source)
+            async with connected(root) as session:
+                found, _ = await invoke(session, "discover", source=source.name)
+                task_id = found["task_id"]
+                full_page = {"page": 1, "bbox": [0, 0, 110, 80], "source_id": "main"}
+                measured, _ = await invoke(session, "view_evidence", task_id=task_id, request={
+                    "kind": "pdf_geometry", "boxes": [{"page": 1, "bbox": [21, 32, 71, 38]}],
+                })
+                triplet, = measured["regions"][0]["fragmented_dash_candidates"]
+                self.assertAlmostEqual(triplet["pitch_pt"], 3)
+                self.assertEqual(triplet["dash_width_pt"], [2, 2])
+                self.assertEqual(triplet["dash_max_height_pt"], .25)
+                self.assertEqual(len(triplet["example"]["seqnos"]), 3)
+                pending, _ = await invoke(session, "extract", task_id=task_id, config={
+                    "scope": {"regions": [{"pages": [1], "decision": "extract", "reason": "Wiring",
+                                           "parameters": "view", "source_refs": [full_page]}]},
+                    "extraction": {"calibration": {"glyph_distance": .15}, "parameters": {"view": {
+                        "module": {"style": "segmented_rectangles", "size_bands_pt": [[5.99, 6.01], [9.99, 10.01]],
+                                   "strokes": [[0, 0, 1]]},
+                        "cable": {"encoding": "stroked-polylines", "stroke": [[0, .5, 0]], "width_range": [.59, .61],
+                                  "min_span": 5, "join_tolerance": .1},
+                        "label": {"style": "fragmented_three_dashes", "dash_width_pt": triplet["dash_width_pt"],
+                                  "dash_max_height_pt": triplet["dash_max_height_pt"], "pitch_pt": triplet["pitch_pt"],
+                                  "glyph_height_pt": 4, "baseline_tolerance_pt": .5, "dash_baseline_tolerance_pt": .5,
+                                  "reach_pt": 16, "match_distance_pt": 20, "match_margin_pt": 1},
+                    }}},
+                })
+                self.assertEqual(pending["status"], "needs_input", pending["diagnostics"])
+                self.assertIn("review_glyph_atlas", {item["code"] for item in pending["diagnostics"]},
+                              pending["diagnostics"])
+                report, _ = await invoke(session, "read_artifact", task_id=task_id, role="preflight_report",
+                                         section=["regions", 0])
+                self.assertEqual(report["data"]["modules"], 2)
+                reading, = report["data"]["label_readings"]
+                glyph_map = dict(zip(reading["glyphs"], label_text, strict=True))
+                self.assertEqual(set(glyph_map.values()), {"1", "-"})
+                atlas, _ = await invoke(session, "read_artifact", task_id=task_id, role="preflight_report",
+                                        section=["glyph_index"])
+                self.assertEqual([entry["id"] for entry in atlas["data"]], list(glyph_map))
+                self.assertTrue(all(entry["page"] == 1 and entry["seqno"] in reading["source_ref"]["seqnos"]
+                                    for entry in atlas["data"]))
+                await invoke(session, "extract", task_id=task_id, config={"review": {"glyph_map": glyph_map}})
+                decoded, _ = await invoke(session, "read_artifact", task_id=task_id, role="preflight_report",
+                                          section=["regions", 0, "label_readings"])
+                self.assertEqual([row["label_text"] for row in decoded["data"]], [label_text])
+
+    async def test_pdf_preflight_reports_labels_shared_across_views(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "book.pdf"
+            with pymupdf.open() as doc:
+                for index in range(2):
+                    page = doc.new_page(width=100, height=80)
+                    for y, labels in ((20, ("A-01", "A-01")), (50, ("A-02", "A-03"))):
+                        page.draw_rect((15, y, 30, y + 6), color=(0, 0, 1), width=.2)
+                        page.draw_line((12, y + 3), (34, y + 3), color=(0, .5, 0), width=.6)
+                        page.insert_text((16, y - 1), f"{labels[index]}(1)", fontsize=7)
+                doc.save(source)
+            async with connected(root) as session:
+                found, _ = await invoke(session, "discover", source=source.name)
+                task_id = found["task_id"]
+                pending, _ = await invoke(session, "extract", task_id=task_id, config={
+                    "scope": {"regions": [{"pages": [1, 2], "decision": "extract", "reason": "Wiring candidates",
+                                           "parameters": "view", "source_refs": [
+                                               {"page": page, "bbox": [0, 0, 100, 80]} for page in (1, 2)]}]},
+                    "extraction": {"parameters": {"view": {
+                        "module": {"size_pt": [6, 15], "size_tolerance_pt": .01, "stroke": [0, 0, 1]},
+                        "cable": {"encoding": "stroked-polylines", "stroke": [[0, .5, 0]], "width_range": [.59, .61],
+                                  "min_span": 5, "join_tolerance": .1},
+                        "label": {"style": "native_text", "id_pattern": r"(A-\d+)\((\d+)\)",
+                                  "match_distance_pt": 10, "match_margin_pt": 1},
+                    }}},
+                })
+                self.assertEqual(pending["status"], "needs_input", pending["diagnostics"])
+                report, _ = await invoke(session, "read_artifact", task_id=task_id, role="preflight_report",
+                                         section=["shared_labels_across_pages"])
+                overlap, = report["data"]
+                self.assertEqual(overlap["pages"], [1, 2])
+                self.assertEqual(overlap["label_counts"], [2, 2])
+                self.assertEqual(overlap["shared_count"], 1)
+                self.assertEqual(overlap["examples"][0]["label_text"], "A-01(1)")
+                self.assertEqual([ref["page"] for ref in overlap["examples"][0]["source_refs"]], [1, 2])
+
+    async def test_whole_pdf_task_from_original_evidence_to_audited_publication(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "drawing.pdf"
+            with pymupdf.open() as doc:
+                page = doc.new_page(width=140, height=125)
+                for number, y in enumerate((45, 90), 1):
+                    for x in (32, 60):
+                        page.draw_rect((x, y - 5, x + 20, y + 5), color=(.4, .4, .4), width=.4)
+                    page.draw_line((25, y), (84, y), color=(0, .5, 0), width=.65)
+                    page.insert_text((34, y - 4), "A-01(2)", fontsize=8)
+                doc.new_page(width=140, height=125).insert_text((20, 30), "Notes")
+                doc.save(source)
+
+            async with connected(root) as session:
+                tools = await session.list_tools()
+                self.assertEqual({tool.name for tool in tools.tools},
+                                 {"discover", "extract", "finalize", "read_artifact", "view_evidence",
+                                  "advance", "view_evidence_batch"})
+                discovered, _ = await invoke(session, "discover", source=source.name)
+                task_id = discovered["task_id"]
+                self.assertEqual(discovered["status"], "needs_input")
+                pages, _ = await invoke(session, "read_artifact", role="discovery", task_id=task_id,
+                                        section=["pages"], offset=1, limit=1)
+                self.assertEqual([row["page"] for row in pages["data"]], [2])
+                _, sheets = await invoke(session, "view_evidence", task_id=task_id,
+                                         request={"kind": "image", "roles": ["page_review_sheet_001"]})
+                self.assertEqual(len(sheets), 1)
+                crops, images = await invoke(session, "view_evidence", task_id=task_id, request={
+                    "kind": "pdf_crops", "crops": [{"page": 1, "bbox": [20, 25, 95, 100]}, {"page": 2}],
+                })
+                self.assertEqual([crop["source_ref"]["page"] for crop in crops["crops"]], [1, 2])
+                self.assertEqual(crops["crops"][0]["source_ref"]["source_id"], "main")
+                self.assertEqual(len(images), 2)
+                self.assertTrue(b64decode(images[0].data).startswith(b"\x89PNG"))
+                objects, _ = await invoke(session, "view_evidence", task_id=task_id, request={
+                    "kind": "pdf_objects", "page": 1, "objects": "paths", "bbox": [20, 44, 30, 46],
+                })
+                line, = objects["data"]
+                self.assertEqual(line["source_ref"]["seqnos"], [line["seqno"]])
+                self.assertNotIn("bbox", line["source_ref"])
+                scope = {"regions": [
+                    {"pages": [1], "decision": "extract", "reason": "Continuous wires", "parameters": "roof",
+                     "evidence": {"labels": "present", "string_access": "absent"},
+                     "source_refs": [crops["crops"][0]["source_ref"]]},
+                    {"pages": [2], "decision": "exclude", "reason": "Notes"},
+                ]}
+                extraction = {"parameters": {
+                    "roof": {"module": {"stroke": [.4, .4, .4], "size_pt": [20, 10], "size_tolerance_pt": .05},
+                             "cable": {"encoding": "stroked-polylines", "stroke": [[0, .5, 0]],
+                                       "width_range": [.62, .67], "min_span": 15, "join_tolerance": .05},
+                             "label": {"style": "native_text", "id_pattern": r"(A-\d+)\((\d+)\)",
+                                       "match_distance_pt": 12, "match_margin_pt": 2}}}}
+                scoped, _ = await invoke(session, "extract", task_id=task_id, config={"scope": scope})
+                self.assertEqual(scoped["next_action"]["fields"],
+                                 ["extraction.parameters", "holdouts.samples", "holdouts.calibration_string_ids"])
+                assessment, _ = await invoke(session, "read_artifact", task_id=task_id, role="preflight_report",
+                                             section=["scope_assessment"])
+                measured, _ = await invoke(session, "read_artifact", task_id=task_id, role="preflight_report",
+                                           section=["calibration_candidates", "regions", 0])
+                self.assertEqual(measured["data"]["page"], 1)
+                preset = extraction["parameters"]["roof"]
+                malformed = {"parameters": {"roof": {**preset, "module": {
+                    **preset["module"], "exclude_outlines": [{"seqnos": [999999], "reason": "Unknown outline"}],
+                }}}}
+                preparation_error, _ = await invoke(session, "extract", task_id=task_id,
+                                                    config={"extraction": malformed})
+                self.assertIn("preparation_failed", {item["code"] for item in preparation_error["diagnostics"]})
+                self.assertTrue(any("each exclude_outlines entry must match one detected outline" in item["message"]
+                                    for item in preparation_error["diagnostics"]))
+                incomplete, _ = await invoke(session, "extract", task_id=task_id, config={"extraction": extraction})
+                self.assertEqual(incomplete["status"], "needs_input")
+                self.assertEqual(incomplete["next_action"]["fields"],
+                                 ["holdouts.samples", "holdouts.calibration_string_ids"])
+                assessed_again, _ = await invoke(session, "read_artifact", task_id=task_id, role="preflight_report",
+                                                 section=["scope_assessment"])
+                self.assertEqual(assessed_again, assessment)
+                invalid = await session.call_tool("extract", {"task_id": task_id, "config": {
+                    "holdouts": {"samples": [{"string_id": "A-02", "inverter": None, "mppt": None}]},
+                }})
+                self.assertTrue(invalid.isError)
+                self.assertIn("inverter_id", invalid.content[0].text)
+                report, _ = await invoke(session, "read_artifact", task_id=task_id, role="preflight_report",
+                                         section=["regions", 0])
+                region = report["data"]
+                calibration, independent = [row["candidate_string_id"] for row in region["label_readings"]]
+                self.assertNotEqual(calibration, independent)
+                self.assertTrue(all(row["label_text"] == "A-01(2)" for row in region["label_readings"]))
+                waiting, _ = await invoke(session, "extract", task_id=task_id,
+                                          config={"holdouts": {"calibration_string_ids": [calibration]}})
+                self.assertEqual(waiting["status"], "needs_input")
+                self.assertEqual(waiting["next_action"]["fields"], ["holdouts.samples"])
+                holdouts = {"samples": [{
+                    "string_id": independent, "label_ref": region["label_readings"][1]["source_ref"],
+                    "route_ref": region["label_readings"][1]["candidate_route_ref"], "inverter_id": None, "mppt": None,
+                    "ordered_module_points": [[42, 90], [70, 90]],
+                }]}
+                guessed, _ = await invoke(session, "extract", task_id=task_id, config={"holdouts": {"samples": [{
+                    **holdouts["samples"][0], "string_id": "A-01@guessed", "route_ref": {
+                        "page": 1, "bbox": [25, 88, 84, 92],
+                    },
+                }]}})
+                self.assertEqual(guessed["status"], "needs_input")
+                diagnostics = [item["message"] for item in guessed["diagnostics"] if item["code"] == "review_holdout_binding"]
+                self.assertTrue(any(independent in message for message in diagnostics))
+                self.assertTrue(any("route_ref" in message for message in diagnostics))
+                self.assertNotIn("holdout_plan", guessed["artifacts"])
+                blocked, _ = await invoke(session, "finalize", task_id=task_id, config={"holdouts": holdouts})
+                self.assertEqual(blocked["status"], "needs_input")
+                self.assertEqual(blocked["diagnostics"][0]["code"], "draft_required")
+                self.assertEqual(blocked["next_action"]["action"], "extract")
+                self.assertIsNone(blocked["publication_id"])
+                self.assertFalse((root / blocked["result_path"]).with_name("publications").exists())
+                draft, _ = await invoke(session, "extract", task_id=task_id, config={"holdouts": holdouts})
+                self.assertEqual(draft["status"], "needs_review")
+                self.assertIsNone(draft["publication_id"])
+                missing_plan, _ = await invoke(session, "finalize", task_id=task_id, config={"review": {"access": [{
+                    "string_id": independent, "inverter_id": "INV-X", "mppt": "MPPT1",
+                    "association_basis": "Fixture claim without a plan locator.",
+                    "source_ref": region["label_readings"][1]["source_ref"],
+                }]}})
+                self.assertEqual(missing_plan["diagnostics"][0]["code"], "invalid_review_access")
+                self.assertIsNone(missing_plan["publication_id"])
+                narrower_scope = {"regions": [
+                    {**scope["regions"][0], "bounds_pt": [16, 15, 110, 115]},
+                    {"pages": [1], "decision": "exclude", "remainder": True, "reason": "Outside wiring"},
+                    scope["regions"][1],
+                ]}
+                changed_scope, _ = await invoke(session, "finalize", task_id=task_id,
+                                                config={"scope": narrower_scope})
+                self.assertEqual(changed_scope["status"], "needs_input")
+                self.assertEqual(changed_scope["diagnostics"][0]["code"], "draft_inputs_changed")
+                self.assertEqual(changed_scope["next_action"], {"action": "extract", "fields": ["scope.regions"]})
+                self.assertIsNone(changed_scope["publication_id"])
+                retry, _ = await invoke(session, "finalize", task_id=task_id)
+                self.assertEqual(retry["diagnostics"][0]["code"], "draft_inputs_changed")
+
+                drawing_style = extraction["parameters"]["roof"]
+                revised_extraction = {"parameters": {"roof": {
+                    **drawing_style, "label": {**drawing_style["label"], "match_margin_pt": 1},
+                }}}
+                changed_style, _ = await invoke(session, "finalize", task_id=task_id,
+                                                config={"scope": scope, "extraction": revised_extraction})
+                self.assertEqual(changed_style["status"], "needs_input")
+                self.assertEqual(changed_style["diagnostics"][0]["code"], "draft_inputs_changed")
+                self.assertEqual(changed_style["next_action"], {"action": "extract", "fields": ["extraction"]})
+                self.assertIsNone(changed_style["publication_id"])
+                self.assertFalse((root / changed_style["result_path"]).with_name("publications").exists())
+                incomplete, _ = await invoke(session, "extract", task_id=task_id,
+                                             config={"extraction": {"parameters": {}}})
+                self.assertEqual(incomplete["status"], "needs_input")
+                retry, _ = await invoke(session, "finalize", task_id=task_id)
+                self.assertEqual(retry["diagnostics"][0]["code"], "draft_inputs_changed")
+                regenerated, _ = await invoke(session, "extract", task_id=task_id,
+                                              config={"extraction": revised_extraction})
+                self.assertEqual(regenerated["status"], "needs_review")
+                summary, _ = await invoke(session, "read_artifact", task_id=task_id, role="preflight_report")
+                self.assertEqual(summary["data"]["regions"][0]["holdout_status"], "plan_frozen")
+                self.assertNotIn("label_readings", summary["data"]["regions"][0])
+                legacy_labels, _ = await invoke(session, "read_artifact", task_id=task_id,
+                                                 role="preflight_report", section=["regions", 0, "label_candidates"])
+                self.assertEqual(len(legacy_labels["data"]), 2)
+                overlay, figures = await invoke(session, "view_evidence", task_id=task_id,
+                                                request={"kind": "draft_overlay", "page": 1})
+                self.assertEqual([entry["page"] for entry in overlay["overlays"]], [1])
+                self.assertEqual(len(figures), 1)
+                messages = ("Wiring page has no per-string access table.", "Notes page has no per-string access table.")
+                issues = [{"description": message, "source_refs": [crop["source_ref"]]}
+                          for message, crop in zip(messages, crops["crops"], strict=True)]
+                published, _ = await invoke(session, "finalize", task_id=task_id,
+                                            config={"review": {"source_issues": issues},
+                                                    "extraction": {"expected_counts": {"string_count": 2}}})
+                self.assertEqual(published["status"], "completed_with_unresolved")
+                self.assertEqual(set(published["artifacts"]), {"topology", "report"})
+                self.assertTrue((root / published["result_path"]).is_file())
+                topology, _ = await invoke(session, "read_artifact", role="topology", task_id=task_id,
+                                           section=["strings"], where={"string_id": independent})
+                self.assertEqual([item["module_count"] for item in topology["data"]], [2])
+                unresolved, _ = await invoke(session, "read_artifact", role="topology", task_id=task_id,
+                                             section=["unresolved"])
+                self.assertTrue({issue["description"] for issue in issues} <=
+                                {issue["message"] for issue in unresolved["data"]})
+                gates, _ = await invoke(session, "read_artifact", role="report", task_id=task_id,
+                                        section=["coverage", "gates"])
+                self.assertEqual(gates["data"]["independent_holdout"]["status"], "pass")
+                self.assertEqual(gates["data"]["electrical"]["status"], "fail")
+                self.assertEqual(gates["data"]["source_count"]["status"], "pass")
+                audit, _ = await invoke(session, "read_artifact", role="report", task_id=task_id, section=["audit"])
+                self.assertEqual(audit["data"]["status"], "consistent")
+                self.assertNotIn("summary", audit["data"])
+                legacy_summary, _ = await invoke(session, "read_artifact", role="report", task_id=task_id,
+                                                  section=["audit", "summary"])
+                self.assertEqual(legacy_summary["data"]["string_count"], 2)
+                saved = (root / published["result_path"]).read_bytes()
+                checked, _ = await invoke(session, "read_artifact", role="audit", task_id=task_id,
+                                          publication_id=published["publication_id"])
+                self.assertEqual(checked["data"]["status"], "completed_with_unresolved")
+                self.assertEqual((root / published["result_path"]).read_bytes(), saved)
+
+    async def test_pdf_extract_outlines_only_the_label_crop_and_keeps_original_locators(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "drawing.pdf"
+            with pymupdf.open() as doc:
+                page = doc.new_page(width=140, height=125)
+                for label, y in (("K07", 45), ("K09", 90)):
+                    for x in (32, 60):
+                        page.draw_rect((x, y - 5, x + 20, y + 5), color=(.4, .4, .4), width=.4)
+                    page.draw_line((25, y), (84, y), color=(0, .5, 0), width=.65)
+                    page.insert_text((34, y - 6), label, fontsize=10)
+                page.insert_text((92, 39), "K99", fontsize=10)
+                page.insert_text((34, 67), "K99", fontsize=10)
+                clipped = page.get_contents()[-1]
+                doc.update_stream(clipped, b"q 90 50 20 20 re W n\n" + doc.xref_stream(clipped) + b"\nQ")
+                doc.save(source)
+            original_bytes = source.read_bytes()
+            extraction = {
+                "calibration": {"glyph_distance": .04},
+                "parameters": {"roof": {
+                    "module": {"stroke": [.4, .4, .4], "size_pt": [20, 10], "size_tolerance_pt": .05},
+                    "cable": {"encoding": "stroked-polylines", "stroke": [[0, .5, 0]],
+                              "width_range": [.62, .67], "min_span": 15, "join_tolerance": .05},
+                    "label": {"style": "outlined_text", "id_pattern": r"(K[0-9]{2})",
+                              "outline_bounds_pt": [30, 20, 62, 86], "glyph_height_pt": [6, 9],
+                              "character_gap_pt": 2, "baseline_tolerance_pt": .5,
+                              "match_distance_pt": 12, "match_margin_pt": 2},
+                }},
+            }
+            async with connected(root) as session:
+                found, _ = await invoke(session, "discover", source=source.name)
+                task_id = found["task_id"]
+                original, _ = await invoke(session, "view_evidence", task_id=task_id, request={
+                    "kind": "pdf_objects", "page": 1, "objects": "paths",
+                })
+                crop, _ = await invoke(session, "view_evidence", task_id=task_id, request={
+                    "kind": "pdf_crops", "crops": [{"page": 1}],
+                })
+                scope = {"regions": [{
+                    "pages": [1], "decision": "extract", "parameters": "roof", "reason": "Continuous wires",
+                    "evidence": {"labels": "present", "string_access": "absent"},
+                    "source_refs": [crop["crops"][0]["source_ref"]],
+                }]}
+                waiting, _ = await invoke(session, "extract", task_id=task_id, config={
+                    "scope": scope, "extraction": extraction,
+                    "holdouts": {"calibration_string_ids": ["K07"]},
+                })
+                self.assertIn("review.glyph_map", waiting["next_action"]["fields"])
+                _, atlas = await invoke(session, "view_evidence", task_id=task_id,
+                                        request={"kind": "image", "roles": ["glyph_atlas"]})
+                self.assertEqual(len(atlas), 1)
+                report, _ = await invoke(session, "read_artifact", role="preflight_report", task_id=task_id,
+                                         section=["regions", 0])
+                region = report["data"]
+                self.assertEqual((region["labels"], region["routes"], region["modules"]), (2, 2, 4))
+                self.assertEqual({seqno for route in region["route_candidates"] for seqno in route["source_ref"]["seqnos"]},
+                                 {path["seqno"] for path in original["data"] if path["stroke"][1] == .5})
+                readings = sorted(region["label_readings"], key=lambda row: row["source_ref"]["bbox"][1])
+                for row in readings:
+                    self.assertEqual(row["source_ref"]["source_id"], "main")
+                    self.assertNotIn("seqnos", row["source_ref"])
+                glyph_map = dict(zip(readings[0]["glyphs"], "K07", strict=True))
+                glyph_map.update(zip(readings[1]["glyphs"], "K09", strict=True))
+                self.assertEqual(len(glyph_map), 4)
+                route = max(region["route_candidates"], key=lambda row: row["bbox_pt"][1])
+                draft, _ = await invoke(session, "extract", task_id=task_id, config={
+                    "review": {"glyph_map": glyph_map},
+                    "holdouts": {"samples": [{
+                        "string_id": "K09", "label_ref": readings[1]["source_ref"], "route_ref": route["source_ref"],
+                        "inverter_id": None, "mppt": None, "ordered_module_points": [[42, 90], [70, 90]],
+                    }]},
+                })
+                self.assertEqual(draft["status"], "needs_review")
+                decoded, _ = await invoke(session, "read_artifact", role="preflight_report", task_id=task_id,
+                                          section=["regions", 0, "label_readings"])
+                self.assertEqual({row["label_text"] for row in decoded["data"]}, {"K07", "K09"})
+                rejected, _ = await invoke(session, "extract", task_id=task_id, config={
+                    "review": {"glyph_map": {**glyph_map, "G00000000": "K"}},
+                })
+                self.assertEqual(rejected["status"], "needs_input")
+                self.assertIn("invalid_glyph_map", {item["code"] for item in rejected["diagnostics"]})
+                restored, _ = await invoke(session, "extract", task_id=task_id,
+                                           config={"review": {"glyph_map": glyph_map}})
+                self.assertEqual(restored["status"], "needs_review")
+                self.assertIn("draft_reused", {item["code"] for item in restored["diagnostics"]})
+                readings, _ = await invoke(session, "read_artifact", role="preflight_report", task_id=task_id,
+                                            section=["regions", 0, "label_readings"])
+                self.assertEqual(readings, decoded)
+                published, _ = await invoke(session, "finalize", task_id=task_id)
+                self.assertEqual(published["status"], "completed_with_unresolved")
+                topology, _ = await invoke(session, "read_artifact", role="topology", task_id=task_id,
+                                           section=["strings"])
+                self.assertEqual({(item["string_id"], item["module_count"]) for item in topology["data"]},
+                                 {("K07", 2), ("K09", 2)})
+                self.assertEqual(source.read_bytes(), original_bytes)
+
+    async def test_scanned_pdf_extract_reads_in_crop_labels_at_original_locations(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "scan.pdf"
+            with pymupdf.open() as artwork, pymupdf.open() as scan:
+                page = artwork.new_page(width=120, height=100)
+                page.insert_text((15, 36), "K08", fontsize=10)
+                page.insert_text((15, 68), "K09", fontsize=10)
+                page.insert_text((65, 36), "K99", fontsize=10)
+                page.draw_line((12, 0), (12, 100), width=1)
+                pixels = page.get_pixmap(matrix=pymupdf.Matrix(4, 4), colorspace=pymupdf.csGRAY)
+                page = scan.new_page(width=160, height=150)
+                page.insert_image((20, 25, 140, 125), pixmap=pixels)
+                scan.save(source)
+                self.assertEqual(page.get_text("words"), [])
+                self.assertEqual(page.get_drawings(), [])
+            original_bytes = source.read_bytes()
+
+            async with connected(root) as session:
+                found, _ = await invoke(session, "discover", source=source.name)
+                task_id = found["task_id"]
+                crop, _ = await invoke(session, "view_evidence", task_id=task_id, request={
+                    "kind": "pdf_crops", "crops": [{"page": 1}],
+                })
+                scope = {"regions": [{
+                    "pages": [1], "decision": "extract", "parameters": "scan", "reason": "Scanned string wiring",
+                    "evidence": {"labels": "present", "string_access": "absent"},
+                    "source_refs": [crop["crops"][0]["source_ref"]],
+                }]}
+                extraction = {
+                    "calibration": {"glyph_distance": .08},
+                    "parameters": {"scan": {
+                        "module": {"stroke": [0, 0, 0], "size_pt": [20, 10], "size_tolerance_pt": .05},
+                        "cable": {"encoding": "stroked-polylines", "stroke": [[0, 0, 0]],
+                                  "width_range": [.3, 1], "min_span": 15, "join_tolerance": .05},
+                        "label": {"style": "outlined_text", "id_pattern": r"(K[0-9]{2})",
+                                  "raster_outline_bounds_pt": [30, 45, 62, 102], "glyph_height_pt": [6, 9],
+                                  "character_gap_pt": 2, "baseline_tolerance_pt": .5,
+                                  "match_distance_pt": 12, "match_margin_pt": 2},
+                    }},
+                }
+                waiting, _ = await invoke(session, "extract", task_id=task_id,
+                                          config={"scope": scope, "extraction": extraction})
+                self.assertIn("review_glyph_atlas", {item["code"] for item in waiting["diagnostics"]})
+                _, atlas = await invoke(session, "view_evidence", task_id=task_id,
+                                        request={"kind": "image", "roles": ["glyph_atlas"]})
+                self.assertEqual(len(atlas), 1)
+                report, _ = await invoke(session, "read_artifact", role="preflight_report", task_id=task_id,
+                                         section=["regions", 0])
+                region = report["data"]
+                self.assertEqual((region["labels"], region["routes"], region["modules"]), (2, 0, 0))
+                readings = sorted(region["label_readings"], key=lambda row: row["source_ref"]["bbox"][1])
+                first, second = readings
+                self.assertEqual(first["glyphs"][:2], second["glyphs"][:2])
+                glyph_map = dict(zip(first["glyphs"], "K08", strict=True))
+                glyph_map[second["glyphs"][2]] = "9"
+                self.assertEqual(len(glyph_map), 4)
+
+                decoded_result, _ = await invoke(session, "extract", task_id=task_id,
+                                                  config={"review": {"glyph_map": glyph_map}})
+                self.assertEqual(decoded_result["status"], "needs_input")
+                decoded, _ = await invoke(session, "read_artifact", role="preflight_report", task_id=task_id,
+                                          section=["regions", 0, "label_readings"])
+                self.assertEqual({row["label_text"] for row in decoded["data"]}, {"K08", "K09"})
+                expected = {"K08": [34, 52, 56, 62], "K09": [34, 84, 56, 94]}
+                for row in decoded["data"]:
+                    ref = row["source_ref"]
+                    self.assertEqual((ref["source_id"], ref["page"], ref["coordinate_frame"]),
+                                     ("main", 1, "pdf_display_pt"))
+                    self.assertNotIn("seqnos", ref)
+                    self.assertTrue(pymupdf.Rect(expected[row["label_text"]]).contains(pymupdf.Rect(ref["bbox"])))
+                    verified, images = await invoke(session, "view_evidence", task_id=task_id, request={
+                        "kind": "pdf_crops", "crops": [{"page": ref["page"], "bbox": ref["bbox"]}],
+                    })
+                    self.assertEqual(verified["crops"][0]["source_ref"]["bbox"], ref["bbox"])
+                    self.assertEqual(len(images), 1)
+                blocked, _ = await invoke(session, "finalize", task_id=task_id)
+                self.assertEqual(blocked["diagnostics"][0]["code"], "draft_required")
+                self.assertEqual(source.read_bytes(), original_bytes)
+
+    async def test_scan_wiring_preserves_short_gaps_and_withholds_broken_or_ambiguous_ports(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "scan.pdf"
+            with pymupdf.open() as drawing, pymupdf.open() as scan:
+                artwork = drawing.new_page(width=215, height=130)
+                for number, y in enumerate((35, 70, 105), 1):
+                    artwork.insert_text((12, y + 3), f"K0{number}", fontsize=10)
+                    for x in (35, 65):
+                        artwork.draw_rect((x, y - 4, x + 15, y + 4), width=.6)
+                    artwork.draw_line((50, y), (55, y), width=.6)
+                    artwork.draw_line((55.75, y), (65, y), width=.6)
+                    if number == 2:
+                        artwork.draw_line((80, y), (110, y), width=.6)
+                        artwork.draw_line((120, y), (152, y), width=.6)
+                    else:
+                        artwork.draw_line((80, y), (152, y), width=.6)
+                    if number == 3:
+                        artwork.draw_line((80, y + 2), (152, y + 2), width=.6)
+                    artwork.draw_polyline([(158, y-9), (152, y-9), (152, y+15), (158, y+15)], width=.6)
+                    artwork.insert_text((161, y + 8), f"MPPT{number}", fontsize=10)
+                artwork.draw_line((126, 19), (126, 120), width=.7)
+                pixels = artwork.get_pixmap(matrix=pymupdf.Matrix(4, 4), colorspace=pymupdf.csGRAY)
+                page = scan.new_page(width=215, height=130)
+                page.insert_image(page.rect, pixmap=pixels)
+                scan.save(source)
+
+            async with connected(root) as session:
+                found, _ = await invoke(session, "discover", source=source.name)
+                task_id = found["task_id"]
+                scope = {"regions": [{
+                    "pages": [1], "decision": "extract", "reason": "Horizontal scan wiring",
+                    "parameters": "scan", "source_refs": [{"page": 1, "bbox": [0, 0, 215, 130]}],
+                }]}
+                extraction = {
+                    "calibration": {"glyph_distance": .04}, "parameters": {"scan": {
+                        "label": {"style": "outlined_text", "id_pattern": r"(K[0-9]{2})", "glyph_height_pt": [6, 9],
+                                  "raster_outline_bounds_pt": [7, 20, 33, 115], "baseline_tolerance_pt": 1,
+                                  "character_gap_pt": 2.75, "match_distance_pt": 9, "match_margin_pt": 1},
+                        "raster_wiring": {
+                            "component_bounds_pt": [34, 25, 81, 115], "component_size_pt": [[13, 17], [7, 10]],
+                            "port_bounds_pt": [150, 22, 154, 122], "port_text_offsets_pt": [7, 43],
+                            "port_min_height_pt": 20, "port_arm_min_pt": 4, "port_max_gap_pt": 1.5,
+                            "row_tolerance_pt": 3, "trace_deviation_pt": 1.5, "max_gap_pt": 1,
+                            "ink_threshold": 240, "port_ink_threshold": 210,
+                        },
+                    }},
+                }
+                waiting, _ = await invoke(session, "extract", task_id=task_id,
+                                          config={"scope": scope, "extraction": extraction})
+                self.assertIn("review.glyph_map", waiting["next_action"]["fields"])
+                preflight, _ = await invoke(session, "read_artifact", task_id=task_id, role="preflight_report",
+                                            section=["regions", 0])
+                region = preflight["data"]
+                glyphs = {}
+                for copy, label in zip(region["label_readings"], ("K01", "K02", "K03"), strict=True):
+                    glyphs.update(zip(copy["glyphs"], label, strict=True))
+                for port, label in zip(region["raster_wiring"]["ports"], ("MPPT1", "MPPT2", "MPPT3"), strict=True):
+                    reading, = port["readings"]
+                    glyphs.update(zip(reading["glyphs"], label, strict=True))
+                _, _ = await invoke(session, "extract", task_id=task_id, config={"review": {"glyph_map": glyphs}})
+                decoded, _ = await invoke(session, "read_artifact", task_id=task_id, role="preflight_report",
+                                          section=["regions", 0, "raster_wiring", "rows"])
+                rows = {row["label_text"]: row for row in decoded["data"]}
+                self.assertEqual(rows["K01"]["mppt_reading"]["mppt"], "MPPT1")
+                self.assertTrue(rows["K01"]["spans"][0]["gaps"])
+                self.assertEqual(rows["K02"]["status"], "broken")
+                self.assertEqual(rows["K03"]["status"], "ambiguous")
+                self.assertNotIn("mppt_reading", rows["K02"])
+                self.assertNotIn("mppt_reading", rows["K03"])
+
+    async def test_bitmap_manifest_without_an_external_configuration_file(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "drawing.png"
+            Image.new("RGB", (100, 100), "white").save(source)
+            async with connected(root) as session:
+                found, _ = await invoke(session, "discover", source=source.name)
+                task_id = found["task_id"]
+                crop, images = await invoke(session, "view_evidence", task_id=task_id,
+                                            request={"kind": "bitmap", "bbox": [1, 51, 15, 60]})
+                self.assertEqual(crop["source_ref"]["coordinate_frame"], "image_px")
+                self.assertEqual(len(images), 1)
+                manifest = sample()
+                manifest["source"]["sha256"] = found["sources"]["main"]["sha256"]
+                manifest["labels"][0]["source_ref"] = crop["source_ref"]
+                draft, _ = await invoke(session, "extract", task_id=task_id, config={
+                    "extraction": {"mode": "manual_image", "manifest": manifest},
+                })
+                self.assertEqual(draft["status"], "needs_review")
+                updated_crop, _ = await invoke(session, "view_evidence", task_id=task_id,
+                                               request={"kind": "bitmap", "bbox": [2, 51, 15, 60]})
+                manifest["labels"][0]["source_ref"] = updated_crop["source_ref"]
+                published, _ = await invoke(session, "finalize", task_id=task_id, config={
+                    "extraction": {"manifest": manifest},
+                })
+                self.assertEqual(published["status"], "completed_with_unresolved")
+                label, _ = await invoke(session, "read_artifact", role="topology", task_id=task_id,
+                                        section=["labels", 0])
+                self.assertEqual(label["data"]["source_ref"], updated_crop["source_ref"])
+
+    async def test_manual_electrical_evidence_must_locate_the_original(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            Image.new("RGB", (100, 100), "white").save(root / "drawing.png")
+            Image.new("RGB", (140, 100), "white").save(root / "access.png")
+            async with connected(root) as session:
+                found, _ = await invoke(session, "discover", source="drawing.png",
+                                        reference_sources={"access": "access.png"})
+                task_id = found["task_id"]
+                ref = {"source_id": "access", "coordinate_frame": "image_px", "bbox": [110, 51, 115, 60]}
+                wrong_source = {**ref, "source_id": "main"}
+                manifest = sample()
+                manifest["source"]["sha256"] = found["sources"]["main"]["sha256"]
+                group = {"group_id": "A", "inverter_id": "INV-A", "source_refs": [ref]}
+                port = {"inverter_id": "INV-A", "mppt": "MPPT1", "source_ref": ref}
+                claim = {"mppt": "MPPT1", "terminal": "PV01", "source_ref": ref,
+                         "mppt_source_ref": ref, "terminal_source_ref": ref, "field_refs": {"terminal": ref}}
+                manifest["source"].update(inverter_groups=[group], mppt_inventory=[port])
+                label = manifest["labels"][0]
+                label["device_ref"] = ref
+                label["electrical_assignment"] = {
+                    "status": "confirmed", "mppt": "MPPT1", "terminal": "PV01", "claims": [claim]}
+                issue = {"kind": "access_evidence", "description": "Other string has unclear access.",
+                         "candidate_string_ids": ["B-01"], "source_refs": [ref]}
+                manifest["unresolved"] = [issue]
+                extraction = {"mode": "manual_image", "manifest": manifest}
+                for record, field, invalid in (
+                    (claim, "source_ref", wrong_source),
+                    (claim, "mppt_source_ref", wrong_source),
+                    (claim, "terminal_source_ref", wrong_source),
+                    (claim["field_refs"], "terminal", wrong_source),
+                    (port, "source_ref", wrong_source),
+                    (group, "source_refs", [wrong_source]),
+                    (label, "device_ref", wrong_source),
+                    (issue, "source_refs", [wrong_source]),
+                ):
+                    with self.subTest(field=field, record=list(record)):
+                        previous = record[field]
+                        record[field] = invalid
+                        rejected, _ = await invoke(session, "extract", task_id=task_id,
+                                                   config={"extraction": extraction})
+                        record[field] = previous
+                        self.assertEqual(rejected["status"], "failed")
+                        self.assertEqual(rejected["diagnostics"][0]["code"], "invalid_electrical_evidence")
+                        self.assertIn("outside the original image", rejected["diagnostics"][0]["message"])
+
+                draft, _ = await invoke(session, "extract", task_id=task_id, config={"extraction": extraction})
+                self.assertEqual(draft["status"], "needs_review")
+                published, _ = await invoke(session, "finalize", task_id=task_id)
+                self.assertEqual(published["status"], "completed_with_unresolved")
+                topology, _ = await invoke(session, "read_artifact", task_id=task_id, role="topology",
+                                           section=["electrical_topology", "string_connections", 0])
+                self.assertEqual(topology["data"]["mppt"], "MPPT1")
+                self.assertEqual(topology["data"]["claims"][0]["source_ref"], ref)
+                del claim["source_ref"]
+                rejected, _ = await invoke(session, "finalize", task_id=task_id,
+                                           config={"extraction": {"manifest": manifest}})
+                self.assertEqual(rejected["status"], "failed")
+                self.assertEqual(rejected["diagnostics"][0]["code"], "invalid_electrical_evidence")
+                self.assertIn("claims[0].source_ref is required", rejected["diagnostics"][0]["message"])
+
+    async def test_failed_revision_keeps_published_artifacts_readable(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            Image.new("RGB", (100, 100), "white").save(root / "drawing.png")
+            async with connected(root) as session:
+                found, _ = await invoke(session, "discover", source="drawing.png")
+                task_id = found["task_id"]
+                manifest = sample()
+                manifest["source"]["sha256"] = found["sources"]["main"]["sha256"]
+                draft, _ = await invoke(session, "extract", task_id=task_id, config={
+                    "extraction": {"mode": "manual_image", "manifest": manifest},
+                })
+                self.assertEqual(draft["status"], "needs_review")
+                published, _ = await invoke(session, "finalize", task_id=task_id)
+                self.assertEqual(published["status"], "completed_with_unresolved")
+                before = {}
+                for role in ("topology", "report"):
+                    before[role], _ = await invoke(session, "read_artifact", task_id=task_id, role=role)
+
+                manifest["labels"][0]["source_ref"] = {
+                    "source_id": "main", "coordinate_frame": "image_px", "bbox": [110, 51, 115, 60]}
+                failed, _ = await invoke(session, "finalize", task_id=task_id,
+                                         config={"extraction": {"manifest": manifest}})
+                self.assertEqual(failed["status"], "failed")
+                self.assertIn("outside the original image", failed["diagnostics"][0]["message"])
+                for role, original in before.items():
+                    saved, _ = await invoke(session, "read_artifact", task_id=task_id, role=role)
+                    self.assertEqual(saved, original)
+                audited, _ = await invoke(session, "read_artifact", task_id=task_id, role="audit",
+                                          publication_id=published["publication_id"])
+                self.assertEqual(audited["data"]["publication_id"], published["publication_id"])
+                self.assertEqual(audited["data"]["status"], published["status"])
+                latest, _ = await invoke(session, "read_artifact", task_id=task_id, role="result")
+                self.assertEqual(latest["data"]["status"], "failed")
+                self.assertEqual(latest["data"]["diagnostics"], failed["diagnostics"])
+
+    async def test_cad_original_layout_and_managed_task_paths(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            drawing = root / "drawing.dxf"
+            doc = ezdxf.new()
+            model = doc.modelspace()
+            line = model.add_line((0, 0), (30, 10))
+            header = model.add_text("A1逆变器接入组串参数", dxfattribs={"insert": (115, 127), "layer": "Grid"})
+            for y in (100, 110, 120):
+                model.add_line((100, y), (130, y), dxfattribs={"layer": "Grid"})
+            for x in (100, 110, 120, 130):
+                model.add_line((x, 100), (x, 120), dxfattribs={"layer": "Grid"})
+            model.add_text("A1-01", dxfattribs={"insert": (104, 115), "layer": "Grid"})
+            model.add_text("MPPT1", dxfattribs={"insert": (114, 115), "layer": "Grid"})
+            model.add_text("2块/串", dxfattribs={"insert": (124, 115), "layer": "Grid"})
+            doc.saveas(drawing)
+            async with connected(root) as session:
+                found, _ = await invoke(session, "discover", source=drawing.name)
+                task_id = found["task_id"]
+                view, images = await invoke(session, "view_evidence", task_id=task_id, request={
+                    "kind": "cad_view", "layout": "Model", "bbox": [-1, -1, 31, 11], "handles": [line.dxf.handle],
+                })
+                self.assertEqual(len(images), 1)
+                self.assertEqual(view["source_ref"]["bbox"], [-1, -1, 31, 11])
+                self.assertEqual(view["entities"][0]["source_ref"]["entity_handles"], [line.dxf.handle])
+                entities, _ = await invoke(session, "view_evidence", task_id=task_id, request={
+                    "kind": "cad_entities", "layout": "Model", "types": ["TEXT"], "layers": ["Grid"],
+                    "text_pattern": "接入组串", "limit": 1,
+                })
+                self.assertEqual(entities["data"][0]["source_ref"]["entity_handles"], [header.dxf.handle])
+                access, _ = await invoke(session, "view_evidence", task_id=task_id, request={
+                    "kind": "cad_access", "layout": "Model", "table_layer": "Grid",
+                })
+                table, = access["data"]
+                row, = table["rows"]
+                self.assertEqual(row["mppt_candidates"][0]["mppt"], "MPPT1")
+                self.assertEqual(row["mppt_candidates"][0]["source_ref"]["entity_handles"],
+                                 [header.dxf.handle, row["label_handle"], row["mppt_candidates"][0]["handle"]])
+                self.assertEqual(table["source_ref"]["entity_handles"][0], header.dxf.handle)
+                invalid, _ = await invoke(session, "extract", task_id=task_id,
+                                          config={"extraction": {"mode": "cad_polyline", "parameters": {
+                                              "outside": {"out_dir": "other"}}}})
+                self.assertEqual(invalid["status"], "failed")
+                self.assertIn("out_dir", invalid["diagnostics"][0]["message"])
+                unknown = await session.call_tool("read_artifact", {"task_id": task_id, "role": "../../original"})
+                self.assertTrue(unknown.isError)
+                outside, _ = await invoke(session, "discover", source="../unregistered.pdf")
+                self.assertEqual(outside["status"], "failed")
+                self.assertIsNone(outside["task_id"])
+
+    async def test_scope_rejects_missing_cad_handle(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            drawing = root / "drawing.dxf"
+            doc = ezdxf.new()
+            line = doc.modelspace().add_line((0, 0), (30, 10))
+            doc.saveas(drawing)
+            ref = {"layout": "Model", "entity_handles": ["FFFFFFFF"]}
+            scope = {"regions": [
+                {"layout": "Model", "bounds": [-1, -1, 31, 11], "decision": "extract", "reason": "Wiring",
+                 "evidence": {"labels": "unchecked", "series_wiring": "present", "string_access": "unchecked"},
+                 "source_refs": [ref]},
+                {"layout": "Layout1", "decision": "exclude", "reason": "Empty layout"},
+            ]}
+            async with connected(root) as session:
+                found, _ = await invoke(session, "discover", source=drawing.name)
+                task_id = found["task_id"]
+                rejected, _ = await invoke(session, "extract", task_id=task_id, config={"scope": scope})
+                self.assertEqual(rejected["status"], "needs_input")
+                self.assertEqual(rejected["diagnostics"][0]["code"], "review_scope")
+                self.assertIn("no matching evidence entity handles", rejected["diagnostics"][0]["message"])
+                self.assertNotIn("preflight_report", rejected["artifacts"])
+                ref["entity_handles"] = [line.dxf.handle]
+                corrected, _ = await invoke(session, "extract", task_id=task_id, config={"scope": scope})
+                self.assertIn("preflight_report", corrected["artifacts"])
+
+    async def test_reference_pdf_table_grid_returns_reusable_row_evidence(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            main = root / "main.pdf"
+            reference = root / "table.pdf"
+            with pymupdf.open() as doc:
+                doc.new_page(width=140, height=100).insert_text((10, 20), "Test title")
+                doc.save(main)
+            with pymupdf.open() as doc:
+                page = doc.new_page(width=140, height=100)
+                for x in (20, 60, 100, 130):
+                    page.draw_line((x, 20), (x, 60), width=1)
+                for y in (20, 40, 60):
+                    page.draw_line((20, y), (130, y), width=1)
+                page.insert_text((25, 34), "A-01", fontsize=8)
+                page.insert_text((65, 34), "MPPT1", fontsize=8)
+                page.insert_text((105, 34), "I-01", fontsize=8)
+                doc.save(reference)
+            async with connected(root) as session:
+                found, _ = await invoke(session, "discover", source=main.name,
+                                        reference_sources={"table": reference.name})
+                task_id = found["task_id"]
+                geometry, _ = await invoke(session, "view_evidence", task_id=task_id, request={
+                    "kind": "pdf_geometry", "source_id": "table", "boxes": [{"page": 1, "bbox": [15, 15, 135, 65]}],
+                })
+                self.assertEqual(geometry["regions"][0]["page"], 1)
+                grid, images = await invoke(session, "view_evidence", task_id=task_id, request={
+                    "kind": "pdf_table_grid", "source_id": "table",
+                    "blocks": [{"id": "block", "page": 1, "bbox": [15, 15, 135, 65],
+                                "x_edges": [20, 60, 100, 130], "y_edges": [20, 40, 60],
+                                "columns": {"label_text": 0, "mppt": 1, "inverter_id": 2}}],
+                })
+                self.assertEqual(len(images), 1)
+                rows, _ = await invoke(session, "view_evidence", task_id=task_id, request={
+                    "kind": "pdf_table_rows", "source_id": "table", "grid_id": grid["grid_id"],
+                    "rows": [{"block": "block", "row": 1, "label_text": "A-01", "mppt": "MPPT1",
+                              "inverter_id": "I-01"}],
+                })
+                access, = rows["access"]
+                self.assertEqual(access["source_ref"]["source_id"], "table")
+                self.assertEqual(access["field_refs"]["mppt"]["bbox"], [60, 20, 100, 40])

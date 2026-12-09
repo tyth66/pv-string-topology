@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Inspect one PDF or DXF and export coordinates without classifying PV entities."""
+import argparse
+from collections import Counter
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+from unicodedata import normalize
+
+
+CAD_TYPES = ("LINE", "LWPOLYLINE", "POLYLINE", "ARC", "CIRCLE", "TEXT", "MTEXT", "INSERT")
+
+
+def source_info(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return {"file": str(path), "sha256": digest.hexdigest()}
+
+
+def pdf_page(page, detailed):
+    rotation = page.rotation_matrix
+    words = page.get_text("words")
+    paths = page.get_drawings()
+    result = {
+        "page": page.number + 1,
+        "display_bbox_pt": list(page.rect),
+        "rotation_degrees": page.rotation,
+        "unrotated_to_display": list(rotation),
+        "word_count": len(words),
+        "image_resource_count": len(page.get_images()),
+        "path_counts": dict(Counter(path["type"] for path in paths)),
+    }
+    if not detailed:
+        return result
+
+    import pymupdf
+
+    def display_point(point):
+        return list(point * rotation)
+
+    def display_item(item):
+        op, *args = item
+        if op in ("l", "c"):
+            return [op, *(display_point(point) for point in args)]
+        if op == "qu":
+            quad = args[0]
+            return [op, *(display_point(point) for point in (quad.ul, quad.ur, quad.lr, quad.ll))]
+        if op == "re":
+            rect, orientation = args
+            return [op, list(rect * rotation), orientation]
+        raise ValueError(f"Page {page.number + 1}: unsupported PDF path operation {op!r}")
+
+    result["words"] = [
+        {"text": word[4], "bbox_pt": list(pymupdf.Rect(word[:4]) * rotation), "line": list(word[5:7])}
+        for word in words
+    ]
+    result["paths"] = [
+        {
+            "seqno": path["seqno"],
+            "type": path["type"],
+            "bbox_pt": list(path["rect"] * rotation),
+            "stroke": path.get("color"),
+            "fill": path.get("fill"),
+            "width_pt": path.get("width"),
+            "dashes": path.get("dashes"),
+            "close_path": path.get("closePath"),
+            "items": [display_item(item) for item in path["items"]],
+        }
+        for path in paths
+    ]
+    return result
+
+
+def inspect_pdf(path, page_number):
+    import pymupdf
+
+    with pymupdf.open(path) as doc:
+        if page_number is not None and not 1 <= page_number <= len(doc):
+            raise ValueError(f"--page must be in 1..{len(doc)}")
+        pages = doc if page_number is None else [doc[page_number - 1]]
+        return {
+            "coordinate_frame": "pdf_display_pt",
+            "page_count": len(doc),
+            "pages": [pdf_page(page, page_number is not None) for page in pages],
+        }
+
+
+def cad_entity(entity):
+    dxf = entity.dxf
+    kind = entity.dxftype()
+    result = {"type": kind, "handle": dxf.handle, "layer": dxf.layer,
+              "aci_color": dxf.color, "true_color": dxf.get("true_color"), "linetype": dxf.linetype}
+    if kind == "LINE":
+        result.update(start=list(dxf.start), end=list(dxf.end))
+    elif kind == "LWPOLYLINE":
+        result.update(vertices=[list(point) for point in entity.vertices_in_wcs()],
+                      bulges=[float(row[0]) for row in entity.get_points("b")],
+                      closed=entity.closed, extrusion=list(dxf.extrusion))
+    elif kind == "POLYLINE":
+        result.update(vertices=[list(point) for point in entity.points_in_wcs()],
+                      bulges=[vertex.dxf.bulge for vertex in entity.vertices],
+                      closed=entity.is_closed, flags=dxf.flags, extrusion=list(dxf.extrusion))
+    elif kind in ("CIRCLE", "ARC"):
+        result.update(center=list(entity.ocs().to_wcs(dxf.center)), radius=dxf.radius,
+                      extrusion=list(dxf.extrusion))
+        if kind == "ARC":
+            result.update(start=list(entity.start_point), end=list(entity.end_point))
+    elif kind == "TEXT":
+        align, first, second = entity.get_placement()
+        ocs = entity.ocs()
+        result.update(text=entity.plain_text(), anchor=list(ocs.to_wcs(first)),
+                      alignment=align.name, alignment_end=list(ocs.to_wcs(second)) if second is not None else None,
+                      rotation_degrees=dxf.rotation, height=dxf.height, extrusion=list(dxf.extrusion))
+    elif kind == "MTEXT":
+        result.update(text=entity.plain_text(), anchor=list(dxf.insert),
+                      direction=list(entity.get_text_direction()),
+                      attachment_point=dxf.attachment_point, height=dxf.char_height)
+    elif kind == "INSERT":
+        result.update(block=dxf.name, anchor=list(entity.ocs().to_wcs(dxf.insert)),
+                      matrix44=[list(row) for row in entity.matrix44().rows()],
+                      row_count=dxf.row_count, column_count=dxf.column_count,
+                      row_spacing=dxf.row_spacing, column_spacing=dxf.column_spacing,
+                      attributes=[{"handle": a.dxf.handle, "tag": a.dxf.tag, "text": a.plain_text()}
+                                  for a in entity.attribs])
+    return result
+
+
+def inspect_dxf(path, layout_name, layers, types, text_pattern=None):
+    from ezdxf import recover
+
+    doc, audit = recover.readfile(path)
+    result = {
+        "coordinate_frame": "cad_wcs",
+        "dxf_version": doc.dxfversion,
+        "insunits_code": doc.units,
+        "audit_errors": [item.message for item in audit.errors],
+        "audit_fix_count": len(audit.fixes),
+        "layouts": [],
+    }
+    if layout_name is not None:
+        result["entity_export"] = {"layout": layout_name, "layers": layers, "types": types}
+        if text_pattern is not None:
+            result["entity_export"]["text_pattern"] = text_pattern.pattern
+    layouts = doc.layouts if layout_name is None else [doc.layout(layout_name)]
+    for layout in layouts:
+        layout_info = {"layout": layout.name, "layer_type_counts": {}}
+        if layout_name is not None:
+            layout_info["entities"] = []
+        layer_counts = layout_info["layer_type_counts"]
+        for entity in layout:
+            layer = entity.dxf.layer
+            kind = entity.dxftype()
+            layer_counts.setdefault(layer, Counter())[kind] += 1
+            if layout_name is None or kind not in types or (layers and layer not in layers):
+                continue
+            if text_pattern is not None and (
+                kind not in ("TEXT", "MTEXT") or not text_pattern.search(normalize("NFKC", entity.plain_text()))
+            ):
+                continue
+            layout_info["entities"].append(cad_entity(entity))
+        unknown_layers = set(layers) - layer_counts.keys()
+        if unknown_layers:
+            raise ValueError(f"No entities in layout {layout.name!r} for layers {sorted(unknown_layers)}")
+        result["layouts"].append(layout_info)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("drawing", type=Path)
+    parser.add_argument("--page", type=int, help="Export one PDF page, numbered from 1")
+    parser.add_argument("--layout", help="Export entities from one DXF layout")
+    parser.add_argument("--layer", action="append", default=[], help="Filter DXF export by layer")
+    parser.add_argument("--type", action="append", choices=CAD_TYPES, help="Filter DXF export by type")
+    parser.add_argument("--text-pattern", help="Search normalized native DXF TEXT/MTEXT with a regular expression")
+    args = parser.parse_args()
+    extension = args.drawing.suffix.lower()
+    if extension == ".dwg":
+        parser.error("Convert DWG to a separate DXF with LibreDWG or another local reader. See vector-workflow.md.")
+    if extension == ".pdf":
+        if args.layout is not None or args.layer or args.type or args.text_pattern is not None:
+            parser.error("--layout, --layer, --type and --text-pattern require a DXF")
+    elif extension == ".dxf":
+        if args.page is not None or ((args.layer or args.type or args.text_pattern is not None) and args.layout is None):
+            parser.error("DXF uses --layout for entity export. --layer, --type and --text-pattern require --layout.")
+    else:
+        parser.error("Expected a PDF or DXF source")
+
+    try:
+        pattern = re.compile(args.text_pattern) if args.text_pattern is not None else None
+        identity = source_info(args.drawing)
+        if extension == ".pdf":
+            report = inspect_pdf(args.drawing, args.page)
+        else:
+            report = inspect_dxf(args.drawing, args.layout, args.layer, args.type or CAD_TYPES, pattern)
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"ezdxf", "pymupdf"}:
+            raise
+        parser.exit(1, f"inspect_source: {exc.name} is required for this file type.\n")
+    except (OSError, ValueError, KeyError, re.error) as exc:
+        parser.exit(1, f"inspect_source: {exc}\n")
+    json.dump({"source": identity, **report}, sys.stdout, ensure_ascii=False, allow_nan=False)
+    print()
+
+
+if __name__ == "__main__":
+    main()

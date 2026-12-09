@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""Extract a DXF view with one straight-segment polyline and two terminal blocks per string."""
+import argparse
+from collections import Counter
+import json
+from math import isfinite
+from pathlib import Path
+import re
+from statistics import median
+import sys
+from unicodedata import normalize
+
+from ezdxf import bbox, recover
+from shapely.geometry import LineString, Point, Polygon, box
+from shapely.ops import substring
+from shapely.strtree import STRtree
+
+from compile_topology import compile_file, topology_output_paths, write_json
+from inspect_source import source_info
+from linework_chains import interior_passages
+from read_dxf_access_tables import attach_access_tables
+
+
+LABEL = re.compile(r"(?P<group>[A-Za-z0-9]+)-(?P<serial>[0-9]+)\s*\(\s*(?P<count>[1-9][0-9]*)\s*\)")
+
+
+def xy(point):
+    return tuple(point)[:2]
+
+
+def polygon_width(polygon):
+    corners = list(polygon.minimum_rotated_rectangle.exterior.coords)
+    return min(Point(a).distance(Point(b)) for a, b in zip(corners, corners[1:]))
+
+
+def inspect_view(layout, args, issues):
+    region = box(*args.bounds)
+    modules, wires, terminals, labels = [], [], [], []
+    for entity in layout:
+        kind, layer, handle = entity.dxftype(), entity.dxf.layer, entity.dxf.handle
+        if kind == "LWPOLYLINE" and layer in (args.module_layer, args.wire_layer):
+            points = [xy(p) for p in entity.vertices_in_wcs()]
+            if len(points) < 2 or not region.intersects(LineString(points)):
+                continue
+            if any(bulge for _, _, bulge in entity.get_points("xyb")):
+                issues.append({"description": f"Polyline {handle} uses arcs outside this extraction pattern.",
+                               "source_section": "geometry" if layer == args.module_layer else "route"})
+                continue
+            if layer == args.module_layer:
+                polygon = Polygon(points) if len(points) >= 3 else None
+                closed = Point(points[0]).distance(Point(points[-1])) <= 1e-7
+                if (polygon is None or not (entity.closed or closed) or not polygon.is_valid
+                        or polygon.area == 0):
+                    issues.append({"description": f"Module outline {handle} is open or invalid.",
+                                   "source_section": "geometry"})
+                    continue
+                if not region.covers(polygon):
+                    issues.append({"description": f"Module outline {handle} crosses the selected bounds.",
+                                   "source_section": "geometry", "reason": "clipped_by_bounds",
+                                   "entity_bounds": list(polygon.bounds),
+                                   "source_ref": {"layout": layout.name, "layer": layer, "entity_handles": [handle]}})
+                    continue
+                modules.append((handle, polygon))
+            else:
+                line = LineString(points)
+                if entity.closed or line.is_ring or not line.is_simple:
+                    issues.append({"description": f"Cable {handle} is closed or self-crossing."})
+                    continue
+                if not region.covers(line):
+                    issues.append({"description": f"Cable {handle} crosses the selected bounds.",
+                                   "source_section": "route", "reason": "clipped_by_bounds",
+                                   "entity_bounds": list(line.bounds),
+                                   "source_ref": {"layout": layout.name, "layer": layer, "entity_handles": [handle]}})
+                    continue
+                wires.append((handle, line))
+        elif (kind == "INSERT" and layer == args.wire_layer and args.terminal_blocks
+              and entity.dxf.name in args.terminal_blocks):
+            circles = [item for item in entity.virtual_entities() if item.dxftype() == "CIRCLE"]
+            if len(circles) != 1:
+                issues.append({"description": f"Terminal {handle} does not resolve to one circle."})
+                continue
+            circle, = circles
+            center = Point(xy(circle.ocs().to_wcs(circle.dxf.center)))
+            if region.covers(center):
+                terminals.append((handle, entity.dxf.name, center, circle.dxf.radius))
+        elif kind in ("TEXT", "MTEXT") and layer in args.label_layer:
+            extent = bbox.extents([entity])
+            if not extent.has_data or not region.covers(Point(xy(extent.center))):
+                continue
+            raw_text = entity.plain_text()
+            match = LABEL.fullmatch(normalize("NFKC", raw_text).strip())
+            if not match:
+                issues.append({"description": f"Label {handle} does not match the group-number(count) pattern.",
+                               "label_text": raw_text, "source_section": "label"})
+                continue
+            group = match["group"]
+            labels.append((Point(xy(extent.center)), {
+                "string_id": f"{group}-{match['serial']}", "group_id": group,
+                "expected_count": int(match["count"]), "label_text": raw_text,
+                "evidence": f"DXF {layout.name}/{layer} {handle}",
+                "source_ref": {"layout": layout.name, "layer": layer, "entity_handles": [handle]},
+            }))
+    return modules, wires, terminals, labels
+
+
+def nearby_label_evidence(ranking, labels):
+    evidence = []
+    for distance, i in ranking[:2]:
+        _, label = labels[i]
+        evidence.append({"string_id": label["string_id"], "expected_count": label["expected_count"],
+                         "distance_to_cable": distance, "source_ref": label["source_ref"]})
+    return evidence
+
+
+def match_routes(modules, wires, terminals, labels, terminal_blocks, issues,
+                 label_distance=None, label_margin=None):
+    width = median(polygon_width(poly) for _, poly in modules)
+    tolerance = width * 0.01
+    maximum_distance = width * 1.5 if label_distance is None else label_distance
+    minimum_margin = width * 0.25 if label_margin is None else label_margin
+    geometries = [poly for _, poly in modules]
+    interiors = [poly.buffer(-tolerance) for poly in geometries]
+    index = STRtree(interiors)
+    matches = []
+
+    for handle, line in wires:
+        ranking = sorted((line.distance(center), i) for i, (center, _) in enumerate(labels))
+        distance, label_index = ranking[0]
+        label = labels[label_index][1]
+
+        if terminal_blocks is None:
+            first = last = None
+            points = list(line.coords)
+        else:
+            ends = [
+                [t for t in terminals if point.distance(t[2]) <= tolerance
+                 or abs(point.distance(t[2]) - t[3]) <= tolerance]
+                for point in (Point(line.coords[0]), Point(line.coords[-1]))
+            ]
+            if any(len(end) != 1 for end in ends) or {end[0][1] for end in ends} != set(terminal_blocks):
+                issues.append({"description": f"Cable {handle} has no unique positive/negative terminal pair.",
+                               "label_candidates": nearby_label_evidence(ranking, labels),
+                               "candidate_paths": [{
+                                   "source_line_handle": handle, "source_polyline_xy": list(line.coords),
+                                   "terminal_candidates": [[{"handle": t[0], "block": t[1]} for t in end]
+                                                           for end in ends],
+                               }]})
+                continue
+            first, last = (end[0] for end in ends)
+            points = list(line.coords)
+            if first[1] != terminal_blocks[0]:
+                first, last = last, first
+                points.reverse()
+            points = [xy(first[2].coords[0]), *points, xy(last[2].coords[0])]
+        if terminal_blocks is None:
+            path_evidence = f"DXF cable {handle}; endpoint order taken from the source polyline."
+            direction = "canonical"
+            direction_evidence = None
+        else:
+            path_evidence = f"DXF cable {handle}; terminals {first[0]} ({first[1]}) and {last[0]} ({last[1]})."
+            direction = "verified_polarity"
+            direction_evidence = path_evidence
+        path = LineString(points)
+
+        hits, ambiguous_crossings = [], []
+        for j in index.query(path, predicate="intersects"):
+            intersection = path.intersection(interiors[j])
+            if intersection.length <= tolerance:
+                continue
+            passages = interior_passages(path, intersection, geometries[j].centroid)
+            offset, start, end = passages[0]
+            hits.append((start, end, int(j), end - start))
+            if len(passages) > 1 and passages[1][0] - offset <= tolerance:
+                ambiguous_crossings.append({"module_id": modules[j][0], "passages": [
+                    {"center_offset": distance, "stations": [a, b]} for distance, a, b in passages]})
+        hits.sort()
+        candidate = {
+            "ordered_module_ids": [modules[j][0] for _, _, j, _ in hits],
+            "source_line_handle": handle, "source_polyline_xy": points,
+            "terminal_handles": [first[0], last[0]] if terminal_blocks is not None else [],
+            "direction_basis": direction, "direction_evidence": direction_evidence,
+        }
+        if ambiguous_crossings:
+            issues.append({"description": f"Cable {handle} has multiple equally close interior crossings of a component.",
+                           "candidate_paths": [candidate], "candidate_crossings": ambiguous_crossings})
+            continue
+        ambiguous_label = (distance > maximum_distance
+                           or (len(ranking) > 1 and ranking[1][0] - distance < minimum_margin))
+        if ambiguous_label or len(hits) != label["expected_count"]:
+            evidence = nearby_label_evidence(ranking, labels)
+            if ambiguous_label:
+                issue = {"description": f"Cable {handle} has no unique nearby label.",
+                         "distance": distance,
+                         "second_distance": ranking[1][0] if len(ranking) > 1 else None,
+                         "margin": ranking[1][0] - distance if len(ranking) > 1 else None,
+                         "maximum_distance": maximum_distance, "minimum_margin": minimum_margin,
+                         "candidate_string_ids": [entry["string_id"] for entry in evidence]}
+            else:
+                issue = {"description": f"Cable {handle} does not cover the printed module count.",
+                         "string_id": label["string_id"], "declared_count": label["expected_count"],
+                         "candidate_module_ids": candidate["ordered_module_ids"]}
+            candidate["module_intersections"] = [
+                {"module_id": modules[j][0], "length": length, "stations": [start, end],
+                 "center_offset": path.distance(geometries[j].centroid)}
+                for start, end, j, length in hits
+            ]
+            issues.append({**issue, "candidate_paths": [candidate], "label_candidates": evidence})
+            continue
+
+        transitions = []
+        for (a0, a1, a, _), (b0, b1, b, _) in zip(hits, hits[1:]):
+            section = substring(path, (a0 + a1) / 2, (b0 + b1) / 2)
+            bent = section.length > Point(section.coords[0]).distance(Point(section.coords[-1])) + tolerance
+            if bent or geometries[a].distance(geometries[b]) > width * 0.1:
+                transitions.append({"from": modules[a][0], "to": modules[b][0],
+                                    "kind": "turn" if bent else "cross-gap", "evidence": path_evidence})
+        matches.append((label_index, first[0] if first is not None else None,
+                        last[0] if last is not None else None, {
+            "string_id": label["string_id"], "status": "traced",
+            "trace_evidence": [path_evidence, f"Label center to cable: {distance:.3f} drawing units."],
+            **candidate, "transitions": transitions,
+        }))
+
+    # A cable can end inside a neighbouring string module. Resolve those
+    # traces only after the unambiguous routes have claimed their modules.
+    owner_by_module = {mid: route["string_id"] for _, _, _, route in matches
+                       for mid in route["ordered_module_ids"]}
+    polygons = {mid: poly for mid, poly in modules}
+    resolved_handles = set()
+    changed = True
+    while changed:
+        changed = False
+        for issue in issues:
+            if issue.get("declared_count") is None or not issue.get("string_id"):
+                continue
+            paths = issue.get("candidate_paths") or []
+            if len(paths) != 1:
+                continue
+            path = paths[0]
+            handle = path.get("source_line_handle")
+            if not handle or handle in resolved_handles:
+                continue
+            hits = path.get("module_intersections") or []
+            keep, excluded = [], []
+            for hit in hits:
+                mid = hit["module_id"]
+                if mid in owner_by_module:
+                    excluded.append({"module_id": mid, "owner": owner_by_module[mid]})
+                else:
+                    keep.append(hit)
+            if len(keep) != issue["declared_count"] or not keep:
+                continue
+            label_index = next((i for i, (_, label) in enumerate(labels)
+                                if label["string_id"] == issue["string_id"]), None)
+            if label_index is None or any(i == label_index for i, _, _, _ in matches):
+                continue
+            points = path.get("source_polyline_xy") or []
+            if len(points) < 2:
+                continue
+            line = LineString(points)
+            evidence = (f"DXF cable {handle}; excluded neighbourhood modules "
+                        f"{[item['module_id'] for item in excluded]} already owned by other strings.")
+            transitions = []
+            for first_hit, second_hit in zip(keep, keep[1:]):
+                a0, a1 = first_hit["stations"]
+                b0, b1 = second_hit["stations"]
+                if b0 <= a1:
+                    continue
+                section = substring(line, (a0 + a1) / 2, (b0 + b1) / 2)
+                bent = section.length > Point(section.coords[0]).distance(Point(section.coords[-1])) + tolerance
+                if bent or polygons[first_hit["module_id"]].distance(
+                        polygons[second_hit["module_id"]]) > width * 0.1:
+                    transitions.append({"from": first_hit["module_id"], "to": second_hit["module_id"],
+                                        "kind": "turn" if bent else "cross-gap", "evidence": evidence})
+            terminals = path.get("terminal_handles") or []
+            matches.append((label_index, terminals[0] if len(terminals) == 2 else None,
+                            terminals[-1] if len(terminals) == 2 else None, {
+                "string_id": issue["string_id"], "status": "traced",
+                "direction_basis": path["direction_basis"],
+                "direction_evidence": path["direction_evidence"],
+                "trace_evidence": [evidence, "All modules are exclusively owned by this trace."],
+                "ordered_module_ids": [hit["module_id"] for hit in keep],
+                "source_line_handle": handle, "source_polyline_xy": points,
+                "terminal_handles": terminals,
+                "bridge_exclusions": excluded, "transitions": transitions,
+            }))
+            for hit in keep:
+                owner_by_module[hit["module_id"]] = issue["string_id"]
+            resolved_handles.add(handle)
+            changed = True
+    if resolved_handles:
+        issues[:] = [issue for issue in issues
+                     if not any(path.get("source_line_handle") in resolved_handles
+                                for path in issue.get("candidate_paths", []))]
+
+    label_uses = Counter(i for i, _, _, _ in matches)
+    terminal_uses = Counter(h for _, a, b, _ in matches for h in (a, b) if h is not None)
+    component_uses = Counter(mid for _, _, _, route in matches for mid in route["ordered_module_ids"])
+    routes = []
+    for i, first, last, route in matches:
+        shared_modules = [mid for mid in route["ordered_module_ids"] if component_uses[mid] > 1]
+        shared_terminals = [handle for handle in (first, last)
+                            if handle is not None and terminal_uses[handle] > 1]
+        if label_uses[i] > 1 or shared_terminals or shared_modules:
+            issues.append({"description": f"Cable {route['source_line_handle']} shares a label, terminal, or module.",
+                           "string_id": route["string_id"], "candidate_paths": [route],
+                           "shared_entities": {
+                               "label_handles": labels[i][1]["source_ref"]["entity_handles"] if label_uses[i] > 1 else [],
+                               "terminal_handles": shared_terminals, "module_ids": shared_modules,
+                           }})
+        else:
+            routes.append(route)
+    return routes
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("drawing", type=Path)
+    parser.add_argument("--layout", default="Model")
+    parser.add_argument("--bounds", type=float, nargs=4, required=True, metavar=("XMIN", "YMIN", "XMAX", "YMAX"))
+    parser.add_argument("--module-layer", required=True)
+    parser.add_argument("--wire-layer", required=True)
+    parser.add_argument("--label-layer", action="append", required=True, help="Label layer, repeatable")
+    parser.add_argument("--terminal-blocks", nargs=2, metavar=("POSITIVE", "NEGATIVE"),
+                        help="Terminal block names at cable ends; omit when the source has no terminal blocks")
+    parser.add_argument("--label-distance", type=float,
+                        help="Maximum label-to-cable distance; defaults to 1.5 module widths")
+    parser.add_argument("--label-margin", type=float,
+                        help="Minimum gap to the second-nearest cable; defaults to 0.25 module widths")
+    parser.add_argument("--out-dir", type=Path, help="New directory for the manifest, topology, report and preview")
+    parser.add_argument("--access-table-layer", help="Layer containing the access-table grid lines")
+    parser.add_argument("--access-text-layer", action="append", default=[],
+                        help="Additional access-table text layer, repeatable")
+    parser.add_argument("--access-line-tolerance", type=float, default=0.05)
+    parser.add_argument("--inverter-group", action="append", default=[], metavar="GROUP=INVERTER",
+                        help="Explicit access-table group to inverter mapping, repeatable")
+    args = parser.parse_args()
+    x0, y0, x1, y1 = args.bounds
+    if not (all(isfinite(v) for v in args.bounds) and x0 < x1 and y0 < y1):
+        parser.error("--bounds requires finite, ordered X and Y limits")
+    if args.terminal_blocks is not None and len(set(args.terminal_blocks)) != 2:
+        parser.error("--terminal-blocks requires two distinct block names")
+    if args.module_layer == args.wire_layer:
+        parser.error("Choose different module and cable layers")
+    if args.access_text_layer and args.access_table_layer is None:
+        parser.error("--access-text-layer requires --access-table-layer")
+    if args.inverter_group and args.access_table_layer is None:
+        parser.error("--inverter-group requires --access-table-layer")
+    if not isfinite(args.access_line_tolerance) or args.access_line_tolerance <= 0:
+        parser.error("--access-line-tolerance must be finite and positive")
+    for name, value in (("--label-distance", args.label_distance), ("--label-margin", args.label_margin)):
+        if value is not None and (not isfinite(value) or value <= 0):
+            parser.error(f"{name} must be finite and positive")
+    inverter_groups = {}
+    for value in args.inverter_group:
+        group, separator, inverter = value.partition("=")
+        if not separator or not group.strip() or not inverter.strip():
+            parser.error("--inverter-group requires GROUP=INVERTER")
+        inverter_groups[group.strip()] = inverter.strip()
+
+    doc, audit = recover.readfile(args.drawing)
+    layout = doc.layout(args.layout)
+    diagnostics = [{"kind": "dxf_audit", "message": item.message} for item in audit.errors]
+    issues = []
+    modules, wires, terminals, labels = inspect_view(layout, args, issues)
+    if not modules or not wires or not labels:
+        parser.error("Selected view must contain module outlines, cable polylines, and string labels")
+    label_ids = Counter(label["string_id"] for _, label in labels)
+    if any(count > 1 for count in label_ids.values()):
+        parser.error("Duplicate string IDs in selected view. Inspect repeated views or labels.")
+    routes = match_routes(modules, wires, terminals, labels, args.terminal_blocks, issues,
+                          args.label_distance, args.label_margin)
+    incomplete = {issue.get("source_section") for issue in issues}
+    manifest = {
+        "schema_version": "1.0",
+        "source": {"name": args.drawing.name, **source_info(args.drawing),
+                   "coordinate_frame": "drawing_xy", "layout": layout.name, "crop_xy": args.bounds,
+                   "layer_roles": {"module": args.module_layer, "wire": args.wire_layer,
+                                   "label": args.label_layer},
+                   "insunits_code": doc.units, "audit_fix_count": len(audit.fixes),
+                   "diagnostics": diagnostics,
+                   "geometry_completeness": "partial" if "geometry" in incomplete else "complete",
+                   "label_completeness": "partial" if "label" in incomplete else "complete",
+                   "geometry_evidence": f"Closed component outlines in selected view on {args.module_layer}.",
+                   "label_evidence": f"Original DXF string labels in selected view on {', '.join(args.label_layer)}."},
+        "inventory": {"type": "explicit", "modules": [
+            {"module_id": handle, "polygon": [xy(p) for p in poly.exterior.coords[:-1]],
+             "source_entity_handle": handle} for handle, poly in modules
+        ]},
+        "labels": [label for _, label in labels], "routes": routes, "unresolved": issues,
+    }
+    if args.access_table_layer is not None:
+        attach_access_tables(manifest, layout, args.access_table_layer,
+                             args.access_text_layer, args.access_line_tolerance,
+                             inverter_groups or None)
+    if args.out_dir is not None:
+        try:
+            args.out_dir.mkdir(parents=True)
+        except FileExistsError:
+            parser.error("--out-dir must be a new directory")
+        manifest_path = args.out_dir / "extraction_manifest.json"
+        write_json(manifest_path, manifest)
+        return compile_file(manifest_path, topology_output_paths(args.out_dir))
+    json.dump(manifest, sys.stdout, ensure_ascii=False, indent=2, allow_nan=False)
+    print()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
