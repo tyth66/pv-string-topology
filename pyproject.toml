@@ -1,0 +1,48 @@
+# 本项目以源码方式运行（python3 scripts/...），安装入口为 requirements*.txt。
+# 本文件仅承载项目元数据与 pytest / ruff 的本地及 CI 配置。
+
+[project]
+name = "pv-string-topology"
+version = "0.1.0"
+description = "从 PDF、DXF、DWG 或位图提取整册光伏电气拓扑的技能包与本地 MCP 服务"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "tyth66" }]
+keywords = ["photovoltaic", "solar", "topology", "pdf", "dxf", "dwg", "mcp", "skill"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Operating System :: POSIX",
+  "Topic :: Scientific/Engineering :: Image Processing",
+]
+
+# 与 requirements.txt 保持同范围；实际安装以 requirements 文件为准。
+dependencies = [
+  "ezdxf>=1.3,<2",
+  "PyMuPDF>=1.24,<3",
+  "Pillow>=10,<13",
+  "shapely>=2.0,<3",
+  "opencv-python-headless>=4.10,<5",
+  "matplotlib>=3.8,<4",
+]
+
+[project.optional-dependencies]
+mcp = ["mcp>=1.30,<2"]
+
+[tool.uv]
+# 本仓库不是可安装包：uv 仅创建环境并安装依赖，不构建项目本身。
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["scripts"]
+pythonpath = ["scripts"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+# 只保留语法与 pyflakes 级问题，避免与既有书写风格冲突。
+select = ["E9", "F"]
