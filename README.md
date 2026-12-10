@@ -101,7 +101,7 @@ tool_timeout_sec = 600
 
 工具边界是强类型的：四个任务工具返回 `TaskResult`，`read_artifact` 返回 `ArtifactResult`，取证工具返回 `EvidenceResult`，`config` 与 `request` 按模型校验、未知字段直接拒绝（详见 `references/task-contract.md`）。
 
-典型流程：`discover` → `advance` →（需要图纸判断时）`view_evidence_batch` →（交付）`read_artifact`，`advance` 会自动推进提取、复核与发布，终态为 `completed` 或 `completed_with_unresolved`。`extract` 与 `finalize` 保留为兼容与调试入口，调用方无需自己编排它们的顺序。每次返回带 `stage` 与 `task_revision`；`review_work` 给出该工作项的 `reason_code`/`why`/`requests`/`submission`/`completion`/`recovery` 与稳定的 `work_id`。整册复核是发布的必要条件：新任务在首次 `advance` 时获得 `whole_book`（默认 `guided: true`）；没有整册复核的任务发布时会被 `whole_book_required` 拦回，不会产出交付物。
+典型流程：`discover` → `advance` →（需要图纸判断时）`view_evidence_batch` →（交付）`read_artifact`，`advance` 会自动推进提取、复核与发布，终态为 `completed` 或 `completed_with_unresolved`。`extract` 与 `finalize` 保留为兼容与调试入口，调用方无需自己编排它们的顺序。每次返回带 `stage` 与 `task_revision`；`review_work` 给出该工作项的 `reason_code`/`why`/`requests`/`submission`/`completion`/`recovery` 与稳定的 `work_id`。整册复核是发布的必要条件，且新任务默认就是最强的 **source-first** 级别（`whole_book = {guided: true, source_first: true}`）；没有整册复核的任务发布时会被 `whole_book_required` 拦回，不会产出交付物。
 
 ## 引擎入口与回归
 
@@ -117,9 +117,18 @@ execute("audit", Path("task.json"), outcome("audit"), publication_id)   # 复算
 
 - 任务文件的 `source` 与 `output_dir` 相对任务文件所在目录解析；输出目录必须为新目录或已绑定同一原件。
 - 任务字段：`reference_sources`（独立接入表/系统图）、`extraction`、`holdouts`、`review`、`whole_book`，完整定义见 `references/task-contract.md`。
-- 整册复核是发布的必要条件，且由 MCP 在 `discover` 时就写进任务：`whole_book = {guided: false, source_first: false, pages: [], page_checks: [], string_checks: []}`。缺 `pages` 时 `finalize` 以 `whole_book_scope` 拦回；任务完全没有 `whole_book`（如自行构造的 CLI 任务）时以 `whole_book_required` 拦回。
+- 质量级别由 MCP 在 `discover` 时就写进任务，默认 `whole_book = {guided: true, source_first: true, pages: [], page_checks: [], string_checks: []}`：
+
+| 级别 | 配置 | 用途 |
+|---|---|---|
+| source-first | `guided: true, source_first: true` | 正式业务提取（默认）：逐页二读 + 逐串用原图独立读取的顺序（`ordered_module_refs`/`ordered_module_points`）|
+| whole_book | `guided: true, source_first: false` | 整册复核但逐串沿用草稿成员（`module_ids`/`verified`）|
+| 兼容级别 | `guided: false` | 旧任务与人工调试：只做页登记 + `census`/`access_checks`/`verified` |
+
+- 级别只能在任务开始前选择（`result/work/` 下还没有 `profile.json`/`prepared`/`draft.json`/`coverage.json`），开始后只能加强；调高 `source_first` 仍需在首个草稿之前。
+- 缺 `pages` 时 `finalize` 以 `whole_book_scope` 拦回；任务完全没有 `whole_book`（如自行构造的 CLI 任务）时以 `whole_book_required` 拦回。
 - `advance` 会在有草稿后返回 `review_work`（`kind` 为 `pages` / `page_checks` / `string_checks` …），也可以在任意时刻用 `read_artifact(role="review_work")` 读取，不依赖预先加载技能文档。
-- `result.json` 给出本次交付的质量级别：`quality_level` 为 `guided` / `whole_book` / `engine_only`，`gates_not_checked` 列出未实际判定的门禁。
+- `result.json` 给出本次交付的质量级别：`quality_level` 为 `source_first` / `guided` / `whole_book` / `engine_only`，`gates_not_checked` 列出未实际判定的门禁。
 
 ## 产物
 

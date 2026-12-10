@@ -530,7 +530,7 @@ class TopologyMCPTests(unittest.IsolatedAsyncioTestCase):
                     "scope": scope,
                     "review": {"inverter_groups": [{"group_id": "A", "inverter_id": "INV-A",
                                                     "source_refs": [inverter]}],
-                               "whole_book": {"guided": False, "pages": [
+                               "whole_book": {"guided": False, "source_first": False, "pages": [
                                    {"source_ref": crops["crops"][0]["source_ref"], "reason": "Continuous wires",
                                     "wiring": [crops["crops"][0]["source_ref"]]},
                                    {"source_ref": crops["crops"][1]["source_ref"], "reason": "Notes"}]}},
@@ -702,6 +702,7 @@ class TopologyMCPTests(unittest.IsolatedAsyncioTestCase):
                 checked, _ = await invoke(session, "read_artifact", role="audit", task_id=task_id,
                                           publication_id=published["publication_id"])
                 self.assertEqual(checked["data"]["status"], "completed_with_unresolved")
+                self.assertEqual(checked["data"]["quality_level"], "whole_book")
                 self.assertEqual((root / published["result_path"]).read_bytes(), saved)
 
     async def test_pdf_extract_outlines_only_the_label_crop_and_keeps_original_locators(self):
@@ -978,7 +979,7 @@ class TopologyMCPTests(unittest.IsolatedAsyncioTestCase):
                     route["source_ref"] = full["source_ref"]
                 draft, _ = await invoke(session, "extract", task_id=task_id, config={
                     "extraction": {"mode": "manual_image", "manifest": manifest},
-                    "review": {"whole_book": {"guided": False, "pages": [{
+                    "review": {"whole_book": {"guided": False, "source_first": False, "pages": [{
                         "source_ref": full["source_ref"], "reason": "Single reviewed image",
                         "wiring": [full["source_ref"]],
                     }]}},
@@ -1105,7 +1106,7 @@ class TopologyMCPTests(unittest.IsolatedAsyncioTestCase):
                     route["source_ref"] = full["source_ref"]
                 draft, _ = await invoke(session, "extract", task_id=task_id, config={
                     "extraction": {"mode": "manual_image", "manifest": manifest},
-                    "review": {"whole_book": {"guided": False, "pages": [{
+                    "review": {"whole_book": {"guided": False, "source_first": False, "pages": [{
                         "source_ref": full["source_ref"], "reason": "Single reviewed image",
                         "wiring": [full["source_ref"]],
                     }]}},

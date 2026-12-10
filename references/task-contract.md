@@ -77,7 +77,14 @@ MCP 的输入输出都按固定模型校验，schema 由服务在 `list_tools()`
 
 每次调用都带请求级字段，和任务状态分开：`request_status` 为 `applied`（配置已写入）、`observed`（只读执行，未改配置）、`rejected`（配置未通过校验，未写入）或 `failed`（本次执行失败，未写入）；`config_applied` 表示本次配置是否落盘；`task_revision` 是任务的配置修订号，每次成功写入 +1；`task_status` 是**调用结束后仍然有效**的任务状态（失败时即上一次成功状态）；失败或拒绝时 `error` 给出 `code`、`message`、`field`（如 `holdouts.samples.0.label_ref`）与 `retryable`。配置在写入前完成校验：结构不合法的补丁被拒绝，任务目录保持不变。
 
-发布必须有整册复核：`whole_book` 缺失时 `finalize` 返回 `needs_input` 与 `whole_book_required`，`next_action.action` 为 `advance`；MCP 的 `advance` 会自动写入 `whole_book`（默认 `guided: true`）。门禁与质量级别记在交付物里：`result.json.quality_level` 为 `guided` / `whole_book` / `engine_only`，`result.json.gates_not_checked` 与 `report.coverage.gates` 中的 `not_checked` 表示该门禁本次未判定。
+发布必须有整册复核：`whole_book` 缺失时 `finalize` 返回 `needs_input` 与 `whole_book_required`，`next_action.action` 为 `advance`；MCP 在 `discover` 时写入默认级别 `{guided: true, source_first: true}`（source-first，正式级别），较轻级别必须在任务开始前显式声明（见下表），开始后只能加强。门禁与质量级别记在交付物里：`result.json.quality_level` 为 `source_first` / `guided` / `whole_book` / `engine_only`，`result.json.gates_not_checked` 与 `report.coverage.gates` 中的 `not_checked` 表示该门禁本次未判定。
+
+| quality_level | 配置 | 复核强度 |
+|---|---|---|
+| `source_first` | `guided: true, source_first: true` | 逐页二读 + 逐串原图独立顺序（`ordered_module_refs`/`ordered_module_points`） |
+| `guided` | `guided: true, source_first: false` | 逐页二读 + 逐串沿用草稿成员（`module_ids`/`verified`） |
+| `whole_book` | `guided: false` | 仅页登记 + `census`/`access_checks`/`verified` |
+| `engine_only` | 任务无 `whole_book` | 仅引擎级校验（自行构造的 CLI 任务） |
 
 - `topology.json` 保存整册四级关系、原图证据、候选和未决。物理组串键为 `string_id`，印刷重号用 `original_string_id` 回查。声明数为 `declared_module_count`，提取数为 `module_count`。未知单值为 `null`。顺序未知时 `ordered_module_ids` 为 `null`，已证实的成员在 `member_ids`。
 - `report.json` 保存 `coverage`、`validation` 和 `audit`。门禁区分 `pass`、`fail`、`not_checked` 和 `not_applicable`，保留整册范围、普通留样、独立留样、直流、电气和原图计数。手工清单的范围或独立留样可以记录 `not_checked`，并按带未决交付。查看 `audit.paths.unavailable` 可定位缺少路径几何复算的组串。

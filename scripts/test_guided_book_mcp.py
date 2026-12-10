@@ -46,7 +46,7 @@ def book_config(found):
             {"pages": [2], "decision": "reference", "reason": "Schedule", "source_refs": [table]},
         ]},
         "extraction": {"mode": "manual_pdf", "manifest": manifest},
-        "review": {"whole_book": {"guided": True, "pages": pages}},
+        "review": {"whole_book": {"guided": True, "source_first": False, "pages": pages}},
     }
 
 
@@ -274,6 +274,8 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
                     "string_checks": [observations[0]],
                 }}})
                 self.assertEqual(accepted["status"], "completed_with_unresolved", accepted["diagnostics"])
+                # The published quality level names the strength actually used, not just "guided".
+                self.assertEqual(accepted["quality_level"], "source_first")
 
     async def test_discovers_every_cad_layout_and_registered_reference_page(self):
         with TemporaryDirectory() as temp:

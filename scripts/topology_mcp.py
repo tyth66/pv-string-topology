@@ -58,7 +58,10 @@ CAD_PARAMETERS = {
 mcp = FastMCP("pv_topology", instructions=(
     "Extract one drawing booklet into inverter/MPPT/string/module topology. "
     "Routine path: discover -> advance -> view_evidence_batch -> read_artifact; extract and finalize stay as "
-    "compatibility and debugging entries. "
+    "compatibility and debugging entries. New tasks run the source-first quality level (whole_book with guided "
+    "and source_first true): page re-reads plus per-string original order. Declare source_first false (guided "
+    "level) or guided false (compatibility level) in the first config call if a task needs a lighter review; "
+    "the level can only be strengthened once work has started. "
     "Workflow: (1) discover binds the original and returns task_id; (2) advance runs deterministic work and "
     "returns next_action plus review_work; (3) submit every field named by next_action.fields, using "
     "view_evidence to judge the original drawing; (4) work the review_work item in order - kind=pages "
@@ -281,7 +284,7 @@ class TaskResult(BaseModel):
     diagnostics: list[Diagnostic] = Field(default_factory=list)
     next_action: NextAction | None = None
     artifacts: dict[str, ArtifactIndex] = Field(default_factory=dict)
-    quality_level: Literal["guided", "whole_book", "engine_only"] | None = None
+    quality_level: Literal["source_first", "guided", "whole_book", "engine_only"] | None = None
     gates_not_checked: list[str] = Field(default_factory=list)
     review_work: ReviewWork | None = None
     stage: str | None = None
@@ -568,15 +571,18 @@ def merge_task(directory: Path, task: dict, config: dict) -> dict:
         if "whole_book" in updates:
             whole_book = fields(updates.pop("whole_book"), "review.whole_book", (*BOOK_FIELDS, "reset_string_checks"))
             saved = task.get("whole_book", {})
-            guided = whole_book["guided"] if "guided" in whole_book else saved.get("guided", False)
-            if type(guided) is not bool or (saved.get("guided") and not guided):
-                raise ValueError("guided must be a boolean and stays enabled for this task.")
-            source_first = (whole_book["source_first"] if "source_first" in whole_book
-                            else saved.get("source_first", False))
             work = directory / "result/work"
+            # The quality policy is chosen before any work exists; afterwards it may only be strengthened.
+            started = any((work / name).exists() for name in ("profile.json", "prepared", "draft.json",
+                                                              "coverage.json"))
+            guided = whole_book["guided"] if "guided" in whole_book else saved.get("guided", True)
+            if type(guided) is not bool or (saved.get("guided") and not guided and started):
+                raise ValueError("guided must be a boolean and stays enabled once the task has started.")
+            source_first = (whole_book["source_first"] if "source_first" in whole_book
+                            else saved.get("source_first", True))
             if type(source_first) is not bool or (source_first and not guided) or (
-                    saved.get("source_first") and not source_first):
-                raise ValueError("source_first requires guided=true and stays enabled for this task.")
+                    saved.get("source_first") and not source_first and started):
+                raise ValueError("source_first requires guided=true and stays enabled once the task has started.")
             if source_first and not saved.get("source_first") and (work / "draft.json").is_file():
                 raise ValueError("Enable source_first before the first draft.")
             reset = whole_book.pop("reset_string_checks", False)
@@ -735,7 +741,9 @@ def discover_impl(source: str, reference_sources: dict[str, str] | None = None,
     source is a project-relative path (PDF, DXF, DWG or bitmap) outside runs/; reference_sources maps source IDs
     to independent drawings such as an access table. The reply carries task_id, the discovery inventory, page
     previews and a scope_template skeleton to fill in. The task is created with the whole-drawing review policy
-    in whole_book, and publishing runs only through that review. Call advance next with the same task_id.
+    in whole_book at the source-first level (guided and source_first both true, the formal level); declare
+    source_first false or guided false in the first config call for a lighter review, and note that the level
+    can only be strengthened afterwards. Call advance next with the same task_id.
     """
     result = outcome("discover")
     try:
@@ -752,7 +760,7 @@ def discover_impl(source: str, reference_sources: dict[str, str] | None = None,
             raise ValueError("The MCP runs directory must be inside this project.")
         directory.mkdir(parents=True)
         task = {"schema_version": TASK_VERSION, "source": original, "output_dir": "result", "task_revision": 0,
-                "whole_book": {"guided": False, "source_first": False, "pages": [], "page_checks": [],
+                "whole_book": {"guided": True, "source_first": True, "pages": [], "page_checks": [],
                                 "string_checks": []}}
         if references:
             task["reference_sources"] = references
@@ -835,7 +843,7 @@ def advance(task_id: str, config: TaskConfig | dict[str, Any] | None = None) -> 
         task = read(directory / "task.json")
         if "whole_book" not in task:
             task["whole_book"] = {
-                "guided": False, "source_first": False, "pages": [], "page_checks": [], "string_checks": []}
+                "guided": True, "source_first": True, "pages": [], "page_checks": [], "string_checks": []}
             write_json(directory / "task.json", task)
         work = directory / "result" / "work"
         latest, _ = task_results(directory)

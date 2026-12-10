@@ -1164,8 +1164,16 @@ class Run:
                               "can be checked, not a byte-level recomputation.")
             evidence = Evidence({key: {"file": item["path"], "sha256": item["sha256"]}
                                  for key, item in info["sources"].items()}, self.base)
-            recomputed["quality_level"] = ("guided" if config.get("whole_book", {}).get("guided") else
-                                           "whole_book" if "whole_book" in config else "engine_only")
+            policy = config.get("whole_book", {}) if "whole_book" in config else None
+            if policy is None:
+                level = "engine_only"
+            elif not policy.get("guided"):
+                level = "whole_book"
+            elif policy.get("source_first"):
+                level = "source_first"
+            else:
+                level = "guided"
+            recomputed["quality_level"] = level
             if not manual:
                 coverage = evidence.public_document("coverage", read(snapshot / PRODUCTS["coverage"]))
                 recomputed["gates"] = {

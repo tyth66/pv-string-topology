@@ -89,7 +89,7 @@ class WholeBookMCPTests(unittest.IsolatedAsyncioTestCase):
                 await invoke(session, "advance", **task, config={
                     "scope": {"regions": [{"pages": [1], "decision": "extract", "reason": "Scanned wiring",
                                            "parameters": "scan", "source_refs": [zone]}]},
-                    "review": {"whole_book": {"pages": [
+                    "review": {"whole_book": {"guided": False, "source_first": False, "pages": [
                         {"source_ref": full, "reason": "Scanned wiring", "wiring": [zone]}]},
                         "inverter_groups": [{"group_id": "ROOF", "inverter_id": "INV-A",
                                              "source_refs": [page_ref(1, (85, 3, 170, 18))]}]},
@@ -274,7 +274,7 @@ class WholeBookMCPTests(unittest.IsolatedAsyncioTestCase):
                     route["source_ref"] = page_ref(1, (1, y - 1, 32, y + 1))
                 draft, _ = await invoke(session, "extract", task_id=task_id, config={
                     "scope": scope, "extraction": {"mode": "manual_pdf", "manifest": manifest},
-                    "review": {"whole_book": {"pages": pages}},
+                    "review": {"whole_book": {"guided": False, "source_first": False, "pages": pages}},
                 })
                 self.assertEqual(draft["status"], "needs_review", draft["diagnostics"])
                 review, _ = await invoke(session, "read_artifact", task_id=task_id, role="whole_book_review")
@@ -376,7 +376,7 @@ class WholeBookMCPTests(unittest.IsolatedAsyncioTestCase):
                 missing, _ = await invoke(session, "advance", **task, config={
                     "extraction": {"mode": "manual_image", "manifest": manifest},
                     # Publish through the batch census instead of the guided per-string second read.
-                    "review": {"whole_book": {"guided": False}},
+                    "review": {"whole_book": {"guided": False, "source_first": False}},
                 })
                 self.assertEqual(missing["status"], "needs_review", missing["diagnostics"])
                 self.assertEqual(missing["diagnostics"][-1]["code"], "whole_book_pages_pending")
@@ -454,7 +454,7 @@ class WholeBookMCPTests(unittest.IsolatedAsyncioTestCase):
                     manifest["source"]["sha256"] = found["sources"]["main"]["sha256"]
                     draft, _ = await invoke(session, "advance", **task, config={
                         "extraction": {"mode": "manual_image", "manifest": manifest},
-                        "review": {"whole_book": {"pages": [{
+                        "review": {"whole_book": {"guided": False, "source_first": False, "pages": [{
                             "source_ref": ref([0, 0, 100, 100]), "reason": "Wiring and access table",
                             "wiring": [wiring], "access": [table],
                         }]}},

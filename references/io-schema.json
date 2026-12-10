@@ -157,7 +157,7 @@
         "sources": {"$ref": "#/$defs/sources"},
         "publication_id": {"$ref": "#/$defs/nullable_sha256"},
         "audit": {"type": "object"},
-        "quality_level": {"enum": ["guided", "whole_book", "engine_only", null]},
+        "quality_level": {"enum": ["source_first", "guided", "whole_book", "engine_only", null]},
         "gates_not_checked": {"type": "array", "items": {"$ref": "#/$defs/nonempty"}},
         "review_work": {"type": ["object", "null"]},
         "stage": {"type": ["string", "null"]},
