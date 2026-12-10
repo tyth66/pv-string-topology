@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
+import threading
 
 from compile_topology import ManifestError, compile_manifest, nonempty, write_json
 from evidence_refs import is_locator, route_ref
@@ -62,14 +63,43 @@ def digest(value):
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
+LOCKS = {}
+LOCKS_GUARD = threading.Lock()
+
+
 @contextmanager
 def locked_directory(path):
+    """Hold the task lock. Re-entrant for the thread that owns it, so one call can run several steps atomically."""
+    key = str(Path(path).resolve())
+    thread = threading.get_ident()
+    with LOCKS_GUARD:
+        holder = LOCKS.get(key)
+    if holder and holder[0] == thread:
+        with LOCKS_GUARD:
+            LOCKS[key] = (thread, holder[1] + 1, holder[2])
+        try:
+            yield
+        finally:
+            with LOCKS_GUARD:
+                depth, fd = LOCKS[key][1], LOCKS[key][2]
+                if depth == 1:
+                    LOCKS.pop(key)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    os.close(fd)
+                else:
+                    LOCKS[key] = (thread, depth - 1, fd)
+        return
     path.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(fd, fcntl.LOCK_EX)  # Block before touching the registry: a waiter must never own the entry.
+    with LOCKS_GUARD:
+        LOCKS[key] = (thread, 1, fd)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:
+        with LOCKS_GUARD:
+            LOCKS.pop(key, None)
+        fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
 
 
@@ -1280,9 +1310,10 @@ def execute(action, task_path, result, publication_id=None):
 
 
 def error_code(exc):
-    """Map one engine exception onto the tool error taxonomy."""
-    if isinstance(exc, TaskError):
-        return exc.code
+    """Map one engine exception onto the tool error taxonomy; TaskError and ToolFault both carry their own code."""
+    code = getattr(exc, "code", None)
+    if isinstance(code, str):
+        return code
     if isinstance(exc, subprocess.TimeoutExpired):
         return "engine_timeout"
     if isinstance(exc, subprocess.CalledProcessError):
@@ -1299,9 +1330,10 @@ def record_error(result, exc):
     code = error_code(exc)
     result.update(status="failed", next_action=None)
     diagnostic = {"code": code, "message": str(exc)}
-    if isinstance(exc, TaskError) and exc.field is not None:
-        diagnostic["field"] = exc.field
-    elif code == "source_invalid":
+    for attribute in ("field", "guide"):
+        if isinstance(getattr(exc, attribute, None), str):
+            diagnostic[attribute] = getattr(exc, attribute)
+    if code == "source_invalid" and "field" not in diagnostic:
         diagnostic["field"] = "source"
     result["diagnostics"].append(diagnostic)
 

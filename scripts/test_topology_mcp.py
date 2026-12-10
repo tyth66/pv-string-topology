@@ -21,7 +21,8 @@ except ModuleNotFoundError as exc:
     raise unittest.SkipTest("Install requirements-mcp.txt to run the MCP integration tests.") from exc
 
 from test_compile_topology import sample
-from topology_mcp import JSON_BYTES, CadAccessRequest, paging_reply, select_data
+from topology_mcp import (JSON_BYTES, CadAccessRequest, paging_reply, restore_result, result_snapshot,
+                           select_data)
 
 SERVER = Path(__file__).with_name("topology_mcp.py").resolve()
 
@@ -213,7 +214,7 @@ class TopologyMCPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(work["completion"])
                 self.assertTrue(work["recovery"])
                 self.assertRegex(work["work_id"], r"^[0-9a-f]{64}$")
-                self.assertRegex(work["revision"], r"^[0-9a-f]{64}$")
+                self.assertRegex(work["work_revision"], r"^[0-9a-f]{64}$")
                 second, _ = await invoke(session, "advance", task_id=task_id)
                 self.assertEqual(second["review_work"]["work_id"], work["work_id"])
 
@@ -234,6 +235,61 @@ class TopologyMCPTests(unittest.IsolatedAsyncioTestCase):
                 ledger = root / "runs" / "mcp" / task_id / "result" / "work" / "evidence-seen.json"
                 self.assertTrue(ledger.is_file())
                 self.assertEqual(len(json.loads(ledger.read_text())["areas"]), 1)
+
+    def test_result_rollback_restores_the_index_and_removes_candidate_writes(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            result = root / "result"
+            (result / "work" / "engine" / "work").mkdir(parents=True)
+            original = {"status": "needs_review", "artifacts": {"draft_topology": {"path": "result/work/topology.json"}}}
+            (result / "result.json").write_text(json.dumps(original))
+            (result / "work" / "topology.json").write_text("{\"strings\": []}")
+            (result / "work" / "engine" / "work" / "cached.json").write_text("{\"cached\": true}")
+            snapshot = result_snapshot(root, (result / "result.json").read_bytes())
+            # A failed candidate overwrites the indexed artifact, drops a new one and leaves scratch behind.
+            (result / "work" / "topology.json").write_text("{\"strings\": [\"half\"]}")
+            (result / "result.json").write_text(json.dumps({"status": "failed", "artifacts": {}}))
+            (result / "work" / "coverage.json").write_text("{\"coverage\": 0}")
+            (result / "work" / "engine" / "work" / "new-scratch.json").write_text("{}")
+            restore_result(root, snapshot)
+            self.assertEqual(json.loads((result / "result.json").read_text()), original)
+            self.assertEqual((result / "work" / "topology.json").read_text(), "{\"strings\": []}")
+            self.assertFalse((result / "work" / "coverage.json").exists())
+            self.assertTrue((result / "work" / "engine" / "work" / "cached.json").is_file())
+            self.assertTrue((result / "work" / "engine" / "work" / "new-scratch.json").is_file())
+
+    async def test_task_revision_counts_committed_changes_and_deduplicates_requests(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            with pymupdf.open() as doc:
+                doc.new_page(width=100, height=100).insert_text((10, 20), "Drawing")
+                doc.save(root / "plan.pdf")
+            async with connected(root) as session:
+                found, _ = await invoke(session, "discover", source="plan.pdf")
+                task_id = found["task_id"]
+                self.assertEqual(found["task_revision"], 0)
+                first, _ = await invoke(session, "advance", task_id=task_id)
+                self.assertEqual(first["stage"], "whole_book_pages")
+                # The call committed state (pages are registered), so the revision moved once.
+                self.assertEqual(first["task_revision"], 1)
+                # A call that commits nothing must not look like a new version to an optimistic client.
+                again, _ = await invoke(session, "advance", task_id=task_id)
+                self.assertEqual(again["task_revision"], 1)
+                stale = await session.call_tool("advance", {"task_id": task_id, "expected_task_revision": 0})
+                self.assertFalse(stale.isError)
+                payload = stale.structuredContent
+                self.assertEqual(payload["request_status"], "rejected")
+                self.assertEqual(payload["error"]["code"], "stale_revision")
+                self.assertEqual(payload["error"]["field"], "expected_task_revision")
+                self.assertEqual(payload["task_revision"], 1)
+                self.assertFalse(payload["config_applied"])
+                # Retrying one request_id returns the recorded answer instead of running the engine again.
+                replay, _ = await invoke(session, "advance", task_id=task_id, request_id="r-1")
+                self.assertIsNone(replay.get("deduplicated"))
+                repeated, _ = await invoke(session, "advance", task_id=task_id, request_id="r-1")
+                self.assertTrue(repeated["deduplicated"])
+                self.assertEqual(repeated["status"], replay["status"])
+                self.assertEqual(repeated["task_revision"], replay["task_revision"])
 
     async def test_pdf_filled_triangle_cable_joins_at_original_mitered_ends(self):
         with TemporaryDirectory() as temp:

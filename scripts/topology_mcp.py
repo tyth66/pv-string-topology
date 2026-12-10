@@ -294,6 +294,7 @@ class TaskResult(BaseModel):
     task_status: str | None = None
     config_applied: bool | None = None
     task_revision: int | None = None
+    deduplicated: bool | None = None
     error: RequestError | None = None
 
 
@@ -646,48 +647,121 @@ def as_config(config) -> tuple[dict | None, bool]:
     bad_config("Submit config as an object.", "config")
 
 
-def submit(task_id: str, action: str, config, *, touch: bool = False) -> dict:
-    """Run one action against a validated candidate task, persisting the config only on success."""
+REQUEST_LOG = "work/requests.json"
+REQUEST_LOG_KEEP = 20
+SCRATCH = "work/engine"
+
+
+def request_log(directory: Path) -> dict:
+    path = directory / "result" / REQUEST_LOG
+    return read(path) if path.is_file() else {}
+
+
+def record_request(directory: Path, request_id, reply) -> None:
+    """Remember the answer one request_id already produced, so a retry returns it instead of running twice."""
+    if request_id is None or reply.get("request_status") == "rejected":
+        return
+    path = directory / "result" / REQUEST_LOG
+    log = request_log(directory)
+    log[request_id] = reply
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_json(path, {key: log[key] for key in list(log)[-REQUEST_LOG_KEEP:]})
+
+
+def artifact_bytes(directory: Path, index: dict) -> dict[str, bytes]:
+    """Bytes of the artifacts the current result index points at. Publications are content addressed by their
+    own id and only a successful finalize writes them, so a restored index can never reference a rewritten one."""
+    backup = {}
+    for entry in index.values():
+        relative = entry.get("path") if isinstance(entry, dict) else entry
+        if not isinstance(relative, str) or relative.startswith("publications"):
+            continue
+        file = directory / relative
+        if file.is_file():
+            backup[str(file)] = file.read_bytes()
+    return backup
+
+
+def result_snapshot(directory: Path, previous: bytes | None) -> dict:
+    """Names of every result file outside engine scratch, plus the bytes of index referenced artifacts."""
+    root = directory / "result"
+    names = {str(path.relative_to(root)) for path in root.rglob("*")
+             if path.is_file() and SCRATCH not in str(path.relative_to(root))} if root.is_dir() else set()
+    index = json.loads(previous).get("artifacts") or {} if previous else {}
+    artifacts = artifact_bytes(directory, index)
+    if previous is not None:
+        artifacts[str(directory / "result" / "result.json")] = previous
+    return {"names": names, "artifacts": artifacts}
+
+
+def restore_result(directory: Path, snapshot: dict) -> None:
+    """Roll the candidate's writes back: drop what it created and restore what it overwrote."""
+    root = directory / "result"
+    current = {str(path.relative_to(root)) for path in root.rglob("*") if path.is_file()} if root.is_dir() else set()
+    for relative in current - snapshot["names"]:
+        if SCRATCH in relative:
+            continue
+        (root / relative).unlink()
+    for path, content in snapshot["artifacts"].items():
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+
+def submit(task_id: str, action: str, config, *, touch: bool = False, expected_task_revision=None,
+           request_id: str | None = None) -> dict:
+    """Run one action under the task lock; submit_locked holds the transaction itself."""
+    directory = task_directory(task_id)
+    with locked_directory(directory):
+        return submit_locked(directory, task_id, action, config, touch=touch,
+                             expected_task_revision=expected_task_revision, request_id=request_id)
+
+
+def submit_locked(directory: Path, task_id: str, action: str, config, *, touch: bool = False,
+                  expected_task_revision=None, request_id: str | None = None) -> dict:
+    """Run one action against a validated candidate task, persisting the config and artifacts only on success."""
     result = outcome(action)
     revision = None
     stored = None
     try:
-        # Read the stored state before validating the patch so a rejection still reports the revision the caller
-        # can retry against.
-        directory = task_directory(task_id)
         task = read(directory / "task.json")
         revision = task.get("task_revision", 0)
         stored_result = directory / "result" / "result.json"
         stored = read(stored_result)["status"] if stored_result.is_file() else None
+        log = request_log(directory)
+        if request_id is not None and request_id in log:
+            return {**log[request_id], "deduplicated": True}
+        if expected_task_revision is not None and expected_task_revision != revision:
+            fault("stale_revision",
+                  f"This call expected task_revision {expected_task_revision} but the task is at {revision}.",
+                  field="expected_task_revision")
         patch, _submitted = as_config(config)
-        with locked_directory(directory):
-            task = read(directory / "task.json")
-            revision = task.get("task_revision", 0)
-            candidate = merge_task(directory, task, patch) if patch is not None else dict(task)
-            if patch is not None or touch:
-                revision += 1
-            candidate["task_revision"] = revision
-            # The candidate must live in the task directory: the engine resolves the submission base from
-            # the task path, so a temporary folder would break every relative output path.
-            saved = directory / "result" / "result.json"
-            previous = saved.read_bytes() if saved.is_file() else None
-            path = directory / f".task-{uuid4().hex}.json"
-            write_json(path, candidate)
-            try:
-                result = run_task(directory, path, action)
-            finally:
-                path.unlink()
-            if result["status"] == "failed":
-                if previous is not None:
-                    saved.write_bytes(previous)
-            elif patch is not None or touch:
+        candidate = merge_task(directory, task, patch) if patch is not None else dict(task)
+        # task_revision counts committed changes to the configuration or the durable result, never calls.
+        configured = candidate != task
+        saved = directory / "result" / "result.json"
+        previous = saved.read_bytes() if saved.is_file() else None
+        snapshot = result_snapshot(directory, previous)
+        # The candidate must live in the task directory: the engine resolves the submission base from
+        # the task path, so a temporary folder would break every relative output path.
+        path = directory / f".task-{uuid4().hex}.json"
+        write_json(path, candidate)
+        try:
+            result = run_task(directory, path, action)
+        finally:
+            path.unlink()
+        if result["status"] == "failed":
+            # Nothing may survive a failed candidate: the index and every artifact it points at are restored.
+            restore_result(directory, snapshot)
+            answer = failure_extra(result, task_id=task_id, stored=stored, revision=revision)
+        else:
+            state_changed = saved.is_file() and saved.read_bytes() != previous
+            if configured or touch or state_changed:
+                candidate["task_revision"] = revision + 1 if configured or state_changed else revision
                 write_json(directory / "task.json", candidate)
                 revision = candidate["task_revision"]
-        if result["status"] != "failed":
-            return {"task_id": task_id, "task_revision": revision, "stage": pipeline_stage(result), **result}
-        # The failed run left no trace: the durable result is the previous one, so report that as the task status
-        # while status keeps describing this call.
-        return failure_extra(result, task_id=task_id, stored=stored, revision=revision)
+            answer = {"task_id": task_id, "task_revision": revision, "stage": pipeline_stage(result), **result}
+        record_request(directory, request_id, answer)
+        return answer
     except Exception as exc:  # Includes ToolFault: a rejected call still answers with the envelope.
         record_error(result, exc)
         return error_reply(task_id, result, revision, stored)
@@ -784,9 +858,13 @@ mcp.tool()(discover)
 
 
 @mcp.tool()
-def extract(task_id: str, config: TaskConfig | dict[str, Any] | None = None) -> TaskResult:
+def extract(task_id: str, config: TaskConfig | dict[str, Any] | None = None,
+            expected_task_revision: Annotated[int | None, Field(ge=0)] = None,
+            request_id: Annotated[str | None, Field(max_length=120)] = None) -> TaskResult:
     """Submit scope, holdouts, extraction and review for one task_id and read the returned diagnostics.
 
+    expected_task_revision is an optimistic lock (a mismatch is rejected with stale_revision before the engine
+    runs) and request_id deduplicates retries: the same id returns the recorded answer with deduplicated=true.
     The config patch is validated before anything is written: a rejected call answers request_status=rejected with
     error.field naming the offending path and leaves the task untouched. A run that fails answers
     request_status=failed and keeps the previous durable result; task_revision counts applied config writes.
@@ -795,11 +873,14 @@ def extract(task_id: str, config: TaskConfig | dict[str, Any] | None = None) -> 
     whole_book.pages does not block a draft, but finalize cannot publish without it. Use advance to run the
     deterministic checks automatically instead of driving extract by hand.
     """
-    return submit(task_id, "extract", config)
+    return submit(task_id, "extract", config, expected_task_revision=expected_task_revision,
+                  request_id=request_id)
 
 
 @mcp.tool()
-def finalize(task_id: str, config: TaskConfig | dict[str, Any] | None = None) -> TaskResult:
+def finalize(task_id: str, config: TaskConfig | dict[str, Any] | None = None,
+             expected_task_revision: Annotated[int | None, Field(ge=0)] = None,
+             request_id: Annotated[str | None, Field(max_length=120)] = None) -> TaskResult:
     """Apply evidence revisions, audit and publish under the whole-drawing review.
 
     Publishing requires the registered review: one review.whole_book.pages entry per page and layout, one census
@@ -808,11 +889,14 @@ def finalize(task_id: str, config: TaskConfig | dict[str, Any] | None = None) ->
     parameters. A rejected config and a failed run report request_status plus task_status and task_revision, as in
     extract. Prefer advance, which stops at the next judgment instead of publishing early.
     """
-    return submit(task_id, "finalize", config)
+    return submit(task_id, "finalize", config, expected_task_revision=expected_task_revision,
+                  request_id=request_id)
 
 
 @mcp.tool()
-def advance(task_id: str, config: TaskConfig | dict[str, Any] | None = None) -> TaskResult:
+def advance(task_id: str, config: TaskConfig | dict[str, Any] | None = None,
+            expected_task_revision: Annotated[int | None, Field(ge=0)] = None,
+            request_id: Annotated[str | None, Field(max_length=120)] = None) -> TaskResult:
     """Run deterministic work until the next source judgment or publication, and report that next step.
 
     This is the primary driver: it enables the whole-drawing review policy when the task lacks it, retries a
@@ -841,6 +925,8 @@ def advance(task_id: str, config: TaskConfig | dict[str, Any] | None = None) -> 
     error.field and leaves the task untouched. Keep calling advance with the same task_id.
     """
     directory = task_directory(task_id)
+    # One mutex for the whole sequence: reading the report and the derived finalize must not interleave with
+    # another writer, so advance never observes a half-committed task.
     with locked_directory(directory):
         task = read(directory / "task.json")
         if "whole_book" not in task:
@@ -851,19 +937,20 @@ def advance(task_id: str, config: TaskConfig | dict[str, Any] | None = None) -> 
         latest, _ = task_results(directory)
         pending = latest["next_action"] or {}
         action = "finalize" if (work / "draft.json").is_file() and pending.get("action") != "extract" else "extract"
-    answer = submit(task_id, action, config, touch=True)
-    if answer.get("status") == "failed":
+        answer = submit_locked(directory, task_id, action, config, touch=True,
+                               expected_task_revision=expected_task_revision, request_id=request_id)
+        if answer.get("status") == "failed":
+            return answer
+        if answer["next_action"] and answer["next_action"]["action"] == "extract" and any(
+                item["code"] == "draft_inputs_changed" for item in answer["diagnostics"]):
+            answer = submit_locked(directory, task_id, "extract", None, touch=True)
+        if answer["status"] == "needs_review" and not read(work / "whole-book-review.json")["issues"]:
+            answer = submit_locked(directory, task_id, "finalize", None, touch=True)
+        report = read(work / "whole-book-review.json") if (work / "whole-book-review.json").is_file() else {}
+        if work_item := next_review_work(answer, report, evidence_seen(directory)):
+            answer["review_work"] = work_item
+        answer["stage"] = pipeline_stage(answer)
         return answer
-    if answer["next_action"] and answer["next_action"]["action"] == "extract" and any(
-            item["code"] == "draft_inputs_changed" for item in answer["diagnostics"]):
-        answer = submit(task_id, "extract", None, touch=True)
-    if answer["status"] == "needs_review" and not read(work / "whole-book-review.json")["issues"]:
-        answer = submit(task_id, "finalize", None, touch=True)
-    report = read(work / "whole-book-review.json") if (work / "whole-book-review.json").is_file() else {}
-    if work_item := next_review_work(answer, report, evidence_seen(directory)):
-        answer["review_work"] = work_item
-    answer["stage"] = pipeline_stage(answer)
-    return answer
 
 
 def task_results(directory: Path) -> tuple[dict, dict]:

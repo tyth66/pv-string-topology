@@ -195,7 +195,7 @@ def annotate_work(plan, *, sources=None, draft=None, task=None):
     items = plan.get("items") or []
     plan["work_id"] = revision({"kind": plan.get("kind"), "section": plan.get("section"),
                                 "targets": [work_target(item) for item in items]})
-    plan["revision"] = revision({"work_id": plan["work_id"],
+    plan["work_revision"] = revision({"work_id": plan["work_id"],
                                  "items": [{"target": work_target(item),
                                             "revision": item.get("revision") or revision(item),
                                             "status": item.get("status")} for item in items],

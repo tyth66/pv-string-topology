@@ -536,9 +536,9 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
 
         first, second = plan_for("r1"), plan_for("r2")
         self.assertEqual(first["work_id"], second["work_id"])
-        self.assertNotEqual(first["revision"], second["revision"])
-        self.assertNotEqual(first["revision"], plan_for("r1", draft="d2")["revision"])
-        self.assertNotEqual(first["revision"], plan_for("r1", source="s2")["revision"])
+        self.assertNotEqual(first["work_revision"], second["work_revision"])
+        self.assertNotEqual(first["work_revision"], plan_for("r1", draft="d2")["work_revision"])
+        self.assertNotEqual(first["work_revision"], plan_for("r1", source="s2")["work_revision"])
         self.assertEqual([item["revision"] for item in first["items"]], ["r1"])
 
         # source-first hides expected, so a needs_evidence row declares its missing evidence types itself;

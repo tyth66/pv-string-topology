@@ -61,6 +61,15 @@ MCP 的输入输出都按固定模型校验，schema 由服务在 `list_tools()`
 | `audit_failed` | 发布复算与交付件不一致 | — |
 | `engine_error` / `invalid_input_or_io` | 执行失败，消息给出原因 | — |
 
+## 版本、幂等与并发
+
+- `task_revision` 统计**已提交的变更**（配置或持久结果发生变化）而非调用次数：什么都没变的一次 `advance` 不会抬高它。
+- `expected_task_revision`（`extract`/`finalize`/`advance` 均可传）用于乐观锁：与当前值不符时以 `stale_revision`、`field=expected_task_revision` 拒绝，并返回当前 `task_revision` 供重试；不符时不会执行引擎。
+- `request_id`（同上三个工具）用于去重：同一个 `request_id` 第二次调用直接返回第一次记录的答复并标 `deduplicated=true`（只记录未被拒绝的调用，保留最近 20 条）。
+- `review_work.work_id` 是逻辑工作项标识，`review_work.work_revision` 绑定该决策的全部输入（条目标识与 `revision`、`requests`、待取证据、原件摘要、草稿指纹、`task_revision`）。按 `work_id` 缓存、按 `work_revision` 失效。
+- `advance` 在**单个任务锁**内完成「判定 → 执行 → 读复核报告 → 必要时二次 `finalize`」，不会与其他写者交错（该锁对持有线程可重入）。
+- 候选配置失败时，事务回滚覆盖 `result/` 下的**索引与索引引用的产物**：新建的文件被删除、被覆盖的字节被还原、`result.json` 回到上一次；引擎临时区 `result/work/engine/**`（按内容寻址的缓存）保留。`publications/` 只由成功的 `finalize` 写入且按发布 id 寻址，因此还原后的索引不可能指向被改写的发布。
+
 ## 状态与交付
 
 工具返回结构化结果和 `result_path`。服务端保存 `result.json`。按 `status` 和 `next_action` 推进。
