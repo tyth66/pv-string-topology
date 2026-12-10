@@ -10,7 +10,7 @@ from PIL import Image
 import pymupdf
 from shapely.geometry import box
 
-from extract_pdf_linework import extract
+from extract_pdf_linework import color_in, extract
 from extract_pdf_strings import (associate_labels, build_manifest, module_outlines, native_labels,
                                  prepare_region, region_labels, validate_calibration)
 from inspect_source import pdf_page, source_info
@@ -44,6 +44,10 @@ def recover(paths, encoding, **options):
 
 
 class PdfLineworkTests(unittest.TestCase):
+    def test_calibrated_color_tolerates_pdf_float_noise(self):
+        self.assertTrue(color_in((0.0, 0.550000011920929, 0.0), [[0, 0.55, 0]]))
+        self.assertFalse(color_in((0.0, 0.56, 0.0), [[0, 0.55, 0]]))
+
     def test_ribbon_width_is_perpendicular_to_its_axis_at_a_miter(self):
         a, b, c, d = (5, 9), (7, 10), (27, 10), (25, 9)
         shear = [["l", u, v] for u, v in ((a, b), (b, c), (c, a), (a, c), (c, d), (d, a))]

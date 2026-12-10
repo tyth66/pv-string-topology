@@ -15,6 +15,13 @@ from linework_chains import endpoint_chains
 
 
 ENCODINGS = ("filled-triangles", "filled-stroked-ribbons", "stroked-polylines")
+COLOR_TOLERANCE = 0.002
+
+
+def color_in(color, palette):
+    """Match a PDF-measured colour against a calibrated palette without exposing float noise."""
+    return any(len(color) == len(target) and all(abs(a - b) <= COLOR_TOLERANCE for a, b in zip(color, target))
+               for target in palette)
 
 
 def midpoint(a, b):
@@ -213,12 +220,12 @@ def stroked_subpaths(path):
 
 def stroke_axes(page, args):
     x0, y0, x1, y1 = args.bounds
-    palette = {tuple(color) for color in args.stroke}
+    palette = [tuple(color) for color in args.stroke]
     groups = defaultdict(dict)
     candidates, unresolved = [], []
     for path in page["paths"]:
         color, width = tuple(path.get("stroke") or ()), path["width_pt"]
-        if color not in palette or not args.width_range[0] <= width <= args.width_range[1]:
+        if not color_in(color, palette) or not args.width_range[0] <= width <= args.width_range[1]:
             continue
         for points, ref in stroked_subpaths(path):
             xs, ys = zip(*points)
@@ -261,10 +268,10 @@ def extract(data, args):
                 "join_tolerance_pt": args.join_tolerance, "strokes": args.stroke,
                 "candidates": candidates, "unresolved": unresolved}
     x0, y0, x1, y1 = args.bounds
-    fills = {tuple(fill) for fill in args.fill}
+    fills = [tuple(fill) for fill in args.fill]
     paths, clipped = [], []
     for path in page["paths"]:
-        if path["fill"] is None or tuple(path["fill"]) not in fills:
+        if path["fill"] is None or not color_in(tuple(path["fill"]), fills):
             continue
         a, b, c, d = path["bbox_pt"]
         if c <= x0 or a >= x1 or d <= y0 or b >= y1:
