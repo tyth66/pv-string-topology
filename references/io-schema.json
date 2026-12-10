@@ -54,7 +54,12 @@
             "access_checks": {"type": "array", "items": {"type": "object"}},
             "verified": {"type": "object"},
             "inferences": {"type": "array", "items": {"type": "object"}},
-            "mppt_unresolved": {"type": "array", "items": {"type": "object"}}
+            "mppt_unresolved": {"type": "array", "items": {"type": "object"}},
+            "guided": {"type": "boolean"},
+            "source_first": {"type": "boolean"},
+            "page_checks": {"type": "array", "items": {"type": "object"}},
+            "string_checks": {"type": "array", "items": {"type": "object"}},
+            "blocker": {"type": "object"}
           }
         },
         "scope": {
@@ -68,6 +73,7 @@
           "properties": {
             "calibration_string_ids": {"type": "array", "items": {"$ref": "#/$defs/nonempty"}},
             "samples": {"type": "array", "items": {"type": "object"}},
+            "followups": {"type": "array", "items": {"type": "object"}},
             "access_blocks": {"type": "array", "items": {"type": "object"}}
           }
         },

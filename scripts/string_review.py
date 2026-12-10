@@ -39,7 +39,8 @@ def string_review(manifest, topology):
                "ordered_module_ids": string["ordered_module_ids"],
                "direction_basis": string["direction_basis"], "direction_evidence": string["direction_evidence"],
                "declared_count": string["expected_count"], "count_claims": label.get("count_claims", []),
-               "connection": {**connection, "inverter_refs": devices.get(connection.get("inverter_id"), [])},
+               "connection": {**connection, "inverter_refs": (connection.get("inverter_refs")
+                                                               or devices.get(connection.get("inverter_id"), []))},
                "issues": issues[sid]}
         priority = []
         if string["status"] != "traced" or not row["label_ref"] or not row["route_ref"]:

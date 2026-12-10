@@ -19,6 +19,7 @@ from drawing_regions import ordered_box
 from evidence_refs import is_locator
 from extract_pdf_strings import read_access_tables
 from inspect_source import cad_entity, inspect_dxf, pdf_page, source_info
+from mcp_book_review import merge_checks, next_review_work, page_key
 from pdf_access_tables import pdf_access_specs
 from pdf_review_grid import grid_candidates, locate_grid_rows
 from review_source import (cad_proposal, path_passages, pdf_access, pdf_crops, pdf_rect,
@@ -84,6 +85,7 @@ class Holdouts(BaseModel):
     calibration_string_ids: list[str] = Field(default_factory=list)
     samples: list[HoldoutSample] = Field(default_factory=list)
     access_blocks: list[dict[str, Any]] = Field(default_factory=list)
+    followups: list[HoldoutSample] = Field(default_factory=list)
 
 
 class TaskConfig(BaseModel):
@@ -159,11 +161,16 @@ def save_attachment(directory: Path, name: str, data: dict) -> str:
 def update_task(directory: Path, config: dict) -> dict:
     task = read(directory / "task.json")
     fields(config, "config", TASK_SECTIONS)
+    saved_holdouts = task.get("holdouts", {})
     if "scope" in config:
         task["scope"] = fields(config["scope"], "scope", ("regions",))
     if "holdouts" in config:
-        holdouts = fields(config["holdouts"], "holdouts", ("calibration_string_ids", "samples", "access_blocks"))
-        task["holdouts"] = {**task.get("holdouts", {}), **holdouts}
+        holdouts = fields(config["holdouts"], "holdouts", ("calibration_string_ids", "samples", "access_blocks", "followups"))
+        if holdouts.get("followups"):
+            holdouts["followups"] = list({row["string_id"]: row for row in [
+                *saved_holdouts.get("followups", []), *holdouts["followups"],
+            ]}.values())
+        task["holdouts"] = {**saved_holdouts, **holdouts}
     if "extraction" in config:
         extraction = fields(config["extraction"], "extraction",
                             ("mode", "calibration", "parameters", "access", "expected_counts", "manifest"))
@@ -185,8 +192,33 @@ def update_task(directory: Path, config: dict) -> dict:
                           "access_string_pattern", "glyph_map", "cable_acceptance", "whole_book"))
         updates = dict(updates)
         if "whole_book" in updates:
-            whole_book = fields(updates.pop("whole_book"), "review.whole_book", BOOK_FIELDS)
-            task["whole_book"] = {**task.get("whole_book", {}), **whole_book}
+            whole_book = fields(updates.pop("whole_book"), "review.whole_book", (*BOOK_FIELDS, "reset_string_checks"))
+            saved = task.get("whole_book", {})
+            guided = whole_book.get("guided", saved.get("guided", False))
+            if type(guided) is not bool or (saved.get("guided") and not guided):
+                raise ValueError("guided must be a boolean and stays enabled for this task.")
+            source_first = whole_book.get("source_first", saved.get("source_first", False))
+            work = directory / "result/work"
+            if type(source_first) is not bool or (source_first and not guided) or (
+                    saved.get("source_first") and not source_first):
+                raise ValueError("source_first requires guided=true and stays enabled for this task.")
+            if source_first and not saved.get("source_first") and (work / "draft.json").is_file():
+                raise ValueError("Enable source_first before the first draft.")
+            reset = whole_book.pop("reset_string_checks", False)
+            if type(reset) is not bool or (not guided and (
+                    reset or {"page_checks", "string_checks", "blocker"} & whole_book.keys())):
+                raise ValueError("Guided batch records require guided=true.")
+            if "page_checks" in whole_book:
+                whole_book["page_checks"] = merge_checks(saved.get("page_checks", []), whole_book["page_checks"],
+                                                         lambda row: page_key(row["target"]))
+            if reset or "string_checks" in whole_book:
+                if source_first and any("module_ids" in row for row in whole_book.get("string_checks", [])):
+                    raise TaskError("invalid_book_review", "Submit source-first observations using original ordered module references or points.")
+                whole_book["string_checks"] = merge_checks([] if reset else saved.get("string_checks", []),
+                                                           whole_book.get("string_checks", []),
+                                                           lambda row: row["string_id"])
+            task["whole_book"] = {key: value for key, value in (saved | whole_book).items()
+                                  if key != "blocker" or value is not None}
         access = updates.get("access")
         if access is not None:
             if not isinstance(access, list) or any(not isinstance(row, dict) for row in access):
@@ -204,6 +236,17 @@ def update_task(directory: Path, config: dict) -> dict:
                 raise ValueError("Submit review.glyph_map as a JSON object.")
             review["glyph_map"] = save_attachment(directory, "glyph-map", updates["glyph_map"])
         task["review"] = {key: value for key, value in review.items() if value is not None}
+    if task.get("whole_book", {}).get("source_first"):
+        holdouts = task.get("holdouts", {})
+        frozen = (directory / "result/work/engine/work/holdout-plan.json").is_file()
+        if frozen and any(holdouts.get(key) != saved_holdouts.get(key) for key in ("samples", "access_blocks")):
+            raise TaskError("frozen_holdouts", "Original samples and access blocks are frozen. Record a located correction in holdouts.followups.")
+        if holdouts.get("followups") and (not frozen or any(
+                not isinstance(row.get("reason"), str) or not row["reason"].strip() or "ordered_module_ids" in row
+                for row in holdouts["followups"])):
+            raise TaskError("invalid_holdout_followup", "After freeze, a follow-up needs original component references or points and a reason.")
+    elif task.get("holdouts", {}).get("followups"):
+        raise TaskError("invalid_holdout_followup", "Use source_first=true for separate follow-up samples.")
     verify_cad_options(task.get("extraction", {}), task.get("scope", {}))
     write_json(directory / "task.json", task)
     return task
@@ -289,6 +332,10 @@ def advance(task_id: str, config: TaskConfig | None = None) -> dict[str, Any]:
                 result = run_action(directory, "extract")
             if result["status"] == "needs_review" and not read(work / "whole-book-review.json")["issues"]:
                 result = run_action(directory, "finalize")
+            if task["whole_book"].get("guided"):
+                report = (read(work / "whole-book-review.json") if "whole_book_review" in result["artifacts"] else {})
+                if work_item := next_review_work(result, report):
+                    result["review_work"] = work_item
             return result
     except (OSError, KeyError, TypeError, ValueError) as exc:
         result = outcome("extract")
@@ -336,7 +383,8 @@ def original_source(evidence: Evidence, source_id: str, *formats: str) -> Path:
     return path
 
 
-def select_data(data: Any, section: list[str | int], where: dict | None, offset: int, limit: int) -> dict:
+def select_data(data: Any, section: list[str | int], where: dict | None, offset: int, limit: int,
+                select_fields: list[str] | None = None) -> dict:
     for key in section:
         data = data[key]
     if where and not isinstance(data, list):
@@ -346,6 +394,11 @@ def select_data(data: Any, section: list[str | int], where: dict | None, offset:
         if where:
             entries = [(index, value) for index, value in entries if isinstance(value, dict)
                        and all(key in value and value[key] == expected for key, expected in where.items())]
+        if select_fields:
+            if any(not isinstance(value, dict) for _, value in entries):
+                raise ValueError("select_fields requires object entries.")
+            entries = [(index, {key: value[key] for key in select_fields if key in value})
+                       for index, value in entries]
         items = []
         remaining = JSON_BYTES
         for index, item in entries[offset:offset + limit]:
@@ -360,6 +413,10 @@ def select_data(data: Any, section: list[str | int], where: dict | None, offset:
         end = offset + len(items)
         return {"data": items, "total": len(entries), "offset": offset,
                 "next_offset": end if end < len(entries) else None}
+    if select_fields:
+        if not isinstance(data, dict):
+            raise ValueError("select_fields requires an object or list of objects.")
+        data = {key: data[key] for key in select_fields if key in data}
     if isinstance(data, dict) and len(json.dumps(data, ensure_ascii=False).encode()) > JSON_BYTES:
         end = offset + limit
         return {"message": "Select a section to read its details.",
@@ -378,6 +435,11 @@ def preflight_view(data, section):
         summaries = []
         for region in regions:
             summary = {key: region[key] for key in keys if key in region}
+            if stages := region.get("calibration_stages"):
+                summary["calibration_stages"] = {**stages, "linework": {
+                    key: value for key, value in stages["linework"].items() if key != "examples"}}
+            if "calibration_comparison" in region:
+                summary["calibration_comparison"] = region["calibration_comparison"]
             if "raster_wiring" in region:
                 summary["raster_rows"] = [
                     {"label_text": row.get("label_text"), "status": row["status"],
@@ -407,7 +469,8 @@ def preflight_view(data, section):
 def read_artifact(role: str, task_id: str | None = None, section: list[str | int] | None = None,
                   where: dict[str, Any] | None = None, offset: Annotated[int, Field(ge=0)] = 0,
                   limit: Annotated[int, Field(ge=1, le=100)] = 20,
-                  publication_id: str | None = None) -> dict[str, Any]:
+                  publication_id: str | None = None, select_fields: list[str] | None = None,
+                  brief: bool = False) -> dict[str, Any]:
     """Read a guide or task artifact. Use role='audit' with publication_id to independently recompute a published result."""
     section = section or []
     if (role == "audit") != (publication_id is not None):
@@ -415,34 +478,54 @@ def read_artifact(role: str, task_id: str | None = None, section: list[str | int
     if role in GUIDES:
         path = SKILL / GUIDES[role]
         data = read(path) if path.suffix == ".json" else path.read_text(encoding="utf-8").splitlines()
-        return select_data(data, section, where, offset, limit)
+        return select_data(data, section, where, offset, limit, select_fields)
     if task_id is None:
         raise ValueError("Provide task_id for a run artifact.")
     directory = task_directory(task_id)
     with locked_directory(directory):
         if role == "audit":
             data = run_action(directory, "audit", publication_id)
+            if brief and not section:
+                data = {**data, "audit": {key: value for key, value in data.get("audit", {}).items()
+                                           if key in ("status", "recomputed_status", "source_sha256", "gates")}}
         elif role == "result":
             data = task_results(directory)[0]
+        elif role == "review_work":
+            result, _ = task_results(directory)
+            if not read(directory / "task.json").get("whole_book", {}).get("guided"):
+                raise ValueError("Enable guided whole-book review with advance.")
+            report = (read(indexed_artifact(directory, "whole_book_review"))
+                      if "whole_book_review" in result["artifacts"] else {})
+            data = next_review_work(result, report)
         elif role == "task_config":
             data = read(directory / "task.json")
             for section_name, key in (("extraction", "manifest"), ("review", "glyph_map")):
                 if key in data.get(section_name, {}):
                     data[section_name][key] = read(directory / data[section_name][key])
         else:
+            source_first = read(directory / "task.json").get("whole_book", {}).get("source_first")
+            if source_first and role in ("draft_topology", "draft_manifest", "candidate_manifest", "cable_proposals"):
+                raise ValueError("Use original drawing evidence for source-first review. Draft member assignments are withheld.")
             path = indexed_artifact(directory, role)
             if path.suffix != ".json":
                 raise ValueError("Use view_evidence for image artifacts.")
             data = read(path)
             if role == "preflight_report":
                 data = preflight_view(data, section)
+                if source_first:
+                    for region in data.get("regions", []):
+                        for row in region.get("raster_wiring", {}).get("rows", []):
+                            row.pop("observed_module_ids", None)
+            if source_first and role == "whole_book_strings":
+                data = [{key: value for key, value in row.items() if key not in ("ordered_module_ids", "connection")}
+                        for row in data]
             if role == "report" and section[:2] in (["audit", "summary"], ["audit", "electrical_summary"],
                                                      ["validation", "electrical_summary"]):
                 part, key = section[:2]
                 if key not in data[part]:
                     original = data["validation"] if key == "summary" else data["coverage"]
                     data[part][key] = original[key]
-        return select_data(data, section, where, offset, limit)
+        return select_data(data, section, where, offset, limit, select_fields)
 
 
 class ImageRequest(BaseModel):
@@ -750,6 +833,9 @@ def view_evidence(task_id: str, request: EvidenceRequest) -> CallToolResult:
 
 
 def view_task_evidence(directory: Path, evidence: Evidence, request: EvidenceRequest) -> CallToolResult:
+    if isinstance(request, (CadProposalRequest, OverlayRequest, PathRequest)) and read(
+            directory / "task.json").get("whole_book", {}).get("source_first"):
+        raise ValueError("Use original drawing evidence for source-first review. Draft member assignments are withheld.")
     if isinstance(request, ImageRequest):
         images = []
         for role in request.roles:
@@ -791,7 +877,7 @@ def view_task_evidence(directory: Path, evidence: Evidence, request: EvidenceReq
         for spec in pdf_access_specs(calibration):
             if "source" in spec:
                 original_source(evidence, evidence.ids[spec["source"]], ".pdf")
-        return tool_content(evidence.output({"tables": read_access_tables(source, calibration)}))
+        return tool_content(evidence.output({"tables": read_access_tables(source, calibration, tables_only=True)}))
     if isinstance(request, CadViewRequest):
         return show_cad(evidence, request)
     if isinstance(request, CadEntitiesRequest):

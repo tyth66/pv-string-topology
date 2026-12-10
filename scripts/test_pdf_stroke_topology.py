@@ -169,6 +169,7 @@ class PdfStrokeTests(unittest.TestCase):
             self.assertEqual(task.load(refined, "holdout_plan"), plan)
             self.assertEqual(task.load(refined, "coverage")["gates"]["independent_holdout"]["status"], "pass")
             self.assertEqual(refined_report["calibration_candidates"]["regions"][0]["bbox"], adjusted)
+            self.assertNotIn("calibration_comparison", refined_report["regions"][0])
 
             task.task["scope"]["regions"][0].update(decision="reference")
             changed = task.call("extract", 2)

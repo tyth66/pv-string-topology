@@ -97,15 +97,17 @@ def glyph_runs(paths, config, bounds, fills):
     serial_min, serial_max = config.get("serial_glyphs", [1, 2])
     size_slack = 0.1
 
-    def neighbor(path, dash, left):
+    def neighbor(path, dash, left, anchor_fraction):
         x0, y0, x1, y1 = path["bbox_pt"]
-        a, b, c, _ = dash["bbox_pt"]
+        a, b, c, d = dash["bbox_pt"]
         gap = a - x1 if left else x0 - c
         reach = a - x0 if left else x1 - c
+        glyph_anchor = y0 + anchor_fraction * (y1 - y0)
+        dash_anchor = b + anchor_fraction * (d - b)
         return (path["type"] == "f" and path["fill"] == dash["fill"]
                 and min_height <= y1 - y0 <= max_height and x1 > x0
                 and -size_slack <= gap and reach <= config["reach_pt"]
-                and abs(y0 - b) <= config["baseline_tolerance_pt"])
+                and abs(glyph_anchor - dash_anchor) <= config["baseline_tolerance_pt"])
 
     for i, dash in enumerate(paths):
         if (dash["type"] != "f" or tuple(dash["fill"] or ()) not in fills
@@ -116,21 +118,27 @@ def glyph_runs(paths, config, bounds, fills):
                 and min_width <= x1 - x0 <= max_width and y1 - y0 <= config["dash_max_height_pt"]):
             continue
         before = paths[max(0, i - prefix):i]
-        if len(before) != prefix or not all(neighbor(p, dash, left=True) for p in before):
+        if len(before) != prefix:
             continue
-        after = []
-        for path in paths[i + 1:i + 1 + serial_max]:
-            if not neighbor(path, dash, left=False):
-                break
-            after.append(path)
-        suffix = []
-        start = i + 1 + len(after)
-        for path in paths[start:start + config.get("suffix_glyphs", 0)]:
-            if not neighbor(path, dash, left=False):
-                break
-            suffix.append(path)
-        if len(after) >= serial_min:
+        # Keep the historical top-aligned match. Apply the center match to an entire run.
+        for anchor_fraction in (0, .5):
+            if not all(neighbor(p, dash, True, anchor_fraction) for p in before):
+                continue
+            after = []
+            for path in paths[i + 1:i + 1 + serial_max]:
+                if not neighbor(path, dash, False, anchor_fraction):
+                    break
+                after.append(path)
+            if len(after) < serial_min:
+                continue
+            suffix = []
+            start = i + 1 + len(after)
+            for path in paths[start:start + config.get("suffix_glyphs", 0)]:
+                if not neighbor(path, dash, False, anchor_fraction):
+                    break
+                suffix.append(path)
             yield [*before, dash, *after, *suffix]
+            break
 
 
 def stroked_glyph_runs(paths, config, bounds):

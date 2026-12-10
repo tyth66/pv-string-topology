@@ -136,6 +136,43 @@ class CompilerTests(unittest.TestCase):
         self.assertEqual(ambiguous["strings"], topology["strings"])
         self.assertEqual(report["electrical_summary"]["strings_with_confirmed_inverter"], 0)
 
+    def test_label_inverter_claims_confirm_devices_without_a_group_or_mppt(self):
+        m = sample()
+        ref = {"page": 2, "seqnos": [7]}
+        m["source"]["mppt_inventory"] = [{"inverter_id": "INV-X", "mppt": "MPPT1", "source_ref": ref}]
+        m["labels"][0]["inverter_claims"] = [{"inverter_id": "INV-X", "source_ref": ref}]
+        topology, report = compile_manifest(m)
+        graph = topology["electrical_topology"]
+        first, second = graph["string_connections"]
+        self.assertEqual((first["inverter_id"], first["status"]), ("INV-X", "not_stated"))
+        self.assertEqual(first["inverter_refs"], [ref])
+        self.assertIsNone(second["inverter_id"])
+        self.assertEqual([(port["inverter_id"], port["mppt"]) for port in graph["mppts"]],
+                         [("INV-X", "MPPT1")])
+        self.assertEqual(report["electrical_summary"]["strings_with_confirmed_inverter"], 1)
+
+    def test_inverter_claim_requires_nonempty_source_evidence(self):
+        manifest = sample()
+        manifest["labels"][0]["inverter_claims"] = [{"inverter_id": "INV-X", "source_ref": {}}]
+        with self.assertRaisesRegex(ManifestError, "inverter source evidence required"):
+            compile_manifest(manifest)
+
+    def test_group_members_do_not_inherit_another_strings_inverter_claim(self):
+        m = sample()
+        ref = {"page": 2, "seqnos": [7]}
+        for label in m["labels"]:
+            label["group_id"] = "G"
+        m["labels"][0]["inverter_claims"] = [{"inverter_id": "INV-1", "source_ref": ref}]
+        topology, _ = compile_manifest(m)
+        first, second = topology["electrical_topology"]["string_connections"]
+        self.assertEqual(first["inverter_id"], "INV-1")
+        self.assertIsNone(second["inverter_id"])
+        m["source"]["inverter_groups"] = [{"group_id": "G", "inverter_id": "INV-2", "source_refs": [ref]}]
+        topology, _ = compile_manifest(m)
+        first = topology["electrical_topology"]["string_connections"][0]
+        self.assertIsNone(first["inverter_id"])
+        self.assertEqual(first["candidate_inverter_ids"], ["INV-1", "INV-2"])
+
     def test_cross_row_transition(self):
         m=sample()
         m["routes"][0]["row_runs"]=[[1,1,2],[2,2,2]]

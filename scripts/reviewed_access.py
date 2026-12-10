@@ -5,7 +5,8 @@ from pathlib import Path
 import re
 from unicodedata import normalize
 
-from evidence_refs import is_locator, matches_ref, source_locator
+from compile_topology import inverter_options
+from evidence_refs import is_locator, matches_ref, matches_rounded_pdf_ref, source_locator
 from inspect_source import source_info
 
 
@@ -104,8 +105,24 @@ def verify_reviewed_access(profile, base=None):
                              "or drawing locator for any confirmed access.")
 
 
-def apply_reviewed_access(manifest, evidence, string_pattern=None):
+def apply_reviewed_access(manifest, evidence, string_pattern=None, *, rounded_pdf_refs=False):
     labels = {label["string_id"]: label for label in manifest["labels"]}
+    original_refs = {sid: source_locator(label.get("source_ref"), manifest["source"]) for sid, label in labels.items()}
+    labels_by_page = defaultdict(dict)
+    if rounded_pdf_refs:
+        for sid, ref in original_refs.items():
+            if ref and "page" in ref:
+                labels_by_page[ref["page"]][sid] = ref
+
+    def matches_plan(ref, sid):
+        observed = original_refs[sid]
+        if matches_ref(ref, observed):
+            return True
+        if not rounded_pdf_refs or not matches_rounded_pdf_ref(ref, observed):
+            return False
+        return all(other == sid or not (matches_ref(ref, location) or matches_rounded_pdf_ref(ref, location))
+                   for other, location in labels_by_page[ref["page"]].items())
+
     by_printed_id = defaultdict(list)
     for sid, label in labels.items():
         original_id = label.get("original_string_id", sid.partition("@")[0])
@@ -128,8 +145,7 @@ def apply_reviewed_access(manifest, evidence, string_pattern=None):
         claimed_device = row.get("inverter_id")
         selected = printed
         if status == "match_label" and row.get("plan_ref"):
-            selected = [key for key in printed if matches_ref(
-                row["plan_ref"], source_locator(labels[key].get("source_ref"), manifest["source"]))]
+            selected = [key for key in printed if matches_plan(row["plan_ref"], key)]
         elif status == "match_label" and len(printed) > 1:
             # An unknown group can still be the printed row's owner.
             compatible = [key for key in printed if (
@@ -166,21 +182,17 @@ def apply_reviewed_access(manifest, evidence, string_pattern=None):
                    "association_basis": ("Printed string and source-confirmed inverter uniquely identify the physical string."
                                          if len(printed) > 1 else
                                          "Printed string uniquely matches a source-plan string."), **row}
-        plan_label = source_locator(labels[sid].get("source_ref"), manifest["source"]) if sid in labels else None
-        if not matches_ref(row.get("plan_ref"), plan_label):
+        if sid not in labels or not matches_plan(row.get("plan_ref"), sid):
             issues.append({"description": "Reviewed access has no matching source string locator.",
                            "string_id": sid, "source_ref": row["source_ref"]})
             continue
         matched[sid].append(row)
 
-    device_evidence = manifest["source"].setdefault("inverter_groups", [])
     for sid, rows in matched.items():
         label = labels[sid]
-        devices = {row["inverter_id"] for row in rows}
-        group = label.get("group_id")
-        if group is None and len(devices) == 1:
-            group = label["group_id"] = next(iter(devices))
-        known = {item["inverter_id"] for item in device_evidence if group is not None and item["group_id"] == group}
+        device_claims = label.setdefault("inverter_claims", [])
+        devices = {row["inverter_id"] for row in rows} | {claim["inverter_id"] for claim in device_claims}
+        known = known_devices[label.get("group_id")]
         plan = label.setdefault("electrical_assignment", {})
         plan.setdefault("status", "unknown")
         plan.setdefault("mppt", None)
@@ -191,20 +203,16 @@ def apply_reviewed_access(manifest, evidence, string_pattern=None):
         incompatible = bool(ports and existing and ports.isdisjoint(existing))
         if plan.get("status") == "confirmed" and plan.get("mppt") is not None:
             ports.add(plan["mppt"])
-        conflict = (len(known | devices) != 1 or len(ports) > 1 or incompatible or plan.get("status") == "conflict")
+        conflict = (len(inverter_options(known, devices)) != 1 or len(ports) > 1
+                    or incompatible or plan.get("status") == "conflict")
         for row in rows:
             ref = row["source_ref"]
             field_refs = row.get("field_refs", {})
             raw_label = {"label_text": row["label_text"]} if "label_text" in row else {}
             inverter_ref = field_refs.get("inverter_id", ref)
-            if group is not None:
-                entry = next((item for item in device_evidence
-                              if item.get("group_id") == group and item.get("inverter_id") == row["inverter_id"]), None)
-                if entry is None:
-                    device_evidence.append({"group_id": group, "inverter_id": row["inverter_id"],
-                                            "source_refs": [inverter_ref]})
-                elif inverter_ref not in entry["source_refs"]:
-                    entry["source_refs"].append(inverter_ref)
+            if not any(claim.get("inverter_id") == row["inverter_id"] and claim.get("source_ref") == inverter_ref
+                       for claim in device_claims):
+                device_claims.append({"inverter_id": row["inverter_id"], "source_ref": inverter_ref})
             if row.get("mppt"):
                 claim = {"mppt": row["mppt"], "terminal": row.get("terminal"), "source_ref": ref,
                          "association_basis": row["association_basis"], **raw_label}

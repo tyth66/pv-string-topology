@@ -9,6 +9,19 @@ from reviewed_labels import apply_reviewed_labels, verify_reviewed_labels
 
 
 class ReviewedLabelTests(unittest.TestCase):
+    def test_reviewed_label_records_a_per_string_inverter_without_widening_its_group(self):
+        manifest = self.manifest()
+        groups = [dict(entry) for entry in manifest["source"]["inverter_groups"]]
+        row = {**self.row(), "inverter_id": "INV2"}
+        apply_reviewed_labels(manifest, [row])
+        label, = manifest["labels"]
+        self.assertEqual(label["inverter_claims"], [{"inverter_id": "INV2", "source_ref": row["source_ref"]}])
+        self.assertEqual(manifest["source"]["inverter_groups"], groups)
+        self.assertEqual(manifest["source"]["mppt_inventory"], [{"inverter_id": "INV2", "mppt": "MPPT3",
+                                                                 "source_ref": row["source_ref"]}])
+        apply_reviewed_labels(manifest, [row])
+        self.assertEqual(len(label["inverter_claims"]), 1)
+
     def repeat_source(self):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)

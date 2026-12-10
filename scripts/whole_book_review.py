@@ -4,10 +4,12 @@ from pathlib import Path
 
 from compile_topology import arr, nonempty
 from evidence_refs import is_locator
+from mcp_book_review import string_checks
 from source_locators import SourceLocators, contains
 from topology_contract import TaskError, fields
 
-BOOK_FIELDS = ("pages", "census", "access_checks", "verified", "inferences", "mppt_unresolved")
+BOOK_FIELDS = ("pages", "census", "access_checks", "verified", "inferences", "mppt_unresolved",
+               "guided", "source_first", "page_checks", "string_checks", "blocker")
 
 
 def string_ids(value):
@@ -135,10 +137,17 @@ class WholeBookReview:
             issues.append("Locate each original wiring area before extraction.")
         return {"targets": self.targets, "missing_pages": missing, **sections, "issues": issues}
 
-    def reconciliation(self, report, review, fingerprint, topology, rows, gates):
+    def reconciliation(self, report, review, fingerprint, topology, rows, coverage, scanned_partial,
+                       *, manifest=None, configuration=None):
         rows_by_id = {row["string_id"]: row for row in rows}
         review_report = {**report, "draft_sha256": fingerprint, "issues": list(report["issues"])}
         issues = review_report["issues"]
+        if review.get("guided"):
+            unchecked_pages = [row["target"] for row in report["guided_pages"] if row["status"] != "checked"]
+            if unchecked_pages:
+                issues.append(f"{len(unchecked_pages)} original pages or layouts still need matched second reads.")
+            if report["continuation_gaps"]:
+                issues.append("Register the destination wiring areas for continuations. See continuation_gaps.")
         zones = {}
         for ref in report["wiring"]:
             location = self.locate(ref)
@@ -147,6 +156,7 @@ class WholeBookReview:
                 issues.append("Register each original wiring area once.")
             zones[key] = (ref, location)
         zone_ids = {key: set() for key in zones}
+        string_zones = {}
         outside = []
         for row in rows:
             ref = row["route_ref"]
@@ -162,6 +172,7 @@ class WholeBookReview:
                 outside.append(row["string_id"])
             else:
                 zone_ids[matches[0]].add(row["string_id"])
+                string_zones[row["string_id"]] = zones[matches[0]][0]
         if outside:
             issues.append(f"Draft strings outside a unique reviewed wiring area: {', '.join(outside)}.")
         census = {}
@@ -215,29 +226,51 @@ class WholeBookReview:
             issues.append("Register original access blocks cited by the draft. See unregistered_access_blocks.")
         review_report["unregistered_access_blocks"] = unregistered_blocks
 
-        verified = fields(review.get("verified", {}), "whole_book.verified", ("draft_sha256", "string_ids"))
-        checked_ids = string_ids(verified.get("string_ids", [])) if verified.get("draft_sha256") == fingerprint else set()
-        unchecked = sorted(set(rows_by_id) - checked_ids)
-        if unchecked or checked_ids - rows_by_id.keys():
-            issues.append(f"Verify physical strings against this draft: {', '.join(unchecked) or 'remove unknown IDs'}.")
-        review_report["unverified_strings"] = unchecked
-        if not rows or gates["dc"]["status"] == "fail" or topology["unassigned_module_ids"] or topology["conflicting_module_ids"]:
+        review_report["scanned_partial_strings"] = sorted(scanned_partial)
+        gates = coverage["gates"]
+        region_counts = coverage.get("region_module_counts", {}).values()
+        bad_counts = gates["source_count"]["status"] == "fail" or any(
+            counts["expected"] is not None and counts["expected"] != counts["observed"] for counts in region_counts)
+        if (not rows or not topology["modules"] or topology["unassigned_module_ids"]
+                or topology["conflicting_module_ids"] or bad_counts or (gates["dc"]["status"] == "fail" and not scanned_partial)):
             issues.append("The draft does not give every inventoried module one ordered string membership.")
+        count_conflicts = []
         for row in rows:
             sid = row["string_id"]
-            if not row["label_ref"] or not row["route_ref"] or not row["ordered_module_ids"]:
+            if (not row["label_ref"] or not row["route_ref"]
+                    or (not row["ordered_module_ids"] and sid not in scanned_partial)):
                 issues.append(f"{sid}: original label, route and ordered membership must all be resolved.")
             else:
                 self.locate(row["label_ref"])
             connection = row["connection"]
-            if row["declared_module_count"] is not None and row["declared_module_count"] != row["module_count"]:
+            if (sid not in scanned_partial and row["declared_module_count"] is not None
+                    and row["declared_module_count"] != row["module_count"]):
                 issues.append(f"{sid}: resolve the original component-count discrepancy.")
+            if row["ordered_module_ids"]:
+                differing = [claim for claim in row["count_claims"]
+                             if claim["declared_module_count"] != row["module_count"]]
+                if differing:
+                    count_conflicts.append({"string_id": sid, "traced_count": row["module_count"],
+                                            "claims": differing, "route_ref": row["route_ref"]})
             if not connection.get("inverter_id") or not connection["inverter_refs"]:
                 issues.append(f"{sid}: inverter attribution needs original evidence.")
             else:
                 for ref in connection["inverter_refs"]:
                     self.locate(ref)
+        review_report["count_conflicts"] = count_conflicts
         review_report["mppt"] = self.mppt_decisions(review, topology, rows_by_id, issues)
+        if review.get("guided"):
+            checks = string_checks(self, review, review_report, topology, rows, manifest, configuration, string_zones)
+            review_report["guided_strings"] = checks
+            checked_ids = {item["string_id"] for item in checks if item["status"] == "checked"}
+        else:
+            verified = fields(review.get("verified", {}), "whole_book.verified", ("draft_sha256", "string_ids"))
+            checked_ids = (string_ids(verified.get("string_ids", []))
+                           if verified.get("draft_sha256") == fingerprint else set())
+        unchecked = sorted(set(rows_by_id) - checked_ids)
+        if unchecked or checked_ids - rows_by_id.keys():
+            issues.append(f"Verify physical strings against this draft: {', '.join(unchecked) or 'remove unknown IDs'}.")
+        review_report["unverified_strings"] = unchecked
         return review_report
 
     def mppt_decisions(self, review, topology, rows, issues):

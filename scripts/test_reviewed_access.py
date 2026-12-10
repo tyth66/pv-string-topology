@@ -3,10 +3,115 @@ from copy import deepcopy
 from tempfile import TemporaryDirectory
 import unittest
 
+from compile_topology import compile_manifest
 from reviewed_access import apply_reviewed_access, verify_reviewed_access
 
 
 class ReviewedAccessTests(unittest.TestCase):
+    def same_group_manifest(self):
+        refs = [{"page": 1, "seqnos": [1]}, {"page": 1, "seqnos": [2]}]
+        return {
+            "schema_version": "1.0",
+            "source": {"name": "synthetic.pdf", "coordinate_frame": "image_px", "image_size_px": [100, 100],
+                       "geometry_completeness": "complete", "label_completeness": "complete",
+                       "geometry_evidence": "fixture", "label_evidence": "fixture"},
+            "inventory": {"type": "explicit", "modules": [
+                {"module_id": mid, "bbox": bbox, "row": 1, "column": column}
+                for mid, bbox, column in (("M1", [0, 0, 8, 8], 1), ("M2", [10, 0, 18, 8], 2),
+                                          ("M3", [0, 10, 8, 18], 3), ("M4", [10, 10, 18, 18], 4))]},
+            "labels": [{"string_id": f"S-0{i}", "group_id": "G1", "expected_count": 2,
+                        "label_text": f"S-0{i}(2)", "evidence": "fixture label", "source_ref": refs[i - 1]}
+                       for i in (1, 2)],
+            "routes": [{"string_id": "S-01", "status": "traced", "ordered_module_ids": ["M1", "M2"],
+                        "direction_basis": "canonical", "trace_evidence": ["fixture row 1"]},
+                       {"string_id": "S-02", "status": "traced", "ordered_module_ids": ["M3", "M4"],
+                        "direction_basis": "canonical", "trace_evidence": ["fixture row 2"]}],
+            "unresolved": [],
+        }
+
+    def test_same_group_strings_do_not_inherit_one_reviewed_inverter(self):
+        manifest = self.same_group_manifest()
+        apply_reviewed_access(manifest, [{
+            "string_id": "S-01", "inverter_id": "INV-1", "mppt": "MPPT1",
+            "plan_ref": manifest["labels"][0]["source_ref"],
+            "source_ref": {"page": 2, "bbox": [0, 0, 10, 4]},
+            "association_basis": "fixture access row for the first string"}])
+        self.assertFalse([entry for entry in manifest["source"].get("inverter_groups", [])
+                          if entry["group_id"] == "G1"])
+        topology, _ = compile_manifest(manifest)
+        first, second = topology["electrical_topology"]["string_connections"]
+        self.assertEqual((first["inverter_id"], first["mppt"], first["status"]),
+                         ("INV-1", "MPPT1", "confirmed"))
+        self.assertEqual((second["inverter_id"], second["status"]), (None, "inverter_unknown"))
+
+    def test_rounded_plan_ref_binds_only_one_original_label(self):
+        for ambiguous in (False, True):
+            with self.subTest(ambiguous=ambiguous):
+                manifest = self.same_group_manifest()
+                label, other = manifest["labels"]
+                label["source_ref"] = {"page": 1, "bbox": [10.1201, 20.1201, 30.1201, 40.1201]}
+                if ambiguous:
+                    other["source_ref"] = {"page": 1, "bbox": [10.1203, 20.1203, 30.1203, 40.1203]}
+                apply_reviewed_access(manifest, [{
+                    "string_id": "S-01", "inverter_id": "INV-1", "mppt": "MPPT1",
+                    "plan_ref": {"page": 1, "bbox": [10.12, 20.12, 30.12, 40.12]},
+                    "source_ref": {"page": 2, "bbox": [0, 0, 10, 4]},
+                    "association_basis": "Original access row locates the first string",
+                }], rounded_pdf_refs=True)
+                topology, _ = compile_manifest(manifest)
+                if ambiguous:
+                    self.assertIn("no matching source string locator", manifest["unresolved"][0]["description"])
+                    self.assertNotIn("inverter_claims", label)
+                else:
+                    assignment = topology["electrical_topology"]["string_connections"][0]
+                    self.assertEqual(assignment["mppt"], "MPPT1")
+
+    def test_only_a_unique_compatible_string_claim_narrows_group_candidates(self):
+        table = {"page": 2, "bbox": [0, 0, 10, 4]}
+        for names, expected, candidates in (
+            (["INV-2"], "INV-2", []),
+            (["INV-3"], None, ["INV-1", "INV-2", "INV-3"]),
+            (["INV-1", "INV-2"], None, ["INV-1", "INV-2"]),
+        ):
+            with self.subTest(names=names):
+                manifest = self.same_group_manifest()
+                group = [{"group_id": "G1", "inverter_id": f"INV-{n}",
+                          "source_refs": [{"page": 3, "seqnos": [n]}]} for n in (1, 2)]
+                manifest["source"]["inverter_groups"] = group
+                apply_reviewed_access(manifest, [{
+                    "string_id": "S-01", "inverter_id": name, "mppt": "MPPT1",
+                    "plan_ref": manifest["labels"][0]["source_ref"],
+                    "source_ref": {**table, "page": 2 + index},
+                    "association_basis": "Original access row names the first string and its device",
+                } for index, name in enumerate(names)])
+                topology, _ = compile_manifest(manifest)
+                first, second = topology["electrical_topology"]["string_connections"]
+                self.assertEqual(first["inverter_id"], expected)
+                self.assertEqual(first["candidate_inverter_ids"], candidates)
+                self.assertEqual(first["mppt"], "MPPT1" if expected is not None else None)
+                if expected:
+                    self.assertIn(table, first["inverter_refs"])
+                    self.assertEqual(manifest["unresolved"], [])
+                self.assertEqual((second["inverter_id"], second["candidate_inverter_ids"]),
+                                 (None, ["INV-1", "INV-2"]))
+                self.assertEqual(topology["source"]["inverter_groups"], group)
+
+    def test_separate_strings_can_confirm_different_devices_in_the_same_candidate_group(self):
+        manifest = self.same_group_manifest()
+        manifest["source"]["inverter_groups"] = [
+            {"group_id": "G1", "inverter_id": f"INV-{number}", "source_refs": [{"page": 3, "seqnos": [number]}]}
+            for number in (1, 2)]
+        apply_reviewed_access(manifest, [{
+            "string_id": label["string_id"], "inverter_id": f"INV-{number}", "mppt": "MPPT1",
+            "plan_ref": label["source_ref"], "source_ref": {"page": 2, "bbox": [0, number * 5, 10, number * 5 + 4]},
+            "association_basis": "Separate original table rows uniquely bind each physical string",
+        } for number, label in enumerate(manifest["labels"], 1)])
+        topology, _ = compile_manifest(manifest)
+        self.assertEqual([(row["inverter_id"], row["status"])
+                          for row in topology["electrical_topology"]["string_connections"]],
+                         [("INV-1", "confirmed"), ("INV-2", "confirmed")])
+        self.assertEqual(manifest["unresolved"], [])
+
     def test_repeated_printed_id_uses_source_locator_or_independent_inverter_evidence(self):
         first = {"string_id": "S01@A", "original_string_id": "S01", "group_id": "A",
                  "source_ref": {"page": 1, "seqnos": [1]}}
@@ -132,5 +237,7 @@ class ReviewedAccessTests(unittest.TestCase):
         self.assertEqual(assignment["claims"][0]["label_text"], "INV1 - 01")
         self.assertEqual(len(manifest["labels"][0]["count_claims"]), 1)
         self.assertEqual(manifest["labels"][0]["count_claims"][0]["label_text"], "INV1 - 01")
-        self.assertEqual(len(manifest["source"]["inverter_groups"]), 1)
-        self.assertEqual(len(manifest["source"]["inverter_groups"][0]["source_refs"]), 1)
+        self.assertNotIn("inverter_groups", manifest["source"])
+        device_claim, = manifest["labels"][0]["inverter_claims"]
+        self.assertEqual(device_claim["inverter_id"], "INV1")
+        self.assertEqual(device_claim["source_ref"], {"page": 1, "bbox": [0, 0, 2, 2]})

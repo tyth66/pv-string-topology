@@ -208,12 +208,13 @@ def apply_reviewed_labels(manifest, rows):
                 terminal = next(iter(terminals)) if len(terminals) == 1 else None
                 label["electrical_assignment"] = {"status": "confirmed", "mppt": claim["mppt"],
                                                   "terminal": terminal, "claims": claims}
-        inverter_id, group_id, mppt = row.get("inverter_id"), row.get("group_id"), row.get("mppt")
-        if inverter_id and group_id:
-            groups = manifest["source"].setdefault("inverter_groups", [])
-            if not any(group.get("group_id") == group_id and group.get("inverter_id") == inverter_id for group in groups):
-                groups.append({"group_id": group_id, "inverter_id": inverter_id,
-                               "source_refs": [device_ref if repeats else row["source_ref"]]})
+        inverter_id, mppt = row.get("inverter_id"), row.get("mppt")
+        if inverter_id:
+            ref = device_ref if repeats else row["source_ref"]
+            claims = label.setdefault("inverter_claims", [])
+            if not any(claim.get("inverter_id") == inverter_id and claim.get("source_ref") == ref
+                       for claim in claims):
+                claims.append({"inverter_id": inverter_id, "source_ref": ref})
         if inverter_id and mppt:
             mppts = manifest["source"].setdefault("mppt_inventory", [])
             if not any(port.get("inverter_id") == inverter_id and port.get("mppt") == mppt for port in mppts):

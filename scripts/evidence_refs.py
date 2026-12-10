@@ -45,3 +45,15 @@ def matches_ref(expected, observed, *, bbox_tolerance=1e-6):
         if observed.get(key) != value:
             return False
     return is_locator(expected)
+
+
+def matches_rounded_pdf_ref(expected, observed):
+    if not isinstance(expected, dict) or not isinstance(observed, dict):
+        return False
+    seen, submitted = observed.get("bbox"), expected.get("bbox")
+    if (expected.get("page") is None or not isinstance(seen, list) or len(seen) != 4
+            or not isinstance(submitted, list) or len(submitted) != 4):
+        return False
+    if any(submitted == [round(coordinate, digits) for coordinate in seen] for digits in (2, 3)):
+        return matches_ref(expected, {**observed, "bbox": submitted})
+    return False

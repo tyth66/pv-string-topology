@@ -1,11 +1,45 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
+import pymupdf
+
+from inspect_source import source_info
 from review_checks import (confirm_reviewed_label_completeness, filter_excluded_access_rows,
-                           holdout_issues, holdout_locator_matches, holdout_provenance, matches_ref,
-                           record_holdout_plan, scope_issues)
+                           holdout_issues, holdout_locator_matches, holdout_provenance, holdout_registration_issues,
+                           matches_ref, pdf_holdout_access_blocks, record_holdout_plan, scope_issues)
 
 
 class ReviewChecksTests(unittest.TestCase):
+    def test_parsed_access_header_identifies_rows_below_it(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "book.pdf"
+            with pymupdf.open() as doc:
+                for _ in range(2):
+                    doc.new_page(width=100, height=100)
+                doc.save(path)
+            source = source_info(path)
+            anchor = {"page": 1, "bbox": [1, 1, 20, 20]}
+            header = {"page": 2, "bbox": [1, 1, 20, 10]}
+            row_ref = {"page": 2, "bbox": [1, 25, 20, 35]}
+            scope = {"regions": [{"pages": [1], "decision": "extract"}], "calibration_string_ids": [],
+                     "holdout_access_blocks": [header],
+                     "holdouts": [{"string_id": "A-01", "label_ref": anchor, "route_ref": anchor,
+                                   "ordered_module_refs": [anchor], "inverter_id": "INV", "mppt": "MPPT1",
+                                   "access_ref": row_ref}]}
+            profile = {"scope": scope, "source_sha256": source["sha256"]}
+            table = {"rows": [{"string_id": "A-01", "mppt": "MPPT1", "source_ref": row_ref,
+                               "access_block_ref": header}]}
+            blocks = pdf_holdout_access_blocks(profile, [table])
+            self.assertEqual(holdout_registration_issues(scope, source, None, parsed_blocks=blocks), [])
+            scope["holdouts"][0]["string_id"] = "A-02"
+            blocks = pdf_holdout_access_blocks(profile, [table])
+            self.assertTrue(holdout_registration_issues(scope, source, None, parsed_blocks=blocks))
+            scope["holdouts"][0]["string_id"] = "A-01"
+            scope["holdouts"][0]["access_ref"] = {"page": 2, "bbox": [1, 36, 20, 45]}
+            blocks = pdf_holdout_access_blocks(profile, [table])
+            self.assertTrue(holdout_registration_issues(scope, source, None, parsed_blocks=blocks))
+
     def test_bbox_comparison_allows_float_rounding_but_not_a_real_shift(self):
         observed = {"page": 1, "bbox": [10.0000001, 20, 30, 40]}
         self.assertTrue(matches_ref({"page": 1, "bbox": [10, 20, 30, 40]}, observed))
@@ -134,6 +168,8 @@ class ReviewChecksTests(unittest.TestCase):
         self.assertTrue(any("C2:" in issue for issue in issues))
         self.assertEqual(sum("access block" in issue for issue in issues), 2)
         self.assertEqual(holdout_issues(scope, rows, ["C1", "C2"], require_coverage=False), [])
+        declared = {**scope, "holdout_access_blocks": [rows[0]["connection"]["claims"][0]["access_block_ref"]]}
+        self.assertEqual(len(holdout_issues(declared, rows, require_coverage=False, require_declared_blocks=True)), 1)
         wrong_sample = {**samples[1], "ordered_module_ids": ["wrong"]}
         contradictions = holdout_issues({**scope, "holdouts": [wrong_sample]}, rows, ["C1", "C2"],
                                         require_coverage=False)

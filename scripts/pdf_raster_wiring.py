@@ -1,6 +1,6 @@
 """Extract visible symbols and trace horizontal scan rows into right-hand MPPT brackets."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 from itertools import pairwise
 from math import ceil
 from statistics import median
@@ -15,7 +15,6 @@ from pdf_raster_outlines import raster_outline_paths
 
 
 SCALE = 4
-
 
 def runs(on):
     edges = np.diff(np.r_[0, on, 0].astype(np.int8))
@@ -42,26 +41,145 @@ class ScanCrop:
 def component_contours(scan, ink, config):
     left, top, right, bottom = scan.pixel_box(config["component_bounds_pt"])
     (min_w, max_w), (min_h, max_h) = config["component_size_pt"]
-    closed = cv2.morphologyEx(ink[top:bottom, left:right].astype(np.uint8),
-                              cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
-    contours, hierarchy = cv2.findContours(closed, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE,
-                                           offset=(left, top))
+    crop = ink[top:bottom, left:right].astype(np.uint8)
+    offset = (left, top)
+    closed = cv2.morphologyEx(crop, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    contours, hierarchy = cv2.findContours(closed, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
     if hierarchy is None:
         return []
-    matches = []
+    holes = defaultdict(list)
     for contour, relation in zip(contours, hierarchy[0], strict=True):
-        x, y, width, height = cv2.boundingRect(contour)
-        if (relation[3] >= 0 and min_w <= width / SCALE <= max_w and min_h <= height / SCALE <= max_h
-                and cv2.contourArea(contour) >= .5 * width * height):
-            outline = Polygon(contour[:, 0])
-            if not outline.is_valid:
-                # A pixel contour can retrace a spur touching the visible inner edge.
-                polygons = [part for part in get_parts(make_valid(outline)) if part.geom_type == "Polygon"]
-                if len(polygons) != 1:
-                    continue
-                outline = polygons[0]
-            matches.append(((x, y, x + width, y + height), list(outline.exterior.coords)[:-1]))
+        if relation[3] >= 0:
+            holes[relation[3]].append(contour)
+    size_band = (min_w, max_w, min_h, max_h)
+    matches = []
+    for sibling_holes in holes.values():
+        regions = [symbol_region(hole, offset, size_band) for hole in sibling_holes]
+        matches.extend(region for region in regions if region)
+        leftover = [hole for hole, region in zip(sibling_holes, regions, strict=True) if region is None]
+        if len(leftover) > 1:
+            pairs = crossed_symbols(leftover, crop, offset, size_band)
+            claims = Counter(index for pair in pairs for index in pair)
+            matches.extend(region for (first, second), region in pairs.items()
+                           if claims[first] == claims[second] == 1)
     return sorted(matches)
+
+
+def crossed_symbols(holes, ink, offset, size_band):
+    boxes = [(x, y, x + width, y + height) for x, y, width, height in map(cv2.boundingRect, holes)]
+    candidates = {}
+    for split_axis, rail_axis, ink_rows in ((1, 0, ink), (0, 1, ink.T)):
+        sections = sorted((box[rail_axis], box[rail_axis + 2], box[split_axis], box[split_axis + 2], index)
+                          for index, box in enumerate(boxes))
+        for position, (rail_start, end, top, bottom, index) in enumerate(sections):
+            for next_position in range(position + 1, len(sections)):
+                next_start, next_end, next_top, next_bottom, next_index = sections[next_position]
+                # Two shared columns are needed to measure the line direction.
+                if next_start + 1 >= end:
+                    break
+                (first_top, first_bottom, first), (second_top, second_bottom, second) = sorted(
+                    ((top, bottom, index), (next_top, next_bottom, next_index)))
+                rail_end = max(end, next_end)
+                if (first_top >= second_top or first_bottom >= second_bottom
+                        or rail_end - rail_start > size_band[2 * rail_axis + 1] * SCALE
+                        or second_bottom - first_top > size_band[2 * split_axis + 1] * SCALE):
+                    continue
+                outline = cv2.convexHull(np.concatenate((holes[first], holes[second])))
+                region = symbol_region(outline, offset, size_band)
+                if region is None:
+                    continue
+                fragments = [holes[i][:, :, [rail_axis, split_axis]].copy(order="C") for i in (first, second)]
+                samples = ((first_top + first_bottom) // 2, (second_top + second_bottom) // 2)
+                band = ink_rows[first_top:second_bottom]
+                if crosses_frame(band, fragments, rail_start, rail_end, first_top, samples):
+                    candidates[tuple(sorted((first, second)))] = region
+    return candidates
+
+
+def crosses_frame(band, fragments, left, right, top, samples):
+    """Measure the line between fragment edges and verify its continuation into outside ink."""
+    masks = []
+    for contour in fragments:
+        mask = np.zeros((band.shape[0], right - left), np.uint8)
+        cv2.drawContours(mask, [contour], -1, 1, cv2.FILLED, offset=(-left, -top))
+        masks.append(mask)
+    upper, lower = masks
+    columns = np.flatnonzero(upper.any(axis=0) & lower.any(axis=0))
+    upper_edge = band.shape[0] - 1 - upper[::-1, columns].argmax(axis=0)
+    lower_edge = lower[:, columns].argmax(axis=0)
+    facing = upper_edge <= lower_edge
+    columns = columns[facing] + left
+    if columns.size < 2:
+        return False
+
+    centers = (upper_edge[facing] + lower_edge[facing]) / 2
+    rows = np.arange(band.shape[0])[:, None]
+    corridor = (rows >= upper_edge[facing]) & (rows <= lower_edge[facing])
+    sample_rows = tuple(y - top for y in samples)
+    for rail, direction in ((left, 1), (right - 1, -1)):
+        outside = outside_rail(band, rail, -direction, sample_rows)
+        if outside is None:
+            continue
+        xs, ys = columns[::direction], centers[::direction]
+        distance = abs(xs[0] - outside)
+        # Fit the local line over twice the distance to the outside pixel.
+        count = 2 * distance + 1
+        _, center = np.polyfit(xs[:count] - outside, ys[:count], 1)
+        start = round(center)
+        if not 0 <= start < band.shape[0]:
+            continue
+        far = xs[-1]
+        path = band[:, min(outside, far):max(outside, far) + 1][:, ::direction].copy()
+        path[:, np.abs(xs - outside)] &= corridor[:, ::direction]
+        if crosses_ink(path, start, round(ys[-1])):
+            return True
+    return False
+
+
+def outside_rail(ink_rows, rail, direction, samples):
+    """Locate the first clear pixel beyond the frame ink in either unsplit interior row."""
+    distances = []
+    for y in samples:
+        row = ink_rows[y]
+        edge = row[:rail + 1][::-1] if direction < 0 else row[rail:]
+        first_clear = int(np.argmax(edge == 0))
+        if first_clear:
+            distances.append(first_clear)
+    if distances:
+        return rail + direction * min(distances)
+    return None
+
+
+def crosses_ink(band, start, finish):
+    """Follow unbroken ink between the projected exit and the observed divider center."""
+    reached = np.zeros(band.shape[0], dtype=bool)
+    reached[start] = band[start, 0]
+    for column in band[:, 1:].T:
+        adjacent = reached.copy()
+        adjacent[1:] |= reached[:-1]
+        adjacent[:-1] |= reached[1:]
+        reached = adjacent & column
+        if not reached.any():
+            return False
+    return bool(reached[finish])
+
+
+def symbol_region(contour, offset, size_band):
+    """The region a symbol interior occupies, or None when its size and fill are not symbol-like."""
+    min_w, max_w, min_h, max_h = size_band
+    x, y, width, height = cv2.boundingRect(contour)
+    if not (min_w <= width / SCALE <= max_w and min_h <= height / SCALE <= max_h
+            and cv2.contourArea(contour) >= .5 * width * height):
+        return None
+    polygon = Polygon(contour[:, 0] + offset)
+    if not polygon.is_valid:
+        # A pixel contour can retrace a spur touching the visible inner edge.
+        parts = [part for part in get_parts(make_valid(polygon)) if part.geom_type == "Polygon"]
+        if len(parts) != 1:
+            return None
+        polygon = parts[0]
+    return ((x + offset[0], y + offset[1], x + width + offset[0], y + height + offset[1]),
+            list(polygon.exterior.coords)[:-1])
 
 
 def bracket_boxes(scan, ink, config):

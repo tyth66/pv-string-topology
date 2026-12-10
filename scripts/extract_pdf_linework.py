@@ -3,11 +3,12 @@
 import argparse
 import json
 from collections import defaultdict
+from itertools import pairwise
 from math import dist, isfinite
 from pathlib import Path
 import sys
 
-from shapely.geometry import LineString, Polygon
+from shapely.geometry import LineString, MultiPoint, Polygon
 
 from inspect_source import inspect_pdf, source_info
 from linework_chains import endpoint_chains
@@ -50,6 +51,35 @@ def strip_axis(outline):
     width = max(abs(dx * (corners[i + 1][1] - corners[i][1]) - dy * (corners[i + 1][0] - corners[i][0]))
                 for i in (pair, pair + 2))
     return ends, width
+
+
+def hull_width(corners):
+    """Smallest distance between two parallel support lines of a convex point set."""
+    hull = MultiPoint(corners).convex_hull
+    if hull.geom_type != "Polygon":
+        return None
+    corners = list(hull.exterior.coords)[:-1]
+    return min(max(abs((b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0])) / dist(a, b)
+                   for x, y in corners)
+               for a, b in pairwise(corners + corners[:1]))
+
+
+def cable_widths(path):
+    """Perpendicular widths across the axis of each filled cable strip, not its bounding box.
+
+    A diagonal strip has a large bounding box, so its short side is not its width. Straight single
+    triangles and ribbon paths of whole two-triangle strips are measured across their parallel long
+    edges. Anything else is not cable-shaped and falls back to the caller's bounding-box test.
+    """
+    items = path["items"]
+    if not items or any(item[0] != "l" for item in items):
+        return []
+    if len(items) == 3:
+        width = hull_width([tuple(point) for item in items for point in item[1:]])
+        return [] if width is None else [width]
+    if len(items) % 6 == 0:
+        return [width for _, width in ribbon_axes(items)]
+    return []
 
 
 def join_strips(strips, tolerance):
@@ -240,8 +270,8 @@ def extract(data, args):
         if c <= x0 or a >= x1 or d <= y0 or b >= y1:
             continue
         if not (x0 <= a and c <= x1 and y0 <= b and d <= y1):
-            thickness = min(c - a, d - b)
-            if not args.width_range[0] <= thickness <= args.width_range[1]:
+            widths = cable_widths(path) or [min(c - a, d - b)]
+            if not all(args.width_range[0] <= width <= args.width_range[1] for width in widths):
                 continue
             clipped.append({"page": page["page"], "seqnos": [path["seqno"]],
                             "fill": tuple(path["fill"]), "reason": "clipped_by_bounds",

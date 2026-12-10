@@ -81,8 +81,15 @@ def bounds(values, where):
     return result
 
 
+def inverter_options(group_devices, string_devices):
+    if len(string_devices) == 1 and (not group_devices or string_devices <= group_devices):
+        return string_devices
+    return group_devices | string_devices
+
+
 def electrical_topology(source, labels, strings, unresolved):
     inverters, mppts, assignments = {}, {}, []
+    device_refs = defaultdict(list)
     terminals = defaultdict(list)
     terminal_conflicts = []
     connected_mppts = set()
@@ -101,6 +108,26 @@ def electrical_topology(source, labels, strings, unresolved):
         for ref in refs:
             if ref not in device["source_refs"]:
                 device["source_refs"].append(ref)
+            if ref not in device_refs[gid, iid]:
+                device_refs[gid, iid].append(ref)
+    declared_devices = {}
+    for string in strings:
+        sid = string["string_id"]
+        declared = defaultdict(list)
+        for index, claim in enumerate(arr(labels[sid].get("inverter_claims", []), f"{sid}.inverter_claims")):
+            claim = obj(claim, f"{sid}.inverter_claims[{index}]")
+            iid = text_id(claim.get("inverter_id"), f"{sid}.inverter_claims[{index}].inverter_id")
+            ref = obj(claim.get("source_ref"), f"{sid}.inverter_claims[{index}].source_ref")
+            require(ref, f"{sid}/{iid}: inverter source evidence required")
+            if ref not in declared[iid]:
+                declared[iid].append(ref)
+        declared_devices[sid] = declared
+        for iid, refs in declared.items():
+            device = inverters.setdefault(iid, {"inverter_id": iid, "source_refs": []})
+            for ref in refs:
+                if ref not in device["source_refs"]:
+                    device["source_refs"].append(ref)
+    scoped_devices = any(declared_devices[sid] for sid in declared_devices)
     for index, entry in enumerate(arr(source.get("mppt_inventory", []), "source.mppt_inventory")):
         entry = obj(entry, f"source.mppt_inventory[{index}]")
         iid = text_id(entry.get("inverter_id"), "source.mppt_inventory.inverter_id")
@@ -123,8 +150,15 @@ def electrical_topology(source, labels, strings, unresolved):
                 for value in arr(issue["candidate_group_ids"], "unresolved.candidate_group_ids"))
     for string in strings:
         sid, gid = string["string_id"], string["group_id"]
+        declared = declared_devices[sid]
         choices = by_group.get(gid, set())
-        inverter = next(iter(choices)) if len(choices) == 1 else None
+        options = inverter_options(choices, set(declared))
+        inverter = next(iter(options)) if len(options) == 1 else None
+        inverter_refs = []
+        if inverter is not None:
+            for ref in [*device_refs.get((gid, inverter), ()), *declared.get(inverter, ())]:
+                if ref not in inverter_refs:
+                    inverter_refs.append(ref)
         access = obj(labels[sid].get("electrical_assignment", {}), f"{sid}.electrical_assignment")
         claims = arr(access.get("claims", []), f"{sid}.electrical_assignment.claims")
         for index, claim in enumerate(claims):
@@ -152,7 +186,8 @@ def electrical_topology(source, labels, strings, unresolved):
                 ref = claim.get("mppt_source_ref", claim["source_ref"])
                 if ref not in port["source_refs"]:
                     port["source_refs"].append(ref)
-        candidates = choices | {iid for group in candidate_groups[sid] for iid in by_group.get(group, ())}
+        candidates = (options
+                      | {iid for group in candidate_groups[sid] for iid in by_group.get(group, ())})
         declared_terminals = {text_id(claim["terminal"], f"{sid}.electrical_assignment.claims.terminal")
                               for claim in evidence if confirmed and claim.get("terminal") is not None}
         terminal = access.get("terminal") if confirmed else None
@@ -174,6 +209,8 @@ def electrical_topology(source, labels, strings, unresolved):
             "candidate_mppts": sorted({claim["mppt"] for claim in claims if claim.get("mppt")}) if not confirmed else [],
             "claims": claims,
         }
+        if scoped_devices:
+            assignment["inverter_refs"] = inverter_refs
         assignments.append(assignment)
         if terminal_status == "conflict":
             terminal_conflicts.append({
@@ -474,7 +511,8 @@ def compile_manifest(manifest):
         review.append(f"{len(unresolved)} explicitly unresolved source issues")
     strings = [by_string[sid] for sid in labels]
     electrical = None
-    if "inverter_groups" in source or any("electrical_assignment" in label for label in labels.values()):
+    if ("inverter_groups" in source
+            or any("electrical_assignment" in label or label.get("inverter_claims") for label in labels.values())):
         electrical, electrical_summary, terminal_conflicts = electrical_topology(source, labels, strings, unresolved)
         unresolved.extend(terminal_conflicts)
         review.extend(issue["description"] for issue in terminal_conflicts)

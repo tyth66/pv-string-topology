@@ -16,6 +16,34 @@ from reviewed_access import apply_reviewed_access
 
 
 class ReviewSourceTests(unittest.TestCase):
+    def test_outline_measurements_offer_executable_closed_and_segmented_examples(self):
+        with TemporaryDirectory() as folder:
+            source = Path(folder) / "plan.pdf"
+            bounds = [0, 0, 100, 80]
+            blue, red = (0, 0, 1), (1, 0, 0)
+            with pymupdf.open() as doc:
+                page = doc.new_page(width=100, height=80)
+                page.draw_rect((10, 10, 20, 16), color=blue)
+                for x, height, color in ((25, 6, blue), (40, 6.1, blue), (55, 6, red)):
+                    points = [(x, 10), (x + 10, 10), (x + 10, 10 + height), (x, 10 + height)]
+                    for a, b in zip(points, points[1:] + points[:1], strict=True):
+                        page.draw_line(a, b, color=color)
+                doc.save(source)
+            measured = pdf_geometry_signatures(source, [{"page": 1, "bbox": bounds}], pdf_rect, calibration=True)
+            region, = measured["regions"]
+            self.assertEqual(region["outline_counts"], {"closed_paths": 1, "split_rectangles": 3})
+            closed, = region["outline_candidates"]
+            split = region["segmented_outline_candidates"]
+            self.assertEqual({tuple(item["size_pt"]) for item in split}, {(6, 10), (6.1, 10)})
+            self.assertEqual({tuple(item["stroke"]) for item in split}, {blue, red})
+            self.assertNotIn("style", closed["example_parameters"])
+            self.assertIn("size_tolerance_pt", closed["example_parameters"])
+            self.assertTrue(all(item["parameters"]["style"] == "segmented_rectangles" for item in split))
+            self.assertTrue(all(len(item["sample"]["seqnos"]) == 4 for item in split))
+            sizes = region["segmented_outline_sizes"]
+            self.assertEqual((sizes[0]["size_pt"], sizes[0]["count"]), ((6, 10), 2))
+            self.assertEqual({tuple(item["stroke"]) for item in sizes[0]["strokes"]}, {blue, red})
+
     def test_pdf_crop_batch_can_retry_a_corrected_request_in_the_same_directory(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)

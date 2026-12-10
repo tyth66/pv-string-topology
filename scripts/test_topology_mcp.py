@@ -54,6 +54,8 @@ class TopologyMCPTests(unittest.IsolatedAsyncioTestCase):
                     [(10, 19.64), (10, 20.36), (40.16, 20.36), (40.52, 19.64)],
                     [(40.52, 19.64), (40.16, 20.36), (54.8, 35.36), (56.36, 36.08)],
                     [(56.36, 36.08), (54.8, 35.36), (10, 35.36), (10, 36.08)],
+                    [(60, 49.64), (60, 50.36), (74, 50.36), (74, 49.64)],
+                    [(60, 52.64), (60, 53.36), (63, 53.36), (63, 52.64)],
                 ]
                 for a, b, c, d in strips:
                     for vertices in ((a, b, c, a), (a, c, d, a)):
@@ -83,6 +85,18 @@ class TopologyMCPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((region["modules"], region["routes"], region["labels"]), (2, 1, 1))
                 self.assertEqual(region["unassigned"], 0)
                 self.assertEqual(len(region["route_candidates"][0]["source_ref"]["seqnos"]), 6)
+                cables = region["calibration_stages"]["linework"]
+                self.assertEqual(cables["axes_with_crossings"], 1)
+                self.assertEqual(cables["axes_without_crossings"], 1)
+                self.assertTrue(cables["examples"]["no_component_crossings"][0]["source_ref"]["seqnos"])
+                measured, _ = await invoke(session, "read_artifact", task_id=task_id, role="preflight_report",
+                                           section=["calibration_candidates", "regions", 0, "strip_candidates", 0])
+                strip = measured["data"]
+                self.assertAlmostEqual(strip["length_range_pt"][0], 3)
+                self.assertGreater(strip["length_range_pt"][1], 40)
+                short = strip["shortest_examples"][0]
+                self.assertEqual(len(short["source_ref"]["seqnos"]), 2)
+                self.assertEqual(short["axis_pt"], [[60, 53], [63, 53]])
 
     async def test_pdf_geometry_measures_fragmented_separators_and_preflight_filters_strokes(self):
         with TemporaryDirectory() as temp:
@@ -120,6 +134,7 @@ class TopologyMCPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(triplet["dash_width_pt"], [2, 2])
                 self.assertEqual(triplet["dash_max_height_pt"], .25)
                 self.assertEqual(len(triplet["example"]["seqnos"]), 3)
+                self.assertEqual(triplet["example"]["adjacent_center_y_deltas_pt"], [0, 0])
                 pending, _ = await invoke(session, "extract", task_id=task_id, config={
                     "scope": {"regions": [{"pages": [1], "decision": "extract", "reason": "Wiring",
                                            "parameters": "view", "source_refs": [full_page]}]},
@@ -140,6 +155,7 @@ class TopologyMCPTests(unittest.IsolatedAsyncioTestCase):
                 report, _ = await invoke(session, "read_artifact", task_id=task_id, role="preflight_report",
                                          section=["regions", 0])
                 self.assertEqual(report["data"]["modules"], 2)
+                self.assertEqual(report["data"]["calibration_stages"]["labels"]["unmapped_runs"], 1)
                 reading, = report["data"]["label_readings"]
                 glyph_map = dict(zip(reading["glyphs"], label_text, strict=True))
                 self.assertEqual(set(glyph_map.values()), {"1", "-"})
@@ -148,10 +164,80 @@ class TopologyMCPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([entry["id"] for entry in atlas["data"]], list(glyph_map))
                 self.assertTrue(all(entry["page"] == 1 and entry["seqno"] in reading["source_ref"]["seqnos"]
                                     for entry in atlas["data"]))
+                await invoke(session, "extract", task_id=task_id, config={"review": {"glyph_map": {}}})
+                partial, _ = await invoke(session, "read_artifact", task_id=task_id, role="preflight_report",
+                                          section=["regions", 0, "label_readings", 0])
+                self.assertEqual(partial["data"]["calibration_match"]["status"], "unmapped_glyphs")
                 await invoke(session, "extract", task_id=task_id, config={"review": {"glyph_map": glyph_map}})
                 decoded, _ = await invoke(session, "read_artifact", task_id=task_id, role="preflight_report",
                                           section=["regions", 0, "label_readings"])
                 self.assertEqual([row["label_text"] for row in decoded["data"]], [label_text])
+                self.assertEqual(decoded["data"][0]["calibration_match"]["status"], "no_nearby_route")
+                summary, _ = await invoke(session, "read_artifact", task_id=task_id, role="preflight_report")
+                stages = summary["data"]["regions"][0]["calibration_stages"]["labels"]
+                self.assertEqual((stages["runs"], stages["decoded_runs"], stages["bound_runs"]), (1, 1, 0))
+
+    async def test_pdf_calibration_rejections_and_deltas_follow_the_same_crop(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "drawing.pdf"
+            bounds = [0, 0, 100, 80]
+            with pymupdf.open() as doc:
+                page = doc.new_page(width=100, height=80)
+                page.draw_rect((15, 20, 30, 26), color=(0, 0, 1), width=.2)
+                page.draw_line((12, 23), (34, 23), color=(0, .5, 0), width=.6)
+                page.insert_text((16, 19), "A-01", fontsize=6)
+                doc.save(source)
+            async with connected(root) as session:
+                found, _ = await invoke(session, "discover", source=source.name)
+                task = {"task_id": found["task_id"]}
+                module = {"size_pt": [6, 15], "size_tolerance_pt": .01, "stroke": [0, 0, 1]}
+                cable = {"encoding": "stroked-polylines", "stroke": [[0, .5, 0]], "width_range": [.59, .61],
+                         "min_span": 5, "join_tolerance": .1}
+                label = {"style": "native_text", "id_pattern": r"(A-\d+)",
+                         "match_distance_pt": 10, "match_margin_pt": 1}
+                extraction = {"calibration": {"glyph_distance": .15},
+                              "parameters": {"view": {"module": module, "cable": cable, "label": label}}}
+                scope = {"regions": [{"pages": [1], "decision": "extract", "reason": "Wiring",
+                                      "parameters": "view", "source_refs": [{"page": 1, "bbox": bounds}]}]}
+                full = {"page": 1, "bbox": bounds}
+                await invoke(session, "advance", **task, config={
+                    "scope": scope, "extraction": extraction,
+                    "review": {"whole_book": {"guided": True, "source_first": True,
+                                              "pages": [{"source_ref": full, "reason": "Wiring", "wiring": [full]}]}},
+                })
+                for rejected_style, repeated in (("closed_rectangles", False), ("rectangles", True)):
+                    module["style"] = rejected_style
+                    result, _ = await invoke(session, "advance", **task, config={"extraction": extraction})
+                    self.assertIn("calibration_feedback", result, result["diagnostics"])
+                    feedback = result["calibration_feedback"]
+                    self.assertEqual(feedback["repeated_rejection"], repeated)
+                    self.assertEqual(feedback["choices"]["style"], [None, "segmented_rectangles"])
+                    self.assertEqual(feedback["measurement_section"], ["calibration_candidates", "regions", 0])
+                    self.assertEqual(feedback["parameter_path"],
+                                     ["extraction", "parameters", "view", "module", "style"])
+                del module["style"]
+                preset = extraction["parameters"]["view"]
+                preset["label"] = {"style": "fragmented_three_dashes", "dash_width_pt": [1, 2],
+                                   "dash_max_height_pt": .5, "pitch_pt": 3, "glyph_height_pt": 4,
+                                   "baseline_tolerance_pt": .5, "reach_pt": 16,
+                                   "match_distance_pt": 10, "match_margin_pt": 1}
+                result, _ = await invoke(session, "advance", **task, config={"extraction": extraction})
+                self.assertIn("label.dash_baseline_tolerance_pt", result["calibration_feedback"]["message"])
+                self.assertNotIn("preparation_failed", {issue["code"] for issue in result["diagnostics"]})
+                preset["label"] = label
+                cable["min_span"] = 50
+                await invoke(session, "advance", **task, config={"extraction": extraction})
+                region, _ = await invoke(session, "read_artifact", **task, role="preflight_report",
+                                         section=["regions", 0])
+                comparison = region["data"]["calibration_comparison"]
+                self.assertEqual(comparison["changed_parameters"], ["cable.min_span"])
+                self.assertEqual(comparison["count_delta"]["routes"], -1)
+                self.assertNotIn("modules", comparison["count_delta"])
+                await invoke(session, "advance", **task, config={"extraction": extraction})
+                again, _ = await invoke(session, "read_artifact", **task, role="preflight_report",
+                                        section=["regions", 0])
+                self.assertEqual(again["data"]["calibration_comparison"], comparison)
 
     async def test_pdf_preflight_reports_labels_shared_across_views(self):
         with TemporaryDirectory() as temp:

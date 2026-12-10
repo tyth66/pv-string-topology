@@ -99,6 +99,8 @@
 
 默认只扫描与线迹同色或黑色的串标。串标颜色不同时，在 `label.fills` 填写本次原图实际出现的 RGB 列表；串标位数、前缀和字高仍需按样串校准。
 
+单短横填充字形支持上沿对齐和中心对齐。先按上沿匹配，找不到完整串标时按中心匹配。`baseline_tolerance_pt` 限制对应基准的差值，同一组串标使用同一基准。
+
 默认 `label.suffix_glyphs=0`，字形 run 只取“前缀字形 + 短横 + 串号位”，不把串号后的括号块数并入 token；此时块数由接入表或独立声明补齐。需要把括号块数作为字形证据时，设 `suffix_glyphs`（例如 `(17)` 用 3），默认 `id_pattern` 的第二捕获组会匹配括号内块数，`associate_labels` 将其写为 `plan_count`，编译时与追踪块数比较；仍以接入表或独立声明作为最终验收出处。
 
 整册作业由 `extract` 统一准备和提取。首次提取会准备候选、检查缺项并冻结从原图独立读到的样串。需要补充证据时，从结果索引查看计数、定位和字形图谱，再运行 `extract`。可用 `pdf-native-access` 单独读原生接入表。内部准备目录的序列用于提取阶段。
@@ -123,7 +125,9 @@
 | `row_tolerance_pt`、`trace_deviation_pt`、`max_gap_pt` | 串标与行的纵向容差、跟踪允许的行内偏移、相邻可见符号之间允许的短缺口 |
 | `ink_threshold`、`port_ink_threshold` | 实测笔画像素灰度上限，取 1 至 255 的整数，数值小于上限的像素计为墨迹 |
 
-末个可见符号到 MPPT 括线需要连续墨迹。两条候选线、端口多解或长断点要从报告回看原图。组件间允许的短缺口保存 `source_ref` 和 `length_pt`，草稿叠加使用橙框标出。图示符号保留为部分成员，实际组件数量和省略部分的串联关系需要独立原图证据。设备实名通过 `review.inverter_groups` 的原图证据绑定。
+框选组件区时给两侧走线留出余量。线迹切开符号内部时，只有同一外轮廓内的两块残片能组成符合尺寸的符号，且原图墨迹沿残片之间的线迹连续穿过符号并越过至少一侧边框，才恢复该符号。
+
+末个可见符号到 MPPT 括线需要连续墨迹。两条候选线、端口多解或长断点要从报告回看原图。组件间允许的短缺口保存 `source_ref` 和 `length_pt`，草稿叠加使用橙框标出。整册复核确认可见成员、组串路线和接入后，可按 `completed_with_unresolved` 发布扫描单线图。扫描样串核对原图可见符号，实际组件数量和省略部分的串联关系需要独立原图证据。设备实名通过 `review.inverter_groups` 的原图证据绑定。
 
 默认填充字形支持直线段、`qu` 和 `re`。描边字形用 `stroked_glyphs`，也可读取三次曲线 `c`。原图无法形成唯一字形时按 `review.labels` 补录。原生文字串标（`page.get_text`/`words` 可读）用 `"label": {"style": "native_text", "id_pattern": "([A-Za-z0-9]+)\\(([0-9]+)\\)", "match_distance_pt": 30, "match_margin_pt": 2, "group_id": "INVxx"}`：入口直接读 words 的串号和块数，不需要 glyph-map，也不会再报“no label glyph runs”。脚本也会尝试拼接 PDF 在同一文本行拆出的相邻两词，并保留两词的原文和合并框。通常第一捕获组是物理串号，第二捕获组可选，用于块数。需要从串号内读取设备组时，用命名捕获组 `group` 和 `count`。同一页多个区域重复 `S01` 时用 `label.group_id` 或 region 的 `group_id` 指定本区设备，避免每个串号各自成为一组。说明、备注或图签若是轮廓字形，`native_text` 读不到；按原图读取并用 `review.access`/`review.labels` 记录证据，不能把它们当串标。用 `extraction.calibration.access_tables` 关联原生接入表。平面注释或单线图明确列出逐串端口时，用 `review.access` 记录串标和端口的原图出处。没有逐串声明时保留未知 MPPT。
 

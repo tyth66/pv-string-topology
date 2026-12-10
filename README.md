@@ -38,7 +38,7 @@ scripts/extract_*.py        PDF / CAD 提取器
 scripts/compile_topology.py 清单 → 拓扑 + 校验报告 + SVG 预览（纯函数）
 scripts/review_*.py         范围、留样、覆盖与证据复核
 scripts/render_*.py         原图叠加、电气总览与区域渲染
-scripts/test_*.py           测试（164 项）
+scripts/test_*.py           提取、编译和发布回归测试
 agents/openai.yaml          技能界面元数据
 ```
 
@@ -156,7 +156,7 @@ python3 -m pytest -q        # 在仓库根运行（pytest 配置已指向 script
 ruff check scripts          # 只检查语法与 pyflakes 级问题（E9 + F）
 ```
 
-- 默认 147 项通过；`test_topology_mcp.py` 与 `test_whole_book_mcp.py` 需要 `mcp` 包，安装 `requirements-mcp.txt` 后共 164 项全部通过。
+- `test_topology_mcp.py` 与 `test_whole_book_mcp.py` 需要 `mcp` 包。安装 `requirements-mcp.txt` 后运行完整测试。
 - CI 在 Python 3.10 / 3.13 上安装完整依赖并运行全部测试，另设 ruff 检查。
 
 ## 已知限制

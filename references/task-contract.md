@@ -49,13 +49,13 @@ PDF 证据用从 1 起算的原页、显示坐标框和适用的 `seqnos` 或 `p
 | `needs_input` | 按 `diagnostics` 和 `next_action.fields` 补齐。通常重复 `extract`。 |
 | `needs_review` | 全册草稿可读。按 `review_queue` 集中取证并提交 `finalize`。 |
 | `completed` | 审计一致，交付门禁通过。 |
-| `completed_with_unresolved` | 审计一致，交付已证实的关系及最终未决。 |
+| `completed_with_unresolved` | 审计一致，交付已证实的关系以及未决项或未通过的门禁。 |
 | `failed` | 输入、执行或审计失败，诊断指出阻碍。 |
 
 完成时 `next_action` 为 `null`。从 `result.json` 的 `publication_id` 和 `artifacts` 读取同次发布的两份文件。
 
 - `topology.json` 保存整册四级关系、原图证据、候选和未决。物理组串键为 `string_id`，印刷重号用 `original_string_id` 回查。声明数为 `declared_module_count`，提取数为 `module_count`。未知单值为 `null`。顺序未知时 `ordered_module_ids` 为 `null`，已证实的成员在 `member_ids`。
-- `report.json` 保存 `coverage`、`validation` 和 `audit`。门禁区分 `pass`、`fail`、`not_checked` 和 `not_applicable`，保留整册范围、普通留样、独立留样、直流、电气和原图计数。手工清单的范围或独立留样可以记录 `not_checked`，并按带未决交付。
+- `report.json` 保存 `coverage`、`validation` 和 `audit`。门禁区分 `pass`、`fail`、`not_checked` 和 `not_applicable`，保留整册范围、普通留样、独立留样、直流、电气和原图计数。手工清单的范围或独立留样可以记录 `not_checked`，并按带未决交付。查看 `audit.paths.unavailable` 可定位缺少路径几何复算的组串。
 - 草稿和准备报告可用 `read_artifact` 读取。原图裁图和叠加由 `view_evidence` 按需返回。发布目录的 `provenance/` 保存可复算快照。
 
 历史复查用 `read_artifact` 的 `audit` 用途，传入任务 ID 和发布 ID。复算使用发布快照及登记的原件，当前任务结果继续保留。参见 [JSON Schema](io-schema.json)。

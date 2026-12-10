@@ -5,7 +5,7 @@ from collections import Counter, defaultdict
 
 from compile_topology import nonempty
 from drawing_regions import cad_regions, ordered_box, overlap, pdf_regions
-from evidence_refs import is_locator, matches_ref, source_locator
+from evidence_refs import is_locator, matches_ref, matches_rounded_pdf_ref, source_locator
 from source_locators import SourceLocators, contains, same_location
 
 
@@ -334,6 +334,8 @@ def pdf_holdout_access_blocks(profile, tables):
         block["candidate_rows"].append({key: row[key] for key in ("string_id", "label_text", "mppt", "source_ref")
                                         if key in row})
         for sid, sample in samples.items():
+            if row.get("string_id") and row["string_id"] not in (sid, sid.partition("@")[0]):
+                continue
             access_refs = sample.get("access_refs", [sample.get("access_ref")])
             if (sample.get("mppt") == row["mppt"] and sid not in block["sample_ids"] and
                     isinstance(access_refs, list) and
@@ -370,14 +372,14 @@ def original_holdout_issues(scope, *, valid_samples=None):
     return issues
 
 
-def holdout_registration_issues(scope, original, base, *, missing_regions=None):
+def holdout_registration_issues(scope, original, base, *, missing_regions=None, parsed_blocks=()):
     valid_samples = []
     issues = original_holdout_issues(scope, valid_samples=valid_samples)
     return [*issues, *holdout_preflight({**scope, "holdouts": valid_samples}, original, base,
-                                       missing_regions=missing_regions)]
+                                       missing_regions=missing_regions, parsed_blocks=parsed_blocks)]
 
 
-def holdout_preflight(scope, original, base, *, missing_regions=None):
+def holdout_preflight(scope, original, base, *, missing_regions=None, parsed_blocks=()):
     locator = SourceLocators(original, base)
     resolved, issues, sampled_ports = [], [], []
 
@@ -434,6 +436,13 @@ def holdout_preflight(scope, original, base, *, missing_regions=None):
     else:
         for number, ref in enumerate(blocks, 1):
             block = locate(ref, "block reference", f"Access block {number}")
+            parsed = [item for item in parsed_blocks
+                      if _access_locator_matches(ref, item["source_ref"], original["sha256"])]
+            if block and parsed:
+                # The parser's header identifies the block. Membership is given by its source rows.
+                if not any(item["sample_ids"] for item in parsed):
+                    issues.append(f"Access block {number}: register a sample with an explicit access claim in this block.")
+                continue
             if block and not any(
                 (port["sha256"], port["anchor"]) == (block["sha256"], block["anchor"])
                 and ((block["bbox"] is not None and port["bbox"] is not None and contains(block["bbox"], port["bbox"]))
@@ -465,23 +474,22 @@ def holdout_provenance(scope, plan):
 
 def holdout_locator_matches(expected, ref, identity):
     observed = source_locator(ref, identity)
-    if isinstance(expected, dict) and observed and observed.get("coordinate_frame") == "pdf_display_pt":
-        bbox = observed.get("bbox")
-        if ordered_box(bbox) and expected.get("bbox") == [round(coordinate, 2) for coordinate in bbox]:
-            observed["bbox"] = expected["bbox"]
-    return matches_ref(expected, observed)
+    return matches_ref(expected, observed) or (
+        observed is not None and observed.get("coordinate_frame") == "pdf_display_pt"
+        and matches_rounded_pdf_ref(expected, observed))
 
 
 def holdout_issues(scope, rows, region_ids=(), prior_calibration_ids=(), modules=None, *, source_sha256=None,
-                   source_identity=None, require_coverage=True):
+                   source_identity=None, require_coverage=True, scan_members=None, require_declared_blocks=False):
     sample_ids = scope.get("calibration_string_ids", [])
     samples = scope.get("holdouts", [])
-    if not sample_ids:
+    if "calibration_string_ids" not in scope:
         return ["Record the calibration string IDs used for this profile."]
     if not isinstance(samples, list) or not samples or any(
             not isinstance(sample, dict) or not sample.get("string_id") for sample in samples):
         return ["Record at least one independently reviewed holdout string."]
     actual = {row["string_id"]: row for row in rows}
+    scan_members = scan_members or {}
     calibration_ids = set(sample_ids).union(prior_calibration_ids)
     identity = source_identity or {}
     issues, checked_regions, checked_blocks = [], set(), set()
@@ -497,6 +505,7 @@ def holdout_issues(scope, rows, region_ids=(), prior_calibration_ids=(), modules
             issues.append(f"Independent string {sid} is absent from the extracted topology.")
             continue
         row = actual[sid]
+        member_order = row["ordered_module_ids"] or scan_members.get(sid)
         fields = [name for name in ("label_ref", "route_ref")
                   if not holdout_locator_matches(sample.get(name), row[name], identity)]
         direction = sample.get("direction_basis", "canonical")
@@ -506,7 +515,7 @@ def holdout_issues(scope, rows, region_ids=(), prior_calibration_ids=(), modules
                 fields.append("direction_basis")
         if "ordered_module_refs" in sample:
             expected = sample["ordered_module_refs"]
-            observed = [modules[mid].get("source_ref") for mid in row["ordered_module_ids"] or []] if modules else []
+            observed = [modules[mid].get("source_ref") for mid in member_order or []] if modules else []
             orders = (observed,) if directed else (observed, observed[::-1])
             if not isinstance(expected, list) or not expected or not any(
                     len(order) == len(expected) and all(holdout_locator_matches(ref, seen, identity)
@@ -516,7 +525,7 @@ def holdout_issues(scope, rows, region_ids=(), prior_calibration_ids=(), modules
         else:
             order = sample.get("ordered_module_ids", [])
             allowed_orders = (order,) if directed else (order, order[::-1])
-            if not order or row["ordered_module_ids"] not in allowed_orders:
+            if not order or member_order not in allowed_orders:
                 fields.append("ordered_module_ids")
         connection = row["connection"]
         for name in ("inverter_id", "mppt"):
@@ -538,6 +547,11 @@ def holdout_issues(scope, rows, region_ids=(), prior_calibration_ids=(), modules
         else:
             checked_regions.add(row["region_id"])
             checked_blocks.update(access_blocks(claims))
+    if require_declared_blocks:
+        observed_blocks = [json.loads(block) for block in sorted(checked_blocks)]
+        for number, ref in enumerate(scope.get("holdout_access_blocks", []), 1):
+            if not any(_access_locator_matches(ref, block, source_sha256) for block in observed_blocks):
+                issues.append(f"Access block {number}: no passing sample cites a confirmed original row of this declared block.")
     if not require_coverage:
         return issues
     for rid in sorted(set(region_ids) - checked_regions):
@@ -611,7 +625,9 @@ def delivery_coverage(profile, discovery, manifest, topology, report, plan, rows
         ]
         scope = profile["scope"]
         review_args = (rows, region_ids, plan["calibration_string_ids"], topology["modules"])
-        coverage["holdout_review"] = holdout_issues(scope, *review_args, source_sha256=sha, source_identity=identity)
+        evidence_options = {"source_sha256": sha, "source_identity": identity,
+                            "require_declared_blocks": profile.get("check_declared_access_blocks", False)}
+        coverage["holdout_review"] = holdout_issues(scope, *review_args, **evidence_options)
         coverage["holdout_pass"] = not coverage["holdout_review"]
         independent_ids = coverage["holdout_provenance"]["predeclared_expectation_ids"]
         independent_scope = {**scope, "holdouts": [plan["initial_holdouts"][sid] for sid in independent_ids]}
@@ -619,8 +635,7 @@ def delivery_coverage(profile, discovery, manifest, topology, report, plan, rows
             coverage["independent_holdout_review"] = [
                 "No original-drawing holdout plan was locked with --register-holdouts before extraction."]
         elif independent_ids:
-            coverage["independent_holdout_review"] = holdout_issues(independent_scope, *review_args, source_sha256=sha,
-                                                                  source_identity=identity)
+            coverage["independent_holdout_review"] = holdout_issues(independent_scope, *review_args, **evidence_options)
         else:
             coverage["independent_holdout_review"] = ["No unchanged, complete holdout expectations remain from registration."]
         coverage["independent_holdout_pass"] = not coverage["independent_holdout_review"]

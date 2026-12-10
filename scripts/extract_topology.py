@@ -513,7 +513,8 @@ def finish(out, source, sha, profile, accepted, discovery, cache, reviewed_propo
                 if entry.get("inverter_id") in remap:
                     entry["inverter_id"] = remap[entry["inverter_id"]]
     if profile.get("reviewed_access"):
-        apply_reviewed_access(manifest, profile["reviewed_access"], profile.get("access_string_pattern"))
+        apply_reviewed_access(manifest, profile["reviewed_access"], profile.get("access_string_pattern"),
+                              rounded_pdf_refs=profile.get("rounded_access_plan_refs", False))
     manifest["unresolved"].extend(source_issues)
     path = out / "extraction_manifest.json"
     write_json(path, manifest)

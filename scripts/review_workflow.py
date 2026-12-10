@@ -5,10 +5,11 @@ from itertools import combinations, pairwise
 import json
 from math import dist, isfinite
 from pathlib import Path
+import re
 from statistics import median
 from tempfile import TemporaryDirectory
 
-from compile_topology import compile_manifest
+from compile_topology import ManifestError, arr, compile_manifest, pair, require
 from inspect_source import source_info
 from review_checks import delivery_coverage, holdout_locator_matches, scope_issues, scope_locator_issues
 
@@ -130,6 +131,29 @@ def pdf_preflight_regions(prepared, *, include_components=False):
                 {key: label[key] for key in ("source_ref", "glyphs", "label_text") if key in label}
                 for label in region["labels"]
             ]
+            if "raster_wiring" not in region:
+                cable_issues = defaultdict(list)
+                for issue in region["unresolved"]:
+                    if "points_pt" in issue:
+                        cable_issues["no_component_crossings"].append(issue)
+                    elif "cable axis requires review" in issue["description"]:
+                        cable_issues["axis_requires_review"].append(issue)
+                current = regions[-1]
+                current["calibration_stages"] = {
+                    "module_style": region["calibration"]["module"].get("style") or "closed_outlines",
+                    "linework": {
+                        "encoding": region["calibration"]["cable"]["encoding"],
+                        "axes_with_crossings": current["routes"],
+                        "axes_without_crossings": len(cable_issues["no_component_crossings"]),
+                        "axes_requiring_review": len(cable_issues["axis_requires_review"]),
+                        "shared_components": len(current["shared_components"]),
+                        "examples": {key: issues[:3] for key, issues in cable_issues.items()},
+                    },
+                    "labels": {"runs": current["labels"], "decoded_runs": sum(
+                        "label_text" in label for label in current["label_readings"]),
+                        "unmapped_runs": sum("glyphs" in label and "label_text" not in label
+                                             for label in current["label_readings"])},
+                }
             regions[-1]["boundary_gaps"] = {
                 "label_candidates_outside_crop": region.get("boundary_label_candidates", []),
                 "cable_candidates_clipped_by_crop": [issue["source_ref"] for issue in region["unresolved"]
@@ -171,17 +195,79 @@ def add_pdf_sample_ids(regions, prepared, glyph_map):
     manifest = build_manifest(prepared, glyph_map)
     routes = {route["string_id"]: route["source_ref"] for route in manifest["routes"]}
     ids = defaultdict(set)
+    match_issues = {}
     for label in manifest["labels"]:
         if label.get("label_text") is not None:
             ids[json.dumps(label["source_ref"], sort_keys=True)].add(label["string_id"])
-    for region in regions:
+    for issue in manifest["unresolved"]:
+        if issue.get("reason") == "pdf_label_route_match":
+            match_issues[json.dumps(issue["source_ref"], sort_keys=True)] = issue["candidate_paths"]
+        for label in issue.get("candidate_labels", []):
+            match_issues[json.dumps(label["source_ref"], sort_keys=True)] = [issue["source_ref"]]
+    for region, original in zip(regions, prepared["regions"], strict=True):
+        stages = region.get("calibration_stages")
+        label_config = original["calibration"]["label"]
+        pattern = label_config.get("id_pattern")
+        statuses = Counter()
         for label in region["label_readings"]:
-            candidates = ids[json.dumps(label["source_ref"], sort_keys=True)]
+            key = json.dumps(label["source_ref"], sort_keys=True)
+            candidates = ids[key]
             if len(candidates) == 1:
                 sid, = candidates
                 label["candidate_string_id"] = sid
                 if sid in routes:
                     label["candidate_route_ref"] = routes[sid]
+            if stages is None:
+                continue
+            paths = match_issues.get(key, [])
+            status = "binding_not_retained"
+            if any(glyph not in glyph_map for glyph in label.get("glyphs", [])):
+                status = "unmapped_glyphs"
+            elif "candidate_route_ref" in label:
+                status = "bound"
+            elif "glyphs" in label and pattern is not None and not re.fullmatch(pattern, label["label_text"]):
+                status = "configured_pattern_mismatch"
+            elif key in match_issues and all(
+                path.get("distance_pt", 0) > label_config["match_distance_pt"] for path in paths
+            ):
+                status = "no_nearby_route"
+            elif paths:
+                status = "route_match_requires_review"
+            statuses[status] += 1
+            label["calibration_match"] = {"status": status, "candidate_paths": paths[:3]}
+        if stages is not None:
+            stages["labels"].update(decoded_runs=region["labels"] - statuses["unmapped_glyphs"],
+                                    unmapped_runs=statuses["unmapped_glyphs"], bound_runs=statuses["bound"],
+                                    match_statuses=dict(statuses))
+
+
+def compare_pdf_calibration(regions, prepared, glyph_distance, previous):
+    previous = {(entry["page"], tuple(entry["bounds_pt"])): entry for entry in previous}
+    measured = []
+    for report, original in zip(regions, prepared["regions"], strict=True):
+        if "calibration_stages" not in report:
+            continue
+        stages = report["calibration_stages"]
+        params = {f"{group}.{field}": value for group in ("module", "cable", "label")
+                  for field, value in original["calibration"][group].items()}
+        params["glyph_distance"] = glyph_distance
+        counts = {key: report[key] for key in ("modules", "routes", "labels", "unassigned")}
+        counts.update({key: value for key, value in stages["linework"].items() if isinstance(value, int)})
+        counts.update({key: value for key, value in stages["labels"].items() if isinstance(value, int)})
+        entry = {key: report[key] for key in ("page", "bounds_pt")}
+        entry.update(parameters=params, counts=counts)
+        if prior := previous.get((report["page"], tuple(report["bounds_pt"]))):
+            prior_params, prior_counts = prior["parameters"], prior["counts"]
+            changed = sorted(key for key in params.keys() | prior_params.keys()
+                             if key not in params or key not in prior_params or params[key] != prior_params[key])
+            deltas = {key: counts[key] - prior_counts[key] for key in sorted(counts.keys() & prior_counts.keys())
+                      if counts[key] != prior_counts[key]}
+            comparison = ({"changed_parameters": changed, "count_delta": deltas} if changed or counts != prior_counts
+                          else prior.get("comparison"))
+            if comparison is not None:
+                entry["comparison"] = report["calibration_comparison"] = comparison
+        measured.append(entry)
+    return measured
 
 
 def pdf_holdout_binding_issues(regions, samples, identity):
@@ -277,6 +363,7 @@ def pdf_geometry_signatures(source, requests, pdf_rect, *, calibration=False):
                 report = pdf_geometry_region(page, spec["bbox"], bounds, drawings, sections)
                 if calibration:
                     report.update(pdf_calibration_measurements(page_data, bounds))
+                    report["outline_counts"]["split_rectangles"] = report.pop("split_rectangle_count")
                     if "scope_region_index" in spec:
                         report["scope_region_index"] = spec["scope_region_index"]
                 reports[index] = report
@@ -305,11 +392,11 @@ def pdf_geometry_region(page, requested_bbox, bounds, drawings, sections):
             samples.setdefault(key, {"seqnos": [path["seqno"]], "bbox": path["bbox_pt"]})
         elif path["type"] == "fs" and path["width_pt"] == 0 and path["fill"]:
             for ends, width in ribbon_axes(path["items"]):
-                strips["filled-stroked-ribbons", tuple(path["fill"])].append((width, dist(*ends), path["seqno"]))
+                strips["filled-stroked-ribbons", tuple(path["fill"])].append((width, dist(*ends), path["seqno"], ends))
     for seqno, fill, ends, width, area in triangle_strips(paths):
         length = dist(*ends)
         if width * length / area <= 1.55:
-            strips["filled-triangles", tuple(fill)].append((width, length, seqno))
+            strips["filled-triangles", tuple(fill)].append((width, length, seqno, ends))
     strokes = defaultdict(list)
     for key, span, ref, bbox in sections:
         if (bounds.x0 <= bbox[0] <= bbox[2] <= bounds.x1
@@ -326,17 +413,35 @@ def pdf_geometry_region(page, requested_bbox, bounds, drawings, sections):
                                                  "path_items": [ref], "coordinate_frame": "pdf_display_pt"},
                                   "bbox_pt": bbox} for _, ref, bbox in sections[:3]]
         })
+    strip_candidates = []
+    for (encoding, fill), items in strips.items():
+        ranked = sorted(items, key=lambda item: item[1])
+
+        def example(item):
+            width, length, seq, ends = item
+            return {"source_ref": {"page": page, "seqnos": [seq, seq + 1] if encoding == "filled-triangles" else [seq],
+                                   "coordinate_frame": "pdf_display_pt"},
+                    "width_pt": width, "length_pt": length, "axis_pt": sorted(ends)}
+
+        widths = [item[0] for item in items]
+        strip_candidates.append({
+            "encoding": encoding, "fill": fill, "count": len(items),
+            "width_median_pt": median(widths), "width_range_pt": [min(widths), max(widths)],
+            "length_median_pt": median(item[1] for item in items),
+            "length_range_pt": [ranked[0][1], ranked[-1][1]],
+            "sample_seqnos": list(dict.fromkeys(item[2] for item in items))[:5],
+            "shortest_examples": [example(item) for item in ranked[:3]],
+            "longest_examples": [example(item) for item in reversed(ranked[-3:])],
+        })
     return {"page": page, "bbox": requested_bbox, "path_count": len(paths),
+                    "outline_counts": {"closed_paths": outlines.total()},
                     "outline_candidates": [{"size_pt": size, "stroke": color, "count": count,
-                                            "sample": samples[(size, color)]}
+                                            "sample": samples[(size, color)],
+                                            "parameters": {"size_pt": size, "stroke": color},
+                                            "example_parameters": {"size_pt": size, "size_tolerance_pt": .02,
+                                                                   "stroke": color}}
                                            for (size, color), count in outlines.most_common(30)],
-                    "strip_candidates": [{"encoding": mode, "fill": fill, "count": len(items),
-                                          "width_median_pt": median(width for width, _, _ in items),
-                                          "width_range_pt": [min(width for width, _, _ in items),
-                                                             max(width for width, _, _ in items)],
-                                          "length_median_pt": median(length for _, length, _ in items),
-                                          "sample_seqnos": list(dict.fromkeys(seq for _, _, seq in items))[:5]}
-                                         for (mode, fill), items in strips.items()],
+                    "strip_candidates": strip_candidates,
                     "stroke_candidates": stroke_candidates}
 
 
@@ -374,12 +479,26 @@ def pdf_calibration_measurements(page, bounds):
         glyphs[key] += 1
         if len(glyph_refs[key]) < 3:
             glyph_refs[key].append({"page": page["page"], "bbox": path["bbox_pt"], "seqnos": [path["seqno"]]})
+    dash_candidates = fragmented_dash_candidates(page["paths"], list(bounds), page["page"])
+    for candidate in dash_candidates:
+        boxes = [paths_by_seqno[seq]["bbox_pt"] for seq in candidate["example"]["seqnos"]]
+        centers = [(y0 + y1) / 2 for _, y0, _, y1 in boxes]
+        candidate["example"]["adjacent_center_y_deltas_pt"] = [round(b - a, 3) for a, b in pairwise(centers)]
+    size_counts, colors = Counter(), defaultdict(list)
+    for (size, stroke), count in split_rectangles.most_common():
+        size_counts[size] += count
+        colors[size].append({"stroke": stroke, "count": count, "sample": examples[size, stroke]})
     return {
+        "split_rectangle_count": split_rectangles.total(),
+        "segmented_outline_sizes": [{"size_pt": size, "count": count, "strokes": colors[size]}
+                                    for size, count in size_counts.most_common(12)],
         "segmented_outline_candidates": [
-            {"size_pt": size, "stroke": stroke, "count": count, "sample": examples[size, stroke]}
+            {"size_pt": size, "stroke": stroke, "count": count, "sample": examples[size, stroke],
+             "parameters": {"style": "segmented_rectangles", "stroke": stroke, "size_bands_pt": [
+                 [round(length - .01, 3), round(length + .01, 3)] for length in size]}}
             for (size, stroke), count in split_rectangles.most_common(12)],
         "native_label_candidates": native_labels[:20],
-        "fragmented_dash_candidates": fragmented_dash_candidates(page["paths"], list(bounds), page["page"]),
+        "fragmented_dash_candidates": dash_candidates,
         "glyph_shape_candidates": [
             {"stroke": stroke or None, "fill": fill or None, "width_pt": width, "height_pt": height,
              "count": count, "sample_refs": glyph_refs[(stroke, fill, width, height)]}
@@ -422,11 +541,6 @@ def scope_calibration_candidates(source, scope, discovery, *, previous=()):
                                   "measurement": "reused" if key in cached else "measured"})
     signatures = defaultdict(list)
     for region in report["regions"]:
-        for candidate in region["outline_candidates"]:
-            candidate["parameters"] = {"size_pt": candidate["size_pt"], "stroke": candidate["stroke"]}
-        for candidate in region["segmented_outline_candidates"]:
-            candidate["parameters"] = {"style": "segmented_rectangles", "stroke": candidate["stroke"], "size_bands_pt": [
-                [round(size - .01, 3), round(size + .01, 3)] for size in candidate["size_pt"]]}
         for candidate in region["strip_candidates"]:
             candidate["parameters"] = {"encoding": candidate["encoding"], "fill": [candidate["fill"]],
                                        "width_range": candidate["width_range_pt"]}
@@ -563,14 +677,22 @@ def path_checks(manifest, topology):
     for string in topology["strings"]:
         sid, order = string["string_id"], string["ordered_module_ids"]
         points = routes.get(sid, {}).get("source_polyline_xy")
-        if not order or not points:
+        if not order or points is None:
             unavailable.append(sid)
+            continue
+        field = f"{sid}.source_polyline_xy"
+        try:
+            points = [pair(point, field) for point in arr(points, field)]
+            require(len(set(map(tuple, points))) >= 2, f"{field} needs at least two distinct points")
+        except ManifestError as exc:
+            issues.append(str(exc))
             continue
         line = LineString(points)
         stations = []
         for mid in order:
             polygon = Polygon(modules[mid]["polygon"])
-            passages = interior_passages(line, line.intersection(polygon), polygon.centroid)
+            crossing = line.intersection(polygon).difference(polygon.boundary)
+            passages = interior_passages(line, crossing, polygon.centroid)
             if passages:
                 stations.append(passages[0][1])
                 visited += 1
@@ -636,6 +758,11 @@ def audit_delivery(result):
                 except (OSError, ValueError) as exc:
                     issues.append(f"{field}[{position}]: invalid original evidence: {exc}")
     for label in manifest["labels"]:
+        for claim in label.get("inverter_claims", []):
+            try:
+                locators.resolve(claim["source_ref"])
+            except (OSError, ValueError) as exc:
+                issues.append(f"{label['string_id']}: invalid per-string inverter evidence: {exc}")
         if device_ref := label.get("device_ref"):
             try:
                 if not independent_device_location(locators.resolve(label["source_ref"]), locators.resolve(device_ref)):

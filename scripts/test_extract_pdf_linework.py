@@ -314,6 +314,22 @@ class PdfLineworkTests(unittest.TestCase):
         run, = glyph_runs(paths, config, [0, 0, 100, 100], {(0, 0, 0)})
         self.assertEqual([path["seqno"] for path in run], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
 
+    def test_filled_glyph_run_accepts_a_centered_dash_without_mixing_alignments(self):
+        def letter(number, x, y):
+            return {"seqno": number, "type": "f", "fill": (0, 0, 0), "items": [],
+                    "bbox_pt": [x, y, x + 2, y + 8]}
+
+        dash = {"seqno": 4, "type": "f", "fill": (0, 0, 0), "items": [["l", [0, 0], [1, 0]]] * 4,
+                "bbox_pt": [19, 13.8, 21, 14.2]}
+        before = [letter(number, x, 10) for number, x in enumerate((10, 13, 16), 1)]
+        config = {"dash_width_pt": [2, 2.1], "dash_max_height_pt": .5, "glyph_height_pt": [7, 9],
+                  "prefix_glyphs": 3, "serial_glyphs": [1, 2], "reach_pt": 20, "baseline_tolerance_pt": 1}
+        for after_top, expected in ((10, [[1, 2, 3, 4, 5]]), (13.8, [])):
+            with self.subTest(after_top=after_top):
+                paths = [*before, dash, letter(5, 22, after_top)]
+                runs = glyph_runs(paths, config, [0, 0, 100, 100], {(0, 0, 0)})
+                self.assertEqual([[item["seqno"] for item in run] for run in runs], expected)
+
     def test_pdf_label_pattern_reads_optional_count_suffix(self):
         token = "QA01-01(14)"
         glyph_map = {f"G{i}": char for i, char in enumerate(token, 1)}
@@ -457,6 +473,31 @@ class PdfLineworkTests(unittest.TestCase):
         issue, = result["unresolved"]
         self.assertEqual((issue["seqnos"], issue["reason"]), ([10], "clipped_by_bounds"))
         self.assertEqual(issue["bbox_pt"][0] < 0 or issue["bbox_pt"][2] > 60, True)
+
+    def test_diagonal_filled_cable_crossing_bounds_is_reported_not_dropped(self):
+        result = recover([path(10, "fs", strip((-10, -10), (30, 30)))], "filled-stroked-ribbons")
+        self.assertEqual(result["candidates"], [])
+        issue, = result["unresolved"]
+        self.assertEqual((issue["seqnos"], issue["reason"]), ([10], "clipped_by_bounds"))
+
+    def test_diagonal_filled_triangle_half_crossing_bounds_is_reported(self):
+        result = recover([path(10, "f", strip((-10, -10), (30, 30))[:3])], "filled-triangles")
+        self.assertEqual(result["candidates"], [])
+        issue, = result["unresolved"]
+        self.assertEqual((issue["seqnos"], issue["reason"]), ([10], "clipped_by_bounds"))
+
+    def test_multi_strip_ribbon_crossing_bounds_uses_per_strip_width(self):
+        turn = path(15, "fs", strip((5, 10), (40, 10)) + strip((40, 10), (70, 40)))
+        result = recover([turn], "filled-stroked-ribbons")
+        self.assertEqual(result["candidates"], [])
+        issue, = result["unresolved"]
+        self.assertEqual((issue["seqnos"], issue["reason"]), ([15], "clipped_by_bounds"))
+
+    def test_large_filled_region_crossing_bounds_is_not_reported_as_a_cable(self):
+        blob = path(10, "f", [["l", [-10, -10], [40, -10]], ["l", [40, -10], [40, 40]],
+                               ["l", [40, 40], [-10, 40]], ["l", [-10, 40], [-10, -10]]])
+        result = recover([blob], "filled-triangles")
+        self.assertEqual((result["candidates"], result["unresolved"]), ([], []))
 
     def test_glyph_ids_follow_the_glyph_content(self):
         def rectangle(seq, width, height):

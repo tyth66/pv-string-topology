@@ -8,14 +8,19 @@ import json
 from pathlib import Path
 
 
+def port_key(entry):
+    """Group one card per physical (inverter, MPPT); an unresolved link keeps its own status card."""
+    return entry["inverter_id"], entry["mppt"], None if entry["mppt"] else entry["status"]
+
+
 def render_overview(topology):
     strings = {item["string_id"]: item for item in topology["strings"]}
     graph = topology["electrical_topology"]
     lanes = defaultdict(list)
     for link in graph["string_connections"]:
-        lanes[link["inverter_id"], link["mppt"], link["status"]].append(link)
+        lanes[port_key(link)].append(link)
     for port in graph["mppts"]:
-        lanes.setdefault((port["inverter_id"], port["mppt"], "confirmed"), [])
+        lanes.setdefault(port_key(port), [])
     ordered = sorted(lanes, key=lambda key: tuple(part or "\uffff" for part in key))
     row_height, pad, width = 30, 76, 1050
     height = pad + sum(row_height * max(1, len(lanes[key])) + 12 for key in ordered) + 18
@@ -29,9 +34,11 @@ def render_overview(topology):
         parts.append(f'<rect x="{x}" y="{y}" width="{w}" height="22" rx="4" fill="{fill}"/>')
         parts.append(f'<text x="{x+9}" y="{y+15}"><title>{escape(tip)}</title>{escape(value)}</text>')
 
-    def edge(x, y, right, y2):
+    def edge(x, y, right, y2, tip=None, inferred=False):
         middle = (x + right) // 2
-        parts.append(f'<path d="M{x} {y} H{middle} V{y2} H{right}" stroke="#627f9b" fill="none"/>')
+        dash = ' stroke-dasharray="6 4"' if inferred else ""
+        label = f"<title>{escape(tip)}</title>" if tip else ""
+        parts.append(f'<path d="M{x} {y} H{middle} V{y2} H{right}" stroke="#627f9b" fill="none"{dash}>{label}</path>')
 
     for x, heading in ((20, "逆变器"), (248, "MPPT"), (490, "组串"), (749, "组件（原顺序见拓扑 JSON）")):
         parts.append(f'<text x="{x}" y="44" font-weight="bold">{heading}</text>')
@@ -63,7 +70,8 @@ def render_overview(topology):
             modules = string["ordered_module_ids"] or string["member_ids"]
             card(749, y, 265, f"{len(modules)} 块 · {string['status']}", " → ".join(modules))
             if mppt:
-                edge(424, first, 490, y + 11)
+                inferred = link["status"] == "inferred"
+                edge(424, first, 490, y + 11, f"{sid} 推断接入" if inferred else sid, inferred)
             if modules:
                 edge(670, y + 11, 749, y + 11)
             y += row_height

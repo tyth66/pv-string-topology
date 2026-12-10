@@ -35,7 +35,7 @@ CAD 预检的 `cad_components` 和 `cad_routes` 提供候选轮廓或线迹的�
 
 `finalize` 核对本次范围和提取参数是否对应最近一次整册草稿。返回 `draft_inputs_changed` 时，对同一任务调用 `extract` 生成新草稿。服务端已保存提交的配置。发布时可以补订证据、手工清单、原图计数和样串预期。样串订正计入事后抽查。
 
-事前留样通过 `holdouts.calibration_string_ids` 和 `holdouts.samples` 提交。独立样串从未参与定参的原图组串中选择，两处的串号须互斥。每条样串都要显式填写 `inverter_id` 和 `mppt`，未知填 `null`。组件顺序使用 `ordered_module_refs`，PDF 也可提交按原图顺序读到的 `ordered_module_points`，两种形式选一。描边折线的 `route_ref` 保留完整 `path_items`。
+事前留样通过 `holdouts.calibration_string_ids` 和 `holdouts.samples` 提交。没有使用任何组串定参时，显式提交 `calibration_string_ids: []`。从未参与定参的原图组串中选择独立样串。每条样串都要显式填写 `inverter_id` 和 `mppt`，未知填 `null`。组件顺序使用 `ordered_module_refs`，PDF 也可提交按原图顺序读到的 `ordered_module_points`，两种形式选一。描边折线的 `route_ref` 保留完整 `path_items`。
 
 用 `read_artifact(role="preflight_report")` 查看区域摘要和明细入口。通过 `section` 读取 `scope_assessment`、`calibration_candidates`、`regions` 或 `access_blocks`。区域的 `holdout_status` 表示待补样串、已提供区域样串或已有冻结计划。接入区块的状态表示待补证据、已有样串或已记录未决原因。独立抽查结果以发布报告的验收项为准。
 
@@ -45,11 +45,17 @@ PDF 串标用原生文字绘制但编码读错时，在 `extraction.parameters.<
 
 用 `preflight_report.glyph_index` 按图谱从左到右、从上到下的顺序读取字形 ID 和原图定位。提交字形映射后，`preflight_report.regions[].label_readings` 显示解码结果。冻结前，将与原图核对一致的 `label_readings[].source_ref` 和 `route_candidates[].source_ref` 用作串标和线迹定位。组件顺序仍沿原图独立读取。看到草稿后，把拓扑修订提交到 `review`。确实需要订正样串预期时保留出处，报告将该串列入事后抽查。
 
-三短横分片串标可先用 `view_evidence(kind="pdf_geometry")` 框选一条完整原图串标，从 `fragmented_dash_candidates` 查看三处短横的源图元、宽度和字符节距。每种缩放比例分别取样，按原图量取字高，并根据多个样本的宽高波动设置短横容差。分段组件候选按尺寸和描边颜色列出，确认多个颜色均为组件边框时，在画法中用 `module.strokes` 一并纳入。
-
 `preflight_report.shared_labels_across_pages` 给出不同提取页的同名串标数量和原图定位。用它核对总图、放大详图和实际续页。确认两处画的是同一批物理串后，保留一处作为 `extract`，另一处记为 `reference` 并提交原图依据。
 
 读取文档不需要任务 ID。可用 `role` 为 `skill`、`mcp_workflow`、`task_contract`、`agent_review`、`vector_workflow`、`manifest_format` 或 `io_schema`。文档按行分页，完整技能正文可用 `limit=100`。
+
+### PDF 校准
+
+1. **组件轮廓。** 读取 `calibration_candidates.regions` 对应裁框的 `outline_counts`，比较单个闭合路径和多段重建候选的数量。打开有代表性的原图裁框，用带序号的样例确认哪些确为组件。单个闭合图元省略 `module.style`，分段外框使用 `segmented_rectangles`。用 `segmented_outline_sizes` 核对同尺寸的多种颜色，再按原图中确认的尺寸波动填写 `size_bands_pt`，按确认的颜色填写 `strokes`。候选数量包含同形图元，示例参数只覆盖示例的尺寸和颜色。复查同一裁框内规则阵列的漏检与误检。
+2. **串标读取。** 三短横分片串标用 `view_evidence(kind="pdf_geometry")` 框住一条完整原图串标。按同一缩放下的多个样本读取 `fragmented_dash_candidates` 的节距、宽高和相邻短横中心纵差，再量其字高和横纵波动。`calibration_stages.labels` 分别给出检测串标数、完整解码数、未映射数和成功绑定数。通过 `label_readings[].calibration_match` 查缺字、显式格式不符、无相近线迹或绑定待核，按定位查看原图。解码完整仍需核对串号原文和实际走线。
+3. **线迹与绑定。** 对一段已确认直线、一个短折返或接头及相邻注释各取原图局部量测。对填充线迹，从 `strip_candidates` 比较长短样例的原图序号、轴线、长度和宽度，再确定 `width_range` 与 `min_span`。逐点核对真实连接处的端点间隙，再调整 `join_tolerance`。从 `calibration_stages.linework` 检查有组件内区穿越、无穿越、待核查线迹和被多条线索争用的组件。对照样例回查组件框和真实接头，再检查串标匹配距离。
+
+`advance` 或 `extract` 拒绝 PDF 画法时，`calibration_feedback` 可给出画法字段、对应量测入口和受支持的样式。重复拒绝时直接打开对应局部原图，按量测重新提交。合法试调可在区域摘要的 `calibration_comparison` 查看相对同一裁框前一次有效预检的改动字段和计数差。重复读取或无改动提交时保留上次差值。保留最近一次已核实的参数，每一轮只改一个来源明确的变量。计数和候选绑定用于定位问题，实际连接仍依原图核对。
 
 ## 原图取证
 
@@ -77,3 +83,23 @@ PDF 和位图取证默认使用 `main`。外部参考件通过可选的 `source_
 `needs_input` 时补字段，`needs_review` 时集中回查草稿的 `review_queue`。终态 `completed` 或 `completed_with_unresolved` 对应一份已审计发布。用返回的 `result_path` 交付 `result.json`，其文件目录下的产物索引指向 `topology.json` 和 `report.json`。缺逐串 MPPT 证据时保留已证实成员及候选。
 
 项目内原图由本地 MCP 读取，任务数据写入 `runs/mcp/<task_id>/`。
+
+## 自主复核批次
+
+首次用 `advance(task_id, config={"review":{"whole_book":{"guided":true,"source_first":true}}})` 启用原图先行复核。已有调用继续按原字段执行。启用后，在 `advance.review_work` 或 `read_artifact(role="review_work")` 看最先需要处理的工作。引用其中的 `section` 在 `whole_book_review` 中分页读取明细。同一个任务保存所有已提交的批次。
+
+| 字段 | 每条记录 |
+|---|---|
+| `page_checks` | `target` 和 `revision` 使用 `guided_pages` 返回值。用 MCP 的原页或全布局证据提交 `source_ref` 和 `reason`。PDF 和位图使用完整原图框，CAD 使用来源 ID 和布局。显式提交从第二轮读图得到的 `wiring`、`access`、`continuations`，无则传空数组。可复用已核对的区域定位。 |
+| `string_checks` | `string_id` 和 `revision` 来自 `guided_strings`。每条填写 `label_ref`、`route_ref`、`inverter_id`、`inverter_refs`、`mppt`、`mppt_status`、`mppt_refs`、`reason`。原图先行模式以 `ordered_module_refs` 或矢量 PDF 的 `ordered_module_points` 表达独立读取的组件顺序，坐标沿用原页显示坐标。扫描部分路径填可见成员顺序。原有 guided 调用仍可提交 `module_ids`。 |
+| `blocker` | 证据用尽且阻止发布时提交 `reason`、非空 `source_refs` 及适用的 `string_ids`。记录会保存在 `whole_book_review.guided_blocker` 和结果诊断中。用 `blocker: null` 恢复处理。 |
+
+`page_checks` 按来源和页或布局合并，`string_checks` 按物理串 ID 合并，只提交本批更新。原有 `pages`、`census`、`access_checks`、`inferences` 和 `mppt_unresolved` 仍按原契约提交。启用后逐串确认使用 `string_checks`。测试全量重核时可提交 `reset_string_checks: true` 清空既有逐串确认。
+
+当 `guided_pages` 显示 `different` 时，核对 `differences` 并修正区域登记。续页目标也要落在已登记的实际接线区。收到预检缺项时按 `next_action.fields` 补齐，可与同一批原图判断一起提交。
+
+原图先行模式返回串标、线迹的原图定位以及核对差异，草稿的成员顺序由服务端比对。复核可读取 `preflight_report.regions[].route_candidates[].points_pt` 和 `component_candidates[].outline_pt`，它们分别返回候选线迹顶点和独立组件轮廓。沿原图确认线迹、折返和相邻候选，再独立确定成员。端口可分别填 `confirmed`、`inferred` 或 `unresolved`。缺证时先提交 `mppt_unresolved`，`mppt` 填 `null`。有效的新结论写回原有复核字段后，按新修订号确认。只有未受影响的确认可跨草稿版本沿用，发布仍检查整册清点、接入区和逐串门禁。
+
+原生 PDF 表格的区块头作为区块标识。预检 `access_blocks[].source_ref` 可直接用于 `holdouts.access_blocks`，结合该块 `candidate_rows[].source_ref` 登记同串同 MPPT 的 `access_ref`。原图先行模式冻结预期后，`holdouts.samples` 和 `access_blocks` 保持原样。补查用 `holdouts.followups`，其字段同样串并附原图订正理由 `reason`。被订正的样串参加普通抽查，冻结记录仍用于区分事前独立留样。
+
+大列表使用 `select_fields` 限定返回字段，并按 `next_offset` 翻页。例如对 `["regions",0,"label_readings"]` 读取 `["label_text","source_ref","candidate_string_id","candidate_route_ref"]`，确认串标后可省略字形数组。读取原图轮廓可只选 `bbox` 和 `outline_pt`。发布后一次调用 `read_artifact(role="audit", publication_id=..., brief=true)` 取得复算状态与门禁摘要。用已发布的 `report` 查看详细审计和逐项差异。

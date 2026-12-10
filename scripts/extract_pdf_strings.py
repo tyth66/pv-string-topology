@@ -113,7 +113,8 @@ def validate_calibration(config):
                 raise ValueError(f"{where}.module must be an object")
             style = module.get("style")
             if style not in (None, "segmented_rectangles"):
-                raise ValueError(f"{where}.module.style is unsupported")
+                raise ValueError(f"{where}.module.style must be omitted for closed outlines "
+                                 "or set to segmented_rectangles for split outlines")
             if style is None or module.keys() & {"stroke", "strokes"}:
                 strokes = module.get("strokes") or ([module.get("stroke")] if module.get("stroke") is not None else [])
                 if not strokes or not all(isinstance(stroke, list) and len(stroke) == 3
@@ -240,26 +241,27 @@ def validate_calibration(config):
                 raise ValueError(f"{where}.label.id_pattern is invalid: {exc}") from exc
             if not pattern.groups:
                 raise ValueError(f"{where}.label.id_pattern must capture the string ID")
-    def tables(value, where):
-        items = value if isinstance(value, list) else [value]
-        for index, table in enumerate(items, 1):
-            spot = f"{where}[{index}]"
-            if not isinstance(table, dict):
-                raise ValueError(f"{spot} must be an object")
-            if type(table.get("page")) is not int or table["page"] < 1:
-                raise ValueError(f"{spot}.page must be an integer >= 1")
-            _pair(table.get("data_x_bounds_pt"), f"{spot}.data_x_bounds_pt")
-            _positive(table.get("row_tolerance_pt"), f"{spot}.row_tolerance_pt")
-            _positive(table.get("column_tolerance_pt"), f"{spot}.column_tolerance_pt")
-            if not isinstance(table.get("inverter_id_pattern"), str):
-                raise ValueError(f"{spot}.inverter_id_pattern must be a string")
-            if "title" in table and not isinstance(table["title"], str):
-                raise ValueError(f"{spot}.title must be a string")
-            if "divider_fill" in table:
-                _color(table["divider_fill"], f"{spot}.divider_fill")
-            if "divider_max_width_pt" in table:
-                _positive(table["divider_max_width_pt"], f"{spot}.divider_max_width_pt")
-    tables(pdf_access_specs(config), "calibration.access_tables")
+    validate_access_calibration(config)
+
+
+def validate_access_calibration(config):
+    for index, table in enumerate(pdf_access_specs(config), 1):
+        spot = f"calibration.access_tables[{index}]"
+        if not isinstance(table, dict):
+            raise ValueError(f"{spot} must be an object")
+        if type(table.get("page")) is not int or table["page"] < 1:
+            raise ValueError(f"{spot}.page must be an integer >= 1")
+        _pair(table.get("data_x_bounds_pt"), f"{spot}.data_x_bounds_pt")
+        _positive(table.get("row_tolerance_pt"), f"{spot}.row_tolerance_pt")
+        _positive(table.get("column_tolerance_pt"), f"{spot}.column_tolerance_pt")
+        if not isinstance(table.get("inverter_id_pattern"), str):
+            raise ValueError(f"{spot}.inverter_id_pattern must be a string")
+        if "title" in table and not isinstance(table["title"], str):
+            raise ValueError(f"{spot}.title must be a string")
+        if "divider_fill" in table:
+            _color(table["divider_fill"], f"{spot}.divider_fill")
+        if "divider_max_width_pt" in table:
+            _positive(table["divider_max_width_pt"], f"{spot}.divider_max_width_pt")
 
 
 
@@ -587,8 +589,11 @@ def prepare_raster_region(original_page, page, region, x_offset, atlas, glyph_to
             "raster_wiring": {"ports": ports, "rows": rows}}
 
 
-def read_access_tables(source_path, config):
-    validate_calibration(config)
+def read_access_tables(source_path, config, *, tables_only=False):
+    if tables_only:
+        validate_access_calibration(config)
+    else:
+        validate_calibration(config)
     tables = []
     with ExitStack() as stack:
         documents = {}

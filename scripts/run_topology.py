@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
+from math import isfinite
 import os
 from pathlib import Path
 import re
@@ -14,7 +15,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from compile_topology import ManifestError, compile_manifest, write_json
+from compile_topology import ManifestError, compile_manifest, nonempty, write_json
 from evidence_refs import is_locator, route_ref
 from extract_topology import (CABLE_PROPOSALS_FILE, GEOMETRY_RECEIPT, HOLDOUT_PLAN_FILE, cad_drawing, discover,
                               extractor_fingerprint, freeze_holdouts, geometry_product, matches_pdf_preparation,
@@ -23,7 +24,8 @@ from extract_topology import (CABLE_PROPOSALS_FILE, GEOMETRY_RECEIPT, HOLDOUT_PL
 from inspect_source import source_info
 from review_checks import (holdout_issues, holdout_registration_issues, pdf_holdout_access_blocks, pdf_page_decisions,
                            scope_evidence_issues, scope_issues, scope_locator_issues)
-from review_workflow import (add_pdf_sample_ids, audit_delivery, path_checks, pdf_holdout_refs, pdf_preflight_regions,
+from review_workflow import (add_pdf_sample_ids, audit_delivery, compare_pdf_calibration, path_checks,
+                             pdf_holdout_refs, pdf_preflight_regions,
                              pdf_holdout_binding_issues, pdf_shared_labels, prepared_holdout_refs, scope_calibration_candidates,
                              scope_template)
 from source_locators import SourceLocators
@@ -31,6 +33,7 @@ from string_review import review_queue, string_review
 from topology_contract import (Evidence, GATES, TASK_VERSION, TaskError, VERSION, expand_parameters,
                                fields, identity, path_from, public_sources)
 from whole_book_review import WholeBookReview, apply_mppt_decisions
+from mcp_book_review import page_checks
 
 
 ACTIONS = ("discover", "extract", "finalize", "audit")
@@ -124,10 +127,18 @@ def glyph_previews(prepared):
                for i, name in enumerate((n for n in names if n != "glyph-atlas.png"), 1)}}
 
 
-def reconcile_book(book, report, config, topology, rows, coverage):
+def reconcile_book(book, report, config, topology, rows, coverage, engine):
     fingerprint = digest({"topology": topology, "scope": config["scope"], "pages": config["whole_book"].get("pages", []),
                           "rows": rows})
-    return book.reconciliation(report, config["whole_book"], fingerprint, topology, rows, coverage["gates"])
+    scan_members = scanned_member_order(topology) if config["extraction"].get("mode") == "pdf" else {}
+    manifest = read(engine / PRODUCTS["manifest"]) if config["whole_book"].get("guided") else None
+    return book.reconciliation(report, config["whole_book"], fingerprint, topology, rows, coverage, scan_members.keys(),
+                               manifest=manifest, configuration=config)
+
+
+def scanned_member_order(topology):
+    return {row["string_id"]: row["raster_trace"]["observed_module_ids"] for row in topology["strings"]
+            if row["status"] == "partial" and row.get("raster_trace") and row["member_ids"]}
 
 
 def book_sample_issues(root, source_sha):
@@ -137,7 +148,9 @@ def book_sample_issues(root, source_sha):
     rows = read(root / PRODUCTS["string_review"])["rows"]
     return holdout_issues(profile["scope"], rows, prior_calibration_ids=plan["calibration_string_ids"],
                           modules=topology["modules"], source_sha256=source_sha,
-                          source_identity=read(root / PRODUCTS["manifest"])["source"], require_coverage=False)
+                          source_identity=read(root / PRODUCTS["manifest"])["source"], require_coverage=False,
+                          scan_members=scanned_member_order(topology),
+                          require_declared_blocks=profile.get("check_declared_access_blocks", False))
 
 
 class Run:
@@ -149,6 +162,7 @@ class Run:
         self.cache = self.engine / "work"
         self.draft = self.work / "draft.json"
         self.review_queue_path = self.work / "review-queue.json"
+        self.book_report = None
         self.assessment = self.work / "scope-assessment.json"
         self.preflight_report = self.work / "preflight-report.json"
         self.inventory = self.engine / "discovery.json"
@@ -244,8 +258,11 @@ class Run:
     def scope(self):
         scope = fields(self.task.get("scope", {}), "scope", ("regions",))
         holdouts = fields(self.task.get("holdouts", {}), "holdouts",
-                          ("calibration_string_ids", "samples", "access_blocks"))
-        return {**scope, "holdouts": holdouts.get("samples", []),
+                          ("calibration_string_ids", "samples", "access_blocks", "followups"))
+        samples = holdouts.get("samples", [])
+        if holdouts.get("followups"):
+            samples = list({row["string_id"]: row for row in [*samples, *holdouts["followups"]]}.values())
+        return {**scope, "holdouts": samples,
                 "calibration_string_ids": holdouts.get("calibration_string_ids", []),
                 "holdout_access_blocks": holdouts.get("access_blocks", [])}
 
@@ -263,7 +280,7 @@ class Run:
             assessment.update(page_decisions=decisions, page_scope_sha256=self.page_scope_key(decisions))
         write_json(self.assessment, assessment)
 
-    def measure_scope(self, scope, regions, inventory):
+    def measure_scope(self, scope, regions, inventory, previous_report):
         previous = []
         identity = {}
         if "pages" in inventory:
@@ -271,7 +288,7 @@ class Run:
                                       "extractor": extractor_fingerprint("pdf"),
                                       "measurements": source_info(SCRIPTS / "review_workflow.py")["sha256"]})
             identity["measurement_sha256"] = measurement_key
-            saved = read(self.preflight_report).get("calibration_candidates", {}) if self.preflight_report.is_file() else {}
+            saved = previous_report.get("calibration_candidates", {})
             if not saved and (legacy := self.work / "calibration-candidates.json").is_file():
                 saved = read(legacy)
             if saved.get("measurement_sha256") == measurement_key:
@@ -321,7 +338,14 @@ class Run:
             return
         discovery = read(self.inventory)
         regions = self.evidence.input({"regions": scope["regions"]})
-        report["calibration_candidates"] = self.measure_scope(scope, regions, discovery)
+        previous = read(self.preflight_report) if self.preflight_report.is_file() else {}
+        report["calibration_candidates"] = self.measure_scope(scope, regions, discovery, previous)
+        if previous.get("calibration_candidates", {}).get("measurement_sha256") != (
+            report["calibration_candidates"].get("measurement_sha256")
+        ):
+            previous = {}
+        if "calibration_probe" in previous:
+            report["calibration_probe"] = previous["calibration_probe"]
         needs_freeze = not (self.cache / HOLDOUT_PLAN_FILE).is_file()
         required = {}
 
@@ -344,8 +368,8 @@ class Run:
             need("extraction_config_required", [message], field)
         if not scope["holdouts"]:
             need("holdouts_required", ["Record independent source-read samples for the selected regions."], "holdouts.samples")
-        if needs_freeze and not scope["calibration_string_ids"]:
-            need("calibration_strings_required", ["Record which source strings were used for calibration."],
+        if needs_freeze and "calibration_string_ids" not in self.task.get("holdouts", {}):
+            need("calibration_strings_required", ["Record the source strings used for calibration, or an empty list if none."],
                  "holdouts.calibration_string_ids")
         if not configured:
             report_gaps()
@@ -366,11 +390,39 @@ class Run:
 
             try:
                 validate_calibration(profile["calibration"])
+                for index, region in enumerate(profile["calibration"]["regions"], 1):
+                    label = region["label"]
+                    if label.get("style") == "fragmented_three_dashes":
+                        tolerance = label.get("dash_baseline_tolerance_pt")
+                        if type(tolerance) not in (int, float) or not isfinite(tolerance) or tolerance < 0:
+                            raise ValueError(f"calibration.regions[{index}].label.dash_baseline_tolerance_pt "
+                                             "must be a nonnegative number for fragmented_three_dashes")
             except ValueError as exc:
                 message = str(exc)
                 field = ("extraction.calibration.glyph_distance" if message.startswith("calibration.glyph_distance")
                          else "extraction.parameters" if modern and message.startswith("calibration.regions")
                          else "extraction.calibration")
+                feedback = {"field": field, "message": message}
+                if match := re.match(r"calibration\.regions\[(\d+)\]\.(\S+)", message):
+                    index = int(match[1]) - 1
+                    region = profile["calibration"]["regions"][index]
+                    for i, measured in enumerate(report["calibration_candidates"]["regions"]):
+                        if measured["page"] == region["page"] and measured["bbox"] == region["bounds_pt"]:
+                            feedback["measurement_section"] = ["calibration_candidates", "regions", i]
+                            feedback["measurement_ref"] = {"page": region["page"], "bbox": region["bounds_pt"]}
+                            if modern:
+                                name = scope["regions"][measured["scope_region_index"]]["parameters"]
+                                feedback["parameter_path"] = ["extraction", "parameters", name, *match[2].split(".")]
+                            break
+                    if match[2] == "module.style":
+                        feedback["choices"] = {"style": [None, "segmented_rectangles"]}
+                last_rejection = previous.get("calibration_feedback", {})
+                repeated = all(last_rejection.get(key) == value for key, value in feedback.items())
+                feedback.update(repeated_rejection=repeated,
+                                next_step=("Return to the original crop and use its measured candidates before retrying."
+                                           if repeated else "Correct the located field and preserve unrelated parameters."))
+                report["calibration_feedback"] = feedback
+                self.result["calibration_feedback"] = feedback
                 need("review_calibration", [message], field)
                 report_gaps()
                 return
@@ -394,6 +446,14 @@ class Run:
                        "glyph_templates": len(prepared["glyphs"]), "glyph_index": prepared["glyphs"],
                        "access_blocks": blocks,
                        "access_diagnostics": [issue for table in tables for issue in table["unresolved"]]}
+            if self.task.get("whole_book", {}).get("source_first"):
+                for report_region, original_region in zip(details["regions"], prepared["regions"], strict=True):
+                    # Keep source axes and unordered outlines separate for original-drawing observations.
+                    for entry, route in zip(report_region["route_candidates"], original_region["routes"], strict=True):
+                        entry["points_pt"] = route["source_polyline_pt"]
+                    for entry, module in zip(report_region["component_candidates"], original_region["modules"], strict=True):
+                        entry["outline_pt"] = [[x - original_region["offset_x_pt"], original_region["page_height_pt"] - y]
+                                               for x, y in module["polygon"]]
             if prepared["glyphs"]:
                 add_artifacts(self.result, self.root, glyph_previews(directory / "prepared"))
         else:
@@ -421,7 +481,8 @@ class Run:
                      "holdouts.samples", "review.source_issues")
             original = discovery.get("drawing", self.original)
             if scope["holdouts"] and (issues := holdout_registration_issues(
-                profile["scope"], original, self.base, missing_regions=missing_regions
+                profile["scope"], original, self.base, missing_regions=missing_regions,
+                parsed_blocks=details.get("access_blocks", ()),
             )):
                 need("review_holdouts", issues, "holdouts")
         for region in details["regions"]:
@@ -478,6 +539,10 @@ class Run:
                     "message": f"Inspect crosshatched_component_candidates in {', '.join(marked)}. "
                                "Confirm any openings or obstructions in the original before excluding outlines.",
                 })
+            report["calibration_probe"] = compare_pdf_calibration(
+                details["regions"], prepared, profile["calibration"].get("glyph_distance"),
+                previous.get("calibration_probe", []),
+            )
         report.update(self.evidence.output(details), preparation="reused" if reused else "generated",
                       preparation_sha256=digest(read(directory / "key.json")))
         if required:
@@ -495,6 +560,13 @@ class Run:
     def resolve_samples(self, profile, prepared=None, *, issues=None):
         scope = profile["scope"]
         samples = scope["holdouts"]
+        plan_path = self.cache / HOLDOUT_PLAN_FILE
+        if self.task.get("whole_book", {}).get("source_first") and plan_path.is_file():
+            originals = read(plan_path)["initial_holdouts"]
+            followups = {row["string_id"] for row in self.task.get("holdouts", {}).get("followups", [])}
+            samples = [originals.get(row["string_id"], row) if row["string_id"] not in followups else row
+                       for row in samples]
+            scope["holdouts"] = samples
         if profile["mode"] != "pdf" or not isinstance(samples, list) or not any(
             isinstance(sample, dict) and "ordered_module_points" in sample for sample in samples
         ):
@@ -512,6 +584,10 @@ class Run:
         if mode not in VECTOR_MODES[self.source.suffix.lower()]:
             raise TaskError("invalid_task", "extraction.mode does not match the original format.")
         profile = {"mode": mode, "source_sha256": self.original["sha256"], "scope": evidence.input(scope)}
+        if mode == "pdf" and self.task.get("whole_book", {}).get("guided"):
+            profile["rounded_access_plan_refs"] = True
+        if self.task.get("whole_book", {}).get("source_first"):
+            profile["check_declared_access_blocks"] = True
         extraction = self.extraction
         if self.task["schema_version"] == TASK_VERSION:
             extraction = expand_parameters(scope, extraction, mode, read(self.inventory).get("pages", []))
@@ -573,6 +649,17 @@ class Run:
         if "whole_book" in self.task:
             self.book = WholeBookReview(self.evidence, read(self.inventory), scope)
             self.book_report = self.book.scope_report(self.task["whole_book"].get("pages", []))
+            if self.task["whole_book"].get("guided"):
+                self.book_report["guided_pages"], self.book_report["continuation_gaps"] = page_checks(
+                    self.book, self.task["whole_book"], self.book_report)
+                if "blocker" in self.task["whole_book"]:
+                    stop = fields(self.task["whole_book"]["blocker"], "whole_book.blocker",
+                                  ("reason", "source_refs", "string_ids"), ("reason", "source_refs"))
+                    if not isinstance(stop["source_refs"], list) or not stop["source_refs"] or not nonempty(stop["reason"]):
+                        raise TaskError("invalid_book_review", "A blocker needs original references and the remaining gap.")
+                    for ref in stop["source_refs"]:
+                        self.book.locate(ref)
+                    self.book_report["guided_blocker"] = stop
             self.write_book_report()
             if self.book_report["issues"]:
                 blocked(self.result, "whole_book_scope", self.book_report["issues"], "extract",
@@ -607,14 +694,15 @@ class Run:
             for role in ("topology", "string_review", "coverage")
         )
         if "whole_book" in submitted_config:
-            self.book_report = reconcile_book(self.book, self.book_report, submitted_config, topology, rows["rows"], coverage)
+            self.book_report = reconcile_book(self.book, self.book_report, submitted_config, topology, rows["rows"],
+                                              coverage, self.engine)
             if self.manual:
-                _, issues = path_checks(read(self.engine / PRODUCTS["manifest"]), topology)
+                self.book_report["paths"], issues = path_checks(read(self.engine / PRODUCTS["manifest"]), topology)
             else:
                 issues = book_sample_issues(self.engine, self.original["sha256"])
             self.book_report["issues"].extend(issues)
             self.write_book_report()
-            if finalizing and not self.book_report["issues"]:
+            if finalizing and not self.book_report["issues"] and "guided_blocker" not in self.book_report:
                 self.publish(submitted_config)
                 return
             rows_path = self.work / "whole-book-strings.json"
@@ -643,11 +731,16 @@ class Run:
                     and (self.engine / name).is_file()}
         return {role: artifact(self.root, path) for role, path in snapshot.items()}
 
+    def draft_configuration_sha(self, config):
+        if config.get("whole_book", {}).get("guided"):
+            return digest({key: value for key, value in config.items() if key != "whole_book"})
+        return digest(config)
+
     def reuse_draft(self, submitted_config):
         if not self.draft.is_file():
             return False
         saved = read(self.draft)
-        if (saved["config_sha256"] != digest(submitted_config)
+        if (saved["config_sha256"] != self.draft_configuration_sha(submitted_config)
                 or saved["extractor_fingerprint"] != self.publication_fingerprint()
                 or saved["artifacts"] != self.draft_artifacts()):
             return False
@@ -657,8 +750,8 @@ class Run:
 
     def record_draft(self, submitted_config):
         self.finish_draft(submitted_config)
-        if self.result["action"] == "extract":
-            write_json(self.draft, {"config_sha256": digest(submitted_config),
+        if self.result["action"] == "extract" or submitted_config.get("whole_book", {}).get("guided"):
+            write_json(self.draft, {"config_sha256": self.draft_configuration_sha(submitted_config),
                                     "draft_inputs": self.draft_inputs(submitted_config["scope"]),
                                     "extractor_fingerprint": self.publication_fingerprint(),
                                     "artifacts": self.draft_artifacts()})
@@ -848,6 +941,8 @@ class Run:
             sid = label["string_id"]
             if "device_ref" in label:
                 resolve_electrical(label["device_ref"], f"{sid}.device_ref")
+            for index, claim in enumerate(label.get("inverter_claims", [])):
+                resolve_electrical(claim["source_ref"], f"{sid}.inverter_claims[{index}].source_ref")
             for index, claim in enumerate(label.get("electrical_assignment", {}).get("claims", [])):
                 context = f"{sid}.electrical_assignment.claims[{index}]"
                 if "source_ref" not in claim:
@@ -899,8 +994,10 @@ class Run:
                       for role, doc in (("topology", topology), ("validation", report),
                                         ("coverage", coverage), ("string_review", index))
                       if read(directory / PRODUCTS[role]) != doc)
+        paths, path_issues = path_checks(manifest, topology)
+        issues.extend(path_issues)
         return {"issues": issues, "recomputed_status": coverage["status"], "gates": coverage["gates"],
-                "summary": report["summary"], "unresolved": topology["unresolved"]}
+                "summary": report["summary"], "unresolved": topology["unresolved"], "paths": paths}
 
     def checked_configuration(self):
         config = self.configuration()
@@ -1036,16 +1133,19 @@ class Run:
             if "whole_book" in config:
                 book = WholeBookReview(evidence, read(snapshot / RECEIPTS["discovery"]), config["scope"])
                 report = book.scope_report(config["whole_book"].get("pages", []))
+                if config["whole_book"].get("guided"):
+                    report["guided_pages"], report["continuation_gaps"] = page_checks(
+                        book, config["whole_book"], report)
                 topology, rows, coverage = (
                     evidence.public_document(role, read(snapshot / PRODUCTS[role]))
                     for role in ("topology", "string_review", "coverage")
                 )
-                review = reconcile_book(book, report, config, topology, rows["rows"], coverage)
+                review = reconcile_book(book, report, config, topology, rows["rows"], coverage, snapshot)
                 if manual:
-                    _, path_issues = path_checks(read(snapshot / PRODUCTS["manifest"]), topology)
+                    review["paths"] = recomputed["paths"]
                 else:
                     path_issues = book_sample_issues(snapshot, info["sources"]["main"]["sha256"])
-                review["issues"].extend(path_issues)
+                    review["issues"].extend(path_issues)
                 issues.extend(review["issues"])
                 recomputed["whole_book"] = review
                 if not review["issues"]:
@@ -1053,7 +1153,8 @@ class Run:
                     if "topology" in info["artifacts"] and read(directory / info["artifacts"]["topology"]["path"]) != topology:
                         issues.append("Published topology differs from the recomputed whole-book review.")
                     unresolved_mppt = any(decision["status"] == "unresolved" for decision in review["mppt"].values())
-                    recomputed["recomputed_status"] = "review_required" if unresolved_mppt else "complete"
+                    if unresolved_mppt or review["count_conflicts"] or review["scanned_partial_strings"]:
+                        recomputed["recomputed_status"] = "review_required"
         return recomputed, issues
 
     def audit_failed(self, issues, publication_id=None):
@@ -1107,7 +1208,12 @@ def execute(action, task_path, result, publication_id=None):
                 write_json(binding, original)
                 owned = True
             if publication_id is None:
-                Run(task, base, root, original, result).execute(action)
+                run = Run(task, base, root, original, result)
+                run.execute(action)
+                if (action != "discover" and result["status"] in ("needs_input", "needs_review")
+                        and run.book_report and (stop := run.book_report.get("guided_blocker"))):
+                    result.update(status="needs_input", next_action=None)
+                    result["diagnostics"].append({"code": "guided_source_blocked", "message": stop["reason"]})
             else:
                 Run({}, base, root, original, result).audit(publication_id)
         except (OSError, KeyError, ValueError, TypeError, subprocess.CalledProcessError) as exc:

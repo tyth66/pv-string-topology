@@ -57,6 +57,7 @@
 
 - `count_claims` 保留各来源声明的数。例如 `[{"count":5,"label_text":"QA02-03-MPPT2-5","source_ref":{"page":1,"bbox":[20,30,50,35],"coordinate_frame":"pdf_display_pt"}}]`。
 - `electrical_assignment` 记录图纸级接入关系，含 `status`（`confirmed`、`conflict` 或 `unknown`）、`mppt`、`terminal` 和 `claims`。有争议或缺失的字段写 `null`。每条 `claims` 保留原文和 `source_ref`，例如第 2 页中所属 MPPT 单元格与端子列。接入表重复编号保留各行原始记录，按物理组串全局 ID 建一条 `labels` 记录。
+- `inverter_claims` 记录逐串的设备证据，形如 `[{"inverter_id":"1#","source_ref":{"page":2,"bbox":[20,30,50,35],"coordinate_frame":"pdf_display_pt"}}]`。人工复核的单串接入写入这里。逐串证据一致且设备属于组级候选时，只收窄该物理串的归属。不同组串可凭各自的原图声明接入不同候选设备。组级设备对应仍写在 `source.inverter_groups`。
 - `source_ref` 指向能定位证据的文件和区域。PDF 使用 `page`、边界框、坐标框和可用的 `seqnos`。CAD 使用 `layout`、`layer` 和 `entity_handles`。接入证据来自独立文件时同时记录 `file` 与 `sha256`，页号和句柄都按该文件解释。
 - `original_string_id` 在合并提取区域时保存原串号。物理串号重复时，唯一 `string_id` 带 `@区域ID`。接入表按 `original_string_id` 关联时，同一原串号对应多个物理串需要原图证据消歧。
 - 人工判读的串标通过任务的 `review.labels` 写入，生成的标签带 `reviewed: true`，并保留 `source_ref`、`count_claims` 和 `electrical_assignment`。串标位于标定框外、字形无法自动解析或入表编号重号时使用；不要直接编辑 `work/raw`。
