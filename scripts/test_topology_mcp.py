@@ -252,6 +252,9 @@ class TopologyMCPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertRegex(work["work_revision"], r"^[0-9a-f]{64}$")
                 second, _ = await invoke(session, "advance", task_id=task_id)
                 self.assertEqual(second["review_work"]["work_id"], work["work_id"])
+                self.assertEqual(second["review_work"]["kind"], "blocked")
+                self.assertIsNone(second["next_action"])
+                self.assertEqual(second["stage"], "blocked")
 
     async def test_fetched_evidence_is_remembered_for_the_plan(self):
         with TemporaryDirectory() as temp:
@@ -326,6 +329,14 @@ class TopologyMCPTests(unittest.IsolatedAsyncioTestCase):
                 repeated, _ = await invoke(session, "advance", task_id=task_id, request_id="r-1")
                 self.assertTrue(repeated["deduplicated"])
                 self.assertEqual(repeated, {**replay, "deduplicated": True})
+                conflict = await session.call_tool("advance", {
+                    "task_id": task_id, "request_id": "r-1",
+                    "config": {"review": {"whole_book": {"reset_string_checks": True}}}})
+                payload = conflict.structuredContent
+                self.assertEqual(payload["request_status"], "rejected")
+                self.assertEqual((payload["error"]["code"], payload["error"]["field"]),
+                                 ("invalid_config", "request_id"))
+                self.assertEqual(payload["task_revision"], replay["task_revision"])
 
                 work, _ = await invoke(session, "read_artifact", task_id=task_id, role="review_work")
                 self.assertEqual(work["data"]["work_revision"], replay["review_work"]["work_revision"])
@@ -1259,7 +1270,7 @@ class TopologyMCPTests(unittest.IsolatedAsyncioTestCase):
             server = root / "interrupted.py"
             imports = f"import os, signal, sys\nsys.path.insert(0, {str(SERVER.parent)!r})\nimport topology_mcp as server\n"
             server.write_text(imports + """
-def interrupted(directory, request_id, reply, log):
+def interrupted(directory, request_id, request, reply, log):
     assert reply["status"] == "completed_with_unresolved"
     assert (directory / "result/work/current.json").is_file()
     os.kill(os.getpid(), signal.SIGKILL)

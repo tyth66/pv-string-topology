@@ -4,7 +4,7 @@ from pathlib import Path
 
 from compile_topology import arr, nonempty
 from evidence_refs import is_locator
-from mcp_book_review import observation_first_enabled, string_checks
+from mcp_book_review import observation_first_enabled, revision, string_checks
 from source_locators import SourceLocators, contains
 from topology_contract import TaskError, fields
 
@@ -252,6 +252,7 @@ class WholeBookReview:
                 or topology["conflicting_module_ids"] or bad_counts or (gates["dc"]["status"] == "fail" and not partial)):
             issues.append("The draft does not give every inventoried module one ordered string membership.")
         count_conflicts = []
+        connection_gaps = []
         for row in rows:
             sid = row["string_id"]
             if not row["label_ref"] or (sid not in partial and (not row["route_ref"] or not row["ordered_module_ids"])):
@@ -269,11 +270,26 @@ class WholeBookReview:
                     count_conflicts.append({"string_id": sid, "traced_count": row["module_count"],
                                             "claims": differing, "route_ref": row["route_ref"]})
             if not connection.get("inverter_id") or not connection["inverter_refs"]:
-                issues.append(f"{sid}: inverter attribution needs original evidence.")
+                refs = [ref for ref in (row["label_ref"], row["route_ref"],
+                                        *(claim.get("source_ref") for claim in connection.get("claims", [])))
+                        if ref]
+                if refs:
+                    for ref in refs:
+                        self.locate(ref)
+                    connection_gaps.append({
+                        "string_id": sid, "code": "inverter_unresolved",
+                        "message": f"{sid}: inverter attribution is unresolved; the string is delivered without an "
+                                   "inverter or MPPT.",
+                        "source_refs": list({revision(ref): ref for ref in refs}.values()),
+                        "impact": ["inverter", "mppt"],
+                    })
+                else:
+                    issues.append(f"{sid}: inverter attribution needs original evidence.")
             else:
                 for ref in connection["inverter_refs"]:
                     self.locate(ref)
         review_report["count_conflicts"] = count_conflicts
+        review_report["connection_gaps"] = connection_gaps
         unchecked = sorted(set(rows_by_id) - checked_ids)
         if unchecked or checked_ids - rows_by_id.keys():
             issues.append(f"Verify physical strings against this draft: {', '.join(unchecked) or 'remove unknown IDs'}.")
@@ -362,6 +378,10 @@ def apply_mppt_decisions(topology, decisions):
 
 def apply_book_review(topology, review):
     apply_mppt_decisions(topology, review["mppt"])
+    for gap in review.get("connection_gaps", []):
+        topology["unresolved"].append({"code": gap["code"], "string_id": gap["string_id"],
+                                       "message": gap["message"], "source_refs": gap["source_refs"],
+                                       "impact": gap.get("impact", [])})
     for sid, gap in review.get("path_unresolved", {}).items():
         topology["unresolved"].append({"code": "original_path_unresolved", "string_id": sid,
                                        "field": gap["field"], "description": gap["reason"], "message": gap["reason"],

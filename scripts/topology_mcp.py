@@ -667,10 +667,10 @@ def request_log(directory: Path) -> dict:
     return read(path) if path.is_file() else {}
 
 
-def record_request(directory: Path, request_id, reply, log) -> None:
+def record_request(directory: Path, request_id, request, reply, log) -> None:
     if request_id is None:
         return
-    log[request_id] = reply
+    log[request_id] = {"request": request, "reply": reply}
     path = directory / "result" / REQUEST_LOG
     path.parent.mkdir(parents=True, exist_ok=True)
     write_json(path, {key: log[key] for key in list(log)[-REQUEST_LOG_KEEP:]})
@@ -706,14 +706,24 @@ def submit_locked(directory: Path, task_id: str, action: str, config, *,
     task_path = directory / "task.json"
     saved = directory / "result/result.json"
     try:
-        log = request_log(directory)
-        if request_id is not None and request_id in log:
-            return {**log[request_id], "deduplicated": True}
         task = read(task_path)
         revision = task.get("task_revision", 0)
         previous = saved.read_bytes()
         previous_result = json.loads(previous)
         stored = previous_result["status"]
+        patch = as_config(config)
+        request = digest({"action": action, "config": patch, "expected_task_revision": expected_task_revision})
+        log = request_log(directory)
+        if request_id is not None and request_id in log:
+            entry = log[request_id]
+            if isinstance(entry, dict) and "request" in entry and "reply" in entry:
+                if entry["request"] != request:
+                    exc = ToolFault("invalid_config",
+                                    "This request_id was already used for a different request; use a new id.",
+                                    field="request_id")
+                    return fault_envelope(result["action"], exc, task_id=task_id, stored=stored, revision=revision)
+                return {**entry["reply"], "deduplicated": True}
+            return {**entry, "deduplicated": True}
         if expected_task_revision is not None and expected_task_revision != revision:
             exc = ToolFault("stale_revision",
                             f"This call expected task_revision {expected_task_revision} but the task is at {revision}.",
@@ -725,7 +735,6 @@ def submit_locked(directory: Path, task_id: str, action: str, config, *,
         candidate = dict(task)
         if advancing:
             candidate.setdefault("whole_book", {**DEFAULT_BOOK, "guided": False, "source_first": False})
-        patch = as_config(config)
         if patch is not None:
             candidate = merge_task(directory, candidate, patch, attachments)
     except Exception as exc:  # Validation failures leave the task untouched.
@@ -738,6 +747,9 @@ def submit_locked(directory: Path, task_id: str, action: str, config, *,
         attempts = directory / "result" / WORK_ATTEMPTS
         if not attempts.is_file():
             write_json(attempts, {})
+        progress = directory / "result" / WORK_PROGRESS
+        if not progress.is_file():
+            write_json(progress, {})
     configured = candidate != task
     new_attachments = {directory / name: data for name, data in attachments.items()
                        if not (directory / name).is_file()}
@@ -755,18 +767,34 @@ def submit_locked(directory: Path, task_id: str, action: str, config, *,
                           "request_status": "applied" if configured else "observed"}
                 if advancing and (work := review_work(directory, answer)) is not None:
                     note_work_attempt(directory, work, reset=configured or result_changed)
-                    answer["review_work"] = review_work(directory, answer)
+                    work = review_work(directory, answer)
+                    answer["review_work"] = work
+                    if work.get("kind") == "blocked":
+                        answer["next_action"] = None
+                if advancing:
+                    progress = note_answer_progress(directory, answer, changed=configured)
+                    if progress >= 2 and answer.get("next_action") is not None:
+                        fields = list((answer["next_action"] or {}).get("fields", []))
+                        answer["diagnostics"].append({
+                            "code": "no_progress", "field": None, "fields": fields, "guide": "fields",
+                            "message": "The same next action was returned twice without a submission. Submit the "
+                                       "listed fields or record a located blocker; the MCP will not advance by "
+                                       "repeating this call."})
+                        answer["next_action"] = None
                 answer["stage"] = pipeline_stage(answer)
+                if (answer.get("next_action") is None and (answer.get("review_work") or {}).get("kind") == "blocked") \
+                        or any(item.get("code") == "no_progress" for item in answer["diagnostics"]):
+                    answer["stage"] = "blocked"
                 if new_revision != revision:
                     write_json(task_path, {**candidate, "task_revision": new_revision})
-                record_request(directory, request_id, answer, log)
+                record_request(directory, request_id, request, answer, log)
                 commit_submission(directory)
                 return answer
     except Exception as exc:
         record_error(result, exc)
     answer = failure_extra({**result, "artifacts": {}, "stage": "failed"}, task_id=task_id,
                            stored=stored, revision=revision)
-    record_request(directory, request_id, answer, log)
+    record_request(directory, request_id, request, answer, log)
     return answer
 
 
@@ -962,11 +990,25 @@ def indexed_artifact(directory: Path, role: str) -> Path:
 
 
 WORK_ATTEMPTS = "work/work-attempts.json"
+WORK_PROGRESS = "work/progress.json"
 
 
 def work_attempts(directory: Path) -> dict:
     path = directory / "result" / WORK_ATTEMPTS
     return read(path) if path.is_file() else {}
+
+
+def note_answer_progress(directory: Path, answer: dict, *, changed: bool) -> int:
+    path = directory / "result" / WORK_PROGRESS
+    saved = read(path) if path.is_file() else {}
+    work = answer.get("review_work") or {}
+    signature = {key: work.get(key) for key in ("work_id", "kind", "reason_code", "requests", "items",
+                                               "remaining", "evidence_pending", "section", "fields")}
+    fingerprint = digest({"status": answer.get("status"), "next_action": answer.get("next_action"),
+                          "work": signature})
+    count = 1 if changed or saved.get("fingerprint") != fingerprint else saved.get("count", 0) + 1
+    write_json(path, {"fingerprint": fingerprint, "count": count})
+    return count
 
 
 def note_work_attempt(directory: Path, work: dict, *, reset: bool) -> None:
@@ -1857,14 +1899,16 @@ def view_evidence_batch_impl(task_id: str, requests: list[EvidenceRequest]) -> E
     with locked_task(directory):
         evidence = evidence_context(directory)
         results, images = [], []
+        keys = set()
         for request in requests:
             result = view_task_evidence(directory, evidence, request)
-            record_evidence(directory, request_evidence_keys(request))
+            keys.update(request_evidence_keys(request))
             views = [item for item in result.content if isinstance(item, ImageContent)]
             results.append({"kind": request.kind, "data": result.structuredContent,
                             "evidence_records": evidence_records(evidence, request.kind, result.structuredContent),
                             "image_offset": len(images), "image_count": len(views)})
             images.extend(views)
+        record_evidence(directory, keys)
         return tool_content({"results": results}, images)
 
 

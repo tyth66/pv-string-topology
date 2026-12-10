@@ -10,7 +10,7 @@ from mcp_book_review import (NO_PROGRESS_LIMIT, POLICY_VERSION, WORK_META, bound
                              observation_first_enabled)
 from topology_contract import GATES, TASK_VERSION, VERSION, TaskError
 from topology_mcp import (DEFAULT_BOOK, ReviewWork, TaskConfig, WholeBookConfig, mcp, merge_task,
-                          note_work_attempt, read_artifact_impl)
+                          note_answer_progress, note_work_attempt, read_artifact_impl)
 
 
 class ContractBaselineTests(unittest.TestCase):
@@ -83,6 +83,16 @@ class ContractBaselineTests(unittest.TestCase):
         self.assertTrue(guide["data"][0].startswith("1: ---"))
         workflow = read_artifact_impl("workflow", limit=300)
         self.assertGreaterEqual(workflow["total"], 100)
+
+    def test_answer_progress_stops_repeated_configuration_replies(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            (directory / "result/work").mkdir(parents=True)
+            answer = {"status": "needs_input",
+                      "next_action": {"action": "extract", "fields": ["scope.regions"]}}
+            self.assertEqual(note_answer_progress(directory, answer, changed=False), 1)
+            self.assertEqual(note_answer_progress(directory, answer, changed=False), 2)
+            self.assertEqual(note_answer_progress(directory, answer, changed=True), 1)
 
 
 if __name__ == "__main__":

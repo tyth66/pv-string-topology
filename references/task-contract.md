@@ -65,9 +65,9 @@ MCP 的输入输出都按固定模型校验，schema 由服务在 `list_tools()`
 
 - 配置或持久结果发生变化时，一次提交使 `task_revision` 增加 1。仅改配置也增加版本，空操作保持原版本。
 - `expected_task_revision`（`extract`/`finalize`/`advance` 均可传）用于乐观锁：与当前值不符时以 `stale_revision`、`field=expected_task_revision` 拒绝，并返回当前 `task_revision` 供重试；不符时不会执行引擎。
-- `request_id`（同上三个工具）用于去重。同一个 ID 重试时返回当时保存的完整答复，含 `advance` 的阶段和工作项，并标 `deduplicated=true`。保存最近 20 条未被拒绝的调用。
+- `request_id`（同上三个工具）用于去重，并且只对应同一份请求内容。相同内容重试时返回当时保存的完整答复，含 `advance` 的阶段和工作项，并标 `deduplicated=true`；同一 ID 换了内容会被拒绝为 `invalid_config`、`error.field=request_id`，不会返回旧回执。保存最近 20 条未被拒绝的调用。
 - `review_work.work_id` 是逻辑工作项标识，`review_work.work_revision` 绑定该决策的全部输入（条目标识与 `revision`、`requests`、待取证据、原件摘要、草稿指纹、`task_revision`）。按 `work_id` 缓存、按 `work_revision` 失效。
-- `view_evidence_batch` 的 `evidence_records` 是统一证据记录：`kind`、`source_sha256`、`source_ref`（原件 ID、页或布局、坐标系、区域），以及请求能指认关系时附带的 `relation`（如 `string_id`）。字段行、图元或实体的精确定位仍使用原响应中的 `source_ref`。`review_work.items[].evidence` 分别记录 `fetched`、`remaining` 与 `submitted`；服务端只能验证“取过”和“提交过”，不能把“看过”当成已核。
+- `view_evidence_batch` 的 `evidence_records` 是统一证据记录：`kind`、`source_sha256`、`source_ref`（原件 ID、页或布局、坐标系、区域），以及请求能指认关系时附带的 `relation`（如 `string_id`）。字段行、图元或实体的精确定位仍使用原响应中的 `source_ref`。批量取证是整批成功后才登记账本；任一项失败不会把前面的项记成已取。`review_work.items[].evidence` 分别记录 `fetched`、`remaining` 与 `submitted`；服务端只能验证“取过”和“提交过”，不能把“看过”当成已核。
 - `advance` 在单个任务锁内判断下一步、执行需要的提取和发布、生成工作项，并一次提交。
 - 任一执行步骤失败时，恢复此前的任务配置、结果索引、草稿、留样冻结及引擎的可变产物。按内容寻址的几何准备缓存与已提交的发布可以继续使用。
 - 提交开始前建立恢复日志。进程在提交点之前退出时，下次访问同一任务先恢复此前结果和发布指针。提交点之后退出时，用相同 `request_id` 取回已保存的回执。
@@ -78,7 +78,7 @@ MCP 的输入输出都按固定模型校验，schema 由服务在 `list_tools()`
 
 | `status` | 后续操作 |
 |---|---|
-| `needs_input` | 按 `diagnostics` 和 `next_action.fields` 补齐。通常重复 `extract`。 |
+| `needs_input` | 按 `diagnostics` 和 `next_action.fields` 补齐。通常重复 `extract`。若 `next_action` 为 `null` 且 `stage=blocked`，按 `review_work`/诊断给出的字段提交有定位的未决或 blocker，不要重复同一调用。 |
 | `needs_review` | 全册草稿可读。按 `review_queue` 集中取证，完成整册复核后提交 `finalize`。 |
 | `completed` | 审计一致，交付门禁通过。 |
 | `completed_with_unresolved` | 审计一致，交付已证实的关系以及未决项或未通过的门禁。 |
@@ -100,7 +100,7 @@ MCP 的输入输出都按固定模型校验，schema 由服务在 `list_tools()`
 | `engine_only` | 任务无 `whole_book` | 仅引擎级校验（自行构造的 CLI 任务） |
 
 - `topology.json` 保存整册四级关系、原图证据、候选和未决。物理组串键为 `string_id`，印刷重号用 `original_string_id` 回查。声明数为 `declared_module_count`，提取数为 `module_count`。未知单值为 `null`。顺序未知时 `ordered_module_ids` 为 `null`，已证实的成员在 `member_ids`。
-- `report.json` 保存 `coverage`、`validation` 和 `audit`。门禁区分 `pass`、`fail`、`not_checked` 和 `not_applicable`，保留整册范围、普通留样、独立留样、直流、电气和原图计数。`scope`、`holdout`、`dc`、`source_count` 不通过会阻止正式发布；`electrical` 与 `independent_holdout` 允许按 `completed_with_unresolved` 交付，但失败状态必须保留。手工清单的范围或独立留样可以记录 `not_checked`，并按带未决交付。查看 `audit.paths.unavailable` 可定位缺少路径几何复算的组串。
+- `report.json` 保存 `coverage`、`validation` 和 `audit`。门禁区分 `pass`、`fail`、`not_checked` 和 `not_applicable`，保留整册范围、普通留样、独立留样、直流、电气和原图计数。`scope`、`holdout`、`dc`、`source_count` 不通过会阻止正式发布；`electrical` 与 `independent_holdout` 允许按 `completed_with_unresolved` 交付，但失败状态必须保留。单条关系缺逆变器证据不再阻断整册：已证实成员照常交付，逆变器/MPPT 置 `null`，并在 `topology.unresolved` 写入带 `source_refs` 和影响范围的 `inverter_unresolved`；只有整册范围、身份或审计失败才禁止发布。手工清单的范围或独立留样可以记录 `not_checked`，并按带未决交付。查看 `audit.paths.unavailable` 可定位缺少路径几何复算的组串。
 - 草稿和准备报告可用 `read_artifact` 读取。原图裁图和叠加由 `view_evidence` 按需返回。发布目录的 `provenance/` 保存可复算快照。
 
 历史复查用 `read_artifact` 的 `audit` 用途，传入任务 ID 和发布 ID。复算使用指定发布的快照及登记的原件，交付索引也只核对该发布的条目。参见 [JSON Schema](io-schema.json)。

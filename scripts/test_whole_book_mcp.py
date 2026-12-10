@@ -320,16 +320,14 @@ class WholeBookMCPTests(unittest.IsolatedAsyncioTestCase):
                 reversed_route = {**second_route, "direction_basis": "source_direction",
                                   "direction_evidence": "The drawing arrow runs from left to right",
                                   "source_polyline_xy": [[0, 20], [20, 20]]}
-                manifest["source"]["inverter_groups"] = inverter_groups[:1]
                 manifest["routes"][1] = reversed_route
                 defective, _ = await invoke(session, "finalize", task_id=task_id, config={
                     "extraction": {"manifest": manifest},
+                    "review": {"whole_book": reconciled},
                 })
                 self.assertIsNone(defective["publication_id"])
-                messages = [item["message"] for item in defective["diagnostics"]]
-                self.assertTrue(any("B-01: inverter attribution" in message for message in messages))
-                self.assertTrue(any("B-01: component order differs" in message for message in messages))
-                manifest["source"]["inverter_groups"] = inverter_groups
+                self.assertTrue(any("B-01: component order differs" in item["message"]
+                                    for item in defective["diagnostics"]))
                 manifest["routes"][1] = second_route
 
                 constraint = reconciled["inferences"][0]["constraints"][0]
@@ -356,6 +354,30 @@ class WholeBookMCPTests(unittest.IsolatedAsyncioTestCase):
                 audited, _ = await invoke(session, "read_artifact", task_id=task_id, role="audit",
                                           publication_id=published["publication_id"])
                 self.assertEqual(audited["data"]["status"], "completed_with_unresolved")
+
+                manifest["source"]["inverter_groups"] = inverter_groups[:1]
+                await invoke(session, "extract", task_id=task_id, config={"extraction": {"manifest": manifest}})
+                partial_review, _ = await invoke(session, "read_artifact", task_id=task_id, role="whole_book_review")
+                reconciled["verified"]["draft_sha256"] = partial_review["data"]["draft_sha256"]
+                partial, _ = await invoke(session, "finalize", task_id=task_id, config={
+                    "extraction": {"manifest": manifest}, "review": {"whole_book": reconciled},
+                })
+                self.assertEqual(partial["status"], "completed_with_unresolved", partial["diagnostics"])
+                self.assertTrue(partial["publication_id"])
+                connections, _ = await invoke(session, "read_artifact", task_id=task_id, role="topology",
+                                              section=["electrical_topology", "string_connections"])
+                first, second = connections["data"]
+                self.assertEqual(first["inverter_id"], "INV-A")
+                self.assertIsNone(second["inverter_id"])
+                gaps, _ = await invoke(session, "read_artifact", task_id=task_id, role="topology",
+                                       section=["unresolved"])
+                self.assertTrue(any(gap["code"] == "inverter_unresolved" and gap["string_id"] == "B-01"
+                                    and gap["source_refs"] for gap in gaps["data"]))
+                audited_partial, _ = await invoke(session, "read_artifact", task_id=task_id, role="audit",
+                                                  publication_id=partial["publication_id"])
+                self.assertEqual(audited_partial["data"]["status"], "completed_with_unresolved",
+                                 audited_partial["data"])
+                manifest["source"]["inverter_groups"] = inverter_groups
 
     async def test_batch_and_advance_run_until_a_source_decision_or_publication(self):
         with TemporaryDirectory() as temp:
@@ -422,6 +444,22 @@ class WholeBookMCPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(invalid_path["status"], "needs_input")
                 self.assertTrue(any("needs at least two distinct points" in item["message"]
                                     for item in invalid_path["diagnostics"]))
+
+    async def test_failed_batch_does_not_mark_earlier_requests_as_fetched(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            Image.new("RGB", (100, 100), "white").save(root / "drawing.png")
+            async with connected(root) as session:
+                found, _ = await invoke(session, "discover", source="drawing.png")
+                task_id = found["task_id"]
+                failed = await session.call_tool("view_evidence_batch", {
+                    "task_id": task_id,
+                    "requests": [{"kind": "bitmap"}, {"kind": "pdf_crops", "crops": [{"page": 1}]}],
+                })
+                self.assertTrue(failed.isError)
+                ledger = root / "runs/mcp" / task_id / "result/work/evidence-seen.json"
+                self.assertFalse(ledger.exists(), ledger.read_text() if ledger.exists() else "")
+
 
     async def test_electrical_and_count_conflicts_remain_unresolved_after_publication(self):
         for terminal_conflict in (True, False):

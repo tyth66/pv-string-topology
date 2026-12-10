@@ -154,7 +154,7 @@ execute("audit", Path("task.json"), outcome("audit"), publication_id)   # 复算
 - **电气**：逐串逆变器、MPPT 已证实且端子无冲突，或明确记为未决；
 - **计数**：`expected_counts`、接入表与编译结果一致。
 
-未决项（重复串号、表图冲突、MPPT 多解、裁框外导线等）进入 `topology.json.unresolved` 与复核队列，发布状态为 `completed_with_unresolved`。
+未决项（重复串号、表图冲突、MPPT 多解、单串缺逆变器证据、裁框外导线等）进入 `topology.json.unresolved` 与复核队列，发布状态为 `completed_with_unresolved`；单串缺逆变器不会阻止其他已核实关系的交付，也不会把该串的逆变器或 MPPT 写成事实。
 
 ## 测试与质量
 
