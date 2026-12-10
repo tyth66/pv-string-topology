@@ -816,7 +816,9 @@ def advance(task_id: str, config: TaskConfig | dict[str, Any] | None = None) -> 
     note when the four-image budget cannot cover the whole zone, so several rounds may be needed; census and
     access_checks clear the
     reconciliation gaps; resolve_route, resolve_inverter and resolve_mppt mark strings whose prerequisites are
-    missing - their items carry needs and the exact fields to submit, and submitting string_checks for them
+    missing - guided_strings[].missing_prerequisites names the missing types (route/inverter/mppt) even when
+    source-first hides the pending conclusion - their items carry needs and the exact fields to submit, and
+    submitting string_checks for them
     cannot succeed; resolve_difference re-reads a string whose submitted check disagreed; blocked reports a
     recorded whole_book.blocker. Reviewable strings come first and prerequisites follow, so a row that already
     carries a recorded decision is settled by its review. Every reply names its pipeline stage and task_revision,

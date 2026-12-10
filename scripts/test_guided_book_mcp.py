@@ -220,6 +220,9 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
                 # its label, its route and the access rows to read, and the round plans requests for both.
                 self.assertTrue(all(row["label_ref"] and row["route_ref"] and "evidence_refs" in row
                                     for row in entries["data"]))
+                # The row states which evidence types are missing, without revealing the pending conclusion.
+                self.assertTrue(all(isinstance(row["missing_prerequisites"], list)
+                                    for row in entries["data"]))
                 # Guided rounds run page checks before string checks; the string-level round plan is covered
                 # by test_review_work_splits_unresolved_strings_by_dependency.
                 self.assertEqual(draft["review_work"]["kind"], "page_checks")
@@ -519,6 +522,14 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
             row["route_ref"] = page_ref(1, (0, 0, 33, 5))
             row["evidence_refs"] = [page_ref(2, (4, index, 9, index + 1))]
             source_first_rows.append(row)
+        # source-first hides expected, so a needs_evidence row declares its missing evidence types itself;
+        # without that the scheduler could only guess route and would misroute missing MPPT evidence.
+        for missing, expected_kind in (("route", "resolve_route"), ("inverter", "resolve_inverter"),
+                                       ("mppt", "resolve_mppt"), ("inverter", "resolve_inverter")):
+            bare = string(f"S-{missing}-{expected_kind}", "needs_evidence")
+            bare.pop("expected")
+            bare["missing_prerequisites"] = [missing]
+            self.assertEqual(work([bare])["kind"], expected_kind)
         plan = work(source_first_rows)
         self.assertEqual(plan["kind"], "string_checks")
         self.assertEqual(len(plan["requests"]), 4)

@@ -76,7 +76,7 @@ CAD 候选用 `cad_proposal` 按句柄查看。图片返回源电缆、候选串
 
 ## 原图先行的证据入口
 
-原图先行模式下 `guided_strings` 隐藏草稿结论（`expected`），但保留原图入口：`zone_ref`（接线区）、`label_ref`、`route_ref`，以及 `evidence_refs`（该串涉及的接入行/端子等原始定位）。复核时先按这些定位读原图，独立记录顺序、设备与 MPPT，再提交 `string_checks`，由 MCP 与草稿比较。轮次计划里的 `assignment` 说明每张图服务哪些串，`deferred` 说明本轮覆盖不到的串——不要假定四张图足以核验同区全部组串。
+原图先行模式下 `guided_strings` 隐藏草稿结论（`expected`），但保留原图入口：每条还带 `missing_prerequisites`（只列缺失的证据类型：`route`/`inverter`/`mppt`），调度据此在 `resolve_route`/`resolve_inverter`/`resolve_mppt` 之间分流，隐藏结论不会导致缺 MPPT 的串被误判成缺路径。`zone_ref`（接线区）、`label_ref`、`route_ref`，以及 `evidence_refs`（该串涉及的接入行/端子等原始定位）。复核时先按这些定位读原图，独立记录顺序、设备与 MPPT，再提交 `string_checks`，由 MCP 与草稿比较。轮次计划里的 `assignment` 说明每张图服务哪些串，`deferred` 说明本轮覆盖不到的串——不要假定四张图足以核验同区全部组串。
 
 ## 独立样串与验收交接
 

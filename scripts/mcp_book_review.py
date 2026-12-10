@@ -240,6 +240,9 @@ REVIEW_KINDS = {"stale": "string_checks", "different": "resolve_difference", "pe
 
 def missing_evidence(row):
     """Return the prerequisites that block this string, in the order they must be resolved."""
+    declared = row.get("missing_prerequisites")
+    if declared is not None:
+        return [issue for issue in declared if issue in MISSING_EVIDENCE]
     expected = row.get("expected") or {}
     if not expected:
         return ["route"]
@@ -518,8 +521,17 @@ def string_checks(book, review, report, topology, rows, manifest, config, zones)
                                                             *connection["candidate_inverter_ids"]]],
                                 shared_parameters, region_parameters,
                                 printed_revisions.get(row.get("original_string_id") or row.get("label_text"))])
-        item = {"string_id": sid, "revision": fingerprint, "status": "pending",
-                "zone_ref": zone}
+        # The missing evidence types are reported independently of expected: source-first hides the pending
+        # conclusion, but the scheduler still has to know whether the route, the inverter or the MPPT is missing.
+        prerequisites = []
+        if not modules:
+            prerequisites.append("route")
+        if not connection["inverter_id"]:
+            prerequisites.append("inverter")
+        if mppt_status in ("pending", "unresolved"):
+            prerequisites.append("mppt")
+        item = {"string_id": sid, "revision": fingerprint, "status": "pending", "zone_ref": zone,
+                "missing_prerequisites": prerequisites}
         if source_first:
             # The pending conclusion stays hidden, but the reviewer still needs the original evidence entry
             # points: the label, the traced route and the access rows that carry the device statement.
