@@ -113,6 +113,7 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
                 source_id = "drawing" if dwg else "main"
                 self.assertEqual(recorded["source_ref"]["source_id"], source_id)
                 self.assertEqual(recorded["source_sha256"], found["sources"][source_id]["sha256"])
+                self.assertEqual(recorded["relation"]["string_id"], proposal["string_id"])
                 self.assertEqual(view["proposal_sha256"], pending["artifacts"]["cable_proposals"]["sha256"])
                 with self.assertRaisesRegex(AssertionError, "source-first"):
                     await invoke(session, "read_artifact", **task, role="candidate_manifest")

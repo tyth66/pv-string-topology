@@ -117,7 +117,7 @@ execute("audit", Path("task.json"), outcome("audit"), publication_id)   # 复算
 
 - 任务文件的 `source` 与 `output_dir` 相对任务文件所在目录解析；输出目录必须为新目录或已绑定同一原件。
 - 任务字段：`reference_sources`（独立接入表/系统图）、`extraction`、`holdouts`、`review`、`whole_book`，完整定义见 `references/task-contract.md`。
-- 质量级别由 MCP 在 `discover` 时就写进任务，默认 `whole_book = {guided: true, source_first: true, pages: [], page_checks: [], string_checks: []}`：
+- 质量级别由 MCP 在 `discover` 时就写进任务，默认 `whole_book = {guided: true, source_first: true, observation_first: true, policy_version: 2, pages: [], page_checks: [], string_checks: []}`：
 
 | 级别 | 配置 | 用途 |
 |---|---|---|
@@ -125,7 +125,7 @@ execute("audit", Path("task.json"), outcome("audit"), publication_id)   # 复算
 | guided | `guided: true, source_first: false` | 整册复核，逐串沿用草稿成员（`module_ids`） |
 | whole_book | `guided: false, source_first: false` | 旧任务与人工调试，使用页登记和 `census`/`access_checks`/`verified` |
 
-- 级别只能在任务开始前选择（`result/work/` 下还没有 `profile.json`/`prepared`/`draft.json`/`coverage.json`），开始后只能加强；调高 `source_first` 仍需在首个草稿之前。
+- 级别只能在任务开始前选择（`result/work/` 下还没有 `profile.json`/`prepared`/`draft.json`/`coverage.json`），开始后只能加强；调高 `source_first` 仍需在首个草稿之前。`policy_version` 由服务端登记：没有该字段的旧任务按版本 1（legacy）继续，不会因为升级引擎而静默切到原图先行。
 - 缺 `pages` 时 `finalize` 以 `whole_book_scope` 拦回；任务完全没有 `whole_book`（如自行构造的 CLI 任务）时以 `whole_book_required` 拦回。
 - `advance` 会在有草稿后返回 `review_work`（`kind` 为 `pages` / `page_checks` / `string_checks` …），也可以在任意时刻用 `read_artifact(role="review_work")` 读取，不依赖预先加载技能文档。
 - `result.json` 给出本次交付的质量级别：`quality_level` 为 `source_first` / `guided` / `whole_book` / `engine_only`，`gates_not_checked` 列出未实际判定的门禁。

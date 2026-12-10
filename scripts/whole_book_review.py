@@ -4,12 +4,13 @@ from pathlib import Path
 
 from compile_topology import arr, nonempty
 from evidence_refs import is_locator
-from mcp_book_review import string_checks
+from mcp_book_review import observation_first_enabled, string_checks
 from source_locators import SourceLocators, contains
 from topology_contract import TaskError, fields
 
 BOOK_FIELDS = ("pages", "census", "access_checks", "verified", "inferences", "mppt_unresolved",
-               "guided", "source_first", "page_checks", "string_checks", "blocker")
+               "guided", "source_first", "observation_first", "policy_version", "page_checks",
+               "string_checks", "blocker")
 
 
 def string_ids(value):
@@ -161,7 +162,7 @@ class WholeBookReview:
         outside = []
         for row in rows:
             ref = row["route_ref"]
-            if ref is None and review.get("source_first") and review.get("observation_first"):
+            if ref is None and observation_first_enabled(review):
                 ref = row["label_ref"]
             if not ref:
                 outside.append(row["string_id"])

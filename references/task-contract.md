@@ -67,7 +67,7 @@ MCP 的输入输出都按固定模型校验，schema 由服务在 `list_tools()`
 - `expected_task_revision`（`extract`/`finalize`/`advance` 均可传）用于乐观锁：与当前值不符时以 `stale_revision`、`field=expected_task_revision` 拒绝，并返回当前 `task_revision` 供重试；不符时不会执行引擎。
 - `request_id`（同上三个工具）用于去重。同一个 ID 重试时返回当时保存的完整答复，含 `advance` 的阶段和工作项，并标 `deduplicated=true`。保存最近 20 条未被拒绝的调用。
 - `review_work.work_id` 是逻辑工作项标识，`review_work.work_revision` 绑定该决策的全部输入（条目标识与 `revision`、`requests`、待取证据、原件摘要、草稿指纹、`task_revision`）。按 `work_id` 缓存、按 `work_revision` 失效。
-- `view_evidence_batch` 的 `evidence_records` 给出展示位置、证据类型和登记原件的摘要。字段行、图元或实体的精确定位仍使用原响应中的 `source_ref`。`review_work.items[].evidence` 记录证据调度的已取和仍需取用的标识，复核本身由提交记录决定。
+- `view_evidence_batch` 的 `evidence_records` 是统一证据记录：`kind`、`source_sha256`、`source_ref`（原件 ID、页或布局、坐标系、区域），以及请求能指认关系时附带的 `relation`（如 `string_id`）。字段行、图元或实体的精确定位仍使用原响应中的 `source_ref`。`review_work.items[].evidence` 记录证据调度的已取和仍需取用的标识；服务端只能验证“取过”和“提交过”，不能把“看过”当成已核。
 - `advance` 在单个任务锁内判断下一步、执行需要的提取和发布、生成工作项，并一次提交。
 - 任一执行步骤失败时，恢复此前的任务配置、结果索引、草稿、留样冻结及引擎的可变产物。按内容寻址的几何准备缓存与已提交的发布可以继续使用。
 - 提交开始前建立恢复日志。进程在提交点之前退出时，下次访问同一任务先恢复此前结果和发布指针。提交点之后退出时，用相同 `request_id` 取回已保存的回执。
@@ -88,9 +88,9 @@ MCP 的输入输出都按固定模型校验，schema 由服务在 `list_tools()`
 
 `extract`、`finalize` 和 `advance` 的请求状态由 `request_status` 表示。`applied` 表示配置变化已提交，`observed` 表示本次沿用现有配置，`rejected` 表示请求未通过校验，`failed` 表示执行失败并恢复此前状态。`config_applied` 表示配置是否改变，`task_status` 和 `task_revision` 表示该请求结束时的有效任务状态与版本。失败或拒绝时 `error` 给出 `code`、`message`、`field`（如 `holdouts.samples.0.label_ref`）与 `retryable`。
 
-发布必须有整册复核：`whole_book` 缺失时 `finalize` 返回 `needs_input` 与 `whole_book_required`，`next_action.action` 为 `advance`；MCP 在 `discover` 时写入默认级别 `{guided: true, source_first: true}`（source-first，正式级别），较轻级别必须在任务开始前显式声明（见下表），开始后只能加强。门禁与质量级别记在交付物里：`result.json.quality_level` 为 `source_first` / `guided` / `whole_book` / `engine_only`，`result.json.gates_not_checked` 与 `report.coverage.gates` 中的 `not_checked` 表示该门禁本次未判定。
+发布必须有整册复核：`whole_book` 缺失时 `finalize` 返回 `needs_input` 与 `whole_book_required`，`next_action.action` 为 `advance`；MCP 在 `discover` 时写入默认级别 `{guided: true, source_first: true, observation_first: true, policy_version: 2}`（source-first，正式级别），较轻级别必须在任务开始前显式声明（见下表），开始后只能加强。`observation_first` 与 `policy_version` 由服务端登记，客户端不能修改；没有 `policy_version` 的旧任务按版本 1（legacy）执行，不会静默切换。门禁与质量级别记在交付物里：`result.json.quality_level` 为 `source_first` / `guided` / `whole_book` / `engine_only`，`result.json.gates_not_checked` 与 `report.coverage.gates` 中的 `not_checked` 表示该门禁本次未判定。
 
-新任务另有服务端登记的 `whole_book.observation_first`。逐页二读后先提交原图的 `observed_string_id`、各项观察及其定位，再查看逐串差异和普查对账。缺路径或顺序时，提交 `member_refs` 和 `path_unresolved`，后者含 `field`（`route` 或 `order`）、`reason` 与已查的 `source_refs`。已证实成员、逆变器和 MPPT 可以保留，未证实的串联边保持空。旧任务沿用登记时的复核策略。
+新任务另有服务端登记的 `whole_book.observation_first` 与 `whole_book.policy_version`。逐页二读后先提交原图的 `observed_string_id`、各项观察及其定位，再查看逐串差异和普查对账。缺路径或顺序时，提交 `member_refs` 和 `path_unresolved`，后者含 `field`（`route` 或 `order`）、`reason` 与已查的 `source_refs`。已证实成员、逆变器和 MPPT 可以保留，未证实的串联边保持空。旧任务没有 `policy_version` 时沿用版本 1 的复核策略，不会被新引擎静默升级。
 
 | quality_level | 配置 | 复核强度 |
 |---|---|---|

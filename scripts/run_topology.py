@@ -1200,8 +1200,9 @@ class Run:
             engine = self.publication_fingerprint(mode, manual)
             if info["extractor_fingerprint"] != engine:
                 engine_changed = info["extractor_fingerprint"]
-                issues.append("The extraction engine changed after this publication; only its recorded evidence "
-                              "can be checked, not a byte-level recomputation.")
+                # The published snapshot is still authoritative for its recorded evidence. Refuse to pretend a
+                # byte-level recomputation happened, but do not turn an older publication into a failed audit.
+                recomputed["engine_changed"] = True
             evidence = Evidence({key: {"file": item["path"], "sha256": item["sha256"]}
                                  for key, item in info["sources"].items()}, self.base)
             policy = config.get("whole_book", {}) if "whole_book" in config else None
@@ -1264,6 +1265,11 @@ class Run:
                                      for role in ("topology", "report") if role in info["artifacts"]},
                            quality_level=audited.get("quality_level"),
                            gates_not_checked=audited.get("gates_not_checked", []))
+        if audited.get("engine_changed"):
+            self.result["diagnostics"].append({
+                "code": "engine_changed",
+                "message": "The extraction engine changed after this publication; only its recorded evidence "
+                           "and artifact hashes were checked."})
         if self.result["action"] == "audit":
             self.result["audit"] = {key: value for key, value in audited.items() if key != "unresolved"}
 
@@ -1358,4 +1364,3 @@ def record_error(result, exc):
     if code == "source_invalid" and "field" not in diagnostic:
         diagnostic["field"] = "source"
     result["diagnostics"].append(diagnostic)
-

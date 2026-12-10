@@ -59,6 +59,7 @@
             "guided": {"type": "boolean"},
             "source_first": {"type": "boolean"},
             "observation_first": {"type": "boolean"},
+            "policy_version": {"type": "integer", "minimum": 1},
             "page_checks": {"type": "array", "items": {"type": "object"}},
             "string_checks": {"type": "array", "items": {"type": "object"}},
             "blocker": {"type": "object"}

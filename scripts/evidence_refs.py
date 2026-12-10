@@ -57,3 +57,11 @@ def matches_rounded_pdf_ref(expected, observed):
     if any(submitted == [round(coordinate, digits) for coordinate in seen] for digits in (2, 3)):
         return matches_ref(expected, {**observed, "bbox": submitted})
     return False
+
+
+def evidence_record(ref, *, kind, source_sha256, relation=None):
+    """One normalized evidence record: what was shown, from which original, for which relation."""
+    record = {"kind": kind, "source_sha256": source_sha256, "source_ref": ref}
+    if relation:
+        record["relation"] = relation
+    return record

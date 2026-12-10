@@ -16,10 +16,12 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from compile_topology import write_json
 from drawing_regions import ordered_box
-from evidence_refs import is_locator
+from evidence_refs import evidence_record, is_locator
 from extract_pdf_strings import read_access_tables
 from inspect_source import cad_entity, inspect_dxf, pdf_page, source_info
-from mcp_book_review import area_key, merge_checks, next_review_work, page_key, pending_observations, pipeline_stage
+from mcp_book_review import (NO_PROGRESS_LIMIT, POLICY_VERSION, area_key, merge_checks,
+                             next_review_work, observation_first_enabled, page_key, pending_observations,
+                             pipeline_stage)
 from pdf_access_tables import pdf_access_specs
 from pdf_review_grid import grid_candidates, locate_grid_rows
 from review_source import (cad_proposal, path_passages, pdf_access, pdf_crops, pdf_rect,
@@ -45,7 +47,8 @@ GUIDES = {
 }
 DRAWINGS = {".pdf", ".dwg", ".dxf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
 TASK_SECTIONS = ("scope", "holdouts", "extraction", "review")
-DEFAULT_BOOK = {"guided": True, "source_first": True, "pages": [], "page_checks": [], "string_checks": []}
+DEFAULT_BOOK = {"guided": True, "source_first": True, "observation_first": True,
+                "policy_version": POLICY_VERSION, "pages": [], "page_checks": [], "string_checks": []}
 MAX_IMAGES = 4
 IMAGE_SIDE = 2400
 JSON_BYTES = 18000
@@ -177,6 +180,8 @@ class WholeBookConfig(BaseModel):
     mppt_unresolved: list[dict[str, Any]] | None = None
     guided: bool | None = None
     source_first: bool | None = None
+    observation_first: bool | None = None
+    policy_version: int | None = None
     page_checks: list[PageCheck] | None = None
     string_checks: list[StringCheck] | None = None
     blocker: dict[str, Any] | None = None
@@ -574,6 +579,10 @@ def merge_task(directory: Path, task: dict, config: dict, attachments: dict) -> 
         if "whole_book" in updates:
             whole_book = dict(fields(updates.pop("whole_book"), "review.whole_book", (*BOOK_FIELDS, "reset_string_checks")))
             saved = task.get("whole_book", {})
+            for name in ("observation_first", "policy_version"):
+                if name in whole_book and whole_book[name] != saved.get(name, 1 if name == "policy_version" else False):
+                    raise TaskError("invalid_config", f"{name} is registered by discover, not by the client.",
+                                    f"review.whole_book.{name}")
             work = directory / "result/work"
             # The quality policy is chosen before any work exists; afterwards it may only be strengthened.
             started = any((work / name).exists() for name in ("profile.json", "prepared", "draft.json",
@@ -723,6 +732,12 @@ def submit_locked(directory: Path, task_id: str, action: str, config, *,
         record_error(result, exc)
         return error_reply(task_id, result, revision, stored)
 
+    if advancing:
+        # Keep the attempt ledger inside the submission snapshot so a rollback restores it with the result.
+        (directory / "result/work").mkdir(parents=True, exist_ok=True)
+        attempts = directory / "result" / WORK_ATTEMPTS
+        if not attempts.is_file():
+            write_json(attempts, {})
     configured = candidate != task
     new_attachments = {directory / name: data for name, data in attachments.items()
                        if not (directory / name).is_file()}
@@ -733,12 +748,14 @@ def submit_locked(directory: Path, task_id: str, action: str, config, *,
             write_json(path, candidate)
             result = run_advance(directory, path, previous_result) if advancing else run_task(directory, path, action)
             if result["status"] != "failed":
-                new_revision = revision + int(configured or saved.read_bytes() != previous)
+                result_changed = saved.read_bytes() != previous
+                new_revision = revision + int(configured or result_changed)
                 answer = {**result, "task_id": task_id, "task_revision": new_revision,
                           "task_status": result["status"], "config_applied": configured,
                           "request_status": "applied" if configured else "observed"}
                 if advancing and (work := review_work(directory, answer)) is not None:
-                    answer["review_work"] = work
+                    note_work_attempt(directory, work, reset=configured or result_changed)
+                    answer["review_work"] = review_work(directory, answer)
                 answer["stage"] = pipeline_stage(answer)
                 if new_revision != revision:
                     write_json(task_path, {**candidate, "task_revision": new_revision})
@@ -900,15 +917,15 @@ def advance(task_id: str, config: TaskConfig | dict[str, Any] | None = None,
     source-first hides the pending conclusion - their items carry needs and the exact fields to submit, and
     submitting string_checks for them
     cannot succeed; resolve_difference re-reads a string whose submitted check disagreed; blocked reports a
-    recorded whole_book.blocker. Reviewable strings come first and prerequisites follow, so a row that already
-    carries a recorded decision is settled by its review. Every reply names its pipeline stage and task_revision,
+    recorded whole_book.blocker, or no_new_evidence when a string has fetched every referenced area and still
+    cannot submit. Reviewable strings come first and prerequisites follow, so a row that already carries a
+    recorded decision is settled by its review. Every reply names its pipeline stage and task_revision,
     and each work item answers why (reason_code, why), what to judge (kind, items), where to look (requests), how
     to submit (submission.config_field), when it is done (completion) and how to recover (recovery). work_id names
     the logical work object; revision binds everything a cached decision depends on - the item revisions, the
     requests, the original digests, the draft identity and the task revision - so a changed input always changes
-    it.
-    carries a recorded decision is settled by its review. A rejected config reports request_status=rejected with
-    error.field and leaves the task untouched. Keep calling advance with the same task_id.
+    it. A rejected config reports request_status=rejected with error.field and leaves the task untouched. Keep
+    calling advance with the same task_id.
     """
     return submit(task_id, "advance", config, expected_task_revision=expected_task_revision,
                   request_id=request_id)
@@ -944,10 +961,30 @@ def indexed_artifact(directory: Path, role: str) -> Path:
     return path
 
 
+WORK_ATTEMPTS = "work/work-attempts.json"
+
+
+def work_attempts(directory: Path) -> dict:
+    path = directory / "result" / WORK_ATTEMPTS
+    return read(path) if path.is_file() else {}
+
+
+def note_work_attempt(directory: Path, work: dict, *, reset: bool) -> None:
+    """Count repeated advances that returned the same work item without new evidence or a submission."""
+    if work.get("kind") == "blocked":
+        return
+    attempts = work_attempts(directory)
+    key, revision = work["work_id"], work["work_revision"]
+    saved = attempts.get(key)
+    count = 1 if reset or not saved or saved.get("revision") != revision else saved.get("count", 0) + 1
+    write_json(directory / "result" / WORK_ATTEMPTS,
+               {key: {"revision": revision, "count": min(count, NO_PROGRESS_LIMIT + 1)}})
+
+
 def review_work(directory: Path, result: dict):
     report = (read(indexed_artifact(directory, "whole_book_review"))
               if "whole_book_review" in result["artifacts"] else {})
-    return next_review_work(result, report, evidence_seen(directory))
+    return next_review_work(result, report, evidence_seen(directory), work_attempts(directory))
 
 
 def cad_proposal_summary(proposal: dict) -> dict:
@@ -1197,7 +1234,7 @@ def read_artifact_impl(role: str, task_id: str | None = None, section: list[str 
             if path.suffix != ".json":
                 raise ValueError("Use view_evidence for image artifacts.")
             data = read(path)
-            if source_first and book.get("observation_first"):
+            if source_first and observation_first_enabled(book):
                 if role == "whole_book_review" and (pending := pending_observations(data)):
                     for key in ("census_gaps", "unregistered_access_blocks", "count_conflicts", "mppt",
                                 "scanned_partial_strings", "unverified_strings"):
@@ -1213,7 +1250,8 @@ def read_artifact_impl(role: str, task_id: str | None = None, section: list[str 
                         for row in region.get("raster_wiring", {}).get("rows", []):
                             row.pop("observed_module_ids", None)
             if source_first and role == "whole_book_strings":
-                keep = ("string_id", "region_id", "label_ref", "route_ref") if book.get("observation_first") else None
+                keep = (("string_id", "region_id", "label_ref", "route_ref")
+                        if observation_first_enabled(book) else None)
                 data = [{key: value for key, value in row.items()
                          if (key in keep if keep is not None else key not in ("ordered_module_ids", "connection"))}
                         for row in data]
@@ -1627,9 +1665,15 @@ def evidence_records(evidence: Evidence, kind: str, payload: dict) -> list[dict]
     if not any(refs) and ("page" in payload or "layout" in payload):
         refs.append({key: payload[key] for key in ("source_id", "page", "layout", "bbox", "coordinate_frame")
                      if key in payload})
+    relation = {key: payload[key] for key in ("string_id", "module_id", "module_ids", "handle")
+                if payload.get(key) is not None}
+    if proposal := payload.get("proposal"):
+        if isinstance(proposal, dict) and proposal.get("string_id"):
+            relation.setdefault("string_id", proposal["string_id"])
     uniq = {digest(ref): ref for ref in refs if ref}
-    return [{"kind": kind, "source_sha256": evidence.sources[evidence.source_id(ref)]["sha256"],
-             "source_ref": evidence.output(ref, key="source_ref")} for ref in uniq.values()]
+    return [evidence_record(evidence.output(ref, key="source_ref"), kind=kind,
+                            source_sha256=evidence.sources[evidence.source_id(ref)]["sha256"],
+                            relation=relation or None) for ref in uniq.values()]
 
 
 def view_task_evidence(directory: Path, evidence: Evidence, request: EvidenceRequest) -> CallToolResult:

@@ -94,6 +94,9 @@ class TopologyMCPTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(sorted(schemas[name]["properties"]), ["images"])
                 found, _ = await invoke(session, "discover", source="plan.pdf")
                 task_id = found["task_id"]
+                task_config, _ = await invoke(session, "read_artifact", task_id=task_id, role="task_config")
+                self.assertEqual(task_config["data"]["whole_book"]["policy_version"], 2)
+                self.assertTrue(task_config["data"]["whole_book"]["observation_first"])
                 # A mistyped review key must be rejected with its path, not silently dropped.
                 typo = await session.call_tool("extract", {"task_id": task_id,
                                                            "config": {"review": {"gylph_map": {}}}})

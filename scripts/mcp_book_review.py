@@ -14,6 +14,19 @@ from topology_contract import TaskError, fields
 
 SECTIONS = ("wiring", "access", "continuations")
 
+# Review-policy revisions are stored with the task. Version 1 is the legacy
+# flow (no observation-first enforcement); version 2 is source-first with
+# per-string original observations. A task created before this field existed
+# keeps the legacy behaviour instead of silently switching under a new build.
+POLICY_VERSION = 2
+
+
+def observation_first_enabled(review):
+    """Whether this task registered the observation-first review policy."""
+    return bool(review.get("source_first")
+                and review.get("observation_first")
+                and review.get("policy_version", 1) >= 2)
+
 
 def revision(data):
     return sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
@@ -208,7 +221,7 @@ def annotate_work(plan, *, sources=None, draft=None, task=None):
                                  "sources": sources, "draft": draft, "task": task})
     return plan
 
-def next_review_work(result, report, seen=()):
+def _next_review_work(result, report, seen=()):
     # Everything the plan identity depends on travels with it: the originals, the draft and the task revision.
     context = {"sources": result.get("sources"), "draft": report.get("draft_sha256"),
                "task": result.get("task_revision")}
@@ -243,6 +256,34 @@ def next_review_work(result, report, seen=()):
                                          or (), seen), **context)
     return annotate_work({"kind": "configuration", "section": ["next_action.fields"],
                           "items": [], "fields": (result["next_action"] or {}).get("fields", [])}, **context)
+
+
+NO_PROGRESS_LIMIT = 2
+
+
+def bounded_work(plan, attempts):
+    """Turn a string batch that has fetched everything and still cannot submit into a bounded blocker."""
+    if not plan or plan.get("kind") != "string_checks":
+        return plan
+    entry = (attempts or {}).get(plan.get("work_id"), {})
+    if entry.get("revision") != plan.get("work_revision") or entry.get("count", 0) < NO_PROGRESS_LIMIT:
+        return plan
+    blocked = {**plan, "kind": "blocked", "reason_code": "no_new_evidence", "bounded": True}
+    blocked.update({
+        "why": "All original evidence referenced by this string has been fetched, but no current observation "
+               "can be submitted. Repeating the same evidence request cannot add information.",
+        "submission": {"config_field": "review.source_issues",
+                       "shape": "one located unresolved record per string, or review.whole_book.blocker"},
+        "completion": "Submit a located unresolved record, or a whole-drawing blocker explaining why the "
+                      "original area cannot be reviewed.",
+        "recovery": "Open a different original page, layout or source; if none exists, record the gap and its "
+                    "source_refs instead of repeating the same request.",
+    })
+    return blocked
+
+
+def next_review_work(result, report, seen=(), attempts=None):
+    return bounded_work(_next_review_work(result, report, seen), attempts)
 
 
 def pending_observations(report):
@@ -358,7 +399,8 @@ def review_batch(ready, access_areas=(), seen=()):
         if row.get("observation_required"):
             item["observation_required"] = True
         item["evidence"] = {"fetched": [key for key in entry["keys"] if key in fetched],
-                            "remaining": [key for key in entry["keys"] if key not in fetched]}
+                            "remaining": [key for key in entry["keys"] if key not in fetched],
+                            "submitted": row["status"] in ("checked", "different")}
         if entry["pending"]:
             item["status"] = "evidence_pending"
             item["remaining_evidence"] = len(entry["pending"])
@@ -473,7 +515,7 @@ def string_checks(book, review, report, topology, rows, manifest, config, zones)
     """Compare independent reads with the current string and its evidence dependencies."""
     submitted = {row["string_id"]: row for row in review.get("string_checks", [])}
     source_first = review.get("source_first", False)
-    observation_first = source_first and review.get("observation_first", False)
+    observation_first = observation_first_enabled(review)
     inventory = topology["modules"]
     point_rows = [check for check in submitted.values() if "ordered_module_points" in check]
     resolved_points = {}
