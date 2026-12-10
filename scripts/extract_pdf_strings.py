@@ -933,7 +933,7 @@ def glyph_map_issues(prepared, glyph_map):
     return issues
 
 
-def main():
+def parser_for():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     p = commands.add_parser("prepare", help="Trace source geometry and produce the glyph atlas")
@@ -944,40 +944,47 @@ def main():
     p.add_argument("prepared", type=Path)
     p.add_argument("glyph_map", type=Path)
     p.add_argument("--out-dir", type=Path, required=True)
-    args = parser.parse_args()
+    return parser
+
+
+def run(args):
     if args.command == "prepare":
         try:
             config = json.loads(args.calibration.read_text(encoding="utf-8"))
             validate_calibration(config)
             validate_regions(pdf_regions(config), lambda region: region["page"], "bounds_pt")
         except (OSError, ValueError) as exc:
-            parser.error(str(exc))
+            raise SystemExit(str(exc)) from None
     else:
         try:
             prepared = json.loads(args.prepared.read_text(encoding="utf-8"))
             glyph_map = json.loads(args.glyph_map.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
-            parser.error(str(exc))
+            raise SystemExit(str(exc)) from None
         if not isinstance(prepared, dict) or not isinstance(prepared.get("glyphs"), list):
-            parser.error("Prepared data must contain a glyphs array")
+            raise SystemExit("Prepared data must contain a glyphs array")
         if issues := glyph_map_issues(prepared, glyph_map):
-            parser.error("\n".join(issues))
+            raise SystemExit("\n".join(issues))
     if args.command == "prepare":
         try:
             prepare(args.pdf, config, args.out_dir)
         except (OSError, ValueError) as exc:
-            parser.error(str(exc))
+            raise SystemExit(str(exc)) from None
         return 0
     try:
         manifest = build_manifest(prepared, glyph_map)
         args.out_dir.mkdir(parents=True)
     except FileExistsError:
-        parser.error("--out-dir must be a new directory")
+        raise SystemExit("--out-dir must be a new directory") from None
     except (KeyError, TypeError) as exc:
-        parser.error(f"prepared data is malformed: {exc}")
+        raise SystemExit(f"prepared data is malformed: {exc}") from None
     path = args.out_dir / "extraction_manifest.json"
     write_json(path, manifest)
     return compile_file(path, topology_output_paths(args.out_dir))
+
+
+def main():
+    return run(parser_for().parse_args())
 
 
 if __name__ == "__main__":

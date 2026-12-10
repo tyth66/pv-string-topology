@@ -40,6 +40,27 @@
 
 PDF 证据用从 1 起算的原页、显示坐标框和适用的 `seqnos` 或 `path_items`。CAD 用布局和 `entity_handles`，可附图层。位图用原像素框。独立文件的证据用已登记的 `source_id`。省略时指本次提取图，DWG 为登记的转换件。
 
+## 工具边界
+
+MCP 的输入输出都按固定模型校验，schema 由服务在 `list_tools()` 中公布：返回值是 `TaskResult`（`status`、`diagnostics`、`next_action`、`artifacts`、`review_work` 与请求级 `request_status`/`config_applied`/`task_revision`/`error`），`read_artifact` 是 `ArtifactResult`（`data` 加 `total`/`offset`/`next_offset` 分页信息），两个取证工具是 `EvidenceResult`（`images` 描述随附的图片块）。输入侧 `config` 按 `TaskConfig` 校验，`review` 下的 `whole_book`、`page_checks`、`string_checks`、`holdouts.samples` 都是键名封闭的模型：写错字段会以 `invalid_config` 与 `error.field`（例如 `review.whole_book.page_checks.0.wirings`）拒绝，不会被静默丢弃。
+
+## 错误码
+
+协议错误（`isError=true`）与业务拒绝/失败共用同一个信封：`request_status`、`error{code,message,field,retryable}`，以及 `status`/`diagnostics`。调用方按 `error.code` 分流、按 `error.field` 定位到具体嵌套字段，不必解析文本。
+
+| code | 含义 | 典型 `field` |
+|---|---|---|
+| `invalid_config` | 参数或请求结构不合法（未知字段、类型错误、缺必填） | `bogus`、`review.whole_book.page_checks.0.target`、`request.image.roles` |
+| `source_invalid` | 原件缺失、损坏或格式不符（`retryable=false`） | `source` |
+| `source_changed` | 原件与任务登记的摘要不一致（`retryable=false`） | `source` |
+| `artifact_not_found` | 该 role 的产物尚未生成 | `role` |
+| `invalid_section` | `section` 路径在文档中不存在 | 失败的路径段 |
+| `stale_revision` | 提交的复核基于过期修订号 | `review.whole_book` |
+| `evidence_missing` | 组串仍缺复核所依赖的原图证据 | `review.whole_book` |
+| `engine_timeout` | 底层处理超时 | — |
+| `audit_failed` | 发布复算与交付件不一致 | — |
+| `engine_error` / `invalid_input_or_io` | 执行失败，消息给出原因 | — |
+
 ## 状态与交付
 
 工具返回结构化结果和 `result_path`。服务端保存 `result.json`。按 `status` 和 `next_action` 推进。
@@ -47,15 +68,20 @@ PDF 证据用从 1 起算的原页、显示坐标框和适用的 `seqnos` 或 `p
 | `status` | 后续操作 |
 |---|---|
 | `needs_input` | 按 `diagnostics` 和 `next_action.fields` 补齐。通常重复 `extract`。 |
-| `needs_review` | 全册草稿可读。按 `review_queue` 集中取证并提交 `finalize`。 |
+| `needs_review` | 全册草稿可读。按 `review_queue` 集中取证，完成整册复核后提交 `finalize`。 |
 | `completed` | 审计一致，交付门禁通过。 |
 | `completed_with_unresolved` | 审计一致，交付已证实的关系以及未决项或未通过的门禁。 |
 | `failed` | 输入、执行或审计失败，诊断指出阻碍。 |
 
 完成时 `next_action` 为 `null`。从 `result.json` 的 `publication_id` 和 `artifacts` 读取同次发布的两份文件。
 
+每次调用都带请求级字段，和任务状态分开：`request_status` 为 `applied`（配置已写入）、`observed`（只读执行，未改配置）、`rejected`（配置未通过校验，未写入）或 `failed`（本次执行失败，未写入）；`config_applied` 表示本次配置是否落盘；`task_revision` 是任务的配置修订号，每次成功写入 +1；`task_status` 是**调用结束后仍然有效**的任务状态（失败时即上一次成功状态）；失败或拒绝时 `error` 给出 `code`、`message`、`field`（如 `holdouts.samples.0.label_ref`）与 `retryable`。配置在写入前完成校验：结构不合法的补丁被拒绝，任务目录保持不变。
+
+发布必须有整册复核：`whole_book` 缺失时 `finalize` 返回 `needs_input` 与 `whole_book_required`，`next_action.action` 为 `advance`；MCP 的 `advance` 会自动写入 `whole_book`（默认 `guided: true`）。门禁与质量级别记在交付物里：`result.json.quality_level` 为 `guided` / `whole_book` / `engine_only`，`result.json.gates_not_checked` 与 `report.coverage.gates` 中的 `not_checked` 表示该门禁本次未判定。
+
 - `topology.json` 保存整册四级关系、原图证据、候选和未决。物理组串键为 `string_id`，印刷重号用 `original_string_id` 回查。声明数为 `declared_module_count`，提取数为 `module_count`。未知单值为 `null`。顺序未知时 `ordered_module_ids` 为 `null`，已证实的成员在 `member_ids`。
 - `report.json` 保存 `coverage`、`validation` 和 `audit`。门禁区分 `pass`、`fail`、`not_checked` 和 `not_applicable`，保留整册范围、普通留样、独立留样、直流、电气和原图计数。手工清单的范围或独立留样可以记录 `not_checked`，并按带未决交付。查看 `audit.paths.unavailable` 可定位缺少路径几何复算的组串。
 - 草稿和准备报告可用 `read_artifact` 读取。原图裁图和叠加由 `view_evidence` 按需返回。发布目录的 `provenance/` 保存可复算快照。
 
 历史复查用 `read_artifact` 的 `audit` 用途，传入任务 ID 和发布 ID。复算使用发布快照及登记的原件，当前任务结果继续保留。参见 [JSON Schema](io-schema.json)。
+若发布之后提取引擎发生过变化，`audit` 会报 `engine_changed` 并只校验登记的证据与产物哈希，不再做逐字节重算，也不会给出串级 `stale` 结论。

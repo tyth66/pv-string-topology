@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Run one source-bound PV topology task and report the outcome as JSON."""
+"""Run one source-bound PV topology task and report the outcome."""
 
-import argparse
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -12,7 +11,6 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
 from tempfile import TemporaryDirectory
 
 from compile_topology import ManifestError, compile_manifest, nonempty, write_json
@@ -78,12 +76,14 @@ def locked_directory(path):
 def outcome(action):
     return {"document_type": "pv_topology_result", "schema_version": TASK_VERSION, "action": action, "status": "failed",
             "sources": {}, "publication_id": None,
-            "diagnostics": [], "next_action": None, "artifacts": {}}
+            "diagnostics": [], "next_action": None, "artifacts": {},
+            "quality_level": None, "gates_not_checked": []}
 
 
-def blocked(result, code, messages, action, *fields):
+def blocked(result, code, messages, action, *fields, guide=None):
     result.update(status="needs_input", next_action={"action": action, "fields": list(fields)})
-    result["diagnostics"].extend({"code": code, "message": message} for message in messages)
+    result["diagnostics"].extend({"code": code, "message": message, **({"guide": guide} if guide else {})}
+                                for message in messages)
 
 
 def artifact(root, path):
@@ -163,6 +163,7 @@ class Run:
         self.draft = self.work / "draft.json"
         self.review_queue_path = self.work / "review-queue.json"
         self.book_report = None
+        self.book = None
         self.assessment = self.work / "scope-assessment.json"
         self.preflight_report = self.work / "preflight-report.json"
         self.inventory = self.engine / "discovery.json"
@@ -325,7 +326,7 @@ class Run:
         assessment = read(self.assessment) if self.assessment.is_file() else {}
         if assessment.get("scope_sha256") != self.scope_key(scope):
             if issues := self.assess_scope(scope):
-                blocked(self.result, "review_scope", issues, "extract", "scope.regions")
+                blocked(self.result, "review_scope", issues, "extract", "scope.regions", guide="calibration")
                 return
             assessment = read(self.assessment)
         mode = self.extraction.get("mode")
@@ -334,7 +335,7 @@ class Run:
             self.write_preflight_report(report)
             fields = ("extraction.mode", "extraction.manifest") if self.source.suffix.lower() == ".pdf" else ("scope.regions",)
             blocked(self.result, "no_vector_regions", ["The assessed scope has no traceable wiring region."],
-                    "extract", *fields)
+                    "extract", *fields, guide="calibration")
             return
         discovery = read(self.inventory)
         regions = self.evidence.input({"regions": scope["regions"]})
@@ -349,8 +350,9 @@ class Run:
         needs_freeze = not (self.cache / HOLDOUT_PLAN_FILE).is_file()
         required = {}
 
-        def need(code, messages, *fields):
-            self.result["diagnostics"].extend({"code": code, "message": message} for message in messages)
+        def need(code, messages, *fields, guide=None):
+            self.result["diagnostics"].extend({"code": code, "message": message, **({"guide": guide} if guide else {})}
+                                              for message in messages)
             required.update(dict.fromkeys(fields))
 
         def report_gaps():
@@ -365,7 +367,7 @@ class Run:
             field = f"extraction.{config_field}" if mode_matches else "extraction.mode"
             message = ("Supply the parameters for the selected regions." if mode_matches
                        else "Select an extraction mode supported by this original.")
-            need("extraction_config_required", [message], field)
+            need("extraction_config_required", [message], field, guide="calibration")
         if not scope["holdouts"]:
             need("holdouts_required", ["Record independent source-read samples for the selected regions."], "holdouts.samples")
         if needs_freeze and "calibration_string_ids" not in self.task.get("holdouts", {}):
@@ -423,7 +425,7 @@ class Run:
                                            if repeated else "Correct the located field and preserve unrelated parameters."))
                 report["calibration_feedback"] = feedback
                 self.result["calibration_feedback"] = feedback
-                need("review_calibration", [message], field)
+                need("review_calibration", [message], field, guide="calibration")
                 report_gaps()
                 return
         try:
@@ -471,7 +473,7 @@ class Run:
         point_issues = []
         self.resolve_samples(profile, prepared if profile["mode"] == "pdf" else None, issues=point_issues)
         if point_issues:
-            need("review_holdouts", point_issues, "holdouts.samples")
+            need("review_holdouts", point_issues, "holdouts.samples", guide="review_rules")
         missing_regions = set()
         if needs_freeze:
             if missing_blocks:
@@ -484,7 +486,7 @@ class Run:
                 profile["scope"], original, self.base, missing_regions=missing_regions,
                 parsed_blocks=details.get("access_blocks", ()),
             )):
-                need("review_holdouts", issues, "holdouts")
+                need("review_holdouts", issues, "holdouts", guide="review_rules")
         for region in details["regions"]:
             anchor = region.get("page", region.get("layout"))
             bounds = tuple(region.get("bounds_pt", region.get("bounds")) or ())
@@ -504,7 +506,7 @@ class Run:
                     issues = [str(exc)]
                 if issues:
                     readable = False
-                    need("invalid_glyph_map", issues, "review.glyph_map")
+                    need("invalid_glyph_map", issues, "review.glyph_map", guide="calibration")
                 else:
                     for region in details["regions"]:
                         for label in region["label_readings"]:
@@ -531,7 +533,7 @@ class Run:
                 if needs_freeze and (issues := pdf_holdout_binding_issues(
                     details["regions"], profile["scope"]["holdouts"], self.original
                 )):
-                    need("review_holdout_binding", issues, "holdouts.samples")
+                    need("review_holdout_binding", issues, "holdouts.samples", guide="review_rules")
             if marked := [region["region_id"] for region in details["regions"]
                           if region.get("crosshatched_component_candidates")]:
                 self.result["diagnostics"].append({
@@ -644,7 +646,16 @@ class Run:
         regions = self.evidence.input(scope.get("regions", []))
         original = self.evidence.sources[self.evidence.default]
         if issues := scope_locator_issues(regions, SourceLocators(original, self.base)):
-            blocked(self.result, "review_scope", issues, "extract", "scope.regions")
+            blocked(self.result, "review_scope", issues, "extract", "scope.regions", guide="calibration")
+            return
+        # Reviewed CAD cable acceptance is validated before the publication gate: a stale digest must be reported
+        # as such instead of being masked by whole_book_required.
+        if "cable_acceptance" in self.review:
+            self.accepted_cable_handles()
+        if action == "finalize" and "whole_book" not in self.task:
+            blocked(self.result, "whole_book_required",
+                    ["Publishing requires the whole-drawing review: run advance, or submit review.whole_book with the "
+                     "task's pages in the extract or finalize call."], "advance", "review.whole_book.pages")
             return
         if "whole_book" in self.task:
             self.book = WholeBookReview(self.evidence, read(self.inventory), scope)
@@ -661,10 +672,15 @@ class Run:
                         self.book.locate(ref)
                     self.book_report["guided_blocker"] = stop
             self.write_book_report()
-            if self.book_report["issues"]:
+            if action == "finalize" and self.book_report["issues"]:
                 blocked(self.result, "whole_book_scope", self.book_report["issues"], "extract",
-                        "review.whole_book.pages", "scope.regions")
+                        "review.whole_book.pages", "scope.regions", guide="review_rules")
                 return
+            if action == "extract" and self.book_report["missing_pages"]:
+                self.result["diagnostics"].append({
+                    "code": "whole_book_pages_pending", "guide": "review_rules",
+                    "message": f"{len(self.book_report['missing_pages'])} original pages or layouts still need their "
+                               "whole-drawing review. Submit review.whole_book.pages before finalize."})
         if action == "finalize":
             changed = [field for field, fingerprint in self.draft_inputs(scope).items()
                        if saved_inputs[field] != fingerprint]
@@ -685,29 +701,11 @@ class Run:
 
     def finish_draft(self, submitted_config):
         finalizing = self.result["action"] == "finalize"
-        if finalizing and "whole_book" not in submitted_config:
-            self.publish(submitted_config)
-            return
         evidence = self.evidence
         topology, rows, coverage = (
             evidence.public_document(role, read(self.engine / PRODUCTS[role]))
             for role in ("topology", "string_review", "coverage")
         )
-        if "whole_book" in submitted_config:
-            self.book_report = reconcile_book(self.book, self.book_report, submitted_config, topology, rows["rows"],
-                                              coverage, self.engine)
-            if self.manual:
-                self.book_report["paths"], issues = path_checks(read(self.engine / PRODUCTS["manifest"]), topology)
-            else:
-                issues = book_sample_issues(self.engine, self.original["sha256"])
-            self.book_report["issues"].extend(issues)
-            self.write_book_report()
-            if finalizing and not self.book_report["issues"] and "guided_blocker" not in self.book_report:
-                self.publish(submitted_config)
-                return
-            rows_path = self.work / "whole-book-strings.json"
-            write_json(rows_path, rows["rows"])
-            add_artifacts(self.result, self.root, {"whole_book_strings": rows_path})
         topology_path = self.work / "topology.json"
         coverage_path = self.work / "coverage.json"
         write_json(topology_path, topology)
@@ -717,13 +715,49 @@ class Run:
         add_artifacts(self.result, self.root, {"draft_topology": topology_path, "review_queue": self.review_queue_path,
                                               "coverage": coverage_path,
                                               "draft_manifest": self.engine / PRODUCTS["manifest"]})
-        if finalizing:
-            blocked(self.result, "whole_book_recheck", self.book_report["issues"], "finalize", "review.whole_book")
         proposal = self.engine / RECEIPTS["cable_proposals"]
         if (not self.manual and not self.review.get("cable_acceptance") and proposal.is_file()
                 and read(proposal)["proposals"]):
             add_artifacts(self.result, self.root, {role: self.engine / RECEIPTS[role]
                                                   for role in ("cable_proposals", "candidate_manifest")})
+        if "whole_book" not in submitted_config:
+            if finalizing:
+                blocked(self.result, "whole_book_required",
+                        ["Publishing requires the whole-drawing review: run advance, or submit review.whole_book with "
+                         "the task's pages in the extract or finalize call."], "advance", "review.whole_book.pages")
+            return
+        if self.book is None:
+            self.book = WholeBookReview(self.evidence, read(self.inventory), submitted_config["scope"])
+            self.book_report = self.book.scope_report(submitted_config["whole_book"].get("pages", []))
+            if submitted_config["whole_book"].get("guided"):
+                self.book_report["guided_pages"], self.book_report["continuation_gaps"] = page_checks(
+                    self.book, submitted_config["whole_book"], self.book_report)
+        self.book_report = reconcile_book(self.book, self.book_report, submitted_config, topology, rows["rows"],
+                                          coverage, self.engine)
+        if self.manual:
+            self.book_report["paths"], issues = path_checks(read(self.engine / PRODUCTS["manifest"]), topology)
+        else:
+            issues = book_sample_issues(self.engine, self.original["sha256"])
+        self.book_report["issues"].extend(issues)
+        self.write_book_report()
+        if finalizing and not self.book_report["issues"] and "guided_blocker" not in self.book_report:
+            self.publish(submitted_config)
+            return
+        rows_path = self.work / "whole-book-strings.json"
+        write_json(rows_path, rows["rows"])
+        add_artifacts(self.result, self.root, {"whole_book_strings": rows_path})
+        if finalizing:
+            blocked(self.result, self.recheck_code(), self.book_report["issues"], "finalize", "review.whole_book",
+                    guide="review_rules")
+
+    def recheck_code(self):
+        """Name the reason a recheck still blocks the publication."""
+        checks = [*self.book_report.get("guided_pages", []), *self.book_report.get("guided_strings", [])]
+        if any(row.get("status") == "stale" for row in checks):
+            return "stale_revision"
+        if any(row.get("status") == "needs_evidence" for row in checks):
+            return "evidence_missing"
+        return "whole_book_recheck"
 
     def draft_artifacts(self):
         snapshot = {role: self.engine / name for role, name in (PRODUCTS | RECEIPTS).items()
@@ -869,7 +903,7 @@ class Run:
             raise TaskError("invalid_task", "Record manual geometry, labels and access in the manifest.")
         if not self.image_source and (self.task["schema_version"] == TASK_VERSION or "scope" in self.task):
             if issues := self.assess_scope(scope):
-                blocked(self.result, "review_scope", issues, "extract", "scope.regions")
+                blocked(self.result, "review_scope", issues, "extract", "scope.regions", guide="calibration")
                 return
             self.write_preflight_report({"mode": mode, "scope_assessment": read(self.assessment)},
                                         ready_to_extract=True)
@@ -1014,11 +1048,12 @@ class Run:
     def config_sha(self):
         return digest(self.checked_configuration())
 
-    def publication_fingerprint(self):
+    def publication_fingerprint(self, mode=None, manual=None):
         files = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
                  for path in SCRIPTS.glob("*.py") if not path.name.startswith("test_")}
-        runtime = None if self.manual else extractor_fingerprint(self.extraction["mode"])
-        return digest({"scripts": files, "runtime": runtime})
+        manual = self.manual if manual is None else manual
+        mode = self.extraction.get("mode") if mode is None else mode
+        return digest({"scripts": files, "runtime": None if manual else extractor_fingerprint(mode)})
 
     def reuse_publication(self, submitted_config):
         current = self.work / "current.json"
@@ -1108,9 +1143,11 @@ class Run:
             if not path.is_file() or source_info(path)["sha256"] != source["sha256"]:
                 issues.append(f"Source {key} no longer matches its publication identity.")
         recomputed = {}
+        engine_changed = None
         try:
             submitted = directory / info["artifacts"]["submitted_config"]["path"]
-            if digest(read(submitted)) != info["config_sha256"]:
+            config = read(submitted)
+            if digest(config) != info["config_sha256"]:
                 issues.append("The submitted configuration does not match the publication receipt.")
             snapshot = directory / "provenance"
             manual = "effective_profile" not in info["artifacts"]
@@ -1119,8 +1156,16 @@ class Run:
             issues.append(f"Cannot recompute published evidence: {exc}")
         else:
             issues.extend(recomputed.pop("issues"))
+            mode = config["extraction"].get("mode")
+            engine = self.publication_fingerprint(mode, manual)
+            if info["extractor_fingerprint"] != engine:
+                engine_changed = info["extractor_fingerprint"]
+                issues.append("The extraction engine changed after this publication; only its recorded evidence "
+                              "can be checked, not a byte-level recomputation.")
             evidence = Evidence({key: {"file": item["path"], "sha256": item["sha256"]}
                                  for key, item in info["sources"].items()}, self.base)
+            recomputed["quality_level"] = ("guided" if config.get("whole_book", {}).get("guided") else
+                                           "whole_book" if "whole_book" in config else "engine_only")
             if not manual:
                 coverage = evidence.public_document("coverage", read(snapshot / PRODUCTS["coverage"]))
                 recomputed["gates"] = {
@@ -1129,8 +1174,7 @@ class Run:
                     for name, value in recomputed["gates"].items() if (key := name.removesuffix("_pass")) in GATES
                 }
             recomputed = evidence.output(recomputed)
-            config = read(submitted)
-            if "whole_book" in config:
+            if "whole_book" in config and engine_changed is None:
                 book = WholeBookReview(evidence, read(snapshot / RECEIPTS["discovery"]), config["scope"])
                 report = book.scope_report(config["whole_book"].get("pages", []))
                 if config["whole_book"].get("guided"):
@@ -1155,18 +1199,22 @@ class Run:
                     unresolved_mppt = any(decision["status"] == "unresolved" for decision in review["mppt"].values())
                     if unresolved_mppt or review["count_conflicts"] or review["scanned_partial_strings"]:
                         recomputed["recomputed_status"] = "review_required"
+            recomputed["gates_not_checked"] = (["whole_book"] if engine_changed is not None else []) + [
+                key for key, gate in recomputed.get("gates", {}).items() if gate["status"] == "not_checked"]
         return recomputed, issues
 
     def audit_failed(self, issues, publication_id=None):
         self.result.update(status="failed", publication_id=publication_id, next_action=None, artifacts={})
-        self.result["diagnostics"].extend({"code": "publication_inconsistent", "message": item} for item in issues)
+        self.result["diagnostics"].extend({"code": "audit_failed", "message": item} for item in issues)
 
     def finish_publication(self, publication_id, info, audited):
         self.result.update(status="completed" if audited["recomputed_status"] == "complete" else "completed_with_unresolved",
                            sources=info["sources"], publication_id=publication_id, next_action=None,
                            artifacts={role: {**info["artifacts"][role],
                                              "path": f"publications/{publication_id}/{info['artifacts'][role]['path']}"}
-                                      for role in ("topology", "report") if role in info["artifacts"]})
+                                     for role in ("topology", "report") if role in info["artifacts"]},
+                           quality_level=audited.get("quality_level"),
+                           gates_not_checked=audited.get("gates_not_checked", []))
         if self.result["action"] == "audit":
             self.result["audit"] = {key: value for key, value in audited.items() if key != "unresolved"}
 
@@ -1183,7 +1231,8 @@ class Run:
 def execute(action, task_path, result, publication_id=None):
     base = task_path.parent
     task = fields(read(task_path), "task", ("schema_version", "source", "output_dir", "reference_sources",
-                                           "scope", "holdouts", "extraction", "review", "whole_book"),
+                                           "scope", "holdouts", "extraction", "review", "whole_book",
+                                           "task_revision"),
                   ("schema_version", "source", "output_dir"))
     if task["schema_version"] not in (VERSION, TASK_VERSION):
         raise TaskError("invalid_task", f"Use task schema_version {TASK_VERSION}.")
@@ -1222,37 +1271,29 @@ def execute(action, task_path, result, publication_id=None):
             write_json(result_path, result)
 
 
+def error_code(exc):
+    """Map one engine exception onto the tool error taxonomy."""
+    if isinstance(exc, TaskError):
+        return exc.code
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return "engine_timeout"
+    if isinstance(exc, subprocess.CalledProcessError):
+        return "engine_error"
+    text = str(exc).lower()
+    if isinstance(exc, (FileNotFoundError, IsADirectoryError)) or any(
+            marker in text for marker in ("failed to open file", "cannot open", "no such file", "not a pdf",
+                                          "is not a valid", "truncated")):
+        return "source_invalid"
+    return "invalid_input_or_io"
+
+
 def record_error(result, exc):
-    code = (exc.code if isinstance(exc, TaskError) else
-            "engine_error" if isinstance(exc, subprocess.CalledProcessError) else "invalid_input_or_io")
+    code = error_code(exc)
     result.update(status="failed", next_action=None)
-    result["diagnostics"].append({"code": code, "message": str(exc)})
+    diagnostic = {"code": code, "message": str(exc)}
+    if isinstance(exc, TaskError) and exc.field is not None:
+        diagnostic["field"] = exc.field
+    elif code == "source_invalid":
+        diagnostic["field"] = "source"
+    result["diagnostics"].append(diagnostic)
 
-
-class TaskParser(argparse.ArgumentParser):
-    def error(self, message):
-        raise TaskError("invalid_command", message)
-
-
-def main(argv=None):
-    parser = TaskParser(description=__doc__)
-    parser.add_argument("action", choices=ACTIONS)
-    parser.add_argument("task", type=Path)
-    parser.add_argument("--publication", help="Audit the named publication using its saved configuration.")
-    result = outcome(None)
-    try:
-        args = parser.parse_args(argv)
-        result["action"] = args.action
-        if (args.action == "audit") != (args.publication is not None):
-            parser.error("Use audit with --publication <ID>.")
-        execute(args.action, args.task.resolve(), result, args.publication)
-    except (OSError, KeyError, ValueError, TypeError) as exc:
-        record_error(result, exc)
-    print(json.dumps(result, ensure_ascii=False, allow_nan=False))
-    if result["status"] == "failed":
-        return 1
-    return 2 if result["status"] == "needs_input" and result["action"] != "discover" else 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

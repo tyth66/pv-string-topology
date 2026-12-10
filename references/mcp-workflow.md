@@ -1,12 +1,16 @@
 # 光伏拓扑 MCP 调用
 
-同一子代理用 `discover` 绑定本次图册，再用 `advance` 推进范围审核、提取、复核和发布。原有 `extract` 与 `finalize` 仍可分别调用。MCP 自动保存配置，子代理提交图纸判断和证据引用。
+工具边界是强类型的（错误码表见 [任务契约](task-contract.md#错误码)）：协议错误（`isError=true`）与业务拒绝共用同一个信封，按 `error.code` 与 `error.field` 处理即可。`discover`/`extract`/`finalize`/`advance` 返回 `TaskResult`（含 `Diagnostic`、`NextAction`、`ArtifactIndex`、`ReviewWork`、`RequestError`），`read_artifact` 返回 `ArtifactResult`，`view_evidence`/`view_evidence_batch` 返回 `EvidenceResult`。输入的 `config` 按 `TaskConfig`（`ReviewConfig`、`WholeBookConfig`、`PageCheck`、`StringCheck`、`Holdouts`）校验，未知字段一律拒绝并回报字段路径，不会被静默忽略；`view_evidence` 的 `request` 同理。
+
+常规路径只有四个工具：`discover` → `advance` → 需要图纸判断时用 `view_evidence_batch` 取证 → 交付时用 `read_artifact` 取正式产物。`extract` 与 `finalize` 保留为兼容与调试入口，调用方不必自己编排它们的顺序。每次返回都带 `stage`（当前流水线阶段）与 `task_revision`；`review_work` 的每一项都回答：为什么（`reason_code`、`why`）、判断什么（`kind`、`items`）、证据在哪（`requests`）、怎么提交（`submission.config_field`）、何时算完成（`completion`）、失败怎么恢复（`recovery`），并用 `work_id`/`revision` 标识该工作项。
+
+同一子代理用 `discover` 绑定本次图册，再用 `advance` 推进范围审核、提取、复核和发布。`extract` 与 `finalize` 可分别提交配置，但**只有整册复核通过才能发布**：任务缺 `whole_book` 时 `finalize` 返回 `whole_book_required`。MCP 自动保存配置，子代理提交图纸判断和证据引用。
 
 | 工具 | 参数 |
 |---|---|
 | `discover` | `source` 为项目内原图路径，`reference_sources` 用来源 ID 对应独立原图路径。特殊 CAD 串号可在此设置 `label_pattern`。返回 `task_id` 和盘点索引。 |
-| `extract` | 用同一个 `task_id` 和 `config` 提交范围、参数和独立样串。有缺项时按 `next_action.fields` 补齐再调用。 |
-| `finalize` | 同一 `task_id` 的整册草稿就绪后，批量提交修订并审计发布。草稿可直接完成时省略 `config`。 |
+| `extract` | 用同一个 `task_id` 和 `config` 提交范围、参数和独立样串。配置在写入前校验：不合法时返回 `request_status=rejected` 与 `error.field`，任务保持不变。有缺项时按 `next_action.fields` 补齐再调用。 |
+| `finalize` | 同一 `task_id` 的整册草稿就绪后，批量提交修订并审计发布。草稿可直接完成时省略 `config`。任务缺 `whole_book` 时以 `whole_book_required` 拦回，改用 `advance` 或先提交整册复核。 |
 | `read_artifact` | 通过 `task_id` 和结果索引中的 `role` 读取 JSON。`section` 指定字段路径，`where` 按字段筛选列表，`offset` 和 `limit` 分页。用 `role: audit` 和 `publication_id` 复算该次发布。 |
 | `view_evidence` | 用 `task_id` 和带 `kind` 的 `request` 调用下表，返回图片或可引用的原图证据。 |
 | `advance` | 用 `task_id` 和可选 `config` 启用整册门禁。执行本次可确定的检查、重跑和发布，直到需要图纸判断或完成。 |
@@ -47,7 +51,7 @@ PDF 串标用原生文字绘制但编码读错时，在 `extraction.parameters.<
 
 `preflight_report.shared_labels_across_pages` 给出不同提取页的同名串标数量和原图定位。用它核对总图、放大详图和实际续页。确认两处画的是同一批物理串后，保留一处作为 `extract`，另一处记为 `reference` 并提交原图依据。
 
-读取文档不需要任务 ID。可用 `role` 为 `skill`、`mcp_workflow`、`task_contract`、`agent_review`、`vector_workflow`、`manifest_format` 或 `io_schema`。文档按行分页，完整技能正文可用 `limit=100`。
+读取文档不需要任务 ID。可用 `role` 为 `skill`（导航）、`workflow`（本文件）、`fields`（任务契约）、`review_rules`（复核规则）、`calibration`（画法与校准）、`manifest_rules`（清单语义）或 `io_schema`。诊断里的 `guide` 字段直接给出该读哪个；文档按行分页，`limit=100` 可一次读完。
 
 ### PDF 校准
 
@@ -67,16 +71,16 @@ PDF 串标用原生文字绘制但编码读错时，在 `extraction.parameters.<
 | `pdf_objects` | 指定 `page`，用 `objects: words` 查原字词框，或用 `objects: paths` 查原路径。支持 `bbox`、路径的 `seqnos` 和分页。要看路径项时传 `include_items: true`。 |
 | `pdf_table_grid` | `blocks` 每项含 `id`、`page`、`bbox` 和 `columns`。返回定位后的行列、叠加图和 `grid_id`。 |
 | `pdf_table_rows` | `rows` 是原图转录数组。可按 `grid_id` 加块 ID 和行号定位，也可直接提交字段框。返回可直接提交到 `review.access` 的 `access` 数组。 |
-| `pdf_native_access` | 读取已在本任务 `extraction.calibration.access_tables` 配置的原生接入表。 |
+| `pdf_native_access` | 读取已在本任务 `extraction.calibration.access_tables` 配置的原生接入表。省略 `table_id` 时先返回表的摘要与 `table_ids`，再用 `table_id` 取该表的行（`offset`/`limit`/`select_fields` 分页）；每页都带 `next_request` 供直接续读。 |
 | `bitmap` | `bbox` 是原图像素框，省略时查看整图。返回图像以及原图和展示的像素尺寸。 |
 | `cad_view` | `layout` 必填，可加 WCS `bbox`、`layers`、`handles`。返回布局图片和所列实体。DWG 默认使用本次绑定的 DXF 转换件。 |
 | `cad_entities` | 指定 `layout` 和 `types`，可用 `layers`、`text_pattern` 和分页筛查原图实体及句柄。 |
-| `cad_access` | 指定 `layout` 和 `table_layer`，可加 `text_layer` 及 `line_tolerance`。返回表头与逐串候选，可用于正式提取前读表。 |
+| `cad_access` | 指定 `layout` 和 `table_layer`，可加 `text_layer` 及 `line_tolerance`。省略 `table_id` 时先返回表的摘要（`table_id`、表头定位、行数），再用 `table_id` 取逐串行（`offset`/`limit`/`select_fields`）；每页都带 `next_request`，单行超预算时给出可选 `select_fields` 与 `keys`。 |
 | `cad_proposal` | 用 `handle` 查看候选叠加和提案摘要。确认后用相同摘要及句柄填入 `review.cable_acceptance`。 |
 | `draft_overlay` | 草稿阶段查看组件轮廓与提取线迹。PDF 指定 `page`，同页有多图框时可用 `offset`。CAD 返回草稿绘图范围。 |
-| `path` | 用 `string_id` 及可选 `module_ids` 查看草稿中源线迹的组件内穿和中心距离。 |
+| `path` | 用 `string_id` 及可选 `module_ids` 查看草稿中源线迹的组件内穿和中心距离。按组件分页（`offset`/`limit`/`select_fields`），返回 `next_request`。 |
 
-PDF 和位图取证默认使用 `main`。外部参考件通过可选的 `source_id` 指定。坐标、表格定位和原图判定规则见 `task_contract` 与 `agent_review`。
+PDF 和位图取证默认使用 `main`。外部参考件通过可选的 `source_id` 指定。坐标、表格定位和原图判定规则见 `fields` 与 `review_rules`。
 
 ## 发布结果
 
@@ -86,12 +90,12 @@ PDF 和位图取证默认使用 `main`。外部参考件通过可选的 `source_
 
 ## 自主复核批次
 
-首次用 `advance(task_id, config={"review":{"whole_book":{"guided":true,"source_first":true}}})` 启用原图先行复核。已有调用继续按原字段执行。启用后，在 `advance.review_work` 或 `read_artifact(role="review_work")` 看最先需要处理的工作。引用其中的 `section` 在 `whole_book_review` 中分页读取明细。同一个任务保存所有已提交的批次。
+`discover` 已在任务里建立 `whole_book`（`guided: false, source_first: false, pages: [], page_checks: [], string_checks: []`），发布前必须补齐 `pages`、`census` 与 `access_checks`。需要原图先行复核时，用 `advance(task_id, config={"review":{"whole_book":{"guided":true,"source_first":true}}})` 在首个草稿前启用（启用后不可关闭）。启用后，在 `advance.review_work` 或 `read_artifact(role="review_work")` 看最先需要处理的工作：`kind` 指明要提交什么——`pages`/`page_checks`/`string_checks` 对应同名字段，`census`/`access_checks` 清整册缺口，`resolve_route`/`resolve_inverter`/`resolve_mppt` 表示该串前置证据不足（成员未知、缺逆变器、MPPT 未处理），其 `items[].needs` 说明要补什么、`items[].fields` 给出具体提交路径（`extraction.manifest`、`review.inverter_groups`、`review.whole_book.inferences` 等），此时提交 `string_checks` 不会生效；`resolve_difference` 表示复核结论与草稿不一致需重读；`blocked` 表示已记录 `whole_book.blocker`。可复核的串优先于前置缺口：已被整册决定记录的串（含草稿 `mppt_status` 为 `unresolved`）先走复核，只有没有任何可复核串时才要求补前置证据。引用其中的 `section` 在 `whole_book_review` 中分页读取明细。同一个任务保存所有已提交的批次。
 
 | 字段 | 每条记录 |
 |---|---|
 | `page_checks` | `target` 和 `revision` 使用 `guided_pages` 返回值。用 MCP 的原页或全布局证据提交 `source_ref` 和 `reason`。PDF 和位图使用完整原图框，CAD 使用来源 ID 和布局。显式提交从第二轮读图得到的 `wiring`、`access`、`continuations`，无则传空数组。可复用已核对的区域定位。 |
-| `string_checks` | `string_id` 和 `revision` 来自 `guided_strings`。每条填写 `label_ref`、`route_ref`、`inverter_id`、`inverter_refs`、`mppt`、`mppt_status`、`mppt_refs`、`reason`。原图先行模式以 `ordered_module_refs` 或矢量 PDF 的 `ordered_module_points` 表达独立读取的组件顺序，坐标沿用原页显示坐标。扫描部分路径填可见成员顺序。原有 guided 调用仍可提交 `module_ids`。 |
+| `string_checks` | 轮次计划给出 `requests`（要取的证据）、`assignment`（每个请求覆盖哪些 `string_ids`）、`images`（本轮的图片预算）、`deferred` 与 `note`（四张图覆盖不完同区组串时，剩余串留到下一轮）。`string_id` 和 `revision` 来自 `guided_strings`。原图先行模式下 `guided_strings` 不返回 `expected`，但每条带 `label_ref`、`route_ref` 与 `evidence_refs`（该串要读的接入行等原始定位），据此取证即可。每条填写 `label_ref`、`route_ref`、`inverter_id`、`inverter_refs`、`mppt`、`mppt_status`、`mppt_refs`、`reason`。原图先行模式以 `ordered_module_refs` 或矢量 PDF 的 `ordered_module_points` 表达独立读取的组件顺序，坐标沿用原页显示坐标。扫描部分路径填可见成员顺序。原有 guided 调用仍可提交 `module_ids`。 |
 | `blocker` | 证据用尽且阻止发布时提交 `reason`、非空 `source_refs` 及适用的 `string_ids`。记录会保存在 `whole_book_review.guided_blocker` 和结果诊断中。用 `blocker: null` 恢复处理。 |
 
 `page_checks` 按来源和页或布局合并，`string_checks` 按物理串 ID 合并，只提交本批更新。原有 `pages`、`census`、`access_checks`、`inferences` 和 `mppt_unresolved` 仍按原契约提交。启用后逐串确认使用 `string_checks`。测试全量重核时可提交 `reset_string_checks: true` 清空既有逐串确认。

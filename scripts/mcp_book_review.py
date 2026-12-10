@@ -50,11 +50,157 @@ def view_request(ref):
     return {"kind": "bitmap", **{key: ref[key] for key in ("source_id", "bbox") if key in ref}}
 
 
+WORK_META = {
+    "pages": {
+        "reason_code": "page_not_reviewed",
+        "why": "Every page or layout of the booklet needs one reasoned original review before extraction may publish.",
+        "submission": {"config_field": "review.whole_book.pages",
+                       "shape": "one entry per page or layout with source_ref, reason and wiring/access/continuations"},
+        "completion": "One entry per page or layout; advance then asks for page_checks or starts extraction.",
+        "recovery": "A rejected entry reports error.field; resubmit it with the revision read from whole_book_review.",
+    },
+    "page_checks": {
+        "reason_code": "page_not_rechecked",
+        "why": "Each registered page or layout needs a second full read that contradicts or confirms the first one.",
+        "submission": {"config_field": "review.whole_book.page_checks",
+                       "shape": "target, revision, source_ref of the full page and the three area lists"},
+        "completion": "Every guided page is checked or different; advance then moves to census and string checks.",
+        "recovery": "Re-read the original page and resubmit with the current revision from guided_pages.",
+    },
+    "continuations": {
+        "why": "A wiring area continues on another page or layout that is not registered yet.",
+        "submission": {"config_field": "review.whole_book.pages[].continuations",
+                       "shape": "locator of the destination area, registered under its own page"},
+        "completion": "Every continuation locator falls inside a registered wiring area.",
+        "recovery": "Register the missing page and resubmit the continuation list.",
+    },
+    "census": {
+        "why": "The wiring areas must be recounted from the original and reconciled with the draft.",
+        "submission": {"config_field": "review.whole_book.census",
+                       "shape": "one entry per wiring area with source_ref and the string_ids seen there"},
+        "completion": "Each wiring area has exactly one census entry matching the original count.",
+        "recovery": "Re-open the area with view_evidence and resubmit its string list.",
+    },
+    "access_checks": {
+        "why": "Every access table or schedule needs a second read of the printed rows.",
+        "submission": {"config_field": "review.whole_book.access_checks",
+                       "shape": "one entry per access area with source_ref and reason"},
+        "completion": "Each registered access area has one reasoned second check.",
+        "recovery": "Read the table again with view_evidence and resubmit the check.",
+    },
+    "access": {
+        "why": "The draft cites access blocks that are not registered as an original area yet.",
+        "submission": {"config_field": "review.whole_book.pages[].access",
+                       "shape": "locator of the access block, registered under its own page"},
+        "completion": "Every cited access block lies inside a registered access area.",
+        "recovery": "Register the block with its page and resubmit the page entry.",
+    },
+    "string_checks": {
+        "why": "Each string needs an independent original read before its electrical relation is settled.",
+        "submission": {"config_field": "review.whole_book.string_checks",
+                       "shape": "string_id, revision, reason plus the independently read order and device evidence"},
+        "completion": "Every listed string submits a check whose revision matches the current draft.",
+        "recovery": "Re-read the original and resubmit with the revision from guided_strings.",
+    },
+    "resolve_route": {
+        "why": "The draft has no ordered members or traced route for this string, so nothing is reviewable yet.",
+        "submission": {"config_field": "extraction.manifest", "shape": "ordered members and the series route"},
+        "completion": "The string gains an ordered route; it then appears under string_checks.",
+        "recovery": "If the trace is wrong, re-extract the region with corrected parameters.",
+    },
+    "resolve_inverter": {
+        "why": "No inverter is confirmed from the original for this string.",
+        "submission": {"config_field": "review.inverter_groups",
+                       "shape": "group to inverter mapping, or labels[].inverter_claims in extraction.manifest"},
+        "completion": "The string carries a confirmed inverter with an original locator.",
+        "recovery": "Read the device statement again with view_evidence before resubmitting.",
+    },
+    "resolve_mppt": {
+        "why": "The MPPT of this string is still pending or unresolved, so a string check cannot settle it.",
+        "submission": {"config_field": "review.whole_book.inferences",
+                       "shape": "candidates plus constraints, or review.whole_book.mppt_unresolved"},
+        "completion": "Each listed string has a decided MPPT or a recorded unresolved reason.",
+        "recovery": "If the drawing does not state it, record mppt_unresolved with the source_refs you checked.",
+    },
+    "resolve_difference": {
+        "why": "The submitted check disagreed with the draft for this string.",
+        "submission": {"config_field": "review.whole_book.string_checks",
+                       "shape": "the same check shape with the fields that differed corrected"},
+        "completion": "The re-read matches the draft or records the difference with current evidence.",
+        "recovery": "Inspect the named differences in guided_strings before resubmitting.",
+    },
+    "blocked": {
+        "why": "The task recorded a whole_book.blocker: the booklet evidence is exhausted for the named strings.",
+        "submission": {"config_field": "review.whole_book.blocker", "shape": "null to resume after new evidence"},
+        "completion": "The blocker is cleared and advance continues.",
+        "recovery": "Report the blocker to the caller when no further original evidence exists.",
+    },
+    "configuration": {
+        "why": "The task still needs configuration fields before extraction can run.",
+        "submission": {"config_field": "next_action.fields", "shape": "the listed fields"},
+        "completion": "All listed fields are submitted and the stage advances.",
+        "recovery": "A rejected field reports error.field with the exact path to fix.",
+    },
+}
+STAGES = {"pages": "whole_book_pages", "page_checks": "page_review", "continuations": "continuations",
+          "census": "census", "access_checks": "access_review", "access": "access_registration",
+          "string_checks": "string_review", "resolve_route": "route_evidence",
+          "resolve_inverter": "inverter_evidence", "resolve_mppt": "mppt_evidence",
+          "resolve_difference": "string_reread", "blocked": "blocked", "configuration": "configuration"}
+
+
+def pipeline_stage(result):
+    """Name the pipeline stage this reply is at, so callers need not infer it from fields."""
+    status = result.get("status")
+    if status in ("completed", "completed_with_unresolved"):
+        return "published"
+    if status == "failed":
+        return "failed"
+    work = result.get("review_work")
+    if isinstance(work, dict) and work.get("kind") in STAGES:
+        return STAGES[work["kind"]]
+    for field in (result.get("next_action") or {}).get("fields", []):
+        if field.startswith("scope"):
+            return "scope"
+        if field.startswith("holdouts"):
+            return "holdouts"
+        if field.startswith("extraction"):
+            return "calibration"
+        if field.startswith("review.glyph_map"):
+            return "glyph_map"
+        if field.startswith("review.whole_book"):
+            return "whole_book_review"
+    return "draft_review" if status == "needs_review" else "configuration"
+
+
+REASON_CODES = {
+    "route": "route_evidence_missing",
+    "inverter": "inverter_evidence_missing",
+    "mppt": "mppt_evidence_missing",
+}
+REVIEW_REASONS = {"stale": "check_revision_stale", "different": "review_disagrees_with_draft",
+                  "pending": "string_not_reviewed"}
+
+
+def annotate_work(plan):
+    """Attach the six answers a caller needs: why, what, where, how to submit, when it is done, how to recover."""
+    meta = WORK_META.get(plan.get("kind"), {})
+    plan.update({key: value for key, value in meta.items()})
+    plan["work_id"] = revision({"kind": plan.get("kind"), "section": plan.get("section"),
+                                "items": [item.get("string_id") or item.get("target") for item in plan.get("items", [])],
+                                "remaining": plan.get("remaining")})
+    plan["revision"] = revision({"work_id": plan["work_id"], "requests": plan.get("requests"),
+                                 "deferred": plan.get("deferred")})
+    return plan
+
 def next_review_work(result, report):
     if result["status"] in ("completed", "completed_with_unresolved", "failed"):
         return None
     if "guided_blocker" in report:
-        return {"kind": "blocked", "section": ["guided_blocker"]}
+        return annotate_work({"kind": "blocked", "section": ["guided_blocker"], "items": []})
+    if "guided_pages" not in report and report.get("missing_pages"):
+        return annotate_work({"kind": "pages", "remaining": len(report["missing_pages"]),
+                              "section": ["missing_pages"], "items": report["missing_pages"][:4]})
     pages = report.get("guided_pages", [])
     queue = [
         ("pages", "guided_pages", [row for row in pages if row["status"] == "unreviewed"]),
@@ -66,17 +212,136 @@ def next_review_work(result, report):
     ]
     for kind, section, items in queue:
         if items:
-            return {"kind": kind, "remaining": len(items), "section": [section], "items": items[:4]}
+            return annotate_work({"kind": kind, "remaining": len(items), "section": [section], "items": items[:4]})
     strings = [row for row in report.get("guided_strings", []) if row["status"] != "checked"]
     if strings:
-        first = strings[0]
-        batch = [row for row in strings if row["zone_ref"] == first["zone_ref"]][:12]
-        items = [{key: row[key] for key in ("string_id", "revision", "status")} for row in batch]
-        refs = [first["zone_ref"], *(ref for row in batch for ref in row.get("expected", {}).get("mppt_refs", []))]
-        requests = {revision(request): request for request in map(view_request, filter(None, refs))}
-        return {"kind": "string_checks", "remaining": len(strings), "section": ["guided_strings"],
-                "requests": list(requests.values())[:4], "items": items}
-    return {"kind": "configuration", "fields": (result["next_action"] or {}).get("fields", [])}
+        return annotate_work(string_work(strings, report.get("access") or report.get("unregistered_access_blocks")
+                                         or ()))
+    return annotate_work({"kind": "configuration", "section": ["next_action.fields"],
+                          "items": [], "fields": (result["next_action"] or {}).get("fields", [])})
+
+
+MISSING_EVIDENCE = {
+    "route": ("resolve_route",
+              "Submit the missing ordered members and their series route: extraction.manifest for manual work, or "
+              "re-extract the region when the trace is wrong.",
+              ["extraction.manifest", "scope.regions", "extraction.parameters"]),
+    "inverter": ("resolve_inverter",
+                 "Submit the inverter the original shows for this string: labels[].inverter_claims in "
+                 "extraction.manifest, or review.inverter_groups for a reviewed group mapping.",
+                 ["extraction.manifest", "review.inverter_groups"]),
+    "mppt": ("resolve_mppt",
+             "Decide the MPPT from the original and submit review.whole_book.inferences, or record "
+             "review.whole_book.mppt_unresolved when the drawing does not settle it.",
+             ["review.whole_book.inferences", "review.whole_book.mppt_unresolved"]),
+}
+REVIEW_KINDS = {"stale": "string_checks", "different": "resolve_difference", "pending": "string_checks"}
+
+
+def missing_evidence(row):
+    """Return the prerequisites that block this string, in the order they must be resolved."""
+    expected = row.get("expected") or {}
+    if not expected:
+        return ["route"]
+    issues = []
+    if not expected.get("route_ref") or not expected.get("module_ids"):
+        issues.append("route")
+    if not expected.get("inverter_id"):
+        issues.append("inverter")
+    if expected.get("mppt_status") in ("pending", "unresolved"):
+        issues.append("mppt")
+    return issues
+
+
+IMAGE_BUDGET = 4
+
+
+def request_images(request):
+    """Images one evidence request yields; mirrors the budget view_evidence_batch enforces."""
+    kind = request.get("kind")
+    if kind == "image":
+        return len(request.get("roles") or ()) or 1
+    if kind == "pdf_crops":
+        return len(request.get("crops") or ()) or IMAGE_BUDGET
+    if kind == "pdf_table_grid":
+        return len(request.get("blocks") or ()) or 1
+    return 1
+
+
+def row_evidence(row, access_areas=()):
+    """Original locators a reviewer must open: the wiring zone plus the access evidence of this string."""
+    expected = row.get("expected") or {}
+    own = [*(row.get("evidence_refs") or ()), *expected.get("mppt_refs", ())]
+    refs = [row["zone_ref"], *own, *(() if own else access_areas)]
+    return [ref for ref in {revision(ref): ref for ref in refs if ref}.values()]
+
+
+def review_batch(ready, access_areas=()):
+    """Plan one review round: the requests to fetch, which strings each covers, and what must wait."""
+    first = ready[0]
+    batch = [row for row in ready if row["zone_ref"] == first["zone_ref"]][:12]
+    kind = REVIEW_KINDS.get(first["status"], "string_checks")
+    requests, index_of = [], {}
+    covered, deferred, images = [], [], 0
+    for row in batch:
+        needed, fetch, budget = [], [], images
+        for ref in row_evidence(row, access_areas):
+            key = revision(ref)
+            if key not in index_of:
+                request = view_request(ref)
+                budget += request_images(request)
+                if len(requests) >= IMAGE_BUDGET or budget > IMAGE_BUDGET:
+                    needed = None
+                    break
+                fetch.append((key, request))
+            needed.append(key)
+        if needed is None:
+            deferred.append(row["string_id"])
+            continue
+        for key, request in fetch:
+            index_of[key] = len(requests)
+            requests.append(request)
+            images += request_images(request)
+        covered.append({"row": row, "request_keys": needed})
+    assignment = []
+    for key, index in index_of.items():
+        assignment.append({"request": index, "image_count": request_images(requests[index]),
+                           "string_ids": sorted({row["string_id"] for row, keys in
+                                                 ((c["row"], c["request_keys"]) for c in covered) if key in keys})})
+    items = [{**{key: entry["row"][key] for key in ("string_id", "revision", "status")},
+              "reason_code": REVIEW_REASONS.get(entry["row"]["status"], "string_not_reviewed")}
+             for entry in covered]
+    plan = {"kind": kind, "remaining": len(ready), "section": ["guided_strings"],
+            "requests": requests, "assignment": assignment, "images": images, "items": items}
+    if deferred:
+        plan["deferred"] = deferred
+        plan["note"] = (f"{len(requests)} requests cover {len(items)} strings in this zone; another round is "
+                        f"needed for {len(deferred)} more.")
+    return plan
+
+def string_work(strings, access_areas=()):
+    """Split unresolved strings by the dependency that actually blocks them."""
+    blocked, ready = [], []
+    for row in strings:
+        issues = missing_evidence(row) if row["status"] == "needs_evidence" else []
+        if not issues:
+            ready.append(row)
+            continue
+        # Only needs_evidence rows schedule their prerequisite: a row the reconciler left reviewable carries the
+        # recorded decision (draft mppt plus whole-book inference or unresolved record), so reviewing it settles
+        # the row while a prerequisite would keep sending the caller back to unused evidence.
+        kinds, needs, fields = zip(*(MISSING_EVIDENCE[issue] for issue in issues))
+        blocked.append({"string_id": row["string_id"], "status": row["status"], "kind": kinds[0],
+                        "reason_code": REASON_CODES[issues[0]], "revision": row["revision"],
+                        "needs": list(dict.fromkeys(needs)),
+                        "fields": list(dict.fromkeys(field for group in fields for field in group))})
+    if ready:
+        return review_batch(ready, access_areas)
+    for kind in ("resolve_route", "resolve_inverter", "resolve_mppt"):
+        group = [item for item in blocked if item["kind"] == kind]
+        if group:
+            return {"kind": kind, "remaining": len(group), "section": ["guided_strings"], "items": group[:4]}
+    raise ValueError("Unresolved strings must carry either a blocking prerequisite or a review state.")
 
 
 def page_checks(book, review, report):
@@ -256,7 +521,10 @@ def string_checks(book, review, report, topology, rows, manifest, config, zones)
         item = {"string_id": sid, "revision": fingerprint, "status": "pending",
                 "zone_ref": zone}
         if source_first:
-            item.update(label_ref=row["label_ref"], route_ref=row["route_ref"])
+            # The pending conclusion stays hidden, but the reviewer still needs the original evidence entry
+            # points: the label, the traced route and the access rows that carry the device statement.
+            item.update(label_ref=row["label_ref"], route_ref=row["route_ref"],
+                        evidence_refs=list({revision(ref): ref for ref in access_refs}.values()))
         else:
             item["expected"] = expected
         items.append(item)

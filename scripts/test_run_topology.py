@@ -1,9 +1,7 @@
-"""Exercise the public task CLI and verify its delivery contract."""
+"""Exercise the task orchestration API and verify its delivery contract."""
 
 import json
 from pathlib import Path
-import subprocess
-import sys
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -12,6 +10,7 @@ from PIL import Image
 import pymupdf
 
 from inspect_source import source_info
+from run_topology import execute, outcome
 from test_compile_topology import sample
 
 
@@ -23,13 +22,13 @@ class TaskCLI:
         self.task = {"schema_version": "2.0", "source": {"path": drawing.name},
                      "output_dir": self.root.name, **values}
 
-    def call(self, action, code=0, *options):
+    def call(self, action, code=0, publication=None):
         self.path.write_text(json.dumps(self.task), encoding="utf-8")
-        entry = Path(__file__).with_name("run_topology.py")
-        process = subprocess.run([sys.executable, str(entry), action, str(self.path), *options],
-                                 cwd=self.root.parent.parent, capture_output=True, text=True)
-        self.test.assertEqual(process.returncode, code, process.stdout + process.stderr)
-        result = json.loads(process.stdout)
+        result = outcome(action)
+        execute(action, self.path.resolve(), result, publication)
+        status = result["status"]
+        expected = 1 if status == "failed" else 2 if status == "needs_input" and action != "discover" else 0
+        self.test.assertEqual(expected, code, json.dumps(result, ensure_ascii=False))
         if action != "audit":
             self.test.assertEqual(result, json.loads((self.root / "result.json").read_text()))
         for item in result["artifacts"].values():
@@ -69,7 +68,7 @@ class TaskContractTests(unittest.TestCase):
             self.assertEqual(bad["diagnostics"][0]["code"], "source_changed")
             self.assertFalse(bad["artifacts"])
 
-    def test_pdf_source_can_publish_a_manual_manifest(self):
+    def test_pdf_manual_manifest_reaches_review_before_the_whole_book_gate(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)
             drawing = root / "plan.pdf"
@@ -92,17 +91,19 @@ class TaskContractTests(unittest.TestCase):
             task.task["scope"] = {"regions": [{"pages": [1, 2], "decision": "reference", "reason": "Drawing notes",
                 "evidence": {"labels": "unchecked", "series_wiring": "unchecked", "string_access": "unchecked"}}]}
             self.assertEqual(task.call("finalize", 2)["diagnostics"][0]["code"], "draft_required")
-            self.assertEqual(task.call("extract")["status"], "needs_review")
-            delivery = task.call("finalize")
-            self.assertEqual(delivery["status"], "completed_with_unresolved")
-            gates = task.load(delivery, "report")["coverage"]["gates"]
+            draft = task.call("extract")
+            self.assertEqual(draft["status"], "needs_review")
+            gates = task.load(draft, "coverage")["gates"]
             self.assertEqual(gates["source_count"]["status"], "pass")
             self.assertEqual(gates["independent_holdout"]["status"], "not_checked")
-            ref = task.load(delivery, "topology")["labels"][0]["source_ref"]
+            ref = task.load(draft, "draft_topology")["labels"][0]["source_ref"]
             self.assertEqual((ref["source_id"], ref["page"]), ("main", 2))
-            task.task["extraction"] = {"mode": "pdf"}
-            self.assertEqual(task.call("audit", 0, "--publication", delivery["publication_id"])["status"],
-                             "completed_with_unresolved")
+            blocked = task.call("finalize", 2)
+            self.assertEqual(blocked["status"], "needs_input")
+            self.assertIn("whole_book_required", [item["code"] for item in blocked["diagnostics"]])
+            self.assertEqual(blocked["next_action"], {"action": "advance", "fields": ["review.whole_book.pages"]})
+            self.assertIsNone(blocked["publication_id"])
+            self.assertFalse((task.root / "publications").exists())
 
     def test_scope_routes_label_only_pdf_to_manual_without_preparing_geometry(self):
         with TemporaryDirectory() as temp:
@@ -214,7 +215,7 @@ class TaskContractTests(unittest.TestCase):
             self.assertEqual([r["page"] for r in changed_report["calibration_candidates"]["regions"]], [1])
 
 
-    def test_image_publication_revisions_and_audit(self):
+    def test_image_draft_revisions_and_the_whole_book_gate(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)
             drawing = root / "plan.png"
@@ -251,40 +252,20 @@ class TaskContractTests(unittest.TestCase):
             receipt_path.write_text(json.dumps(receipt))
             task.path_for(reused, "review_queue").write_text(json.dumps(queue))
 
-            finished = task.call("finalize")
-            self.assertIn("draft_reused", [item["code"] for item in finished["diagnostics"]])
-            self.assertEqual(finished["status"], "completed_with_unresolved")
-            self.assertIsNone(finished["next_action"])
-            self.assertEqual(set(finished["artifacts"]), {"topology", "report"})
-            publication = task.path_for(finished, "topology").parent
-            self.assertEqual({path.name for path in publication.iterdir() if path.is_file()},
-                             {"topology.json", "report.json"})
-            self.assertEqual(task.load(finished, "topology"), topology)
-            report = task.load(finished, "report")
-            self.assertEqual(report["coverage"]["gates"]["independent_holdout"]["status"], "not_checked")
-            self.assertEqual(report["audit"]["recomputed_status"], "review_required")
-            self.assertEqual(task.call("finalize")["publication_id"], finished["publication_id"])
-            manifest["labels"][0]["source_ref"]["source_id"] = "unregistered"
-            manifest_file.write_text(json.dumps(manifest))
-            failed = task.call("finalize", 1)
-            self.assertFalse(failed["artifacts"])
-            self.assertIsNone(failed["publication_id"])
-            named = task.call("audit", 0, "--publication", finished["publication_id"])
-            self.assertEqual(named["status"], "completed_with_unresolved")
-            self.assertEqual(named["publication_id"], finished["publication_id"])
-            self.assertEqual(json.loads((task.root / "result.json").read_text()), failed)
+            finished = task.call("finalize", 2)
+            self.assertEqual(finished["status"], "needs_input")
+            self.assertIn("whole_book_required", [item["code"] for item in finished["diagnostics"]])
+            self.assertEqual(finished["next_action"], {"action": "advance", "fields": ["review.whole_book.pages"]})
+            self.assertIsNone(finished["publication_id"])
+            self.assertFalse((task.root / "publications").exists())
 
-            manifest["labels"][0]["source_ref"]["source_id"] = "main"
             manifest["labels"][0]["source_ref"]["bbox"] = [2, 51, 15, 60]
             manifest_file.write_text(json.dumps(manifest))
-            second = task.call("finalize")
-            self.assertNotEqual(finished["publication_id"], second["publication_id"])
-            self.assertTrue(task.path_for(finished, "topology").is_file())
-            task.path_for(second, "report").write_text("{}")
-            audit = task.call("finalize", 1)
-            self.assertEqual(audit["status"], "failed")
-            self.assertIn("report", audit["diagnostics"][0]["message"])
-            self.assertNotIn("topology", audit["artifacts"])
+            revised = task.call("extract")
+            self.assertEqual(revised["status"], "needs_review")
+            self.assertNotIn("draft_reused", [item["code"] for item in revised["diagnostics"]])
+            self.assertEqual(task.load(revised, "draft_topology")["labels"][0]["source_ref"]["bbox"],
+                             [2, 51, 15, 60])
 
 
     def test_cad_repeated_extract_requires_the_digest_of_the_reviewed_proposal(self):
@@ -358,10 +339,13 @@ class TaskContractTests(unittest.TestCase):
             self.assertEqual(rejected["diagnostics"][0]["code"], "proposal_changed")
             self.assertIsNone(rejected["publication_id"])
             acceptance["proposal_sha256"] = accepted_hash
-            accepted = task.call("finalize")
-            self.assertEqual(accepted["status"], "completed_with_unresolved")
-            self.assertIsNone(accepted["next_action"])
-            topology = task.load(accepted, "topology")
+            blocked = task.call("finalize", 2)
+            self.assertEqual(blocked["status"], "needs_input")
+            self.assertIn("whole_book_required", [item["code"] for item in blocked["diagnostics"]])
+            self.assertEqual(blocked["next_action"], {"action": "advance", "fields": ["review.whole_book.pages"]})
+            self.assertIsNone(blocked["publication_id"])
+            self.assertFalse((task.root / "publications").exists())
+            topology = task.load(draft, "draft_topology")
             rows = {row["string_id"]: row for row in topology["strings"]}
             self.assertEqual(len(rows["A1-02"]["ordered_module_ids"]), 3)
             index, = [i for i, issue in enumerate(topology["unresolved"])

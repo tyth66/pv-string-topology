@@ -82,7 +82,7 @@ def render(pdf, manifest, requested_pages, output, max_side, max_scale=4, *, lab
     return paths
 
 
-def main():
+def parser_for():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pdf", type=Path)
     parser.add_argument("manifest", type=Path, help="Manifest produced by extract_pdf_strings.py build")
@@ -90,19 +90,22 @@ def main():
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--max-side", type=int, default=1800)
     parser.add_argument("--max-scale", type=float, default=4)
-    args = parser.parse_args()
-    if args.max_side <= 0:
-        parser.error("--max-side must be positive")
-    if args.max_scale <= 0:
-        parser.error("--max-scale must be positive")
-    manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+    return parser
+
+
+def run(options):
+    manifest = json.loads(options.manifest.read_text(encoding="utf-8"))
     try:
-        for path in render(args.pdf, manifest, args.page, args.out_dir, args.max_side, args.max_scale):
+        for path in render(options.pdf, manifest, options.page, options.out_dir, options.max_side,
+                           options.max_scale):
             print(path)
-    except FileExistsError:
-        parser.error("--out-dir must be a new directory")
-    except ValueError as exc:
-        parser.error(str(exc))
+    except (FileExistsError, ValueError) as exc:
+        raise SystemExit(str(exc)) from None
+    return 0
+
+
+def main():
+    return run(parser_for().parse_args())
 
 
 if __name__ == "__main__":

@@ -5,7 +5,9 @@ import argparse
 from contextlib import contextmanager
 from contextvars import ContextVar
 import hashlib
+import importlib
 from importlib.metadata import version
+from io import StringIO
 import json
 from pathlib import Path
 import re
@@ -13,6 +15,7 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from contextlib import redirect_stdout
 
 from compile_topology import compile_file, topology_output_paths, write_json
 from drawing_regions import cad_regions, validate_regions
@@ -72,36 +75,52 @@ def engine_logs(path):
         RUN_LOG.reset(token)
 
 
+IN_PROCESS_SCRIPTS = {
+    "extract_pdf_strings.py": ("extract_pdf_strings", "parser_for", "run"),
+    "extract_dxf_strings.py": ("extract_dxf_strings", "parser_for", "run"),
+    "extract_dxf_segmented.py": ("extract_dxf_segmented", "parser_for", "run"),
+    "read_dxf_access_tables.py": ("read_dxf_access_tables", "parser_for", "run"),
+    "review_dxf_candidates.py": ("review_dxf_candidates", "parser_for", "run"),
+    "render_pdf_source_overlay.py": ("render_pdf_source_overlay", "parser_for", "run"),
+}
+
+
 def run_script(script, *args, output=None, valid=(0,)):
+    """Run one extraction or review script in this process and return its exit code."""
+    module_name, parser_name, run_name = IN_PROCESS_SCRIPTS[script]
+    module = importlib.import_module(module_name)
     command = [sys.executable, str(SCRIPTS / script), *map(str, args)]
     log_dir = RUN_LOG.get()
     log_path = None
     if log_dir is not None:
         log_dir.mkdir(parents=True, exist_ok=True)
         log_path = log_dir / (Path(script).stem + ".log")
-        with log_path.open("a", encoding="utf-8") as stream:
-            stream.write("# " + " ".join(command) + "\n")
-    if output is not None:
-        try:
-            with output.open("w", encoding="utf-8") as stream:
-                result = subprocess.run(command, stdout=stream, stderr=subprocess.PIPE, text=True)
-        finally:
-            if log_path is not None and output.is_file():
-                with log_path.open("a", encoding="utf-8") as stream:
-                    stream.write(output.read_text(encoding="utf-8"))
-    elif log_path is not None:
-        with log_path.open("a", encoding="utf-8") as stream:
-            result = subprocess.run(command, stdout=stream, stderr=subprocess.PIPE, text=True)
-    else:
-        result = subprocess.run(command, stderr=subprocess.PIPE, text=True)
-    if result.stderr:
-        if log_path is None:
-            sys.stderr.write(result.stderr)
-        else:
-            with log_path.open("a", encoding="utf-8") as stream:
-                stream.write(result.stderr)
-    if result.returncode not in valid:
-        raise subprocess.CalledProcessError(result.returncode, command, stderr=result.stderr)
+        log_path.open("a", encoding="utf-8").write("# " + " ".join(command) + "\n")
+    try:
+        options = getattr(module, parser_name)().parse_args([str(value) for value in args])
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 2
+        if log_path is not None and exc.code:
+            log_path.open("a", encoding="utf-8").write(f"{exc.code}\n")
+        if code not in valid:
+            raise subprocess.CalledProcessError(code, command, stderr=str(exc.code or "")) from None
+        return code
+    stream = StringIO()
+    try:
+        with redirect_stdout(stream):
+            code = getattr(module, run_name)(options) or 0
+    except SystemExit as exc:
+        if not isinstance(exc.code, int):
+            stream.write(f"{exc.code}\n")
+        code = exc.code if isinstance(exc.code, int) else 1
+    text = stream.getvalue()
+    if output is not None and text:
+        output.write_text(text, encoding="utf-8")
+    if log_path is not None and text:
+        log_path.open("a", encoding="utf-8").write(text)
+    if code not in valid:
+        raise subprocess.CalledProcessError(code, command, stderr=text)
+    return code
 
 
 def cad_options(options):

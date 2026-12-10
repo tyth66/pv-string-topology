@@ -129,7 +129,8 @@ class WholeBookReview:
                             issues.append(f"{anchor}: an access table lacks a non-excluded scope decision.")
         missing = [target for key, target in targets.items() if key not in seen]
         if missing:
-            issues.append(f"{len(missing)} original pages or layouts still need review. See missing_pages.")
+            issues.append(f"{len(missing)} original pages or layouts still need review. Submit one review.whole_book.pages "
+                          "entry per page and layout. See missing_pages.")
         for index, region in enumerate(self.regions):
             if region["decision"] == "extract" and index not in wiring_regions:
                 issues.append(f"Scope region {index + 1}: no original wiring entered in the whole-book review.")

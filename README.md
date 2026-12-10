@@ -24,17 +24,17 @@
 ## 仓库结构
 
 ```
-SKILL.md                    技能主流程（智能体入口）
-references/                 任务契约、MCP 工作流、复核规则、画法、清单格式、JSON Schema
-  task-contract.md
-  mcp-workflow.md
-  agent-review.md
-  vector-workflow.md
-  manifest-format.md
-  io-schema.json
+SKILL.md                    参考导航（流程由 MCP 工具描述与阶段响应给出，此处只指向领域手册）
+references/                 领域判断手册与契约：画法与校准、复核规则、清单语义、任务字段、MCP 调用示例、JSON Schema
+  vector-workflow.md        role=calibration
+  agent-review.md           role=review_rules
+  manifest-format.md        role=manifest_rules
+  task-contract.md          role=fields
+  mcp-workflow.md           role=workflow
+  io-schema.json            role=io_schema
 scripts/topology_mcp.py     MCP 服务（discover / advance / extract / finalize / read_artifact / view_evidence）
-scripts/run_topology.py     任务编排与发布审计（CLI 入口）
-scripts/extract_*.py        PDF / CAD 提取器
+scripts/run_topology.py     任务编排与发布审计引擎（execute / outcome，由 MCP 调用）
+scripts/extract_*.py        PDF / CAD 提取器（引擎按进程内调用执行；各自保留独立命令行供调试）
 scripts/compile_topology.py 清单 → 拓扑 + 校验报告 + SVG 预览（纯函数）
 scripts/review_*.py         范围、留样、覆盖与证据复核
 scripts/render_*.py         原图叠加、电气总览与区域渲染
@@ -95,33 +95,31 @@ tool_timeout_sec = 600
 | `extract(task_id, config)` | 提交 `scope`、`holdouts`、`extraction`、`review`；缺项时按 `next_action.fields` 补齐 |
 | `advance(task_id, config)` | 自动执行可确定的检查与重跑，直到需要图纸判断或完成发布 |
 | `finalize(task_id, config)` | 批量写回复核结论，审计并发布 |
-| `read_artifact(role, ...)` | 读文档或任务产物；`role="audit"` + `publication_id` 复算历史发布 |
+| `read_artifact(role, ...)` | 读参考手册或任务产物；手册 role 为 `calibration` / `review_rules` / `manifest_rules` / `fields` / `workflow` / `io_schema` / `skill`，诊断的 `guide` 字段会指名该读哪个；`role="audit"` + `publication_id` 复算历史发布 |
 | `view_evidence(request)` | 返回原图裁片、PDF 对象/几何、表格网格、CAD 视图、草稿叠加 |
 | `view_evidence_batch(requests)` | 一次提交 1–4 个取证请求 |
 
-典型流程：`discover` → `advance`（或 `extract`）→ 处理 `needs_input` / `needs_review` → `advance` / `finalize`，终态为 `completed` 或 `completed_with_unresolved`。
+工具边界是强类型的：四个任务工具返回 `TaskResult`，`read_artifact` 返回 `ArtifactResult`，取证工具返回 `EvidenceResult`，`config` 与 `request` 按模型校验、未知字段直接拒绝（详见 `references/task-contract.md`）。
 
-## 使用方式二：命令行
+典型流程：`discover` → `advance` →（需要图纸判断时）`view_evidence_batch` →（交付）`read_artifact`，`advance` 会自动推进提取、复核与发布，终态为 `completed` 或 `completed_with_unresolved`。`extract` 与 `finalize` 保留为兼容与调试入口，调用方无需自己编排它们的顺序。每次返回带 `stage` 与 `task_revision`；`review_work` 给出该工作项的 `reason_code`/`why`/`requests`/`submission`/`completion`/`recovery` 与稳定的 `work_id`。整册复核是发布的必要条件：新任务在首次 `advance` 时获得 `whole_book`（默认 `guided: true`）；没有整册复核的任务发布时会被 `whole_book_required` 拦回，不会产出交付物。
 
-`run_topology.py` 与 MCP 共用同一引擎，适合本地批处理与回归：
+## 引擎入口与回归
 
-```bash
-cat > task.json <<'JSON'
-{"schema_version": "2.0", "source": {"path": "pdfs/example.pdf"}, "output_dir": "result"}
-JSON
+`run_topology.py` 只作为引擎与库存在，没有命令行入口；调用面只有 MCP 服务，回归与批处理测试直接调用它的 Python API：
 
-python3 scripts/run_topology.py discover task.json
-# 按 next_action.fields 补充 scope / holdouts / extraction 后：
-python3 scripts/run_topology.py extract  task.json
-python3 scripts/run_topology.py finalize task.json
+```python
+from run_topology import execute, outcome
 
-# 复算历史发布（不改动当前结果）：
-python3 scripts/run_topology.py audit task.json --publication <sha256>
+result = outcome("discover")                       # 结果字典，与 MCP 返回同构
+execute("discover", Path("task.json"), result)      # 或 "extract" / "finalize"
+execute("audit", Path("task.json"), outcome("audit"), publication_id)   # 复算历史发布
 ```
 
-- `source` 与 `output_dir` 相对 `task.json` 所在目录解析；输出目录必须为新目录或已绑定同一原件。
-- 退出码：`0` 成功或待复核，`2` 需要补充输入，`1` 失败；结果同时写入 `<output_dir>/result.json`。
-- 可选字段：`reference_sources`（独立接入表/系统图）、`extraction`、`holdouts`、`review`、`whole_book`，完整定义见 `references/task-contract.md`。
+- 任务文件的 `source` 与 `output_dir` 相对任务文件所在目录解析；输出目录必须为新目录或已绑定同一原件。
+- 任务字段：`reference_sources`（独立接入表/系统图）、`extraction`、`holdouts`、`review`、`whole_book`，完整定义见 `references/task-contract.md`。
+- 整册复核是发布的必要条件，且由 MCP 在 `discover` 时就写进任务：`whole_book = {guided: false, source_first: false, pages: [], page_checks: [], string_checks: []}`。缺 `pages` 时 `finalize` 以 `whole_book_scope` 拦回；任务完全没有 `whole_book`（如自行构造的 CLI 任务）时以 `whole_book_required` 拦回。
+- `advance` 会在有草稿后返回 `review_work`（`kind` 为 `pages` / `page_checks` / `string_checks` …），也可以在任意时刻用 `read_artifact(role="review_work")` 读取，不依赖预先加载技能文档。
+- `result.json` 给出本次交付的质量级别：`quality_level` 为 `guided` / `whole_book` / `engine_only`，`gates_not_checked` 列出未实际判定的门禁。
 
 ## 产物
 

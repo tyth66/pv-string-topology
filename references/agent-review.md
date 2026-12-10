@@ -74,6 +74,10 @@ CAD 候选用 `cad_proposal` 按句柄查看。图片返回源电缆、候选串
 
 把 `pdf_table_rows` 返回的 `access` 数组提交到 `config.review.access`。入口保留行、表块和逐字段来源。每个确认端子或块数也须录入对应格的实际值和框。端口顺序、组号和块数按逐行原图证据填写。
 
+## 原图先行的证据入口
+
+原图先行模式下 `guided_strings` 隐藏草稿结论（`expected`），但保留原图入口：`zone_ref`（接线区）、`label_ref`、`route_ref`，以及 `evidence_refs`（该串涉及的接入行/端子等原始定位）。复核时先按这些定位读原图，独立记录顺序、设备与 MPPT，再提交 `string_checks`，由 MCP 与草稿比较。轮次计划里的 `assignment` 说明每张图服务哪些串，`deferred` 说明本轮覆盖不到的串——不要假定四张图足以核验同区全部组串。
+
 ## 独立样串与验收交接
 
 用原图选定校准串和独立样串，沿原图读取样串标签、线迹、组件顺序和各层接入。首次 `extract` 会在正式提取前生成 `holdout_plan`。用 `ordered_module_refs` 写组件原图页框或图元、CAD 布局和句柄。样串预期包含 MPPT 时，用 `access_ref` 定位逐串声明，外部图纸用已登记的 `source_id`。缺少极性证据时，整条序列允许反向。接入未知时保留 `null`。在查看试提取路径后填写的顺序以补查提交。

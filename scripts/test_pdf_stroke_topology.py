@@ -12,7 +12,7 @@ from evidence_refs import matches_ref
 from extract_pdf_linework import extract
 from extract_pdf_strings import associate_labels, boundary_label_candidates, region_labels
 from inspect_source import pdf_page, source_info
-from review_workflow import audit_delivery, pdf_calibration_report, pdf_holdout_refs
+from review_workflow import pdf_calibration_report, pdf_holdout_refs
 from source_locators import SourceLocators, same_location
 from test_run_topology import TaskCLI
 
@@ -29,7 +29,7 @@ STROKE_GLYPHS = {
 
 
 class PdfStrokeTests(unittest.TestCase):
-    def test_stroked_glyph_and_grouped_cables_publish_and_audit(self):
+    def test_stroked_glyph_and_grouped_cables_reach_the_whole_book_gate(self):
         with TemporaryDirectory() as temp:
             folder = Path(temp)
             original = folder / "book.pdf"
@@ -146,8 +146,8 @@ class PdfStrokeTests(unittest.TestCase):
             self.assertEqual(task.load(result, "geometry_preparation")["origin"], "preflight")
             log = task.root / "work/engine/work/logs/extract_pdf_strings.log"
             self.assertEqual(log.read_text().count("extract_pdf_strings.py prepare "), 1)
+            self.assertIsNone(result["publication_id"])
             reuse = task.call("extract")
-            self.assertEqual(reuse["publication_id"], result["publication_id"])
             self.assertIn("draft_reused", [item["code"] for item in reuse["diagnostics"]])
             self.assertEqual(reuse["artifacts"]["preflight_report"], result["artifacts"]["preflight_report"])
             self.assertEqual(task.load(result, "coverage")["gates"]["dc"]["status"], "pass")
@@ -176,22 +176,19 @@ class PdfStrokeTests(unittest.TestCase):
             self.assertEqual(changed["next_action"]["action"], "extract")
             self.assertIsNone(changed["publication_id"])
             task.task["scope"]["regions"][0].update(decision="extract")
-            reviewed = task.call("finalize")
-            self.assertEqual(reviewed["status"], "completed_with_unresolved")
+            reviewed = task.call("finalize", 2)
+            self.assertEqual(reviewed["status"], "needs_input")
+            self.assertIn("whole_book_required", [item["code"] for item in reviewed["diagnostics"]])
+            self.assertEqual(reviewed["next_action"], {"action": "advance", "fields": ["review.whole_book.pages"]})
+            self.assertIsNone(reviewed["publication_id"])
+            self.assertFalse((task.root / "publications").exists())
             self.assertFalse((task.root / "work/engine/overlays").exists())
-            raw = task.path_for(reviewed, "topology").parent / "provenance/extraction_manifest.json"
-            swapped = json.loads(raw.read_text())
-            swapped["routes"][0]["source_ref"]["path_items"] = second["path_items"]
-            raw.write_text(json.dumps(swapped), encoding="utf-8")
-            self.assertTrue(any("path differs from the cited original PDF strokes" in issue
-                                for issue in audit_delivery(raw.parent)["issues"]))
             sample["ordered_module_points"].reverse()
-            self.assertEqual(task.call("audit", 1, "--publication", reviewed["publication_id"])["status"], "failed")
-            revised = task.call("finalize")
-            gates = task.load(revised, "report")["coverage"]["gates"]
+            revised = task.call("extract")
+            self.assertEqual(revised["status"], "needs_review")
+            gates = task.load(revised, "coverage")["gates"]
             self.assertEqual(gates["holdout"]["status"], "pass")
             self.assertEqual(gates["independent_holdout"]["status"], "fail")
-            self.assertEqual(revised["status"], "completed_with_unresolved")
 
     def test_strokes_keep_crossings_separate_and_flag_endpoint_branches(self):
         with pymupdf.open() as doc:

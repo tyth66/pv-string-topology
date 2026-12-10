@@ -313,7 +313,7 @@ def match_routes(modules, wires, terminals, labels, terminal_blocks, issues,
     return routes
 
 
-def main():
+def parser_for():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("drawing", type=Path)
     parser.add_argument("--layout", default="Model")
@@ -334,28 +334,31 @@ def main():
     parser.add_argument("--access-line-tolerance", type=float, default=0.05)
     parser.add_argument("--inverter-group", action="append", default=[], metavar="GROUP=INVERTER",
                         help="Explicit access-table group to inverter mapping, repeatable")
-    args = parser.parse_args()
+    return parser
+
+
+def run(args):
     x0, y0, x1, y1 = args.bounds
     if not (all(isfinite(v) for v in args.bounds) and x0 < x1 and y0 < y1):
-        parser.error("--bounds requires finite, ordered X and Y limits")
+        raise SystemExit("--bounds requires finite, ordered X and Y limits")
     if args.terminal_blocks is not None and len(set(args.terminal_blocks)) != 2:
-        parser.error("--terminal-blocks requires two distinct block names")
+        raise SystemExit("--terminal-blocks requires two distinct block names")
     if args.module_layer == args.wire_layer:
-        parser.error("Choose different module and cable layers")
+        raise SystemExit("Choose different module and cable layers")
     if args.access_text_layer and args.access_table_layer is None:
-        parser.error("--access-text-layer requires --access-table-layer")
+        raise SystemExit("--access-text-layer requires --access-table-layer")
     if args.inverter_group and args.access_table_layer is None:
-        parser.error("--inverter-group requires --access-table-layer")
+        raise SystemExit("--inverter-group requires --access-table-layer")
     if not isfinite(args.access_line_tolerance) or args.access_line_tolerance <= 0:
-        parser.error("--access-line-tolerance must be finite and positive")
+        raise SystemExit("--access-line-tolerance must be finite and positive")
     for name, value in (("--label-distance", args.label_distance), ("--label-margin", args.label_margin)):
         if value is not None and (not isfinite(value) or value <= 0):
-            parser.error(f"{name} must be finite and positive")
+            raise SystemExit(f"{name} must be finite and positive")
     inverter_groups = {}
     for value in args.inverter_group:
         group, separator, inverter = value.partition("=")
         if not separator or not group.strip() or not inverter.strip():
-            parser.error("--inverter-group requires GROUP=INVERTER")
+            raise SystemExit("--inverter-group requires GROUP=INVERTER")
         inverter_groups[group.strip()] = inverter.strip()
 
     doc, audit = recover.readfile(args.drawing)
@@ -364,10 +367,10 @@ def main():
     issues = []
     modules, wires, terminals, labels = inspect_view(layout, args, issues)
     if not modules or not wires or not labels:
-        parser.error("Selected view must contain module outlines, cable polylines, and string labels")
+        raise SystemExit("Selected view must contain module outlines, cable polylines, and string labels")
     label_ids = Counter(label["string_id"] for _, label in labels)
     if any(count > 1 for count in label_ids.values()):
-        parser.error("Duplicate string IDs in selected view. Inspect repeated views or labels.")
+        raise SystemExit("Duplicate string IDs in selected view. Inspect repeated views or labels.")
     routes = match_routes(modules, wires, terminals, labels, args.terminal_blocks, issues,
                           args.label_distance, args.label_margin)
     incomplete = {issue.get("source_section") for issue in issues}
@@ -397,13 +400,17 @@ def main():
         try:
             args.out_dir.mkdir(parents=True)
         except FileExistsError:
-            parser.error("--out-dir must be a new directory")
+            raise SystemExit("--out-dir must be a new directory") from None
         manifest_path = args.out_dir / "extraction_manifest.json"
         write_json(manifest_path, manifest)
         return compile_file(manifest_path, topology_output_paths(args.out_dir))
     json.dump(manifest, sys.stdout, ensure_ascii=False, indent=2, allow_nan=False)
     print()
     return 0
+
+
+def main():
+    return run(parser_for().parse_args())
 
 
 if __name__ == "__main__":

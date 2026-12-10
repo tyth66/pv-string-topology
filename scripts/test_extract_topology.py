@@ -289,25 +289,26 @@ class WorkflowTests(unittest.TestCase):
                                        "access": {**profile["access"], "source_id": "access_table"}})
             del task.task["extraction"]["access"]["source"]
             task.call("discover")
-            self.assertEqual(task.call("extract")["status"], "needs_review")
-            delivery = task.call("finalize")
-            self.assertEqual(delivery["status"], "completed")
-            self.assertEqual(task.load(delivery, "report")["coverage"]["gates"]["independent_holdout"]["status"], "pass")
-            topology = task.load(delivery, "topology")
+            draft = task.call("extract")
+            self.assertEqual(draft["status"], "needs_review")
+            self.assertEqual(task.load(draft, "coverage")["gates"]["independent_holdout"]["status"], "pass")
+            topology = task.load(draft, "draft_topology")
             row = topology["electrical_topology"]["string_connections"][1]
             self.assertEqual(row["claims"][0]["source_ref"]["source_id"], "access_table")
             self.assertEqual(row["claims"][0]["source_ref"]["coordinate_frame"], "drawing_xy")
-            self.assertIsNone(delivery["next_action"])
+            blocked = task.call("finalize", 2)
+            self.assertEqual(blocked["status"], "needs_input")
+            self.assertIn("whole_book_required", [item["code"] for item in blocked["diagnostics"]])
+            self.assertEqual(blocked["next_action"], {"action": "advance", "fields": ["review.whole_book.pages"]})
+            self.assertIsNone(blocked["publication_id"])
+            self.assertFalse((task.root / "publications").exists())
             task.task["review"] = {"source_issues": [{
                 "description": "Invalid original location",
                 "source_refs": [{"layout": "Model", "entity_handles": ["FFFFFFFF"]}],
             }]}
-            draft = task.call("extract")
-            self.assertEqual(draft["status"], "needs_review")
-            rejected = task.call("finalize", 1)
-            self.assertIsNone(rejected["publication_id"])
-            self.assertEqual({p.name for p in (task.root / "publications").iterdir()}, {delivery["publication_id"]})
-            self.assertEqual(task.call("audit", 0, "--publication", delivery["publication_id"])["status"], "completed")
+            revised = task.call("extract")
+            self.assertEqual(revised["status"], "needs_review")
+            self.assertNotIn("draft_reused", [item["code"] for item in revised["diagnostics"]])
 
             from review_workflow import audit_delivery
 
@@ -679,10 +680,13 @@ class WorkflowTests(unittest.TestCase):
             coverage = task.load(draft, "coverage")
             self.assertEqual(coverage["gates"]["scope"]["status"], "pass")
             self.assertEqual(coverage["gates"]["electrical"]["status"], "pass")
-            published = task.call("finalize")
-            self.assertEqual(set(published["artifacts"]), {"report", "topology"})
-            self.assertCountEqual([row["string_id"] for row in task.load(published, "topology")["strings"]],
+            self.assertCountEqual([row["string_id"] for row in task.load(draft, "draft_topology")["strings"]],
                                   ["Q1-1", "Q1-2"])
+            blocked = task.call("finalize", 2)
+            self.assertEqual(blocked["status"], "needs_input")
+            self.assertIn("whole_book_required", [item["code"] for item in blocked["diagnostics"]])
+            self.assertEqual(blocked["next_action"], {"action": "advance", "fields": ["review.whole_book.pages"]})
+            self.assertIsNone(blocked["publication_id"])
             failed_mapping = root / "broken-glyphs.json"
             failed_mapping.write_text('{"does-not-exist": "X"}')
             task.task["review"]["glyph_map"] = failed_mapping.name

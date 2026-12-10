@@ -220,8 +220,8 @@ class WholeBookMCPTests(unittest.IsolatedAsyncioTestCase):
                     "scope": scope, "extraction": {"mode": "manual_pdf", "manifest": manifest},
                     "review": {"whole_book": {"pages": pages}},
                 })
-                self.assertEqual(missed["status"], "needs_input")
-                self.assertIn("whole_book_scope", {item["code"] for item in missed["diagnostics"]})
+                self.assertEqual(missed["status"], "needs_review", missed["diagnostics"])
+                self.assertIn("whole_book_pages_pending", {item["code"] for item in missed["diagnostics"]})
                 report, _ = await invoke(session, "read_artifact", task_id=task_id, role="whole_book_review")
                 self.assertEqual(report["data"]["missing_pages"], [{"source_id": "main", "page": 2}])
 
@@ -235,10 +235,11 @@ class WholeBookMCPTests(unittest.IsolatedAsyncioTestCase):
                 outside, _ = await invoke(session, "extract", task_id=task_id, config={
                     "scope": scope, "review": {"whole_book": {"pages": pages}},
                 })
-                self.assertEqual(outside["status"], "needs_input")
-                self.assertIn("outside the extraction scope", outside["diagnostics"][0]["message"])
+                self.assertEqual(outside["status"], "needs_review", outside["diagnostics"])
                 refused, _ = await invoke(session, "finalize", task_id=task_id)
                 self.assertIsNone(refused["publication_id"])
+                self.assertIn("whole_book_scope", {item["code"] for item in refused["diagnostics"]})
+                self.assertIn("outside the extraction scope", refused["diagnostics"][0]["message"])
 
     async def test_reconciles_census_and_publishes_only_replayable_inference(self):
         with TemporaryDirectory() as temp:
@@ -374,10 +375,13 @@ class WholeBookMCPTests(unittest.IsolatedAsyncioTestCase):
                     route["source_ref"] = {**ref, "bbox": [1, y + 1, 30, y + 8]}
                 missing, _ = await invoke(session, "advance", **task, config={
                     "extraction": {"mode": "manual_image", "manifest": manifest},
+                    # Publish through the batch census instead of the guided per-string second read.
+                    "review": {"whole_book": {"guided": False}},
                 })
-                self.assertEqual(missing["status"], "needs_input")
-                self.assertEqual(missing["diagnostics"][0]["code"], "whole_book_scope")
-                draft, _ = await invoke(session, "advance", **task, config={
+                self.assertEqual(missing["status"], "needs_review", missing["diagnostics"])
+                self.assertEqual(missing["diagnostics"][-1]["code"], "whole_book_pages_pending")
+                # Registering the page runs against the ready draft, not the publication path.
+                draft, _ = await invoke(session, "extract", **task, config={
                     "review": {"whole_book": {"pages": [
                         {"source_ref": ref, "reason": "Single image", "wiring": [ref]},
                     ]}},

@@ -13,9 +13,10 @@ GATES = ("scope", "holdout", "independent_holdout", "dc", "electrical", "source_
 
 
 class TaskError(ValueError):
-    def __init__(self, code, message):
+    def __init__(self, code, message, field=None):
         super().__init__(message)
         self.code = code
+        self.field = field
 
 
 def fields(value, name, allowed, required=()):

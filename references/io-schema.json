@@ -30,7 +30,7 @@
       "type": "object",
       "additionalProperties": {"$ref": "#/$defs/source_output"}
     },
-    "action": {"enum": ["discover", "extract", "finalize", "audit"]},
+    "action": {"enum": ["discover", "extract", "finalize", "audit", "advance"]},
     "delivery_status": {"enum": ["not_generated", "complete", "review_required", "invalid"]},
     "task": {
       "type": "object",
@@ -45,6 +45,7 @@
           "propertyNames": {"not": {"enum": ["main", "drawing", ""]}},
           "additionalProperties": {"$ref": "#/$defs/source_input"}
         },
+        "task_revision": {"type": "integer", "minimum": 0},
         "whole_book": {
           "type": "object",
           "additionalProperties": false,
@@ -156,6 +157,23 @@
         "sources": {"$ref": "#/$defs/sources"},
         "publication_id": {"$ref": "#/$defs/nullable_sha256"},
         "audit": {"type": "object"},
+        "quality_level": {"enum": ["guided", "whole_book", "engine_only", null]},
+        "gates_not_checked": {"type": "array", "items": {"$ref": "#/$defs/nonempty"}},
+        "review_work": {"type": ["object", "null"]},
+        "stage": {"type": ["string", "null"]},
+        "request_status": {"enum": ["applied", "observed", "rejected", "failed", null]},
+        "task_status": {"type": ["string", "null"],
+                        "enum": ["needs_input", "needs_review", "completed", "completed_with_unresolved",
+                                 "failed", "unknown", null]},
+        "config_applied": {"type": "boolean"},
+        "task_revision": {"type": ["integer", "null"], "minimum": 0},
+        "error": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["code", "message", "field", "retryable"],
+          "properties": {"code": {"$ref": "#/$defs/nonempty"}, "message": {"type": "string"},
+                         "field": {"type": ["string", "null"]}, "retryable": {"type": "boolean"}}
+        },
         "diagnostics": {"type": "array", "items": {"$ref": "#/$defs/diagnostic"}},
         "next_action": {
           "type": ["object", "null"],

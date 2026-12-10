@@ -181,7 +181,7 @@ def trace(modules, labels, segments, handles, args, issues):
     return routes
 
 
-def main():
+def parser_for():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("drawing", type=Path)
     parser.add_argument("--layout", default="Model")
@@ -202,26 +202,29 @@ def main():
     parser.add_argument("--match-distance", type=float, required=True)
     parser.add_argument("--match-margin", type=float, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
-    args = parser.parse_args()
+    return parser
+
+
+def run(args):
     pattern = re.compile(args.label_pattern)
     if "group" not in pattern.groupindex:
-        parser.error("--label-pattern requires a named group called group")
+        raise SystemExit("--label-pattern requires a named group called group")
     x0, y0, x1, y1 = args.bounds
     positive = (*args.module_size, args.size_tolerance, args.join_tolerance, args.min_intersection,
                 args.max_center_offset, args.match_distance, args.match_margin)
     if (not all(isfinite(v) for v in args.bounds) or not (x0 < x1 and y0 < y1)
             or not all(isfinite(v) and v > 0 for v in positive) or args.module_size[0] > args.module_size[1]
             or not 0 <= args.wire_color <= 256 or args.min_members < 1):
-        parser.error("Use ordered bounds and sizes, positive tolerances and a valid ACI color")
+        raise SystemExit("Use ordered bounds and sizes, positive tolerances and a valid ACI color")
     doc, audit = recover.readfile(args.drawing)
     layout = doc.layout(args.layout)
     modules, anchors, segments, handles, issues = scan(layout, args, pattern)
     diagnostics = [{"kind": "dxf_audit", "message": item.message} for item in audit.errors]
     if not modules or not anchors or not segments:
-        parser.error("Selected region must contain modules, cable segments and string labels")
+        raise SystemExit("Selected region must contain modules, cable segments and string labels")
     labels = [label for _, label in anchors]
     if any(n > 1 for n in Counter(l["string_id"] for l in labels).values()):
-        parser.error("Duplicate string IDs in selected region. Inspect overlapping drawing views.")
+        raise SystemExit("Duplicate string IDs in selected region. Inspect overlapping drawing views.")
     routes = trace(modules, anchors, segments, handles, args, issues)
     manifest = {
         "schema_version": "1.0",
@@ -247,10 +250,14 @@ def main():
     try:
         args.out_dir.mkdir(parents=True)
     except FileExistsError:
-        parser.error("--out-dir must be a new directory")
+        raise SystemExit("--out-dir must be a new directory") from None
     path = args.out_dir / "extraction_manifest.json"
     write_json(path, manifest)
     return compile_file(path, topology_output_paths(args.out_dir))
+
+
+def main():
+    return run(parser_for().parse_args())
 
 
 if __name__ == "__main__":

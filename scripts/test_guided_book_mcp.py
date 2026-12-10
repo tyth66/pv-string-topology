@@ -7,6 +7,7 @@ import unittest
 import ezdxf
 import pymupdf
 
+from mcp_book_review import next_review_work
 from test_compile_topology import sample
 from test_topology_mcp import connected, invoke
 from test_whole_book_mcp import page_ref
@@ -128,7 +129,10 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
                 strings, _ = await invoke(session, "read_artifact", **task, role="whole_book_review",
                                           section=["guided_strings"])
                 native, _ = await invoke(session, "view_evidence", **task, request={"kind": "pdf_native_access"})
-                table, = native["tables"]
+                summary, = native["data"]
+                self.assertIn("table_id", summary)
+                table, _ = await invoke(session, "view_evidence", **task, request={
+                    "kind": "pdf_native_access", "table_id": summary["table_id"]})
                 device, = table["inverters"]
                 port, = table["rows"]
                 check, = strings["data"]
@@ -154,6 +158,36 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
                 audit, _ = await invoke(session, "read_artifact", **task, role="audit",
                                         publication_id=final["publication_id"], brief=True)
                 self.assertEqual(audit["data"]["audit"]["gates"]["independent_holdout"]["status"], "pass")
+
+    async def test_path_evidence_pages_by_component(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            make_book(root)
+            async with connected(root) as session:
+                found, _ = await invoke(session, "discover", source="book.pdf")
+                task = {"task_id": found["task_id"]}
+                config = book_config(found)
+                manifest = config["extraction"]["manifest"]
+                boxes = [page_ref(1, (x, y, x + 10, y + 4)) for y, count in ((3, 3), (18, 2))
+                         for x in range(0, count * 10, 10)]
+                ids = ["R01C01", "R01C02", "R01C03", "R02C01", "R02C02"]
+                manifest["inventory"] = {"type": "explicit", "modules": [
+                    {"module_id": mid, "bbox": ref["bbox"], "source_ref": ref}
+                    for mid, ref in zip(ids, boxes, strict=True)]}
+                for route, members in zip(manifest["routes"], (ids[:3], ids[3:][::-1]), strict=True):
+                    route.pop("row_runs")
+                    route["ordered_module_ids"] = members
+                draft, _ = await invoke(session, "advance", **task, config=config)
+                self.assertEqual(draft["status"], "needs_review", draft["diagnostics"])
+                # One component per page, and the reply names the request that continues the read.
+                first, _ = await invoke(session, "view_evidence", **task, request={
+                    "kind": "path", "string_id": "A-01", "limit": 1})
+                self.assertEqual((first["total"], len(first["data"]), first["next_offset"]), (3, 1, 1))
+                self.assertEqual(first["data"][0]["module_id"], "R01C01")
+                rest, _ = await invoke(session, "view_evidence", **task,
+                                       request={**first["next_request"], "limit": 2})
+                self.assertEqual([item["module_id"] for item in rest["data"]], ["R01C02", "R01C03"])
+                self.assertIsNone(rest["next_offset"])
 
     async def test_source_first_review_hides_draft_order_and_requires_original_module_refs(self):
         with TemporaryDirectory() as temp:
@@ -182,6 +216,13 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
                 entries, _ = await invoke(session, "read_artifact", **task, role="whole_book_review",
                                           section=["guided_strings"])
                 self.assertTrue(all("expected" not in row for row in entries["data"]))
+                # The conclusion stays hidden, but the original evidence entry points do not: every row names
+                # its label, its route and the access rows to read, and the round plans requests for both.
+                self.assertTrue(all(row["label_ref"] and row["route_ref"] and "evidence_refs" in row
+                                    for row in entries["data"]))
+                # Guided rounds run page checks before string checks; the string-level round plan is covered
+                # by test_review_work_splits_unresolved_strings_by_dependency.
+                self.assertEqual(draft["review_work"]["kind"], "page_checks")
                 with self.assertRaisesRegex(AssertionError, "source-first"):
                     await invoke(session, "read_artifact", **task, role="draft_topology")
                 checks = [{"string_id": row["string_id"], "revision": row["revision"], "module_ids": ids[:3]}
@@ -325,6 +366,10 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
                 await invoke(session, "advance", **task, config=config)
                 pages, _ = await invoke(session, "read_artifact", **task, role="whole_book_review",
                                         section=["guided_pages"])
+                # The shared fixture keeps a grid inventory, so a path read must explain what is missing
+                # instead of leaking an internal KeyError.
+                with self.assertRaisesRegex(AssertionError, "no per-module polygon"):
+                    await invoke(session, "view_evidence", **task, request={"kind": "path", "string_id": "A-01"})
                 recon = {
                     "page_checks": [
                         {"target": item["target"], "revision": item["revision"], "source_ref": row["source_ref"],
@@ -412,6 +457,92 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(changed["publication_id"])
                 self.assertEqual([(item["string_id"], item["status"]) for item in await review(["guided_strings"])],
                                  [("A-01", "stale"), ("B-01", "stale")])
+
+    async def test_review_work_splits_unresolved_strings_by_dependency(self):
+        def string(sid, status, **expected):
+            expected.setdefault("route_ref", page_ref(1, (0, 0, 30, 5)))
+            expected.setdefault("module_ids", ["M1", "M2"])
+            expected.setdefault("inverter_id", "INV-A")
+            expected.setdefault("mppt", "MPPT1")
+            expected.setdefault("mppt_status", "confirmed")
+            expected.setdefault("mppt_refs", [page_ref(2, (4, 4, 9, 9))])
+            return {"string_id": sid, "status": status, "revision": f"r-{sid}",
+                    "zone_ref": page_ref(1, (0, 0, 80, 12)), "expected": expected}
+
+        result = {"status": "needs_review", "next_action": {"action": "extract", "fields": ["review.whole_book.pages"]}}
+
+        def work(strings):
+            return next_review_work(result, {"guided_pages": [], "guided_strings": strings})
+
+        ready = work([string("S1", "pending")])
+        self.assertEqual((ready["kind"], ready["remaining"]), ("string_checks", 1))
+        self.assertNotIn("needs", ready["items"][0])
+        self.assertEqual(work([string("S1", "stale")])["kind"], "string_checks")
+        self.assertEqual(work([string("S1", "different")])["kind"], "resolve_difference")
+        # A needs_evidence row schedules the prerequisite that actually blocks it, with the fields to submit.
+        route = work([string("S1", "needs_evidence", module_ids=[])])
+        self.assertEqual(route["kind"], "resolve_route")
+        self.assertIn("extraction.manifest", route["items"][0]["fields"])
+        self.assertIn("series route", route["items"][0]["needs"][0])
+        inverter = work([string("S1", "needs_evidence", inverter_id=None)])
+        self.assertEqual(inverter["kind"], "resolve_inverter")
+        self.assertEqual(inverter["items"][0]["fields"], ["extraction.manifest", "review.inverter_groups"])
+        # A submitted string check leaves a needs_evidence string in needs_evidence, so review_work must keep
+        # asking for the missing prerequisite instead of sending the caller back to string_checks.
+        attempted = string("S1", "needs_evidence", inverter_id=None)
+        attempted["differences"] = ["inverter_id"]
+        self.assertEqual(work([attempted])["kind"], "resolve_inverter")
+        for status in ("pending", "unresolved"):
+            mppt = work([string("S1", "needs_evidence", mppt=None, mppt_status=status)])
+            self.assertEqual(mppt["kind"], "resolve_mppt")
+            self.assertEqual(mppt["items"][0]["fields"],
+                             ["review.whole_book.inferences", "review.whole_book.mppt_unresolved"])
+        # A reviewable row keeps the review first: the reconciler records the draft decision or the whole-book
+        # inference, so re-reading settles the string while a prerequisite would keep asking for unused evidence.
+        mixed = work([string("S1", "pending"), string("S2", "needs_evidence", inverter_id=None)])
+        self.assertEqual((mixed["kind"], mixed["remaining"]), ("string_checks", 1))
+        self.assertEqual(mixed["items"][0]["string_id"], "S1")
+        recorded = work([string("S1", "pending", mppt=None, mppt_status="unresolved")])
+        self.assertEqual(recorded["kind"], "string_checks")
+        deferred = work([string("S1", "needs_evidence", module_ids=[]),
+                         string("S2", "needs_evidence", inverter_id=None)])
+        self.assertEqual(deferred["kind"], "resolve_route")
+
+        # source-first rows hide expected but carry the original evidence refs; the round must fetch those
+        # access refs too, say which strings each request covers, and admit what it cannot cover yet instead of
+        # assuming four images settle twelve strings.
+        source_first_rows = []
+        for index in range(1, 13):
+            row = string(f"S{index:02d}", "pending")
+            row.pop("expected")
+            row["label_ref"] = page_ref(1, (36, 4, 70, 14))
+            row["route_ref"] = page_ref(1, (0, 0, 33, 5))
+            row["evidence_refs"] = [page_ref(2, (4, index, 9, index + 1))]
+            source_first_rows.append(row)
+        plan = work(source_first_rows)
+        self.assertEqual(plan["kind"], "string_checks")
+        self.assertEqual(len(plan["requests"]), 4)
+        self.assertEqual(plan["images"], sum(item["image_count"] for item in plan["assignment"]))
+        self.assertLessEqual(plan["images"], 4)
+        self.assertIn(2, {request["crops"][0]["page"] for request in plan["requests"] if request.get("crops")})
+        self.assertEqual([item["request"] for item in plan["assignment"]],
+                         list(range(len(plan["requests"]))))
+        self.assertEqual(len(plan["items"]), 3)
+        self.assertEqual(len(plan["deferred"]), 9)
+        self.assertIn("another round", plan["note"])
+        self.assertEqual(sorted({sid for item in plan["assignment"] for sid in item["string_ids"]}),
+                         [row["string_id"] for row in plan["items"]])
+        # Before the draft records any access claim, the round still points at the registered access areas
+        # instead of fetching the wiring zone alone.
+        bare = work([string("S1", "pending"), string("S2", "pending")])
+        registered = next_review_work(result, {"guided_pages": [], "guided_strings": [
+            {**string("S1", "pending"), "expected": {"route_ref": page_ref(1, (0, 0, 30, 5)),
+                                                     "module_ids": ["M1"], "inverter_id": "INV-A",
+                                                     "mppt": None, "mppt_status": "pending", "mppt_refs": []}},
+        ], "access": [page_ref(2, (0, 0, 180, 130))]})
+        self.assertEqual(len(bare["requests"]), 2)
+        registered_pages = {request["crops"][0]["page"] for request in registered["requests"]}
+        self.assertEqual(registered_pages, {1, 2})
 
     async def test_blocker_keeps_located_failure_and_can_resume_same_task(self):
         with TemporaryDirectory() as temp:

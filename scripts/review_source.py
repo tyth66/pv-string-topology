@@ -223,8 +223,21 @@ def cad_proposal(drawing, manifest, proposals, handle, output):
             "proposal": proposal, "cable": line, "labels": labels, "terminals": terminals, "table_text": table}
 
 
+def module_polygon(module, module_id):
+    """The area of one inventory module: its polygon, or the rectangle its bbox describes."""
+    from shapely.geometry import Polygon
+
+    polygon = module.get("polygon")
+    if polygon is not None:
+        return Polygon(polygon)
+    bbox = module.get("bbox")
+    if bbox is None:
+        raise ValueError(f"{module_id}: the inventory entry keeps neither polygon nor bbox.")
+    x0, y0, x1, y1 = bbox
+    return Polygon([[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+
 def path_passages(manifest, string_id, module_ids):
-    from shapely.geometry import LineString, Polygon
+    from shapely.geometry import LineString
 
     from linework_chains import interior_passages
 
@@ -234,12 +247,17 @@ def path_passages(manifest, string_id, module_ids):
                 "coordinate_frame": "pdf_display_pt", "raster_trace": route["raster_trace"]}
     if not route or not route.get("source_polyline_xy"):
         raise ValueError(f"{string_id}: no recorded source polyline")
-    modules = {m["module_id"]: m for m in manifest["inventory"]["modules"]}
+    inventory = manifest["inventory"]
+    if "modules" not in inventory:
+        kind = inventory.get("type", "unknown")
+        raise ValueError(f"{string_id}: a {kind} inventory keeps no per-module polygon; "
+                         "read the path with an explicit inventory.")
+    modules = {m["module_id"]: m for m in inventory["modules"]}
     line = LineString(route["source_polyline_xy"])
     result = []
     for mid in module_ids or route.get("ordered_module_ids", []):
         module = modules[mid]
-        polygon = Polygon(module["polygon"])
+        polygon = module_polygon(module, mid)
         crossings = interior_passages(line, line.intersection(polygon), polygon.centroid)
         result.append({"module_id": mid, "source_ref": module.get("source_ref"), "passages": [
             {"center_distance": distance, "start": start, "end": end, "length": end - start}

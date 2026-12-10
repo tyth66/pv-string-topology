@@ -129,35 +129,40 @@ def apply_review(manifest, access, accepted, proposals, inverter_groups=None, so
                         source=source, inverter_groups=inverter_groups)
 
 
-def main():
+def parser_for():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path, help="Raw DXF manifest before joining the access table")
     parser.add_argument("access", type=Path, help="read_dxf_access_tables.py output from the same DXF")
     parser.add_argument("--accept", nargs="+", metavar="CABLE", help="Cable handles reviewed against the source")
     parser.add_argument("--out-dir", type=Path, help="New directory for the reviewed topology")
-    args = parser.parse_args()
-    if (args.accept is None) != (args.out_dir is None):
-        parser.error("--accept and --out-dir are used together")
-    manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
-    access = json.loads(args.access.read_text(encoding="utf-8"))
+    return parser
+
+
+def run(options):
+    manifest = json.loads(options.manifest.read_text(encoding="utf-8"))
+    access = json.loads(options.access.read_text(encoding="utf-8"))
     if (manifest["source"]["sha256"] != access["source"]["sha256"]
             or manifest["source"]["layout"] != access["layout"] or "access_tables" in manifest["source"]):
-        parser.error("Use the raw manifest and table export from the same DXF and layout")
+        raise SystemExit(2)
     proposals = propose(manifest, access)
-    if args.accept is None:
+    if options.accept is None:
         print(json.dumps({"proposals": list(proposals.values())}, ensure_ascii=False, indent=2))
         return 0
-    accepted = list(dict.fromkeys(args.accept))
+    accepted = list(dict.fromkeys(options.accept))
     if missing := set(accepted) - proposals.keys():
-        parser.error("No unique proposal for: " + ", ".join(sorted(missing)))
+        raise SystemExit("No unique proposal for: " + ", ".join(sorted(missing)))
     try:
-        args.out_dir.mkdir(parents=True)
+        options.out_dir.mkdir(parents=True)
     except FileExistsError:
-        parser.error("--out-dir must be a new directory")
+        raise SystemExit(2) from None
     apply_review(manifest, access, accepted, proposals)
-    path = args.out_dir / "extraction_manifest.json"
+    path = options.out_dir / "extraction_manifest.json"
     write_json(path, manifest)
-    return compile_file(path, topology_output_paths(args.out_dir))
+    return compile_file(path, topology_output_paths(options.out_dir))
+
+
+def main():
+    return run(parser_for().parse_args())
 
 
 if __name__ == "__main__":

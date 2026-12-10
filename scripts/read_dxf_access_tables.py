@@ -288,25 +288,33 @@ def apply_access_tables(manifest, tables, issues, layout_name, table_layer, sour
             })
 
 
-def main():
+def parser_for():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("drawing", type=Path)
     parser.add_argument("--layout", default="Model")
     parser.add_argument("--table-layer", required=True)
     parser.add_argument("--text-layer", action="append", default=[], help="Additional text layer, repeatable")
     parser.add_argument("--line-tolerance", type=float, default=0.05)
-    args = parser.parse_args()
-    if not isfinite(args.line_tolerance) or args.line_tolerance <= 0:
-        parser.error("--line-tolerance must be finite and positive")
-    doc, _ = recover.readfile(args.drawing)
-    layout = doc.layout(args.layout)
-    tables, issues = extract_tables(layout, args.table_layer, {args.table_layer, *args.text_layer},
-                                    args.line_tolerance)
+    return parser
+
+
+def run(options):
+    if not isfinite(options.line_tolerance) or options.line_tolerance <= 0:
+        raise SystemExit(2)
+    doc, _ = recover.readfile(options.drawing)
+    layout = doc.layout(options.layout)
+    tables, issues = extract_tables(layout, options.table_layer, {options.table_layer, *options.text_layer},
+                                    options.line_tolerance)
     if not tables:
         issues.append({"description": "No supported access table found on the selected grid and text layers."})
-    json.dump({"source": source_info(args.drawing), "layout": layout.name, "table_layer": args.table_layer, "tables": tables,
-               "unresolved": issues}, sys.stdout, ensure_ascii=False, indent=2)
+    json.dump({"source": source_info(options.drawing), "layout": layout.name, "table_layer": options.table_layer,
+               "tables": tables, "unresolved": issues}, sys.stdout, ensure_ascii=False, indent=2)
     print()
+    return 0
+
+
+def main():
+    return run(parser_for().parse_args())
 
 if __name__ == "__main__":
     main()
