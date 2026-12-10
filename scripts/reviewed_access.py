@@ -211,8 +211,11 @@ def apply_reviewed_access(manifest, evidence, string_pattern=None, *, rounded_pd
             issues.append({"description": "Reviewed access has no matching source string locator.",
                            "string_id": sid, "source_ref": row["source_ref"]})
             continue
-        if row.get("mppt") and parsed_mppt_gap(manifest, sid, row.get("source_ref")) is not None \
-                and not row.get("field_refs", {}).get("mppt"):
+        gap = parsed_mppt_gap(manifest, sid, row.get("source_ref")) if row.get("mppt") else None
+        candidates = (gap or {}).get("candidate_mppt") or []
+        if isinstance(candidates, str):
+            candidates = [candidates]
+        if gap is not None and (row["mppt"] not in candidates or not row.get("field_refs", {}).get("mppt")):
             issue = {"description": f"Reviewed access confirms MPPT {row['mppt']} for {sid} without a "
                                     "per-field locator; the parsed table leaves the MPPT unresolved.",
                      "string_id": sid, "source_ref": row["source_ref"],

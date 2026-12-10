@@ -81,7 +81,8 @@ class ReviewedAccessTests(unittest.TestCase):
         manifest = self.same_group_manifest()
         manifest["unresolved"] = [{
             "description": "Access table does not uniquely identify an MPPT for S-01.",
-            "string_id": "S-01", "source_ref": {"page": 2, "seqnos": [1]}}]
+            "string_id": "S-01", "source_ref": {"page": 2, "seqnos": [1]},
+            "candidate_mppt": ["MPPT1"]}]
         row = {"string_id": "S-01", "inverter_id": "INV-1", "mppt": "MPPT1",
                "plan_ref": manifest["labels"][0]["source_ref"],
                "source_ref": {"page": 2, "seqnos": [1]},
@@ -95,7 +96,8 @@ class ReviewedAccessTests(unittest.TestCase):
         manifest = self.same_group_manifest()
         manifest["unresolved"] = [{
             "description": "Access table does not uniquely identify an MPPT for S-01.",
-            "string_id": "S-01", "source_ref": {"page": 2, "seqnos": [1]}}]
+            "string_id": "S-01", "source_ref": {"page": 2, "seqnos": [1]},
+            "candidate_mppt": ["MPPT1"]}]
         row = {**row, "field_refs": {"mppt": {"page": 2, "seqnos": [3]}}}
         apply_reviewed_access(manifest, [row])
         topology, _ = compile_manifest(manifest)
