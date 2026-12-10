@@ -11,7 +11,7 @@
 | `extraction.mode`、`extraction.parameters` | PDF 默认使用 `pdf`。CAD 选择 `cad_segmented` 或 `cad_polyline`。按名称登记参数组，同画法的接线区可复用同一组。页、布局和裁框由范围决定展开。 |
 | `extraction.calibration`、`extraction.access` | PDF 使用描边字形串标时提供 `calibration.glyph_distance`。可配置 `calibration.access_tables`。CAD 的接入表使用 `access`。独立表用 `source_id`。可在 `extraction.expected_counts` 写经原图独立核对的总量。CAD 可向 `discover` 传 `label_pattern`。 |
 | `holdouts` | `calibration_string_ids` 记录参与定参的串号，`samples` 记录事前独立预期，`access_blocks` 可显式登记有逐串声明的表块。样串用 `label_ref`、`route_ref`、`ordered_module_refs` 和适用的 `access_ref`。PDF 也可填写组件的 `ordered_module_points`，入口解析成原图定位。 |
-| `review` | 补读串标用 `labels`，接入用 `access`，实名设备映射用 `inverter_groups`，缺证或原图冲突用 `source_issues`，可附 `candidate_string_ids`。源图声明块数用 `declared_module_count`。描边字形用 `glyph_map` 直接提交本次映射对象。CAD 唯一提案用 `cable_acceptance` 提交 `proposal_sha256` 和 `handles`。 |
+| `review` | 补读串标用 `labels`，接入用 `access`，实名设备映射用 `inverter_groups`，缺证或原图冲突用 `source_issues`，可附 `candidate_string_ids`。源图声明块数用 `declared_module_count`。描边字形用 `glyph_map` 直接提交本次映射对象。CAD 唯一提案用 `cable_acceptance` 提交 `proposal_sha256` 和 `handles`。当解析表明确记录某串 MPPT 未决时，`review.access` 要确认该串 MPPT 必须同时给出 `field_refs.mppt` 的单元格定位；只引用行或表头会保留未决，不会覆盖解析结论。 |
 | `extraction.manifest` | `manual_image` 和 `manual_pdf` 直接提交按[清单契约](manifest-format.md)录入的清单对象，直接在清单修订证据。位图按原像素 `image_px`，PDF 整册几何使用 `drawing_xy` 并保留每条证据的实际页码和显示坐标。手工 PDF 仍逐页登记全册范围。 |
 
 例如，两个同画法的 PDF 接线页可登记为一条范围决定。下列片段展示绑定方式，量测参数按实际原图填写。

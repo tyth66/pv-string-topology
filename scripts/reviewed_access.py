@@ -7,6 +7,7 @@ from unicodedata import normalize
 
 from compile_topology import inverter_options
 from evidence_refs import is_locator, matches_ref, matches_rounded_pdf_ref, source_locator
+from drawing_regions import ordered_box, overlap
 from inspect_source import source_info
 
 
@@ -24,6 +25,30 @@ def access_pattern(pattern):
 
 def label_key(value):
     return "".join(normalize("NFKC", value).split()).casefold()
+
+
+def parsed_mppt_gap(manifest, sid, ref):
+    """Find a parser-recorded MPPT gap for the same original table row."""
+    if not isinstance(ref, dict):
+        return None
+    for issue in manifest.get("unresolved", []):
+        if issue.get("string_id") != sid or "does not uniquely identify an MPPT" not in issue.get("description", ""):
+            continue
+        table = issue.get("source_ref")
+        if not isinstance(table, dict):
+            continue
+        if table.get("layout") and table.get("layout") == ref.get("layout") and (
+                set(table.get("entity_handles", [])) & set(ref.get("entity_handles", []))):
+            return issue
+        if table.get("page") and table.get("page") == ref.get("page"):
+            if set(table.get("seqnos", [])) & set(ref.get("seqnos", [])):
+                return issue
+            if ordered_box(table.get("bbox")) and ordered_box(ref.get("bbox")) and (
+                    overlap(table["bbox"], ref["bbox"]) or all(
+                        table["bbox"][i] <= ref["bbox"][i] and ref["bbox"][i + 2] <= table["bbox"][i + 2]
+                        for i in (0, 1))):
+                return issue
+    return None
 
 
 def verify_reviewed_access(profile, base=None):
@@ -186,6 +211,15 @@ def apply_reviewed_access(manifest, evidence, string_pattern=None, *, rounded_pd
             issues.append({"description": "Reviewed access has no matching source string locator.",
                            "string_id": sid, "source_ref": row["source_ref"]})
             continue
+        if row.get("mppt") and parsed_mppt_gap(manifest, sid, row.get("source_ref")) is not None \
+                and not row.get("field_refs", {}).get("mppt"):
+            issue = {"description": f"Reviewed access confirms MPPT {row['mppt']} for {sid} without a "
+                                    "per-field locator; the parsed table leaves the MPPT unresolved.",
+                     "string_id": sid, "source_ref": row["source_ref"],
+                     "candidate_mppt": row["mppt"]}
+            if issue not in issues:
+                issues.append(issue)
+            row = {**row, "mppt": None}
         matched[sid].append(row)
 
     for sid, rows in matched.items():

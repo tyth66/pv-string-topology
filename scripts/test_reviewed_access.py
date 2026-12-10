@@ -77,6 +77,30 @@ class ReviewedAccessTests(unittest.TestCase):
                     assignment = topology["electrical_topology"]["string_connections"][0]
                     self.assertEqual(assignment["mppt"], "MPPT1")
 
+    def test_parsed_mppt_gap_needs_a_per_field_locator(self):
+        manifest = self.same_group_manifest()
+        manifest["unresolved"] = [{
+            "description": "Access table does not uniquely identify an MPPT for S-01.",
+            "string_id": "S-01", "source_ref": {"page": 2, "seqnos": [1]}}]
+        row = {"string_id": "S-01", "inverter_id": "INV-1", "mppt": "MPPT1",
+               "plan_ref": manifest["labels"][0]["source_ref"],
+               "source_ref": {"page": 2, "seqnos": [1]},
+               "association_basis": "same printed row"}
+        apply_reviewed_access(manifest, [row])
+        self.assertTrue(any("without a per-field locator" in issue["description"]
+                            for issue in manifest["unresolved"]))
+        topology, _ = compile_manifest(manifest)
+        self.assertIsNone(topology["electrical_topology"]["string_connections"][0]["mppt"])
+
+        manifest = self.same_group_manifest()
+        manifest["unresolved"] = [{
+            "description": "Access table does not uniquely identify an MPPT for S-01.",
+            "string_id": "S-01", "source_ref": {"page": 2, "seqnos": [1]}}]
+        row = {**row, "field_refs": {"mppt": {"page": 2, "seqnos": [3]}}}
+        apply_reviewed_access(manifest, [row])
+        topology, _ = compile_manifest(manifest)
+        self.assertEqual(topology["electrical_topology"]["string_connections"][0]["mppt"], "MPPT1")
+
     def test_only_a_unique_compatible_string_claim_narrows_group_candidates(self):
         table = {"page": 2, "bbox": [0, 0, 10, 4]}
         for names, expected, candidates in (
