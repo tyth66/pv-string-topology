@@ -262,20 +262,20 @@ NO_PROGRESS_LIMIT = 2
 
 
 def bounded_work(plan, attempts):
-    """Turn a string batch that has fetched everything and still cannot submit into a bounded blocker."""
-    if not plan or plan.get("kind") != "string_checks":
+    """Turn a repeated work item with no new submission into a bounded blocker."""
+    if not plan or plan.get("kind") in ("blocked", "configuration"):
         return plan
     entry = (attempts or {}).get(plan.get("work_id"), {})
     if entry.get("revision") != plan.get("work_revision") or entry.get("count", 0) < NO_PROGRESS_LIMIT:
         return plan
     blocked = {**plan, "kind": "blocked", "reason_code": "no_new_evidence", "bounded": True}
     blocked.update({
-        "why": "All original evidence referenced by this string has been fetched, but no current observation "
-               "can be submitted. Repeating the same evidence request cannot add information.",
+        "why": "This work item was returned again without a new observation or evidence request. Repeating the "
+               "same call cannot add information.",
         "submission": {"config_field": "review.source_issues",
-                       "shape": "one located unresolved record per string, or review.whole_book.blocker"},
-        "completion": "Submit a located unresolved record, or a whole-drawing blocker explaining why the "
-                      "original area cannot be reviewed.",
+                       "shape": "the current work item's records, or one located unresolved record per target"},
+        "completion": "Submit the work item's records, a located unresolved record, or a whole-drawing blocker "
+                      "explaining why the original area cannot be reviewed.",
         "recovery": "Open a different original page, layout or source; if none exists, record the gap and its "
                     "source_refs instead of repeating the same request.",
     })

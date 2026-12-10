@@ -54,6 +54,12 @@ class ContractBaselineTests(unittest.TestCase):
         self.assertIs(bounded_work(plan, {"w": {"revision": "r", "count": NO_PROGRESS_LIMIT - 1}}), plan)
         blocked = bounded_work(plan, {"w": {"revision": "r", "count": NO_PROGRESS_LIMIT}})
         self.assertEqual((blocked["kind"], blocked["reason_code"]), ("blocked", "no_new_evidence"))
+        pages = {**plan, "kind": "pages"}
+        self.assertEqual(bounded_work(pages, {"w": {"revision": "r", "count": NO_PROGRESS_LIMIT}})["kind"],
+                         "blocked")
+        configuration = {**plan, "kind": "configuration"}
+        self.assertIs(bounded_work(configuration, {"w": {"revision": "r", "count": NO_PROGRESS_LIMIT}}),
+                      configuration)
         with_requests = {**plan, "requests": [{"kind": "pdf_crops"}]}
         self.assertEqual(bounded_work(with_requests,
                                       {"w": {"revision": "r", "count": NO_PROGRESS_LIMIT}})["kind"],
