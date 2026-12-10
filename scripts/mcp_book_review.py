@@ -182,25 +182,40 @@ REVIEW_REASONS = {"stale": "check_revision_stale", "different": "review_disagree
                   "pending": "string_not_reviewed"}
 
 
-def annotate_work(plan):
-    """Attach the six answers a caller needs: why, what, where, how to submit, when it is done, how to recover."""
+def work_target(item):
+    """The object one plan item is about: the string, the page or layout target, or the locator itself."""
+    return item.get("string_id") or item.get("target") or item
+
+
+def annotate_work(plan, *, sources=None, draft=None, task=None):
+    """Attach the six answers a caller needs plus the two identities: work_id for the logical object, revision
+    for every input the current decision depends on (item revisions, requests, original digests, draft, task)."""
     meta = WORK_META.get(plan.get("kind"), {})
     plan.update({key: value for key, value in meta.items()})
+    items = plan.get("items") or []
     plan["work_id"] = revision({"kind": plan.get("kind"), "section": plan.get("section"),
-                                "items": [item.get("string_id") or item.get("target") for item in plan.get("items", [])],
-                                "remaining": plan.get("remaining")})
-    plan["revision"] = revision({"work_id": plan["work_id"], "requests": plan.get("requests"),
-                                 "evidence_pending": plan.get("evidence_pending")})
+                                "targets": [work_target(item) for item in items]})
+    plan["revision"] = revision({"work_id": plan["work_id"],
+                                 "items": [{"target": work_target(item),
+                                            "revision": item.get("revision") or revision(item),
+                                            "status": item.get("status")} for item in items],
+                                 "requests": plan.get("requests"),
+                                 "evidence_pending": plan.get("evidence_pending"),
+                                 "remaining": plan.get("remaining"),
+                                 "sources": sources, "draft": draft, "task": task})
     return plan
 
 def next_review_work(result, report, seen=()):
+    # Everything the plan identity depends on travels with it: the originals, the draft and the task revision.
+    context = {"sources": result.get("sources"), "draft": report.get("draft_sha256"),
+               "task": result.get("task_revision")}
     if result["status"] in ("completed", "completed_with_unresolved", "failed"):
         return None
     if "guided_blocker" in report:
-        return annotate_work({"kind": "blocked", "section": ["guided_blocker"], "items": []})
+        return annotate_work({"kind": "blocked", "section": ["guided_blocker"], "items": []}, **context)
     if "guided_pages" not in report and report.get("missing_pages"):
         return annotate_work({"kind": "pages", "remaining": len(report["missing_pages"]),
-                              "section": ["missing_pages"], "items": report["missing_pages"][:4]})
+                              "section": ["missing_pages"], "items": report["missing_pages"][:4]}, **context)
     pages = report.get("guided_pages", [])
     queue = [
         ("pages", "guided_pages", [row for row in pages if row["status"] == "unreviewed"]),
@@ -212,13 +227,14 @@ def next_review_work(result, report, seen=()):
     ]
     for kind, section, items in queue:
         if items:
-            return annotate_work({"kind": kind, "remaining": len(items), "section": [section], "items": items[:4]})
+            return annotate_work({"kind": kind, "remaining": len(items), "section": [section],
+                                  "items": items[:4]}, **context)
     strings = [row for row in report.get("guided_strings", []) if row["status"] != "checked"]
     if strings:
         return annotate_work(string_work(strings, report.get("access") or report.get("unregistered_access_blocks")
-                                         or (), seen))
+                                         or (), seen), **context)
     return annotate_work({"kind": "configuration", "section": ["next_action.fields"],
-                          "items": [], "fields": (result["next_action"] or {}).get("fields", [])})
+                          "items": [], "fields": (result["next_action"] or {}).get("fields", [])}, **context)
 
 
 MISSING_EVIDENCE = {

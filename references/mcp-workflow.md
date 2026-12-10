@@ -2,7 +2,7 @@
 
 工具边界是强类型的（错误码表见 [任务契约](task-contract.md#错误码)）：协议错误（`isError=true`）与业务拒绝共用同一个信封，按 `error.code` 与 `error.field` 处理即可。`discover`/`extract`/`finalize`/`advance` 返回 `TaskResult`（含 `Diagnostic`、`NextAction`、`ArtifactIndex`、`ReviewWork`、`RequestError`），`read_artifact` 返回 `ArtifactResult`，`view_evidence`/`view_evidence_batch` 返回 `EvidenceResult`。输入的 `config` 按 `TaskConfig`（`ReviewConfig`、`WholeBookConfig`、`PageCheck`、`StringCheck`、`Holdouts`）校验，未知字段一律拒绝并回报字段路径，不会被静默忽略；`view_evidence` 的 `request` 同理。
 
-常规路径只有四个工具：`discover` → `advance` → 需要图纸判断时用 `view_evidence_batch` 取证 → 交付时用 `read_artifact` 取正式产物。`extract` 与 `finalize` 保留为兼容与调试入口，调用方不必自己编排它们的顺序。每次返回都带 `stage`（当前流水线阶段）与 `task_revision`；`review_work` 的每一项都回答：为什么（`reason_code`、`why`）、判断什么（`kind`、`items`）、证据在哪（`requests`）、怎么提交（`submission.config_field`）、何时算完成（`completion`）、失败怎么恢复（`recovery`），并用 `work_id`/`revision` 标识该工作项。
+常规路径只有四个工具：`discover` → `advance` → 需要图纸判断时用 `view_evidence_batch` 取证 → 交付时用 `read_artifact` 取正式产物。`extract` 与 `finalize` 保留为兼容与调试入口，调用方不必自己编排它们的顺序。每次返回都带 `stage`（当前流水线阶段）与 `task_revision`；`review_work` 的每一项都回答：为什么（`reason_code`、`why`）、判断什么（`kind`、`items`）、证据在哪（`requests`）、怎么提交（`submission.config_field`）、何时算完成（`completion`）、失败怎么恢复（`recovery`），并用 `work_id`/`revision` 标识该工作项：`work_id` 是逻辑工作对象（类型 + 目标），`revision` 绑定该决策的全部输入——`items[].revision`、`requests`、`evidence_pending`、`remaining`、原件摘要、草稿指纹与 `task_revision`。客户端按 `work_id` 缓存、按 `revision` 失效，输入一变 `revision` 必变。
 
 同一子代理用 `discover` 绑定本次图册，再用 `advance` 推进范围审核、提取、复核和发布。`extract` 与 `finalize` 可分别提交配置，但**只有整册复核通过才能发布**：任务缺 `whole_book` 时 `finalize` 返回 `whole_book_required`。MCP 自动保存配置，子代理提交图纸判断和证据引用。
 

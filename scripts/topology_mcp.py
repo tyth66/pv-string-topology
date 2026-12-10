@@ -833,8 +833,10 @@ def advance(task_id: str, config: TaskConfig | dict[str, Any] | None = None) -> 
     recorded whole_book.blocker. Reviewable strings come first and prerequisites follow, so a row that already
     carries a recorded decision is settled by its review. Every reply names its pipeline stage and task_revision,
     and each work item answers why (reason_code, why), what to judge (kind, items), where to look (requests), how
-    to submit (submission.config_field), when it is done (completion) and how to recover (recovery); work_id and
-    revision identify that item so repeated calls can reuse it.
+    to submit (submission.config_field), when it is done (completion) and how to recover (recovery). work_id names
+    the logical work object; revision binds everything a cached decision depends on - the item revisions, the
+    requests, the original digests, the draft identity and the task revision - so a changed input always changes
+    it.
     carries a recorded decision is settled by its review. A rejected config reports request_status=rejected with
     error.field and leaves the task untouched. Keep calling advance with the same task_id.
     """

@@ -524,6 +524,23 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
             row["route_ref"] = page_ref(1, (0, 0, 33, 5))
             row["evidence_refs"] = [page_ref(2, (4, index, 9, index + 1))]
             source_first_rows.append(row)
+        # work_id names the logical object; revision binds every input a cached decision would depend on,
+        # including the row revisions, the originals and the draft.
+        def plan_for(revision_value, draft="d1", source="s1"):
+            row = string("S1", "pending")
+            row["revision"] = revision_value
+            return next_review_work(
+                {"status": "needs_review", "next_action": {"fields": []}, "task_revision": 4,
+                 "sources": {"main": {"sha256": source}}},
+                {"guided_pages": [], "guided_strings": [row], "draft_sha256": draft})
+
+        first, second = plan_for("r1"), plan_for("r2")
+        self.assertEqual(first["work_id"], second["work_id"])
+        self.assertNotEqual(first["revision"], second["revision"])
+        self.assertNotEqual(first["revision"], plan_for("r1", draft="d2")["revision"])
+        self.assertNotEqual(first["revision"], plan_for("r1", source="s2")["revision"])
+        self.assertEqual([item["revision"] for item in first["items"]], ["r1"])
+
         # source-first hides expected, so a needs_evidence row declares its missing evidence types itself;
         # without that the scheduler could only guess route and would misroute missing MPPT evidence.
         for missing, expected_kind in (("route", "resolve_route"), ("inverter", "resolve_inverter"),
