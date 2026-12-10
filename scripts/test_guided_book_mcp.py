@@ -7,7 +7,7 @@ import unittest
 import ezdxf
 import pymupdf
 
-from mcp_book_review import next_review_work
+from mcp_book_review import area_key, next_review_work
 from test_compile_topology import sample
 from test_topology_mcp import connected, invoke
 from test_whole_book_mcp import page_ref
@@ -474,8 +474,8 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
 
         result = {"status": "needs_review", "next_action": {"action": "extract", "fields": ["review.whole_book.pages"]}}
 
-        def work(strings):
-            return next_review_work(result, {"guided_pages": [], "guided_strings": strings})
+        def work(strings, seen=()):
+            return next_review_work(result, {"guided_pages": [], "guided_strings": strings}, seen)
 
         ready = work([string("S1", "pending")])
         self.assertEqual((ready["kind"], ready["remaining"]), ("string_checks", 1))
@@ -538,9 +538,43 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(2, {request["crops"][0]["page"] for request in plan["requests"] if request.get("crops")})
         self.assertEqual([item["request"] for item in plan["assignment"]],
                          list(range(len(plan["requests"]))))
-        self.assertEqual(len(plan["items"]), 3)
-        self.assertEqual(len(plan["deferred"]), 9)
-        self.assertIn("another round", plan["note"])
+        # Four images cap one call, not one string: every string is listed, the ones this round cannot
+        # finish carry evidence_pending, and the next round fetches their remaining evidence.
+        self.assertEqual(len(plan["items"]), len(source_first_rows))
+        covered = [item["string_id"] for item in plan["items"] if "remaining_evidence" not in item]
+        self.assertEqual(covered, ["S01", "S02", "S03"])
+        self.assertEqual(plan["evidence_pending"], [f"S{index:02d}" for index in range(4, 13)])
+        self.assertIn("more original evidence", plan["note"])
+        # One string needing five distinct areas must still be scheduled: four images per call, the rest next
+        # round. Before this, such a string was deferred with no work at all and could never be reviewed.
+        five = string("S99", "pending")
+        five.pop("expected")
+        five["evidence_refs"] = [page_ref(2, (4, index, 9, index + 1)) for index in range(4)]
+        alone = work([five])
+        self.assertEqual(len(alone["requests"]), 4)
+        self.assertEqual(alone["items"][0]["status"], "evidence_pending")
+        self.assertEqual(alone["items"][0]["remaining_evidence"], 1)
+        self.assertEqual(alone["evidence_pending"], ["S99"])
+        self.assertNotIn("deferred", alone)
+        first_round = [area_key("main", page=ref["page"], bbox=ref["bbox"]) for ref in [five["zone_ref"],
+                                                                                     *five["evidence_refs"][:3]]]
+        nxt = work([five], seen=first_round)
+        self.assertEqual(len(nxt["requests"]), 1)
+        self.assertNotIn("evidence_pending", nxt)
+        self.assertNotIn("remaining_evidence", nxt["items"][0])
+        done = work([five], seen=[*first_round, area_key("main", page=2, bbox=[4, 3, 9, 4])])
+        self.assertEqual(done["requests"], [])
+        zone = area_key("main", page=1, bbox=[0, 0, 80, 12])
+        seen = [zone, *[area_key("main", page=2, bbox=[4, index, 9, index + 1]) for index in range(1, 4)]]
+        second = work(source_first_rows, seen=seen)
+        self.assertEqual(len(second["requests"]), 4)
+        self.assertEqual([item["string_id"] for item in second["items"] if "remaining_evidence" not in item],
+                         [f"S{index:02d}" for index in range(1, 8)])
+        complete = work(source_first_rows, seen=[zone, *[area_key("main", page=2, bbox=[4, index, 9, index + 1])
+                                                    for index in range(1, 13)]])
+        self.assertEqual(complete["requests"], [])
+        self.assertNotIn("evidence_pending", complete)
+        self.assertTrue(all("remaining_evidence" not in item for item in complete["items"]))
         self.assertEqual(sorted({sid for item in plan["assignment"] for sid in item["string_ids"]}),
                          [row["string_id"] for row in plan["items"]])
         # Before the draft records any access claim, the round still points at the registered access areas

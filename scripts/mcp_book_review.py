@@ -190,10 +190,10 @@ def annotate_work(plan):
                                 "items": [item.get("string_id") or item.get("target") for item in plan.get("items", [])],
                                 "remaining": plan.get("remaining")})
     plan["revision"] = revision({"work_id": plan["work_id"], "requests": plan.get("requests"),
-                                 "deferred": plan.get("deferred")})
+                                 "evidence_pending": plan.get("evidence_pending")})
     return plan
 
-def next_review_work(result, report):
+def next_review_work(result, report, seen=()):
     if result["status"] in ("completed", "completed_with_unresolved", "failed"):
         return None
     if "guided_blocker" in report:
@@ -216,7 +216,7 @@ def next_review_work(result, report):
     strings = [row for row in report.get("guided_strings", []) if row["status"] != "checked"]
     if strings:
         return annotate_work(string_work(strings, report.get("access") or report.get("unregistered_access_blocks")
-                                         or ()))
+                                         or (), seen))
     return annotate_work({"kind": "configuration", "section": ["next_action.fields"],
                           "items": [], "fields": (result["next_action"] or {}).get("fields", [])})
 
@@ -279,50 +279,67 @@ def row_evidence(row, access_areas=()):
     return [ref for ref in {revision(ref): ref for ref in refs if ref}.values()]
 
 
-def review_batch(ready, access_areas=()):
-    """Plan one review round: the requests to fetch, which strings each covers, and what must wait."""
+def area_key(source_id, page=None, layout=None, bbox=None):
+    """Identity of one original evidence area: same source, page or layout and box, ignoring formatting noise."""
+    box = [round(float(value), 3) for value in bbox] if isinstance(bbox, list) else None
+    return revision({"source_id": source_id, "page": page, "layout": layout, "bbox": box})
+
+
+def evidence_key(ref):
+    """The area key of one original locator."""
+    return area_key(ref.get("source_id"), ref.get("page"), ref.get("layout"), ref.get("bbox"))
+
+
+def review_batch(ready, access_areas=(), seen=()):
+    """Plan one evidence round. The four-image budget caps a single call, never one string: a string whose
+    evidence needs more images is served across rounds, and every round returns fetchable work."""
     first = ready[0]
     batch = [row for row in ready if row["zone_ref"] == first["zone_ref"]][:12]
     kind = REVIEW_KINDS.get(first["status"], "string_checks")
-    requests, index_of = [], {}
-    covered, deferred, images = [], [], 0
+    fetched = set(seen)
+    requests, index_of, images = [], {}, 0
+    planned = []
     for row in batch:
-        needed, fetch, budget = [], [], images
-        for ref in row_evidence(row, access_areas):
-            key = revision(ref)
-            if key not in index_of:
-                request = view_request(ref)
-                budget += request_images(request)
-                if len(requests) >= IMAGE_BUDGET or budget > IMAGE_BUDGET:
-                    needed = None
-                    break
-                fetch.append((key, request))
-            needed.append(key)
-        if needed is None:
-            deferred.append(row["string_id"])
-            continue
-        for key, request in fetch:
+        refs = row_evidence(row, access_areas)
+        keys, pending = [], []
+        for ref in refs:
+            key = evidence_key(ref)
+            keys.append(key)
+            if key in fetched or key in index_of:
+                continue
+            request = view_request(ref)
+            cost = request_images(request)
+            if len(requests) >= IMAGE_BUDGET or images + cost > IMAGE_BUDGET:
+                pending.append(key)
+                continue
             index_of[key] = len(requests)
             requests.append(request)
-            images += request_images(request)
-        covered.append({"row": row, "request_keys": needed})
+            images += cost
+        planned.append({"row": row, "keys": keys, "pending": pending})
     assignment = []
     for key, index in index_of.items():
         assignment.append({"request": index, "image_count": request_images(requests[index]),
-                           "string_ids": sorted({row["string_id"] for row, keys in
-                                                 ((c["row"], c["request_keys"]) for c in covered) if key in keys})})
-    items = [{**{key: entry["row"][key] for key in ("string_id", "revision", "status")},
-              "reason_code": REVIEW_REASONS.get(entry["row"]["status"], "string_not_reviewed")}
-             for entry in covered]
+                           "string_ids": sorted({entry["row"]["string_id"] for entry in planned
+                                                 if key in entry["keys"]})})
+    items, waiting = [], []
+    for entry in planned:
+        row = entry["row"]
+        item = {**{key: row[key] for key in ("string_id", "revision", "status")},
+                "reason_code": REVIEW_REASONS.get(row["status"], "string_not_reviewed")}
+        if entry["pending"]:
+            item["status"] = "evidence_pending"
+            item["remaining_evidence"] = len(entry["pending"])
+            waiting.append(item["string_id"])
+        items.append(item)
     plan = {"kind": kind, "remaining": len(ready), "section": ["guided_strings"],
             "requests": requests, "assignment": assignment, "images": images, "items": items}
-    if deferred:
-        plan["deferred"] = deferred
-        plan["note"] = (f"{len(requests)} requests cover {len(items)} strings in this zone; another round is "
-                        f"needed for {len(deferred)} more.")
+    if waiting:
+        plan["evidence_pending"] = waiting
+        plan["note"] = (f"{len(waiting)} strings still need more original evidence: fetch this round's "
+                        f"{len(requests)} request(s), then call advance again for the rest.")
     return plan
 
-def string_work(strings, access_areas=()):
+def string_work(strings, access_areas=(), seen=()):
     """Split unresolved strings by the dependency that actually blocks them."""
     blocked, ready = [], []
     for row in strings:
@@ -339,7 +356,7 @@ def string_work(strings, access_areas=()):
                         "needs": list(dict.fromkeys(needs)),
                         "fields": list(dict.fromkeys(field for group in fields for field in group))})
     if ready:
-        return review_batch(ready, access_areas)
+        return review_batch(ready, access_areas, seen)
     for kind in ("resolve_route", "resolve_inverter", "resolve_mppt"):
         group = [item for item in blocked if item["kind"] == kind]
         if group:

@@ -217,6 +217,24 @@ class TopologyMCPTests(unittest.IsolatedAsyncioTestCase):
                 second, _ = await invoke(session, "advance", task_id=task_id)
                 self.assertEqual(second["review_work"]["work_id"], work["work_id"])
 
+    async def test_fetched_evidence_is_remembered_for_the_plan(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            with pymupdf.open() as doc:
+                doc.new_page(width=100, height=100).insert_text((10, 20), "Drawing")
+                doc.save(root / "plan.pdf")
+            async with connected(root) as session:
+                found, _ = await invoke(session, "discover", source="plan.pdf")
+                task_id = found["task_id"]
+                await invoke(session, "advance", task_id=task_id)
+                await invoke(session, "view_evidence", task_id=task_id, request={
+                    "kind": "pdf_crops", "crops": [{"page": 1}]})
+                # The server remembers which original areas were fetched, keyed to the current draft, so a
+                # string whose evidence needs several rounds does not fetch the same image twice.
+                ledger = root / "runs" / "mcp" / task_id / "result" / "work" / "evidence-seen.json"
+                self.assertTrue(ledger.is_file())
+                self.assertEqual(len(json.loads(ledger.read_text())["areas"]), 1)
+
     async def test_pdf_filled_triangle_cable_joins_at_original_mitered_ends(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)

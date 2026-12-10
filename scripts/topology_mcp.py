@@ -19,7 +19,7 @@ from drawing_regions import ordered_box
 from evidence_refs import is_locator
 from extract_pdf_strings import read_access_tables
 from inspect_source import cad_entity, inspect_dxf, pdf_page, source_info
-from mcp_book_review import merge_checks, next_review_work, page_key, pipeline_stage
+from mcp_book_review import area_key, merge_checks, next_review_work, page_key, pipeline_stage
 from pdf_access_tables import pdf_access_specs
 from pdf_review_grid import grid_candidates, locate_grid_rows
 from review_source import (cad_proposal, path_passages, pdf_access, pdf_crops, pdf_rect,
@@ -812,8 +812,10 @@ def advance(task_id: str, config: TaskConfig | dict[str, Any] | None = None) -> 
     adds review_work, the single item to work on now. review_work.kind names the submission that clears it:
     pages registers review.whole_book.pages (and page_checks, string_checks follow the same pattern, each record
     carrying the revision from read_artifact(role="whole_book_review")); a string round also returns requests,
-    the assignment mapping each request to the string_ids it covers, the images that costs, and deferred plus a
-    note when the four-image budget cannot cover the whole zone, so several rounds may be needed; census and
+    the assignment mapping each request to the string_ids it covers and the images that costs; four images cap
+    one call, not one string, so a string whose evidence needs more images stays scheduled with status
+    evidence_pending and remaining_evidence until its areas are fetched, and every round returns fetchable work;
+    census and
     access_checks clear the
     reconciliation gaps; resolve_route, resolve_inverter and resolve_mppt mark strings whose prerequisites are
     missing - guided_strings[].missing_prerequisites names the missing types (route/inverter/mppt) even when
@@ -848,7 +850,7 @@ def advance(task_id: str, config: TaskConfig | dict[str, Any] | None = None) -> 
     if answer["status"] == "needs_review" and not read(work / "whole-book-review.json")["issues"]:
         answer = submit(task_id, "finalize", None, touch=True)
     report = read(work / "whole-book-review.json") if (work / "whole-book-review.json").is_file() else {}
-    if work_item := next_review_work(answer, report):
+    if work_item := next_review_work(answer, report, evidence_seen(directory)):
         answer["review_work"] = work_item
     answer["stage"] = pipeline_stage(answer)
     return answer
@@ -895,6 +897,51 @@ def original_source(evidence: Evidence, source_id: str, *formats: str) -> Path:
     if source_info(path) != source:
         raise ValueError(f"Original source {source_id!r} has changed. Start a new task with discover.")
     return path
+
+
+EVIDENCE_LEDGER = "work/evidence-seen.json"
+
+
+def draft_identity(directory: Path) -> str:
+    """Identity of the draft the fetched evidence belongs to; a re-extract invalidates the ledger."""
+    review = directory / "result" / "work" / "whole-book-review.json"
+    return read(review).get("draft_sha256", "") if review.is_file() else ""
+
+
+def evidence_seen(directory: Path) -> set[str]:
+    """Evidence areas already fetched for the current draft, keyed like the planner keys them."""
+    path = directory / "result" / EVIDENCE_LEDGER
+    if not path.is_file():
+        return set()
+    ledger = read(path)
+    return set(ledger.get("areas", ())) if ledger.get("draft") == draft_identity(directory) else set()
+
+
+def record_evidence(directory: Path, keys) -> None:
+    """Remember which original areas a caller has fetched for the current draft."""
+    keys = {key for key in keys if key}
+    if not keys:
+        return
+    path = directory / "result" / EVIDENCE_LEDGER
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_json(path, {"draft": draft_identity(directory), "areas": sorted(evidence_seen(directory) | keys)})
+
+
+def request_evidence_keys(request) -> list[str]:
+    """Areas one evidence request reads, derived from the request itself."""
+    source = getattr(request, "source_id", "main") or "main"
+    keys = []
+    if isinstance(request, PdfCropRequest):
+        keys = [area_key(source, page=crop.page, bbox=crop.bbox) for crop in request.crops]
+    elif isinstance(request, BitmapRequest):
+        keys = [area_key(source, bbox=request.bbox)]
+    elif isinstance(request, CadViewRequest):
+        keys = [area_key(source, layout=request.layout, bbox=request.bbox)]
+    elif isinstance(request, OverlayRequest):
+        keys = [area_key(source, page=request.page)]
+    return keys
+
+
 
 
 def next_request(request, **changes):
@@ -1063,7 +1110,7 @@ def read_artifact_impl(role: str, task_id: str | None = None, section: list[str 
             result, _ = task_results(directory)
             report = (read(indexed_artifact(directory, "whole_book_review"))
                       if "whole_book_review" in result["artifacts"] else {})
-            data = next_review_work(result, report)
+            data = next_review_work(result, report, evidence_seen(directory))
         elif role == "task_config":
             data = read(directory / "task.json")
             for section_name, key in (("extraction", "manifest"), ("review", "glyph_map")):
@@ -1459,7 +1506,7 @@ def view_evidence(task_id: str, request: dict[str, Any] | EvidenceRequest) -> Ev
 
 
 def view_evidence_impl(task_id: str, request: EvidenceRequest) -> EvidenceResult:
-    """Return original-drawing evidence for one task: images plus the locators to cite as source_ref.""
+    """Return original-drawing evidence for one task: images plus the locators to cite as source_ref.
 
     request.kind selects the view: image (glyph atlas or page previews by roles), pdf_crops (page or bbox crops),
     pdf_geometry (stroke paths and sections), pdf_objects (words or paths), pdf_table_grid / pdf_table_rows
@@ -1471,7 +1518,9 @@ def view_evidence_impl(task_id: str, request: EvidenceRequest) -> EvidenceResult
     """
     directory = task_directory(task_id)
     with locked_directory(directory):
-        return view_task_evidence(directory, evidence_context(directory), request)
+        result = view_task_evidence(directory, evidence_context(directory), request)
+        record_evidence(directory, request_evidence_keys(request))
+        return result
 
 
 def view_task_evidence(directory: Path, evidence: Evidence, request: EvidenceRequest) -> CallToolResult:
@@ -1650,6 +1699,7 @@ def view_evidence_batch_impl(task_id: str, requests: list[EvidenceRequest]) -> E
         results, images = [], []
         for request in requests:
             result = view_task_evidence(directory, evidence, request)
+            record_evidence(directory, request_evidence_keys(request))
             views = [item for item in result.content if isinstance(item, ImageContent)]
             results.append({"kind": request.kind, "data": result.structuredContent,
                             "image_offset": len(images), "image_count": len(views)})
