@@ -174,7 +174,3 @@ ruff check scripts          # 只检查语法与 pyflakes 级问题（E9 + F）
 - 画法与校准：`references/vector-workflow.md`
 - 手工清单：`references/manifest-format.md`
 - JSON Schema：`references/io-schema.json`
-
-## 许可证
-
-MIT，见 [LICENSE](LICENSE)。
