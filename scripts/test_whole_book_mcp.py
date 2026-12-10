@@ -80,17 +80,22 @@ class WholeBookMCPTests(unittest.IsolatedAsyncioTestCase):
                 pixels = art.get_pixmap(matrix=pymupdf.Matrix(4, 4), colorspace=pymupdf.csGRAY)
                 page = scan.new_page(width=215, height=130)
                 page.insert_image(page.rect, pixmap=pixels)
+                scan.new_page(width=215, height=130).insert_text((12, 16), "Drawing notes")
                 scan.save(root / "scan.pdf")
             full = page_ref(1, (0, 0, 215, 130))
+            notes = page_ref(2, (0, 0, 215, 130))
             zone = page_ref(1, (1, 19, 214, 122))
             async with connected(root) as session:
                 found, _ = await invoke(session, "discover", source="scan.pdf")
                 task = {"task_id": found["task_id"]}
                 await invoke(session, "advance", **task, config={
                     "scope": {"regions": [{"pages": [1], "decision": "extract", "reason": "Scanned wiring",
-                                           "parameters": "scan", "source_refs": [zone]}]},
+                                           "parameters": "scan", "source_refs": [zone]},
+                                          {"pages": [2], "decision": "reference", "reason": "General notes",
+                                           "source_refs": [notes]}]},
                     "review": {"whole_book": {"guided": False, "source_first": False, "pages": [
-                        {"source_ref": full, "reason": "Scanned wiring", "wiring": [zone]}]},
+                        {"source_ref": full, "reason": "Scanned wiring", "wiring": [zone]},
+                        {"source_ref": notes, "reason": "General notes"}]},
                         "inverter_groups": [{"group_id": "ROOF", "inverter_id": "INV-A",
                                              "source_refs": [page_ref(1, (85, 3, 170, 18))]}]},
                     "extraction": {"calibration": {"glyph_distance": .04}, "parameters": {"scan": {

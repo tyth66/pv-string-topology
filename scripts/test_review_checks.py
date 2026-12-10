@@ -180,6 +180,21 @@ class ReviewChecksTests(unittest.TestCase):
         self.assertEqual(len(only_calibration_block), 1)
         self.assertIn('"page": 1', only_calibration_block[0])
 
+    def test_cad_holdout_block_matches_one_declared_table_containing_its_header(self):
+        header = {"layout": "Model", "entity_handles": ["AA"]}
+        row_ref = {"layout": "Model", "entity_handles": ["AA", "AB"]}
+        rows = [{"string_id": "S-01", "region_id": "roof", "label_ref": header, "route_ref": header,
+                 "ordered_module_ids": ["M1"], "connection": {"status": "confirmed", "inverter_id": "INV-01",
+                 "mppt": "MPPT1", "claims": [{"mppt": "MPPT1", "source_ref": row_ref,
+                                              "access_block_ref": header}]}}]
+        sample = {"string_id": "S-01", "label_ref": header, "route_ref": header, "ordered_module_ids": ["M1"],
+                  "inverter_id": "INV-01", "mppt": "MPPT1", "access_ref": row_ref}
+        table = {"layout": "Model", "entity_handles": ["AA", "AB", "AC"]}
+        scope = {"calibration_string_ids": [], "holdouts": [sample], "holdout_access_blocks": [table]}
+        self.assertEqual(holdout_issues(scope, rows, require_declared_blocks=True), [])
+        scope["holdout_access_blocks"].append({**table, "entity_handles": ["AA", "AB", "BA"]})
+        self.assertEqual(len(holdout_issues(scope, rows, require_declared_blocks=True)), 2)
+
     def test_holdout_reports_missing_calibration_and_missing_sample_separately(self):
         issues = holdout_issues({"calibration_string_ids": ["INV-1"], "holdouts": []}, [])
         self.assertEqual(issues, ["Record at least one independently reviewed holdout string."])

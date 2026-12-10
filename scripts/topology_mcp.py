@@ -19,14 +19,15 @@ from drawing_regions import ordered_box
 from evidence_refs import is_locator
 from extract_pdf_strings import read_access_tables
 from inspect_source import cad_entity, inspect_dxf, pdf_page, source_info
-from mcp_book_review import area_key, merge_checks, next_review_work, page_key, pipeline_stage
+from mcp_book_review import area_key, merge_checks, next_review_work, page_key, pending_observations, pipeline_stage
 from pdf_access_tables import pdf_access_specs
 from pdf_review_grid import grid_candidates, locate_grid_rows
 from review_source import (cad_proposal, path_passages, pdf_access, pdf_crops, pdf_rect,
                            review_calibration)
 from review_workflow import pdf_geometry_signatures
-from run_topology import (TASK_VERSION, digest, error_code, execute, locked_directory, outcome,
+from run_topology import (RECEIPTS, TASK_VERSION, digest, error_code, execute, locked_directory, outcome,
                            publication_receipt, read, record_error)
+from task_submission import commit_submission, locked_task, task_submission
 from topology_contract import Evidence, TaskError, fields
 from whole_book_review import BOOK_FIELDS
 
@@ -44,6 +45,7 @@ GUIDES = {
 }
 DRAWINGS = {".pdf", ".dwg", ".dxf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
 TASK_SECTIONS = ("scope", "holdouts", "extraction", "review")
+DEFAULT_BOOK = {"guided": True, "source_first": True, "pages": [], "page_checks": [], "string_checks": []}
 MAX_IMAGES = 4
 IMAGE_SIDE = 2400
 JSON_BYTES = 18000
@@ -60,7 +62,7 @@ mcp = FastMCP("pv_topology", instructions=(
     "Routine path: discover -> advance -> view_evidence_batch -> read_artifact; extract and finalize stay as "
     "compatibility and debugging entries. New tasks run the source-first quality level (whole_book with guided "
     "and source_first true): page re-reads plus per-string original order. Declare source_first false (guided "
-    "level) or guided false (compatibility level) in the first config call if a task needs a lighter review; "
+    "level) or both guided false and source_first false (compatibility level) in the first config call; "
     "the level can only be strengthened once work has started. "
     "Workflow: (1) discover binds the original and returns task_id; (2) advance runs deterministic work and "
     "returns next_action plus review_work; (3) submit every field named by next_action.fields, using "
@@ -146,12 +148,16 @@ class StringCheck(BaseModel):
     string_id: str
     revision: str = Field(description="guided_strings[].revision for this string.")
     reason: str
+    observed_string_id: str | None = Field(default=None, description="The string identifier read from the original.")
     label_ref: EvidenceLocator | None = None
     route_ref: EvidenceLocator | None = None
     module_ids: list[str] | None = None
     ordered_module_ids: list[str] | None = None
     ordered_module_refs: list[EvidenceLocator] | None = None
     ordered_module_points: list[list[float]] | None = None
+    member_refs: list[EvidenceLocator] | None = None
+    path_unresolved: dict[str, Any] | None = Field(
+        default=None, description="Record field (route or order), reason and original source_refs searched.")
     inverter_id: str | None = None
     inverter_refs: list[EvidenceLocator] = Field(default_factory=list)
     mppt: str | None = None
@@ -519,31 +525,27 @@ def validate_config(config: dict) -> None:
                 bad_config(f"Submit review.{name} as an array of objects.", f"review.{name}")
 
 
-def save_attachment(directory: Path, name: str, data: dict) -> str:
-    path = directory / f"{name}-{digest(data)}.json"
-    if not path.is_file():
-        write_json(path, data)
-    return path.name
+def stage_attachment(attachments: dict, name: str, data: dict) -> str:
+    filename = attachment_name(name, data)
+    attachments[filename] = data
+    return filename
 
 
-def update_task(directory: Path, config: dict) -> dict:
-    """Apply a config patch in memory, then persist it once it validates."""
-    task = read(directory / "task.json")
-    candidate = merge_task(directory, task, config)
-    candidate["task_revision"] = task.get("task_revision", 0) + 1
-    write_json(directory / "task.json", candidate)
-    return candidate
+def attachment_name(name: str, data: dict) -> str:
+    return f"{name}-{digest(data)}.json"
 
 
-def merge_task(directory: Path, task: dict, config: dict) -> dict:
-    """Validate and merge one config patch without touching task.json."""
+def merge_task(directory: Path, task: dict, config: dict, attachments: dict) -> dict:
+    """Validate the candidate and collect attachments before writing anything."""
     validate_config(config)
     fields(config, "config", TASK_SECTIONS)
+    task = dict(task)
     saved_holdouts = task.get("holdouts", {})
     if "scope" in config:
         task["scope"] = fields(config["scope"], "scope", ("regions",))
     if "holdouts" in config:
-        holdouts = fields(config["holdouts"], "holdouts", ("calibration_string_ids", "samples", "access_blocks", "followups"))
+        holdouts = dict(fields(config["holdouts"], "holdouts",
+                               ("calibration_string_ids", "samples", "access_blocks", "followups")))
         if holdouts.get("followups"):
             holdouts["followups"] = list({row["string_id"]: row for row in [
                 *saved_holdouts.get("followups", []), *holdouts["followups"],
@@ -560,7 +562,7 @@ def merge_task(directory: Path, task: dict, config: dict) -> dict:
             manifest = extraction["manifest"]
             if not isinstance(manifest, dict):
                 raise ValueError("Submit extraction.manifest as a JSON object.")
-            extraction["manifest"] = save_attachment(directory, "manifest", manifest)
+            extraction["manifest"] = stage_attachment(attachments, "manifest", manifest)
         corrections = config["extraction"].keys()
         task["extraction"] = ({**prior, **extraction}
                               if corrections and corrections <= {"expected_counts", "manifest"} else extraction)
@@ -570,7 +572,7 @@ def merge_task(directory: Path, task: dict, config: dict) -> dict:
                           "access_string_pattern", "glyph_map", "cable_acceptance", "whole_book"))
         updates = dict(updates)
         if "whole_book" in updates:
-            whole_book = fields(updates.pop("whole_book"), "review.whole_book", (*BOOK_FIELDS, "reset_string_checks"))
+            whole_book = dict(fields(updates.pop("whole_book"), "review.whole_book", (*BOOK_FIELDS, "reset_string_checks")))
             saved = task.get("whole_book", {})
             work = directory / "result/work"
             # The quality policy is chosen before any work exists; afterwards it may only be strengthened.
@@ -616,11 +618,11 @@ def merge_task(directory: Path, task: dict, config: dict) -> dict:
         if updates.get("glyph_map") is not None:
             if not isinstance(updates["glyph_map"], dict):
                 raise ValueError("Submit review.glyph_map as a JSON object.")
-            review["glyph_map"] = save_attachment(directory, "glyph-map", updates["glyph_map"])
+            review["glyph_map"] = stage_attachment(attachments, "glyph-map", updates["glyph_map"])
         task["review"] = {key: value for key, value in review.items() if value is not None}
     if task.get("whole_book", {}).get("source_first"):
         holdouts = task.get("holdouts", {})
-        frozen = (directory / "result/work/engine/work/holdout-plan.json").is_file()
+        frozen = (directory / "result/work/engine" / RECEIPTS["holdout_plan"]).is_file()
         if frozen and any(holdouts.get(key) != saved_holdouts.get(key) for key in ("samples", "access_blocks")):
             raise TaskError("frozen_holdouts", "Original samples and access blocks are frozen. Record a located correction in holdouts.followups.")
         if holdouts.get("followups") and (not frozen or any(
@@ -633,14 +635,14 @@ def merge_task(directory: Path, task: dict, config: dict) -> dict:
     return task
 
 
-def as_config(config) -> tuple[dict | None, bool]:
+def as_config(config) -> dict | None:
     if config is None:
-        return None, False
+        return None
     if isinstance(config, TaskConfig):
-        return config.model_dump(exclude_unset=True), True
+        return config.model_dump(exclude_unset=True)
     if isinstance(config, dict):
         try:
-            return TaskConfig.model_validate(config).model_dump(exclude_unset=True), True
+            return TaskConfig.model_validate(config).model_dump(exclude_unset=True)
         except ValidationError as exc:
             issue = exc.errors()[0]
             bad_config(issue["msg"], ".".join(str(part) for part in issue["loc"]))
@@ -649,7 +651,6 @@ def as_config(config) -> tuple[dict | None, bool]:
 
 REQUEST_LOG = "work/requests.json"
 REQUEST_LOG_KEEP = 20
-SCRATCH = "work/engine"
 
 
 def request_log(directory: Path) -> dict:
@@ -657,114 +658,99 @@ def request_log(directory: Path) -> dict:
     return read(path) if path.is_file() else {}
 
 
-def record_request(directory: Path, request_id, reply) -> None:
-    """Remember the answer one request_id already produced, so a retry returns it instead of running twice."""
-    if request_id is None or reply.get("request_status") == "rejected":
+def record_request(directory: Path, request_id, reply, log) -> None:
+    if request_id is None:
         return
-    path = directory / "result" / REQUEST_LOG
-    log = request_log(directory)
     log[request_id] = reply
+    path = directory / "result" / REQUEST_LOG
     path.parent.mkdir(parents=True, exist_ok=True)
     write_json(path, {key: log[key] for key in list(log)[-REQUEST_LOG_KEEP:]})
 
 
-def artifact_bytes(directory: Path, index: dict) -> dict[str, bytes]:
-    """Bytes of the artifacts the current result index points at. Publications are content addressed by their
-    own id and only a successful finalize writes them, so a restored index can never reference a rewritten one."""
-    backup = {}
-    for entry in index.values():
-        relative = entry.get("path") if isinstance(entry, dict) else entry
-        if not isinstance(relative, str) or relative.startswith("publications"):
-            continue
-        file = directory / relative
-        if file.is_file():
-            backup[str(file)] = file.read_bytes()
-    return backup
-
-
-def result_snapshot(directory: Path, previous: bytes | None) -> dict:
-    """Names of every result file outside engine scratch, plus the bytes of index referenced artifacts."""
-    root = directory / "result"
-    names = {str(path.relative_to(root)) for path in root.rglob("*")
-             if path.is_file() and SCRATCH not in str(path.relative_to(root))} if root.is_dir() else set()
-    index = json.loads(previous).get("artifacts") or {} if previous else {}
-    artifacts = artifact_bytes(directory, index)
-    if previous is not None:
-        artifacts[str(directory / "result" / "result.json")] = previous
-    return {"names": names, "artifacts": artifacts}
-
-
-def restore_result(directory: Path, snapshot: dict) -> None:
-    """Roll the candidate's writes back: drop what it created and restore what it overwrote."""
-    root = directory / "result"
-    current = {str(path.relative_to(root)) for path in root.rglob("*") if path.is_file()} if root.is_dir() else set()
-    for relative in current - snapshot["names"]:
-        if SCRATCH in relative:
-            continue
-        (root / relative).unlink()
-    for path, content in snapshot["artifacts"].items():
-        target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(content)
-
-def submit(task_id: str, action: str, config, *, touch: bool = False, expected_task_revision=None,
-           request_id: str | None = None) -> dict:
-    """Run one action under the task lock; submit_locked holds the transaction itself."""
+def submit(task_id: str, action: str, config, *, expected_task_revision=None, request_id: str | None = None) -> dict:
     directory = task_directory(task_id)
-    with locked_directory(directory):
-        return submit_locked(directory, task_id, action, config, touch=touch,
+    with locked_task(directory):
+        return submit_locked(directory, task_id, action, config,
                              expected_task_revision=expected_task_revision, request_id=request_id)
 
 
-def submit_locked(directory: Path, task_id: str, action: str, config, *, touch: bool = False,
+def run_advance(directory: Path, path: Path, previous: dict) -> dict:
+    work = directory / "result/work"
+    pending = previous["next_action"] or {}
+    action = "finalize" if (work / "draft.json").is_file() and pending.get("action") != "extract" else "extract"
+    result = run_task(directory, path, action)
+    if any(item["code"] == "draft_inputs_changed" for item in result["diagnostics"]):
+        result = run_task(directory, path, "extract")
+    if result["status"] == "needs_review" and not read(work / "whole-book-review.json")["issues"]:
+        result = run_task(directory, path, "finalize")
+    return result
+
+
+def submit_locked(directory: Path, task_id: str, action: str, config, *,
                   expected_task_revision=None, request_id: str | None = None) -> dict:
-    """Run one action against a validated candidate task, persisting the config and artifacts only on success."""
-    result = outcome(action)
+    """Apply one public request under the task lock, including every engine step it requires."""
+    advancing = action == "advance"
+    result = outcome("extract" if advancing else action)
     revision = None
     stored = None
+    attachments = {}
+    task_path = directory / "task.json"
+    saved = directory / "result/result.json"
     try:
-        task = read(directory / "task.json")
-        revision = task.get("task_revision", 0)
-        stored_result = directory / "result" / "result.json"
-        stored = read(stored_result)["status"] if stored_result.is_file() else None
         log = request_log(directory)
         if request_id is not None and request_id in log:
             return {**log[request_id], "deduplicated": True}
+        task = read(task_path)
+        revision = task.get("task_revision", 0)
+        previous = saved.read_bytes()
+        previous_result = json.loads(previous)
+        stored = previous_result["status"]
         if expected_task_revision is not None and expected_task_revision != revision:
-            fault("stale_revision",
-                  f"This call expected task_revision {expected_task_revision} but the task is at {revision}.",
-                  field="expected_task_revision")
-        patch, _submitted = as_config(config)
-        candidate = merge_task(directory, task, patch) if patch is not None else dict(task)
-        # task_revision counts committed changes to the configuration or the durable result, never calls.
-        configured = candidate != task
-        saved = directory / "result" / "result.json"
-        previous = saved.read_bytes() if saved.is_file() else None
-        snapshot = result_snapshot(directory, previous)
-        # The candidate must live in the task directory: the engine resolves the submission base from
-        # the task path, so a temporary folder would break every relative output path.
-        path = directory / f".task-{uuid4().hex}.json"
-        write_json(path, candidate)
-        try:
-            result = run_task(directory, path, action)
-        finally:
-            path.unlink()
-        if result["status"] == "failed":
-            # Nothing may survive a failed candidate: the index and every artifact it points at are restored.
-            restore_result(directory, snapshot)
-            answer = failure_extra(result, task_id=task_id, stored=stored, revision=revision)
-        else:
-            state_changed = saved.is_file() and saved.read_bytes() != previous
-            if configured or touch or state_changed:
-                candidate["task_revision"] = revision + 1 if configured or state_changed else revision
-                write_json(directory / "task.json", candidate)
-                revision = candidate["task_revision"]
-            answer = {"task_id": task_id, "task_revision": revision, "stage": pipeline_stage(result), **result}
-        record_request(directory, request_id, answer)
-        return answer
-    except Exception as exc:  # Includes ToolFault: a rejected call still answers with the envelope.
+            exc = ToolFault("stale_revision",
+                            f"This call expected task_revision {expected_task_revision} but the task is at {revision}.",
+                            field="expected_task_revision")
+            answer = fault_envelope(result["action"], exc, task_id=task_id, stored=stored, revision=revision)
+            if work := review_work(directory, {**previous_result, "task_revision": revision}):
+                answer["review_work"] = work
+            return answer
+        candidate = dict(task)
+        if advancing:
+            candidate.setdefault("whole_book", {**DEFAULT_BOOK, "guided": False, "source_first": False})
+        patch = as_config(config)
+        if patch is not None:
+            candidate = merge_task(directory, candidate, patch, attachments)
+    except Exception as exc:  # Validation failures leave the task untouched.
         record_error(result, exc)
         return error_reply(task_id, result, revision, stored)
+
+    configured = candidate != task
+    new_attachments = {directory / name: data for name, data in attachments.items()
+                       if not (directory / name).is_file()}
+    try:
+        with task_submission(directory, new_attachments) as path:
+            for filename, data in new_attachments.items():
+                write_json(filename, data)
+            write_json(path, candidate)
+            result = run_advance(directory, path, previous_result) if advancing else run_task(directory, path, action)
+            if result["status"] != "failed":
+                new_revision = revision + int(configured or saved.read_bytes() != previous)
+                answer = {**result, "task_id": task_id, "task_revision": new_revision,
+                          "task_status": result["status"], "config_applied": configured,
+                          "request_status": "applied" if configured else "observed"}
+                if advancing and (work := review_work(directory, answer)) is not None:
+                    answer["review_work"] = work
+                answer["stage"] = pipeline_stage(answer)
+                if new_revision != revision:
+                    write_json(task_path, {**candidate, "task_revision": new_revision})
+                record_request(directory, request_id, answer, log)
+                commit_submission(directory)
+                return answer
+    except Exception as exc:
+        record_error(result, exc)
+    answer = failure_extra({**result, "artifacts": {}, "stage": "failed"}, task_id=task_id,
+                           stored=stored, revision=revision)
+    record_request(directory, request_id, answer, log)
+    return answer
 
 
 CODE_ALIASES = {
@@ -816,8 +802,8 @@ def discover_impl(source: str, reference_sources: dict[str, str] | None = None,
     to independent drawings such as an access table. The reply carries task_id, the discovery inventory, page
     previews and a scope_template skeleton to fill in. The task is created with the whole-drawing review policy
     in whole_book at the source-first level (guided and source_first both true, the formal level); declare
-    source_first false or guided false in the first config call for a lighter review, and note that the level
-    can only be strengthened afterwards. Call advance next with the same task_id.
+    source_first false for guided review or both guided false and source_first false for compatibility review
+    in the first config call. The level can only be strengthened afterwards. Call advance with the same task_id.
     """
     result = outcome("discover")
     try:
@@ -834,8 +820,7 @@ def discover_impl(source: str, reference_sources: dict[str, str] | None = None,
             raise ValueError("The MCP runs directory must be inside this project.")
         directory.mkdir(parents=True)
         task = {"schema_version": TASK_VERSION, "source": original, "output_dir": "result", "task_revision": 0,
-                "whole_book": {"guided": True, "source_first": True, "pages": [], "page_checks": [],
-                                "string_checks": []}}
+                "whole_book": {**DEFAULT_BOOK, "observation_first": True}}
         if references:
             task["reference_sources"] = references
         if label_pattern is not None:
@@ -867,7 +852,8 @@ def extract(task_id: str, config: TaskConfig | dict[str, Any] | None = None,
     runs) and request_id deduplicates retries: the same id returns the recorded answer with deduplicated=true.
     The config patch is validated before anything is written: a rejected call answers request_status=rejected with
     error.field naming the offending path and leaves the task untouched. A run that fails answers
-    request_status=failed and keeps the previous durable result; task_revision counts applied config writes.
+    request_status=failed and keeps the previous durable result. task_revision advances once when the
+    configuration or durable result changes.
     Fill the fields listed in next_action.fields and call again; repeat until status is needs_review, which means
     the whole-drawing draft, coverage and review queue are readable with read_artifact. Registering review.
     whole_book.pages does not block a draft, but finalize cannot publish without it. Use advance to run the
@@ -924,33 +910,8 @@ def advance(task_id: str, config: TaskConfig | dict[str, Any] | None = None,
     carries a recorded decision is settled by its review. A rejected config reports request_status=rejected with
     error.field and leaves the task untouched. Keep calling advance with the same task_id.
     """
-    directory = task_directory(task_id)
-    # One mutex for the whole sequence: reading the report and the derived finalize must not interleave with
-    # another writer, so advance never observes a half-committed task.
-    with locked_directory(directory):
-        task = read(directory / "task.json")
-        if "whole_book" not in task:
-            task["whole_book"] = {
-                "guided": True, "source_first": True, "pages": [], "page_checks": [], "string_checks": []}
-            write_json(directory / "task.json", task)
-        work = directory / "result" / "work"
-        latest, _ = task_results(directory)
-        pending = latest["next_action"] or {}
-        action = "finalize" if (work / "draft.json").is_file() and pending.get("action") != "extract" else "extract"
-        answer = submit_locked(directory, task_id, action, config, touch=True,
-                               expected_task_revision=expected_task_revision, request_id=request_id)
-        if answer.get("status") == "failed":
-            return answer
-        if answer["next_action"] and answer["next_action"]["action"] == "extract" and any(
-                item["code"] == "draft_inputs_changed" for item in answer["diagnostics"]):
-            answer = submit_locked(directory, task_id, "extract", None, touch=True)
-        if answer["status"] == "needs_review" and not read(work / "whole-book-review.json")["issues"]:
-            answer = submit_locked(directory, task_id, "finalize", None, touch=True)
-        report = read(work / "whole-book-review.json") if (work / "whole-book-review.json").is_file() else {}
-        if work_item := next_review_work(answer, report, evidence_seen(directory)):
-            answer["review_work"] = work_item
-        answer["stage"] = pipeline_stage(answer)
-        return answer
+    return submit(task_id, "advance", config, expected_task_revision=expected_task_revision,
+                  request_id=request_id)
 
 
 def task_results(directory: Path) -> tuple[dict, dict]:
@@ -981,6 +942,16 @@ def indexed_artifact(directory: Path, role: str) -> Path:
         fault("artifact_not_found", f"Artifact {role!r} no longer matches the current task index: {path}",
               field="role", retryable=False)
     return path
+
+
+def review_work(directory: Path, result: dict):
+    report = (read(indexed_artifact(directory, "whole_book_review"))
+              if "whole_book_review" in result["artifacts"] else {})
+    return next_review_work(result, report, evidence_seen(directory))
+
+
+def cad_proposal_summary(proposal: dict) -> dict:
+    return {key: proposal[key] for key in ("source_line_handle", "string_id")}
 
 
 def evidence_context(directory: Path) -> Evidence:
@@ -1187,7 +1158,8 @@ def read_artifact_impl(role: str, task_id: str | None = None, section: list[str 
     roles: result,
     audit, task_config, review_work, discovery, preflight_report, draft_topology, draft_manifest, whole_book_review,
     whole_book_strings, review_queue, coverage, topology, report, validation, manifest, string_review and
-    route_candidates. Pass publication_id with role='audit' to recompute a published result independently;
+    route_candidates and cable_proposals (candidate handles for view_evidence(kind='cad_proposal')).
+    Pass publication_id with role='audit' to recompute a published result independently;
     brief=true trims that reply to status and gates. section is a path such as ["regions", 0, "label_readings"];
     where filters list rows, select_fields keeps only named keys, and offset/limit page long lists.
     """
@@ -1201,32 +1173,39 @@ def read_artifact_impl(role: str, task_id: str | None = None, section: list[str 
     if task_id is None:
         fault("invalid_config", "Provide task_id for a run artifact.", field="task_id")
     directory = task_directory(task_id)
-    with locked_directory(directory):
+    with locked_task(directory):
         if role == "audit":
             data = run_action(directory, "audit", publication_id)
             if brief and not section:
                 data = {**data, "audit": {key: value for key, value in data.get("audit", {}).items()
                                            if key in ("status", "recomputed_status", "source_sha256", "gates")}}
-        elif role == "result":
-            data = task_results(directory)[0]
-        elif role == "review_work":
+        elif role in ("result", "review_work"):
             result, _ = task_results(directory)
-            report = (read(indexed_artifact(directory, "whole_book_review"))
-                      if "whole_book_review" in result["artifacts"] else {})
-            data = next_review_work(result, report, evidence_seen(directory))
+            result["task_revision"] = read(directory / "task.json").get("task_revision", 0)
+            data = result if role == "result" else review_work(directory, result)
         elif role == "task_config":
             data = read(directory / "task.json")
             for section_name, key in (("extraction", "manifest"), ("review", "glyph_map")):
                 if key in data.get(section_name, {}):
                     data[section_name][key] = read(directory / data[section_name][key])
         else:
-            source_first = read(directory / "task.json").get("whole_book", {}).get("source_first")
-            if source_first and role in ("draft_topology", "draft_manifest", "candidate_manifest", "cable_proposals"):
+            book = read(directory / "task.json").get("whole_book", {})
+            source_first = book.get("source_first")
+            if source_first and role in ("draft_topology", "draft_manifest", "candidate_manifest"):
                 raise ValueError("Use original drawing evidence for source-first review. Draft member assignments are withheld.")
             path = indexed_artifact(directory, role)
             if path.suffix != ".json":
                 raise ValueError("Use view_evidence for image artifacts.")
             data = read(path)
+            if source_first and book.get("observation_first"):
+                if role == "whole_book_review" and (pending := pending_observations(data)):
+                    for key in ("census_gaps", "unregistered_access_blocks", "count_conflicts", "mppt",
+                                "scanned_partial_strings", "unverified_strings"):
+                        data.pop(key, None)
+                    data["issues"] = [f"Submit original observations for the remaining {len(pending)} strings."]
+                if role == "review_queue" and pending_observations(read(indexed_artifact(directory, "whole_book_review"))):
+                    fault("evidence_missing", "Submit the original observations before reading draft differences.",
+                          field="review.whole_book.string_checks")
             if role == "preflight_report":
                 data = preflight_view(data, section)
                 if source_first:
@@ -1234,8 +1213,12 @@ def read_artifact_impl(role: str, task_id: str | None = None, section: list[str 
                         for row in region.get("raster_wiring", {}).get("rows", []):
                             row.pop("observed_module_ids", None)
             if source_first and role == "whole_book_strings":
-                data = [{key: value for key, value in row.items() if key not in ("ordered_module_ids", "connection")}
+                keep = ("string_id", "region_id", "label_ref", "route_ref") if book.get("observation_first") else None
+                data = [{key: value for key, value in row.items()
+                         if (key in keep if keep is not None else key not in ("ordered_module_ids", "connection"))}
                         for row in data]
+            if source_first and role == "cable_proposals":
+                data["proposals"] = [cad_proposal_summary(row) for row in data["proposals"]]
             if role == "report" and section[:2] in (["audit", "summary"], ["audit", "electrical_summary"],
                                                      ["validation", "electrical_summary"]):
                 part, key = section[:2]
@@ -1463,6 +1446,11 @@ def show_pdf_crops(directory: Path, evidence: Evidence, request: PdfCropRequest)
         crops = [crop.model_dump(exclude_none=True) for crop in request.crops]
         total, offset = len(crops), 0
     else:
+        book = read(directory / "task.json").get("whole_book", {})
+        if book.get("source_first") and book.get("observation_first") and pending_observations(
+                read(indexed_artifact(directory, "whole_book_review"))):
+            fault("evidence_missing", "Use the work item's original crop requests before reconciliation.",
+                  field="request.pdf_crops.crops")
         queue = read(indexed_artifact(directory, "review_queue"))
         batches = queue["pdf_crop_batches"].get(request.source_id, [])
         total, offset = len(batches), request.offset
@@ -1482,8 +1470,10 @@ def show_pdf_grid(directory: Path, evidence: Evidence, request: PdfGridRequest) 
     with TemporaryDirectory(dir=directory) as tmp:
         grid = grid_candidates(source, blocks, Path(tmp), pdf_rect)
         images = [file_image(Path(block.pop("preview"))) for block in grid["blocks"]]
-    stored = save_attachment(directory, "grid", grid)
-    grid_id = Path(stored).stem.removeprefix("grid-")
+    stored = directory / attachment_name("grid", grid)
+    if not stored.is_file():
+        write_json(stored, grid)
+    grid_id = stored.stem.removeprefix("grid-")
     return tool_content({"grid_id": grid_id, **evidence.output(grid)}, images)
 
 
@@ -1620,14 +1610,30 @@ def view_evidence_impl(task_id: str, request: EvidenceRequest) -> EvidenceResult
     values in holdouts, review.access, whole_book pages, page_checks and string_checks.
     """
     directory = task_directory(task_id)
-    with locked_directory(directory):
-        result = view_task_evidence(directory, evidence_context(directory), request)
+    with locked_task(directory):
+        evidence = evidence_context(directory)
+        result = view_task_evidence(directory, evidence, request)
         record_evidence(directory, request_evidence_keys(request))
-        return result
+        views = [item for item in result.content if isinstance(item, ImageContent)]
+        return tool_content({**result.structuredContent,
+                             "evidence_records": evidence_records(evidence, request.kind, result.structuredContent)}, views)
+
+
+def evidence_records(evidence: Evidence, kind: str, payload: dict) -> list[dict]:
+    """Bind displayed areas to the registered original. Detailed row and object refs stay in data."""
+    refs = [payload.get("source_ref"), *payload.get("overlays", [])]
+    for name in ("crops", "blocks", "access"):
+        refs.extend(item.get("source_ref") for item in payload.get(name, []))
+    if not any(refs) and ("page" in payload or "layout" in payload):
+        refs.append({key: payload[key] for key in ("source_id", "page", "layout", "bbox", "coordinate_frame")
+                     if key in payload})
+    uniq = {digest(ref): ref for ref in refs if ref}
+    return [{"kind": kind, "source_sha256": evidence.sources[evidence.source_id(ref)]["sha256"],
+             "source_ref": evidence.output(ref, key="source_ref")} for ref in uniq.values()]
 
 
 def view_task_evidence(directory: Path, evidence: Evidence, request: EvidenceRequest) -> CallToolResult:
-    if isinstance(request, (CadProposalRequest, OverlayRequest, PathRequest)) and read(
+    if isinstance(request, (OverlayRequest, PathRequest)) and read(
             directory / "task.json").get("whole_book", {}).get("source_first"):
         raise ValueError("Use original drawing evidence for source-first review. Draft member assignments are withheld.")
     if isinstance(request, ImageRequest):
@@ -1746,13 +1752,17 @@ def view_task_evidence(directory: Path, evidence: Evidence, request: EvidenceReq
     if isinstance(request, OverlayRequest):
         return show_draft_overlay(directory, evidence, request)
     if isinstance(request, CadProposalRequest):
+        source_first = read(directory / "task.json").get("whole_book", {}).get("source_first", False)
         source = original_source(evidence, evidence.default, ".dxf")
         proposal_index = indexed_artifact(directory, "cable_proposals")
         manifest = read(indexed_artifact(directory, "candidate_manifest"))
         with TemporaryDirectory(dir=directory) as tmp:
             image = Path(tmp) / "proposal.png"
-            view = cad_proposal(source, manifest, read(proposal_index), request.handle, image)
+            view = cad_proposal(source, manifest, read(proposal_index), request.handle, image,
+                                highlight_members=not source_first)
             view.pop("image")
+            if source_first:
+                view["proposal"] = cad_proposal_summary(view["proposal"])
             view["proposal_sha256"] = source_info(proposal_index)["sha256"]
             view["source_ref"] = {"source_id": evidence.default, "layout": manifest["source"]["layout"],
                                   "entity_handles": [request.handle]}
@@ -1792,12 +1802,14 @@ def view_evidence_batch_impl(task_id: str, requests: list[EvidenceRequest]) -> E
             image_budget += len(request.crops) or MAX_IMAGES
         elif isinstance(request, PdfGridRequest):
             image_budget += len(request.blocks)
-        elif isinstance(request, (BitmapRequest, CadViewRequest, CadProposalRequest, OverlayRequest)):
+        elif isinstance(request, OverlayRequest):
+            image_budget += MAX_IMAGES
+        elif isinstance(request, (BitmapRequest, CadViewRequest, CadProposalRequest)):
             image_budget += 1
     if image_budget > MAX_IMAGES:
         raise ValueError(f"Request at most {MAX_IMAGES} images per evidence batch.")
     directory = task_directory(task_id)
-    with locked_directory(directory):
+    with locked_task(directory):
         evidence = evidence_context(directory)
         results, images = [], []
         for request in requests:
@@ -1805,6 +1817,7 @@ def view_evidence_batch_impl(task_id: str, requests: list[EvidenceRequest]) -> E
             record_evidence(directory, request_evidence_keys(request))
             views = [item for item in result.content if isinstance(item, ImageContent)]
             results.append({"kind": request.kind, "data": result.structuredContent,
+                            "evidence_records": evidence_records(evidence, request.kind, result.structuredContent),
                             "image_offset": len(images), "image_count": len(views)})
             images.extend(views)
         return tool_content({"results": results}, images)

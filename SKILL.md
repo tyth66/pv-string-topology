@@ -21,3 +21,5 @@ description: 从本次提供的 PDF 图册、DXF、DWG 或位图提取整册光�
 | `io_schema` | 公开 task / result / topology / report / coverage 的 JSON Schema | 对接下游消费者时 |
 
 原图判定优先于任何文档：字段与记录的取值都必须来自 `view_evidence` / `view_evidence_batch` 返回的原图定位。
+
+逐页确认提取、参考、排除和续接关系。按区域选择矢量、扫描或 CAD 的原图证据，给接线与接入的判断各留定位。先提交从原图认出的串标、路径、成员顺序、逆变器和 MPPT，再查 MCP 给出的差异。路径或顺序欠缺时只记录已证实成员及已查位置。复核答复以 MCP 的正式发布索引为准。

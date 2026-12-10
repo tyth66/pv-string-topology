@@ -43,6 +43,57 @@ class TaskCLI:
         return json.loads(self.path_for(result, role).read_text())
 
 
+def cad_proposal_fixture(root):
+    drawing = root / "cables.dxf"
+    doc = ezdxf.new()
+    for name in ("modules", "cables", "labels", "grid", "counts"):
+        doc.layers.add(name)
+    model = doc.modelspace()
+    for number, y in enumerate((0, 260, 520), 1):
+        panels = [model.add_lwpolyline([(x, y), (x + 100, y), (x + 100, y + 180), (x, y + 180)],
+                                       close=True, dxfattribs={"layer": "modules"}) for x in (0, 170, 340)]
+        if number < 3:
+            wire = model.add_lwpolyline([(10, y + 90), (430, y + 90)], dxfattribs={"layer": "cables"})
+        label = model.add_text(f"A1-0{number}(3)", dxfattribs={"layer": "labels",
+                              "insert": (120, min(y + 115, 375)), "height": 10})
+        if number == 1:
+            holdout = {"string_id": "A1-01", "label_ref": cad_ref(label), "route_ref": cad_ref(wire),
+                       "ordered_module_refs": [cad_ref(panel) for panel in panels],
+                       "inverter_id": "A1", "mppt": "MPPT1"}
+    for y in (0, 10, 20):
+        model.add_line((600, y), (630, y), dxfattribs={"layer": "grid"})
+    for x in (610, 620):
+        model.add_line((x, 0), (x, 20), dxfattribs={"layer": "grid"})
+    header = model.add_text("A1逆变器接入组串参数", dxfattribs={"layer": "grid", "insert": (615, 25)})
+    for number, y in enumerate((15, 5), 1):
+        port = model.add_text(f"MPPT{number}", dxfattribs={"layer": "grid", "insert": (604, y)})
+        row = model.add_text(f"A1-0{number}", dxfattribs={"layer": "grid", "insert": (614, y)})
+        model.add_text("3块/串", dxfattribs={"layer": "counts", "insert": (624, y)})
+        if number == 1:
+            holdout["access_ref"] = cad_ref(header, row, port)
+    doc.saveas(drawing)
+    bounds = [-2, -2, 500, 710]
+    config = {
+        "scope": {"regions": [
+            {"layout": "Model", "bounds": bounds, "decision": "extract", "reason": "Wiring", "parameters": "roof",
+             "evidence": {"labels": "present", "series_wiring": "present", "string_access": "unchecked"},
+             "source_refs": [holdout["route_ref"]]},
+            {"layout": "Model", "remainder": True, "decision": "reference", "reason": "Table",
+             "evidence": {"labels": "present", "series_wiring": "absent", "string_access": "present"},
+             "source_refs": [holdout["access_ref"]]},
+            {"layout": "Layout1", "decision": "exclude", "reason": "Empty"},
+        ]},
+        "holdouts": {"calibration_string_ids": ["A1-02"], "samples": [holdout]},
+        "extraction": {
+            "mode": "cad_polyline",
+            "parameters": {"roof": {"module_layer": "modules", "wire_layer": "cables", "label_layer": ["labels"],
+                                    "label_margin": 4}},
+            "access": {"table_layer": "grid", "text_layer": ["counts"], "inverter_groups": {"A1": "A1"}},
+        },
+    }
+    return drawing, config, label
+
+
 class TaskContractTests(unittest.TestCase):
     def test_discovery_and_binding(self):
         with TemporaryDirectory() as temp:
@@ -271,45 +322,8 @@ class TaskContractTests(unittest.TestCase):
     def test_cad_repeated_extract_requires_the_digest_of_the_reviewed_proposal(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)
-            drawing = root / "cables.dxf"
-            doc = ezdxf.new()
-            model = doc.modelspace()
-            for number, y in enumerate((0, 260, 520), 1):
-                panels = [model.add_lwpolyline([(x, y), (x + 100, y), (x + 100, y + 180), (x, y + 180)],
-                                               close=True, dxfattribs={"layer": "modules"}) for x in (0, 170, 340)]
-                if number < 3:
-                    wire = model.add_lwpolyline([(10, y + 90), (430, y + 90)], dxfattribs={"layer": "cables"})
-                label = model.add_text(f"A1-0{number}(3)", dxfattribs={"layer": "labels",
-                                      "insert": (120, min(y + 115, 375)), "height": 10})
-                if number == 1:
-                    holdout = {"string_id": "A1-01", "label_ref": cad_ref(label), "route_ref": cad_ref(wire),
-                               "ordered_module_refs": [cad_ref(panel) for panel in panels],
-                               "inverter_id": "A1", "mppt": "MPPT1"}
-            for y in (0, 10, 20):
-                model.add_line((600, y), (630, y), dxfattribs={"layer": "grid"})
-            for x in (610, 620):
-                model.add_line((x, 0), (x, 20), dxfattribs={"layer": "grid"})
-            header = model.add_text("A1逆变器接入组串参数", dxfattribs={"layer": "grid", "insert": (615, 25)})
-            for number, y in enumerate((15, 5), 1):
-                port = model.add_text(f"MPPT{number}", dxfattribs={"layer": "grid", "insert": (604, y)})
-                row = model.add_text(f"A1-0{number}", dxfattribs={"layer": "grid", "insert": (614, y)})
-                model.add_text("3块/串", dxfattribs={"layer": "counts", "insert": (624, y)})
-                if number == 1:
-                    holdout["access_ref"] = cad_ref(header, row, port)
-            doc.saveas(drawing)
-            bounds = [-2, -2, 500, 710]
-            task = TaskCLI(self, root, drawing, scope={"regions": [
-                {"layout": "Model", "bounds": bounds, "decision": "extract", "reason": "Wiring", "parameters": "roof",
-                 "evidence": {"labels": "present", "series_wiring": "present", "string_access": "unchecked"},
-                 "source_refs": [holdout["route_ref"]]},
-                {"layout": "Model", "remainder": True, "decision": "reference", "reason": "Table",
-                 "evidence": {"labels": "present", "series_wiring": "absent", "string_access": "present"},
-                 "source_refs": [holdout["access_ref"]]},
-                {"layout": "Layout1", "decision": "exclude", "reason": "Empty"},
-            ]}, holdouts={"calibration_string_ids": ["A1-02"], "samples": [holdout]},
-                extraction={"mode": "cad_polyline", "parameters": {"roof": {"module_layer": "modules", "wire_layer": "cables", "label_layer": ["labels"],
-                            "label_margin": 4}},
-                            "access": {"table_layer": "grid", "text_layer": ["counts"], "inverter_groups": {"A1": "A1"}}})
+            drawing, config, label = cad_proposal_fixture(root)
+            task = TaskCLI(self, root, drawing, **config)
             task.call("discover")
             first = task.call("extract")
             report = task.load(first, "preflight_report")

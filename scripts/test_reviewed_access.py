@@ -5,9 +5,20 @@ import unittest
 
 from compile_topology import compile_manifest
 from reviewed_access import apply_reviewed_access, verify_reviewed_access
+from topology_contract import Evidence, TaskError
 
 
 class ReviewedAccessTests(unittest.TestCase):
+    def test_reviewed_pdf_row_can_bind_its_original_block_box(self):
+        source = {"file": "/example.pdf", "sha256": "a" * 64}
+        evidence = Evidence({"main": source}, Path("/"))
+        row_ref = {"source_id": "main", "page": 2, "bbox": [10, 22, 70, 32]}
+        row = {"source_ref": row_ref, "block_bbox": [10, 10, 70, 70]}
+        observed, = evidence.input([row], key="access")
+        self.assertEqual(observed["access_block_ref"], {**source, "page": 2, "bbox": row["block_bbox"]})
+        with self.assertRaisesRegex(TaskError, "must contain"):
+            evidence.input([{**row, "block_bbox": [10, 40, 70, 70]}], key="access")
+
     def same_group_manifest(self):
         refs = [{"page": 1, "seqnos": [1]}, {"page": 1, "seqnos": [2]}]
         return {

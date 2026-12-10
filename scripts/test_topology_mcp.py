@@ -22,15 +22,15 @@ except ModuleNotFoundError as exc:
 
 from test_compile_topology import sample
 from run_topology import Run
-from topology_mcp import (JSON_BYTES, CadAccessRequest, ToolFault, paging_reply, restore_result,
-                           result_snapshot, select_data)
+from task_submission import restore_result, result_snapshot
+from topology_mcp import JSON_BYTES, CadAccessRequest, ToolFault, paging_reply, select_data
 
 SERVER = Path(__file__).with_name("topology_mcp.py").resolve()
 
 
 @asynccontextmanager
-async def connected(root):
-    params = StdioServerParameters(command=sys.executable, args=[str(SERVER)], cwd=root)
+async def connected(root, server=SERVER):
+    params = StdioServerParameters(command=sys.executable, args=[str(server)], cwd=root)
     async with stdio_client(params) as (input_stream, output_stream):
         async with ClientSession(input_stream, output_stream) as session:
             await session.initialize()
@@ -42,6 +42,37 @@ async def invoke(session, tool, **arguments):
     if result.isError:
         raise AssertionError(f"{tool}: {result.content}")
     return result.structuredContent, [item for item in result.content if item.type == "image"]
+
+
+async def manual_image_draft(session):
+    found, _ = await invoke(session, "discover", source="drawing.png")
+    task_id = found["task_id"]
+    full, _ = await invoke(session, "view_evidence", task_id=task_id, request={"kind": "bitmap"})
+    manifest = sample()
+    manifest["source"]["sha256"] = found["sources"]["main"]["sha256"]
+    manifest["source"]["inverter_groups"] = [
+        {"group_id": group, "inverter_id": f"INV-{group}", "source_refs": [full["source_ref"]]}
+        for group in ("A", "B")]
+    for label in manifest["labels"]:
+        label["source_ref"] = full["source_ref"]
+    for route in manifest["routes"]:
+        route["source_ref"] = full["source_ref"]
+    draft, _ = await invoke(session, "extract", task_id=task_id, config={
+        "extraction": {"mode": "manual_image", "manifest": manifest},
+        "review": {"whole_book": {"guided": False, "source_first": False, "pages": [{
+            "source_ref": full["source_ref"], "reason": "Single reviewed image",
+            "wiring": [full["source_ref"]],
+        }]}},
+    })
+    review, _ = await invoke(session, "read_artifact", task_id=task_id, role="whole_book_review")
+    final = {"review": {"whole_book": {
+        "census": [{"source_ref": full["source_ref"], "string_ids": ["A-01", "B-01"]}],
+        "verified": {"draft_sha256": review["data"]["draft_sha256"], "string_ids": ["A-01", "B-01"]},
+        "mppt_unresolved": [{"string_ids": ["A-01", "B-01"],
+                             "reason": "The image has no printed port statement.",
+                             "source_refs": [full["source_ref"]]}],
+    }}}
+    return task_id, manifest, draft, final
 
 
 class TopologyMCPTests(unittest.IsolatedAsyncioTestCase):
@@ -246,13 +277,14 @@ class TopologyMCPTests(unittest.IsolatedAsyncioTestCase):
             (result / "result.json").write_text(json.dumps(original))
             (result / "work" / "topology.json").write_text("{\"strings\": []}")
             (result / "work" / "engine" / "work" / "cached.json").write_text("{\"cached\": true}")
-            snapshot = result_snapshot(root, (result / "result.json").read_bytes())
+            backup = root / "backup"
+            snapshot = result_snapshot(root, backup)
             # A failed candidate overwrites the indexed artifact, drops a new one and leaves scratch behind.
             (result / "work" / "topology.json").write_text("{\"strings\": [\"half\"]}")
             (result / "result.json").write_text(json.dumps({"status": "failed", "artifacts": {}}))
             (result / "work" / "coverage.json").write_text("{\"coverage\": 0}")
             (result / "work" / "engine" / "work" / "new-scratch.json").write_text("{}")
-            restore_result(root, snapshot)
+            restore_result(root, backup, *snapshot)
             self.assertEqual(json.loads((result / "result.json").read_text()), original)
             self.assertEqual((result / "work" / "topology.json").read_text(), "{\"strings\": []}")
             self.assertFalse((result / "work" / "coverage.json").exists())
@@ -284,13 +316,50 @@ class TopologyMCPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(payload["error"]["field"], "expected_task_revision")
                 self.assertEqual(payload["task_revision"], 1)
                 self.assertFalse(payload["config_applied"])
+                self.assertEqual(payload["review_work"]["work_revision"], again["review_work"]["work_revision"])
                 # Retrying one request_id returns the recorded answer instead of running the engine again.
                 replay, _ = await invoke(session, "advance", task_id=task_id, request_id="r-1")
                 self.assertIsNone(replay.get("deduplicated"))
                 repeated, _ = await invoke(session, "advance", task_id=task_id, request_id="r-1")
                 self.assertTrue(repeated["deduplicated"])
-                self.assertEqual(repeated["status"], replay["status"])
-                self.assertEqual(repeated["task_revision"], replay["task_revision"])
+                self.assertEqual(repeated, {**replay, "deduplicated": True})
+
+                work, _ = await invoke(session, "read_artifact", task_id=task_id, role="review_work")
+                self.assertEqual(work["data"]["work_revision"], replay["review_work"]["work_revision"])
+                newer, _ = await invoke(session, "advance", task_id=task_id, config={"review": {"whole_book": {
+                    "pages": [{"source_ref": {"page": 1, "bbox": [0, 0, 100, 100]}, "reason": "Read the page."}],
+                }}})
+                self.assertEqual(newer["review_work"]["kind"], "page_checks")
+                repeated, _ = await invoke(session, "advance", task_id=task_id, request_id="r-1")
+                self.assertEqual(repeated, {**replay, "deduplicated": True})
+                saved, _ = await invoke(session, "read_artifact", task_id=task_id, role="result")
+                self.assertEqual(saved["data"]["task_revision"], newer["task_revision"])
+
+    async def test_configuration_only_change_is_committed_and_increments_revision(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            with pymupdf.open() as doc:
+                doc.new_page(width=100, height=100).insert_text((10, 20), "Drawing")
+                doc.save(root / "plan.pdf")
+            async with connected(root) as session:
+                for action in ("extract", "advance"):
+                    with self.subTest(action=action):
+                        found, _ = await invoke(session, "discover", source="plan.pdf")
+                        task = {"task_id": found["task_id"]}
+                        first, _ = await invoke(session, action, **task)
+                        patch = {"holdouts": {"calibration_string_ids": ["S-01"]}}
+                        changed, _ = await invoke(session, action, **task, config=patch,
+                                                  expected_task_revision=first["task_revision"])
+                        self.assertEqual(changed["next_action"], first["next_action"])
+                        self.assertEqual(changed["task_revision"], first["task_revision"] + 1)
+                        self.assertEqual(changed["request_status"], "applied")
+                        self.assertTrue(changed["config_applied"])
+                        saved, _ = await invoke(session, "read_artifact", **task, role="task_config")
+                        self.assertEqual(saved["data"]["holdouts"], patch["holdouts"])
+                        repeated, _ = await invoke(session, action, **task, config=patch)
+                        self.assertEqual(repeated["request_status"], "observed")
+                        self.assertFalse(repeated["config_applied"])
+                        self.assertEqual(repeated["task_revision"], changed["task_revision"])
 
     def test_missing_artifacts_are_reported_as_such(self):
         from types import SimpleNamespace
@@ -321,7 +390,7 @@ class TopologyMCPTests(unittest.IsolatedAsyncioTestCase):
                 "status": "completed_with_unresolved", "sources": {}, "artifacts": {
                     "topology": {"path": f"publications/{'0' * 64}/topology.json", "sha256": "0" * 64},
                     "whole_book_review": {"path": "result/work/whole-book-review.json", "sha256": "0" * 64}}}))
-            self.assertEqual(Run.delivered_issues(SimpleNamespace(root=result)),
+            self.assertEqual(Run.delivered_issues(SimpleNamespace(root=result), "0" * 64),
                              ["Delivered artifact 'topology' does not match the task index."])
 
     async def test_pdf_filled_triangle_cable_joins_at_original_mitered_ends(self):
@@ -1176,39 +1245,72 @@ class TopologyMCPTests(unittest.IsolatedAsyncioTestCase):
                                if item["code"] == "invalid_electrical_evidence")
                 self.assertIn("claims[0].source_ref is required", message)
 
+    async def test_stdio_recovers_publication_exit_and_lost_committed_reply(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            Image.new("RGB", (100, 100), "white").save(root / "drawing.png")
+            async with connected(root) as session:
+                task_id, _, draft, config = await manual_image_draft(session)
+            task_dir = root / "runs/mcp" / task_id
+            publications = task_dir / "result/publications"
+            server = root / "interrupted.py"
+            imports = f"import os, signal, sys\nsys.path.insert(0, {str(SERVER.parent)!r})\nimport topology_mcp as server\n"
+            server.write_text(imports + """
+def interrupted(directory, request_id, reply, log):
+    assert reply["status"] == "completed_with_unresolved"
+    assert (directory / "result/work/current.json").is_file()
+    os.kill(os.getpid(), signal.SIGKILL)
+
+server.record_request = interrupted
+server.mcp.run(transport="stdio")
+""")
+            request = {"task_id": task_id, "config": config, "request_id": "publish",
+                       "expected_task_revision": draft["task_revision"]}
+            async with connected(root, server) as session:
+                with self.assertRaisesRegex(Exception, "Connection closed"):
+                    await session.call_tool("advance", request)
+            self.assertEqual(len(list(publications.iterdir())), 1)
+
+            async with connected(root) as session:
+                restored, _ = await invoke(session, "read_artifact", task_id=task_id, role="result")
+                self.assertEqual(restored["data"]["status"], "needs_review")
+                self.assertEqual(restored["data"]["task_revision"], draft["task_revision"])
+                self.assertFalse(list(publications.iterdir()))
+                published, _ = await invoke(session, "advance", **request)
+                self.assertEqual(published["status"], "completed_with_unresolved")
+                self.assertEqual(published["task_revision"], draft["task_revision"] + 1)
+                self.assertIsNone(published.get("deduplicated"))
+            server.write_text(imports + """
+commit = server.commit_submission
+
+def interrupted(directory):
+    commit(directory)
+    os.kill(os.getpid(), signal.SIGKILL)
+
+server.commit_submission = interrupted
+server.mcp.run(transport="stdio")
+""")
+            request = {"task_id": task_id, "request_id": "lost-reply",
+                       "expected_task_revision": published["task_revision"]}
+            async with connected(root, server) as session:
+                with self.assertRaisesRegex(Exception, "Connection closed"):
+                    await session.call_tool("advance", request)
+
+            async with connected(root) as session:
+                replay, _ = await invoke(session, "advance", **request)
+                self.assertTrue(replay["deduplicated"])
+                self.assertEqual(replay["task_revision"], published["task_revision"])
+                self.assertEqual(replay["publication_id"], published["publication_id"])
+                self.assertEqual(list(publications.iterdir()), [publications / published["publication_id"]])
+
     async def test_failed_revision_keeps_published_artifacts_readable(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)
             Image.new("RGB", (100, 100), "white").save(root / "drawing.png")
             async with connected(root) as session:
-                found, _ = await invoke(session, "discover", source="drawing.png")
-                task_id = found["task_id"]
-                full, _ = await invoke(session, "view_evidence", task_id=task_id, request={"kind": "bitmap"})
-                manifest = sample()
-                manifest["source"]["sha256"] = found["sources"]["main"]["sha256"]
-                manifest["source"]["inverter_groups"] = [
-                    {"group_id": group, "inverter_id": f"INV-{group}", "source_refs": [full["source_ref"]]}
-                    for group in ("A", "B")]
-                for label in manifest["labels"]:
-                    label["source_ref"] = full["source_ref"]
-                for route in manifest["routes"]:
-                    route["source_ref"] = full["source_ref"]
-                draft, _ = await invoke(session, "extract", task_id=task_id, config={
-                    "extraction": {"mode": "manual_image", "manifest": manifest},
-                    "review": {"whole_book": {"guided": False, "source_first": False, "pages": [{
-                        "source_ref": full["source_ref"], "reason": "Single reviewed image",
-                        "wiring": [full["source_ref"]],
-                    }]}},
-                })
+                task_id, manifest, draft, final_config = await manual_image_draft(session)
                 self.assertEqual(draft["status"], "needs_review")
-                review, _ = await invoke(session, "read_artifact", task_id=task_id, role="whole_book_review")
-                published, _ = await invoke(session, "finalize", task_id=task_id, config={"review": {"whole_book": {
-                    "census": [{"source_ref": full["source_ref"], "string_ids": ["A-01", "B-01"]}],
-                    "verified": {"draft_sha256": review["data"]["draft_sha256"], "string_ids": ["A-01", "B-01"]},
-                    "mppt_unresolved": [{"string_ids": ["A-01", "B-01"],
-                                         "reason": "The image has no printed port statement.",
-                                         "source_refs": [full["source_ref"]]}],
-                }}})
+                published, _ = await invoke(session, "finalize", task_id=task_id, config=final_config)
                 self.assertEqual(published["status"], "completed_with_unresolved")
                 before = {}
                 for role in ("topology", "report"):

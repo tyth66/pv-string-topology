@@ -31,8 +31,8 @@ from source_locators import SourceLocators
 from string_review import review_queue, string_review
 from topology_contract import (Evidence, GATES, TASK_VERSION, TaskError, VERSION, expand_parameters,
                                fields, identity, path_from, public_sources)
-from whole_book_review import WholeBookReview, apply_mppt_decisions
-from mcp_book_review import page_checks
+from whole_book_review import WholeBookReview, apply_book_review
+from mcp_book_review import page_checks, pending_observations
 
 
 ACTIONS = ("discover", "extract", "finalize", "audit")
@@ -754,6 +754,8 @@ class Run:
                 and read(proposal)["proposals"]):
             add_artifacts(self.result, self.root, {role: self.engine / RECEIPTS[role]
                                                   for role in ("cable_proposals", "candidate_manifest")})
+            self.result["diagnostics"].append({"code": "review_cable_proposals", "guide": "workflow",
+                                               "message": "Read cable_proposals and check each candidate with cad_proposal."})
         if "whole_book" not in submitted_config:
             if finalizing:
                 blocked(self.result, "whole_book_required",
@@ -781,8 +783,12 @@ class Run:
         write_json(rows_path, rows["rows"])
         add_artifacts(self.result, self.root, {"whole_book_strings": rows_path})
         if finalizing:
-            blocked(self.result, self.recheck_code(), self.book_report["issues"], "finalize", "review.whole_book",
-                    guide="review_rules")
+            if pending_observations(self.book_report):
+                blocked(self.result, "original_read_required", ["Submit the original observations before reconciliation."],
+                        "finalize", "review.whole_book.string_checks", guide="review_rules")
+            else:
+                blocked(self.result, self.recheck_code(), self.book_report["issues"], "finalize", "review.whole_book",
+                        guide="review_rules")
 
     def recheck_code(self):
         """Name the reason a recheck still blocks the publication."""
@@ -915,7 +921,7 @@ class Run:
         add_artifacts(self.result, self.root, {role: self.engine / RECEIPTS[role]
                                               for role in ("cable_proposals", "candidate_manifest")})
         blocked(self.result, "review_cable_proposals", ["Review the source-located CAD cable proposals."],
-                "extract", "review.cable_acceptance")
+                "extract", "review.cable_acceptance", guide="workflow")
 
     def glyph_review(self):
         directory = self.engine / "work/prepared"
@@ -1136,7 +1142,7 @@ class Run:
                 for role in ("topology", "coverage", "validation")
             )
             if "whole_book" in audited:
-                apply_mppt_decisions(topology, audited["whole_book"]["mppt"])
+                apply_book_review(topology, audited["whole_book"])
                 coverage["delivery_status"] = audited["recomputed_status"]
             topology_path = stage / "topology.json"
             report_path = stage / "report.json"
@@ -1235,11 +1241,12 @@ class Run:
                 issues.extend(review["issues"])
                 recomputed["whole_book"] = review
                 if not review["issues"]:
-                    apply_mppt_decisions(topology, review["mppt"])
+                    apply_book_review(topology, review)
                     if "topology" in info["artifacts"] and read(directory / info["artifacts"]["topology"]["path"]) != topology:
                         issues.append("Published topology differs from the recomputed whole-book review.")
                     unresolved_mppt = any(decision["status"] == "unresolved" for decision in review["mppt"].values())
-                    if unresolved_mppt or review["count_conflicts"] or review["scanned_partial_strings"]:
+                    if (unresolved_mppt or review["count_conflicts"] or review["scanned_partial_strings"]
+                            or review.get("path_unresolved")):
                         recomputed["recomputed_status"] = "review_required"
             recomputed["gates_not_checked"] = (["whole_book"] if engine_changed is not None else []) + [
                 key for key, gate in recomputed.get("gates", {}).items() if gate["status"] == "not_checked"]
@@ -1260,14 +1267,13 @@ class Run:
         if self.result["action"] == "audit":
             self.result["audit"] = {key: value for key, value in audited.items() if key != "unresolved"}
 
-    def delivered_issues(self):
-        """Verify the delivered artifacts the index promises. Only published files are pinned: draft level work
-        artifacts are rewritten by every submit, so their digest is only meaningful inside that submit."""
+    def delivered_issues(self, publication_id):
+        """Check any task-index entries belonging to the publication being audited."""
         stored = self.root / "result.json"
         index = read(stored).get("artifacts") or {} if stored.is_file() else {}
         return [f"Delivered artifact {role!r} does not match the task index."
                 for role, item in index.items()
-                if item["path"].startswith("publications/")
+                if item["path"].startswith(f"publications/{publication_id}/")
                 and (not (path := self.root / item["path"]).is_file()
                      or source_info(path)["sha256"] != item["sha256"])]
 
@@ -1275,7 +1281,7 @@ class Run:
         if directory is None:
             directory, info = publication_receipt(self.root, publication_id)
         audited, issues = self.audit_snapshot(directory, info)
-        issues.extend(self.delivered_issues())
+        issues.extend(self.delivered_issues(publication_id))
         if issues:
             self.audit_failed(issues, publication_id)
             return

@@ -122,8 +122,8 @@ execute("audit", Path("task.json"), outcome("audit"), publication_id)   # 复算
 | 级别 | 配置 | 用途 |
 |---|---|---|
 | source-first | `guided: true, source_first: true` | 正式业务提取（默认）：逐页二读 + 逐串用原图独立读取的顺序（`ordered_module_refs`/`ordered_module_points`）|
-| whole_book | `guided: true, source_first: false` | 整册复核但逐串沿用草稿成员（`module_ids`/`verified`）|
-| 兼容级别 | `guided: false` | 旧任务与人工调试：只做页登记 + `census`/`access_checks`/`verified` |
+| guided | `guided: true, source_first: false` | 整册复核，逐串沿用草稿成员（`module_ids`） |
+| whole_book | `guided: false, source_first: false` | 旧任务与人工调试，使用页登记和 `census`/`access_checks`/`verified` |
 
 - 级别只能在任务开始前选择（`result/work/` 下还没有 `profile.json`/`prepared`/`draft.json`/`coverage.json`），开始后只能加强；调高 `source_first` 仍需在首个草稿之前。
 - 缺 `pages` 时 `finalize` 以 `whole_book_scope` 拦回；任务完全没有 `whole_book`（如自行构造的 CLI 任务）时以 `whole_book_required` 拦回。

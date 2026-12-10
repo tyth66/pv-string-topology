@@ -1,6 +1,8 @@
 """Exercise guided whole-book review over MCP stdio."""
 from copy import deepcopy
 from pathlib import Path
+from shutil import which
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -9,18 +11,31 @@ import pymupdf
 
 from mcp_book_review import area_key, next_review_work
 from test_compile_topology import sample
+from test_run_topology import cad_proposal_fixture
 from test_topology_mcp import connected, invoke
 from test_whole_book_mcp import page_ref
 
 
-def make_book(root):
+def make_book(root, *, mixed=False):
     with pymupdf.open() as doc:
         page = doc.new_page(width=100, height=100)
         page.draw_line((1, 5), (30, 5))
-        page.draw_line((1, 20), (20, 20))
+        if mixed:
+            for x in (0, 10):
+                page.draw_rect((x, 18, x + 10, 22))
+        else:
+            page.draw_line((1, 20), (20, 20))
         page.insert_text((38, 10), "A-01")
         page.insert_text((38, 24), "B-01")
-        doc.new_page(width=100, height=100).insert_text((8, 16), "INV-A INV-B MPPT1")
+        if mixed:
+            with pymupdf.open() as drawing:
+                table = drawing.new_page(width=100, height=100)
+                table.insert_text((8, 16), "INV-A INV-B", fontsize=8)
+                pixels = table.get_pixmap(matrix=pymupdf.Matrix(3, 3))
+                doc.new_page(width=100, height=100).insert_image(table.rect, pixmap=pixels)
+            doc.new_page(width=100, height=100).insert_text((8, 16), "Reference sheet")
+        else:
+            doc.new_page(width=100, height=100).insert_text((8, 16), "INV-A INV-B MPPT1")
         doc.save(root / "book.pdf")
 
 
@@ -51,6 +66,63 @@ def book_config(found):
 
 
 class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
+    async def test_source_first_can_review_and_accept_cad_proposal(self):
+        await self.check_cad_proposal(dwg=False)
+
+    @unittest.skipUnless(which("dwg2dxf") and which("dxf2dwg"), "LibreDWG not installed")
+    async def test_source_first_can_review_converted_dwg_proposal(self):
+        await self.check_cad_proposal(dwg=True)
+
+    async def check_cad_proposal(self, *, dwg):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            drawing, config, _ = cad_proposal_fixture(root)
+            if dwg:
+                target = drawing.with_suffix(".dwg")
+                subprocess.run(["dxf2dwg", "--as", "r2004", "-o", str(target), str(drawing)],
+                               capture_output=True, check=True, timeout=15)
+                drawing = target
+            roof, table, _ = config["scope"]["regions"]
+            config["review"] = {"whole_book": {"pages": [
+                {"source_ref": {"layout": "Model"}, "reason": "Read model and table.",
+                 "wiring": roof["source_refs"], "access": table["source_refs"]},
+                {"source_ref": {"layout": "Layout1"}, "reason": "Blank layout."},
+            ]}}
+            async with connected(root) as session:
+                found, _ = await invoke(session, "discover", source=drawing.name)
+                task = {"task_id": found["task_id"]}
+                if dwg:
+                    self.assertEqual(found["sources"]["main"]["format"], "dwg")
+                    self.assertEqual(found["sources"]["drawing"]["format"], "dxf")
+                    self.assertNotEqual(found["sources"]["main"]["sha256"], found["sources"]["drawing"]["sha256"])
+                pending, _ = await invoke(session, "advance", **task, config=config)
+                self.assertIn("cable_proposals", pending["artifacts"], pending["diagnostics"])
+                listed, _ = await invoke(session, "read_artifact", **task, role="cable_proposals", section=["proposals"])
+                proposal, = listed["data"]
+                self.assertEqual(set(proposal), {"source_line_handle", "string_id"})
+                handle = proposal["source_line_handle"]
+                batch, images = await invoke(session, "view_evidence_batch", **task,
+                                             requests=[{"kind": "cad_proposal", "handle": handle}])
+                self.assertEqual(len(images), 1)
+                view = batch["results"][0]["data"]
+                self.assertEqual(view["source_ref"]["entity_handles"], [handle])
+                self.assertEqual(view["cable"]["handle"], handle)
+                self.assertTrue(view["table_text"])
+                self.assertEqual(view["proposal"], proposal)
+                recorded, = batch["results"][0]["evidence_records"]
+                source_id = "drawing" if dwg else "main"
+                self.assertEqual(recorded["source_ref"]["source_id"], source_id)
+                self.assertEqual(recorded["source_sha256"], found["sources"][source_id]["sha256"])
+                self.assertEqual(view["proposal_sha256"], pending["artifacts"]["cable_proposals"]["sha256"])
+                with self.assertRaisesRegex(AssertionError, "source-first"):
+                    await invoke(session, "read_artifact", **task, role="candidate_manifest")
+                patched, _ = await invoke(session, "advance", **task, config={"review": {"cable_acceptance": {
+                    "proposal_sha256": view["proposal_sha256"], "handles": [handle],
+                }}})
+                self.assertNotEqual(patched["status"], "failed", patched["diagnostics"])
+                coverage, _ = await invoke(session, "read_artifact", **task, role="coverage", section=["accepted_cables"])
+                self.assertEqual(coverage["data"], [handle])
+
     async def test_source_first_freezes_native_access_sample_and_keeps_followups_separate(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)
@@ -104,12 +176,31 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
                 sample = {"string_id": "Q1-01", "label_ref": label["source_ref"],
                           "route_ref": label["candidate_route_ref"], "ordered_module_points": [[42, 45], [70, 45]],
                           "inverter_id": "Q1", "mppt": "MPPT1", "access_ref": row["source_ref"]}
-                draft, _ = await invoke(session, "advance", **task, config={"holdouts": {
+                holdouts = {
                     "calibration_string_ids": [], "samples": [sample], "access_blocks": [block["source_ref"]],
-                }})
+                }
+                failed, _ = await invoke(session, "advance", **task, config={
+                    "holdouts": holdouts, "extraction": {"expected_counts": {"module_count": "2"}},
+                })
+                self.assertEqual(failed["request_status"], "failed")
+                self.assertIn("incorrect type", failed["error"]["message"])
+                saved, _ = await invoke(session, "read_artifact", **task, role="task_config")
+                self.assertNotIn("holdouts", saved["data"])
+                draft, _ = await invoke(session, "advance", **task, config={"holdouts": holdouts})
                 self.assertEqual(draft["status"], "needs_review", draft["diagnostics"])
                 gates, _ = await invoke(session, "read_artifact", **task, role="coverage", section=["gates"])
                 self.assertEqual(gates["data"]["independent_holdout"]["status"], "pass")
+                config_before, _ = await invoke(session, "read_artifact", **task, role="task_config")
+                candidate = deepcopy(config_before["data"]["extraction"])
+                candidate["parameters"]["view"]["label"]["match_distance_pt"] = 13
+                candidate["expected_counts"] = {"module_count": "2"}
+                failed, _ = await invoke(session, "advance", **task, config={"extraction": candidate})
+                self.assertEqual(failed["request_status"], "failed")
+                self.assertEqual(failed["task_revision"], draft["task_revision"])
+                config_after, _ = await invoke(session, "read_artifact", **task, role="task_config")
+                self.assertEqual(config_after["data"], config_before["data"])
+                work, _ = await invoke(session, "read_artifact", **task, role="review_work")
+                self.assertEqual(work["data"]["work_revision"], draft["review_work"]["work_revision"])
                 altered, _ = await invoke(session, "advance", **task, config={"holdouts": {
                     "samples": [{**sample, "access_ref": sample["label_ref"]}],
                 }})
@@ -148,6 +239,7 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
                     "access_checks": [{"source_ref": table_ref, "reason": "Reread the two table rows."}],
                     "string_checks": [{
                         "string_id": "Q1-01", "revision": check["revision"], "label_ref": sample["label_ref"],
+                        "observed_string_id": "Q1-01",
                         "route_ref": sample["route_ref"], "ordered_module_points": [[42, 45], [70, 45]],
                         "inverter_id": "Q1", "inverter_refs": device["source_refs"], "mppt": "MPPT1",
                         "mppt_status": "confirmed", "mppt_refs": [port["mppt_source_ref"]],
@@ -190,9 +282,15 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(rest["next_offset"])
 
     async def test_source_first_review_hides_draft_order_and_requires_original_module_refs(self):
+        await self.check_source_first_book(mixed=False)
+
+    async def test_source_first_mixed_book_keeps_unordered_members_and_inverter(self):
+        await self.check_source_first_book(mixed=True)
+
+    async def check_source_first_book(self, *, mixed):
         with TemporaryDirectory() as temp:
             root = Path(temp)
-            make_book(root)
+            make_book(root, mixed=mixed)
             async with connected(root) as session:
                 found, _ = await invoke(session, "discover", source="book.pdf")
                 task = {"task_id": found["task_id"]}
@@ -209,6 +307,22 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
                 for route, members in zip(manifest["routes"], (ids[:3], ids[3:][::-1]), strict=True):
                     route.pop("row_runs")
                     route["ordered_module_ids"] = members
+                if mixed:
+                    config["scope"]["regions"].append({"pages": [3], "decision": "reference", "reason": "Notes"})
+                    book["pages"].append({"source_ref": page_ref(3), "reason": "Read reference sheet"})
+                    incomplete = manifest["routes"][1]
+                    incomplete.update(status="membership_only", member_ids=incomplete.pop("ordered_module_ids"))
+                    for field in ("source_ref", "source_polyline_xy", "direction_basis", "transitions"):
+                        incomplete.pop(field, None)
+                    evidence, images = await invoke(session, "view_evidence_batch", **task, requests=[
+                        {"kind": "pdf_objects", "page": 1, "objects": "paths"},
+                        {"kind": "pdf_crops", "crops": [{"page": 2}]},
+                    ])
+                    self.assertEqual([row["kind"] for row in evidence["results"]], ["pdf_objects", "pdf_crops"])
+                    self.assertEqual([row["evidence_records"][0]["source_ref"]["page"] for row in evidence["results"]], [1, 2])
+                    self.assertEqual({row["evidence_records"][0]["source_sha256"] for row in evidence["results"]},
+                                     {found["sources"]["main"]["sha256"]})
+                    self.assertEqual(len(images), 1)
                 draft, _ = await invoke(session, "advance", **task, config=config)
                 self.assertEqual(draft["status"], "needs_review", draft["diagnostics"])
                 page_report, _ = await invoke(session, "read_artifact", **task, role="whole_book_review",
@@ -218,10 +332,10 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(all("expected" not in row for row in entries["data"]))
                 # The conclusion stays hidden, but the original evidence entry points do not: every row names
                 # its label, its route and the access rows to read, and the round plans requests for both.
-                self.assertTrue(all(row["label_ref"] and row["route_ref"] and "evidence_refs" in row
+                self.assertTrue(all(row["label_ref"] and "evidence_refs" in row
                                     for row in entries["data"]))
                 # The row states which evidence types are missing, without revealing the pending conclusion.
-                self.assertTrue(all(isinstance(row["missing_prerequisites"], list)
+                self.assertTrue(all(row["observation_required"] and not row["missing_prerequisites"]
                                     for row in entries["data"]))
                 # Guided rounds run page checks before string checks; the string-level round plan is covered
                 # by test_review_work_splits_unresolved_strings_by_dependency.
@@ -239,11 +353,17 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
                 for index, (row, label, route) in enumerate(zip(entries["data"], manifest["labels"],
                                                                 manifest["routes"], strict=True)):
                     observations.append({"string_id": row["string_id"], "revision": row["revision"],
-                                         "label_ref": label["source_ref"], "route_ref": route["source_ref"],
+                                         "observed_string_id": f"{'AB'[index]}-01",
+                                         "label_ref": label["source_ref"], "route_ref": route.get("source_ref"),
                                          "ordered_module_refs": boxes[:3] if index == 0 else boxes[3:][::-1],
                                          "inverter_id": f"INV-{'AB'[index]}", "inverter_refs": [table],
                                          "mppt": None, "mppt_status": "unresolved", "mppt_refs": [table],
                                          "reason": "Read the original drawing in order."})
+                if mixed:
+                    member_read = observations[1]
+                    member_read["member_refs"] = list(reversed(member_read.pop("ordered_module_refs")))
+                    member_read["path_unresolved"] = {"field": "route", "reason": "Two members shown without a wire.",
+                                                      "source_refs": [book["pages"][0]["wiring"][1]]}
                 reconciled = {
                     "page_checks": [{"target": item["target"], "revision": item["revision"],
                                      "source_ref": page["source_ref"], "reason": "Read full page.",
@@ -257,6 +377,8 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
                 }
                 advanced, _ = await invoke(session, "advance", **task, config={"review": {"whole_book": reconciled}})
                 self.assertIsNone(advanced["publication_id"])
+                self.assertEqual(advanced["review_work"]["kind"], "string_checks")
+                self.assertTrue(advanced["review_work"]["items"][0]["observation_required"])
                 entries, _ = await invoke(session, "read_artifact", **task, role="whole_book_review",
                                           section=["guided_strings"])
                 for obs, row in zip(observations, entries["data"], strict=True):
@@ -276,6 +398,19 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(accepted["status"], "completed_with_unresolved", accepted["diagnostics"])
                 # The published quality level names the strength actually used, not just "guided".
                 self.assertEqual(accepted["quality_level"], "source_first")
+                if mixed:
+                    topology, _ = await invoke(session, "read_artifact", **task, role="topology")
+                    second = topology["data"]["strings"][1]
+                    self.assertEqual(second["member_ids"], ids[3:][::-1])
+                    self.assertIsNone(second["ordered_module_ids"])
+                    self.assertEqual(second["edges"], [])
+                    connection = topology["data"]["electrical_topology"]["string_connections"][1]
+                    self.assertEqual(connection["inverter_id"], "INV-B")
+                    gap, = [item for item in topology["data"]["unresolved"] if item["code"] == "original_path_unresolved"]
+                    self.assertEqual(gap["source_refs"][0]["page"], 1)
+                    audit, _ = await invoke(session, "read_artifact", **task, role="audit",
+                                            publication_id=accepted["publication_id"], brief=True)
+                    self.assertEqual(audit["data"]["status"], "completed_with_unresolved")
 
     async def test_discovers_every_cad_layout_and_registered_reference_page(self):
         with TemporaryDirectory() as temp:
@@ -413,6 +548,7 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(difference["differences"], ["module_ids", "inverter_id", "mppt"])
                 result = await advance({"review": {"whole_book": {"string_checks": [checks[0]]}}})
                 self.assertEqual(result["status"], "completed_with_unresolved", result["diagnostics"])
+                old_publication = result["publication_id"]
 
                 manifest = config["extraction"]["manifest"]
                 manifest["routes"][0]["source_polyline_xy"][0][0] = 1
@@ -437,6 +573,20 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(audit["data"]["status"], targeted["status"])
                 self.assertIn("gates", audit["data"]["audit"])
                 self.assertIn("recomputed_status", audit["data"]["audit"])
+                self.assertNotEqual(old_publication, targeted["publication_id"])
+                delivered = (root / targeted["result_path"]).parent / targeted["artifacts"]["topology"]["path"]
+                topology_bytes = delivered.read_bytes()
+                delivered.unlink()
+                try:
+                    current_audit, _ = await invoke(session, "read_artifact", **task, role="audit",
+                                                    publication_id=targeted["publication_id"])
+                    self.assertEqual(current_audit["data"]["status"], "failed")
+                    historical_audit, _ = await invoke(session, "read_artifact", **task, role="audit",
+                                                       publication_id=old_publication)
+                    self.assertEqual(historical_audit["data"]["status"], "completed_with_unresolved",
+                                     historical_audit["data"]["diagnostics"])
+                finally:
+                    delivered.write_bytes(topology_bytes)
                 reset = await advance({"review": {"whole_book": {"string_checks": [], "reset_string_checks": True}}})
                 self.assertIsNone(reset["publication_id"])
                 reset_strings = await review(["guided_strings"])

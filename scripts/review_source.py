@@ -169,7 +169,7 @@ def pdf_access(source, records):
     return {"reviewed_access": rows}
 
 
-def cad_proposal(drawing, manifest, proposals, handle, output):
+def cad_proposal(drawing, manifest, proposals, handle, output, *, highlight_members=True):
     from ezdxf import recover
     from PIL import Image, ImageDraw
     from shapely.geometry import box
@@ -209,8 +209,9 @@ def cad_proposal(drawing, manifest, proposals, handle, output):
     for mid, polygon in polygons.items():
         x, y = zip(*polygon)
         if box(*extent).intersects(box(min(x), min(y), max(x), max(y))):
-            draw.polygon([pixel(p) for p in polygon], outline="#14788d" if mid in members else "#bdc7ce",
-                         width=2 if mid in members else 1)
+            highlighted = highlight_members and mid in members
+            draw.polygon([pixel(p) for p in polygon], outline="#14788d" if highlighted else "#bdc7ce",
+                         width=2 if highlighted else 1)
     draw.line([pixel(p) for p in coords], fill="#cc3029", width=3)
     for entity in [*labels, *terminals]:
         x, y = pixel(entity["anchor"])

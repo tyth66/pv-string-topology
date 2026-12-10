@@ -3,8 +3,10 @@
 from pathlib import Path
 
 from evidence_refs import is_locator, route_ref
+from drawing_regions import ordered_box
 from inspect_source import source_info
 from pdf_access_tables import pdf_access_specs
+from source_locators import contains
 
 
 VERSION = "1.0"
@@ -131,7 +133,17 @@ class Evidence:
             if entry.get("layout") and entry.get("coordinate_frame") == "drawing_xy":
                 entry.pop("coordinate_frame")
         if key == "access" and "source_ref" in value:
-            entry["source_ref"].update(self.sources[self.source_id(value["source_ref"])])
+            ref = entry["source_ref"]
+            ref.update(self.sources[self.source_id(value["source_ref"])])
+            if "block_bbox" in entry and "access_block_ref" not in entry:
+                block = entry.pop("block_bbox")
+                if "page" not in ref or not ordered_box(block) or not ordered_box(ref.get("bbox")) or not contains(
+                        block, ref["bbox"]):
+                    raise TaskError("invalid_review_access", "The original PDF table block must contain its cited row.",
+                                    "review.access")
+                entry["access_block_ref"] = {key: ref[key] for key in ("file", "sha256", "page", "coordinate_frame")
+                                             if key in ref}
+                entry["access_block_ref"]["bbox"] = block
         return entry
 
     def table(self, config):

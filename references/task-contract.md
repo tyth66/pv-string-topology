@@ -63,12 +63,14 @@ MCP 的输入输出都按固定模型校验，schema 由服务在 `list_tools()`
 
 ## 版本、幂等与并发
 
-- `task_revision` 统计**已提交的变更**（配置或持久结果发生变化）而非调用次数：什么都没变的一次 `advance` 不会抬高它。
+- 配置或持久结果发生变化时，一次提交使 `task_revision` 增加 1。仅改配置也增加版本，空操作保持原版本。
 - `expected_task_revision`（`extract`/`finalize`/`advance` 均可传）用于乐观锁：与当前值不符时以 `stale_revision`、`field=expected_task_revision` 拒绝，并返回当前 `task_revision` 供重试；不符时不会执行引擎。
-- `request_id`（同上三个工具）用于去重：同一个 `request_id` 第二次调用直接返回第一次记录的答复并标 `deduplicated=true`（只记录未被拒绝的调用，保留最近 20 条）。
+- `request_id`（同上三个工具）用于去重。同一个 ID 重试时返回当时保存的完整答复，含 `advance` 的阶段和工作项，并标 `deduplicated=true`。保存最近 20 条未被拒绝的调用。
 - `review_work.work_id` 是逻辑工作项标识，`review_work.work_revision` 绑定该决策的全部输入（条目标识与 `revision`、`requests`、待取证据、原件摘要、草稿指纹、`task_revision`）。按 `work_id` 缓存、按 `work_revision` 失效。
-- `advance` 在**单个任务锁**内完成「判定 → 执行 → 读复核报告 → 必要时二次 `finalize`」，不会与其他写者交错（该锁对持有线程可重入）。
-- 候选配置失败时，事务回滚覆盖 `result/` 下的**索引与索引引用的产物**：新建的文件被删除、被覆盖的字节被还原、`result.json` 回到上一次；引擎临时区 `result/work/engine/**`（按内容寻址的缓存）保留。`publications/` 只由成功的 `finalize` 写入且按发布 id 寻址，因此还原后的索引不可能指向被改写的发布。
+- `view_evidence_batch` 的 `evidence_records` 给出展示位置、证据类型和登记原件的摘要。字段行、图元或实体的精确定位仍使用原响应中的 `source_ref`。`review_work.items[].evidence` 记录证据调度的已取和仍需取用的标识，复核本身由提交记录决定。
+- `advance` 在单个任务锁内判断下一步、执行需要的提取和发布、生成工作项，并一次提交。
+- 任一执行步骤失败时，恢复此前的任务配置、结果索引、草稿、留样冻结及引擎的可变产物。按内容寻址的几何准备缓存与已提交的发布可以继续使用。
+- 提交开始前建立恢复日志。进程在提交点之前退出时，下次访问同一任务先恢复此前结果和发布指针。提交点之后退出时，用相同 `request_id` 取回已保存的回执。
 
 ## 状态与交付
 
@@ -84,20 +86,22 @@ MCP 的输入输出都按固定模型校验，schema 由服务在 `list_tools()`
 
 完成时 `next_action` 为 `null`。从 `result.json` 的 `publication_id` 和 `artifacts` 读取同次发布的两份文件。
 
-每次调用都带请求级字段，和任务状态分开：`request_status` 为 `applied`（配置已写入）、`observed`（只读执行，未改配置）、`rejected`（配置未通过校验，未写入）或 `failed`（本次执行失败，未写入）；`config_applied` 表示本次配置是否落盘；`task_revision` 是任务的配置修订号，每次成功写入 +1；`task_status` 是**调用结束后仍然有效**的任务状态（失败时即上一次成功状态）；失败或拒绝时 `error` 给出 `code`、`message`、`field`（如 `holdouts.samples.0.label_ref`）与 `retryable`。配置在写入前完成校验：结构不合法的补丁被拒绝，任务目录保持不变。
+`extract`、`finalize` 和 `advance` 的请求状态由 `request_status` 表示。`applied` 表示配置变化已提交，`observed` 表示本次沿用现有配置，`rejected` 表示请求未通过校验，`failed` 表示执行失败并恢复此前状态。`config_applied` 表示配置是否改变，`task_status` 和 `task_revision` 表示该请求结束时的有效任务状态与版本。失败或拒绝时 `error` 给出 `code`、`message`、`field`（如 `holdouts.samples.0.label_ref`）与 `retryable`。
 
 发布必须有整册复核：`whole_book` 缺失时 `finalize` 返回 `needs_input` 与 `whole_book_required`，`next_action.action` 为 `advance`；MCP 在 `discover` 时写入默认级别 `{guided: true, source_first: true}`（source-first，正式级别），较轻级别必须在任务开始前显式声明（见下表），开始后只能加强。门禁与质量级别记在交付物里：`result.json.quality_level` 为 `source_first` / `guided` / `whole_book` / `engine_only`，`result.json.gates_not_checked` 与 `report.coverage.gates` 中的 `not_checked` 表示该门禁本次未判定。
+
+新任务另有服务端登记的 `whole_book.observation_first`。逐页二读后先提交原图的 `observed_string_id`、各项观察及其定位，再查看逐串差异和普查对账。缺路径或顺序时，提交 `member_refs` 和 `path_unresolved`，后者含 `field`（`route` 或 `order`）、`reason` 与已查的 `source_refs`。已证实成员、逆变器和 MPPT 可以保留，未证实的串联边保持空。旧任务沿用登记时的复核策略。
 
 | quality_level | 配置 | 复核强度 |
 |---|---|---|
 | `source_first` | `guided: true, source_first: true` | 逐页二读 + 逐串原图独立顺序（`ordered_module_refs`/`ordered_module_points`） |
 | `guided` | `guided: true, source_first: false` | 逐页二读 + 逐串沿用草稿成员（`module_ids`/`verified`） |
-| `whole_book` | `guided: false` | 仅页登记 + `census`/`access_checks`/`verified` |
+| `whole_book` | `guided: false, source_first: false` | 仅页登记 + `census`/`access_checks`/`verified` |
 | `engine_only` | 任务无 `whole_book` | 仅引擎级校验（自行构造的 CLI 任务） |
 
 - `topology.json` 保存整册四级关系、原图证据、候选和未决。物理组串键为 `string_id`，印刷重号用 `original_string_id` 回查。声明数为 `declared_module_count`，提取数为 `module_count`。未知单值为 `null`。顺序未知时 `ordered_module_ids` 为 `null`，已证实的成员在 `member_ids`。
 - `report.json` 保存 `coverage`、`validation` 和 `audit`。门禁区分 `pass`、`fail`、`not_checked` 和 `not_applicable`，保留整册范围、普通留样、独立留样、直流、电气和原图计数。手工清单的范围或独立留样可以记录 `not_checked`，并按带未决交付。查看 `audit.paths.unavailable` 可定位缺少路径几何复算的组串。
 - 草稿和准备报告可用 `read_artifact` 读取。原图裁图和叠加由 `view_evidence` 按需返回。发布目录的 `provenance/` 保存可复算快照。
 
-历史复查用 `read_artifact` 的 `audit` 用途，传入任务 ID 和发布 ID。复算使用发布快照及登记的原件，当前任务结果继续保留。参见 [JSON Schema](io-schema.json)。
+历史复查用 `read_artifact` 的 `audit` 用途，传入任务 ID 和发布 ID。复算使用指定发布的快照及登记的原件，交付索引也只核对该发布的条目。参见 [JSON Schema](io-schema.json)。
 若发布之后提取引擎发生过变化，`audit` 会报 `engine_changed` 并只校验登记的证据与产物哈希，不再做逐字节重算，也不会给出串级 `stale` 结论。

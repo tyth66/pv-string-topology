@@ -98,9 +98,12 @@ WORK_META = {
     "string_checks": {
         "why": "Each string needs an independent original read before its electrical relation is settled.",
         "submission": {"config_field": "review.whole_book.string_checks",
-                       "shape": "string_id, revision, reason plus the independently read order and device evidence"},
+                       "shape": "Use the assigned string_id and revision. Submit observed_string_id, original label, "
+                                "route, component order and device evidence. Use member_refs and path_unresolved "
+                                "for separately observed members without a provable route or order."},
         "completion": "Every listed string submits a check whose revision matches the current draft.",
-        "recovery": "Re-read the original and resubmit with the revision from guided_strings.",
+        "recovery": "Read another original source or location. Record a located path or MPPT gap, or submit "
+                    "review.whole_book.blocker when the required original area cannot be reviewed.",
     },
     "resolve_route": {
         "why": "The draft has no ordered members or traced route for this string, so nothing is reviewable yet.",
@@ -217,24 +220,33 @@ def next_review_work(result, report, seen=()):
         return annotate_work({"kind": "pages", "remaining": len(report["missing_pages"]),
                               "section": ["missing_pages"], "items": report["missing_pages"][:4]}, **context)
     pages = report.get("guided_pages", [])
-    queue = [
+    page_queue = [
         ("pages", "guided_pages", [row for row in pages if row["status"] == "unreviewed"]),
         ("page_checks", "guided_pages", [row for row in pages if row["status"] not in ("checked", "unreviewed")]),
         ("continuations", "continuation_gaps", report.get("continuation_gaps", [])),
+    ]
+    reconciliation_queue = [
         ("census", "census_gaps", report.get("census_gaps", [])),
         ("access_checks", "access_gaps", report.get("access_gaps", [])),
         ("access", "unregistered_access_blocks", report.get("unregistered_access_blocks", [])),
     ]
-    for kind, section, items in queue:
+    observations = pending_observations(report)
+    for kind, section, items in page_queue + ([] if observations else reconciliation_queue):
         if items:
             return annotate_work({"kind": kind, "remaining": len(items), "section": [section],
                                   "items": items[:4]}, **context)
+    if observations:
+        return annotate_work(review_batch(observations, report.get("access", ()), seen), **context)
     strings = [row for row in report.get("guided_strings", []) if row["status"] != "checked"]
     if strings:
         return annotate_work(string_work(strings, report.get("access") or report.get("unregistered_access_blocks")
                                          or (), seen), **context)
     return annotate_work({"kind": "configuration", "section": ["next_action.fields"],
                           "items": [], "fields": (result["next_action"] or {}).get("fields", [])}, **context)
+
+
+def pending_observations(report):
+    return [row for row in report.get("guided_strings", []) if row.get("observation_required")]
 
 
 MISSING_EVIDENCE = {
@@ -291,7 +303,8 @@ def row_evidence(row, access_areas=()):
     """Original locators a reviewer must open: the wiring zone plus the access evidence of this string."""
     expected = row.get("expected") or {}
     own = [*(row.get("evidence_refs") or ()), *expected.get("mppt_refs", ())]
-    refs = [row["zone_ref"], *own, *(() if own else access_areas)]
+    plan = [row["zone_ref"]] if row["zone_ref"] else [row.get("label_ref"), row.get("route_ref")]
+    refs = [*plan, *own, *(() if own else access_areas)]
     return [ref for ref in {revision(ref): ref for ref in refs if ref}.values()]
 
 
@@ -342,6 +355,10 @@ def review_batch(ready, access_areas=(), seen=()):
         row = entry["row"]
         item = {**{key: row[key] for key in ("string_id", "revision", "status")},
                 "reason_code": REVIEW_REASONS.get(row["status"], "string_not_reviewed")}
+        if row.get("observation_required"):
+            item["observation_required"] = True
+        item["evidence"] = {"fetched": [key for key in entry["keys"] if key in fetched],
+                            "remaining": [key for key in entry["keys"] if key not in fetched]}
         if entry["pending"]:
             item["status"] = "evidence_pending"
             item["remaining_evidence"] = len(entry["pending"])
@@ -456,6 +473,7 @@ def string_checks(book, review, report, topology, rows, manifest, config, zones)
     """Compare independent reads with the current string and its evidence dependencies."""
     submitted = {row["string_id"]: row for row in review.get("string_checks", [])}
     source_first = review.get("source_first", False)
+    observation_first = source_first and review.get("observation_first", False)
     inventory = topology["modules"]
     point_rows = [check for check in submitted.values() if "ordered_module_points" in check]
     resolved_points = {}
@@ -573,25 +591,50 @@ def string_checks(book, review, report, topology, rows, manifest, config, zones)
         else:
             item["expected"] = expected
         items.append(item)
-        if mppt_status == "pending" or not modules or not connection["inverter_id"]:
+        check = submitted.get(sid)
+        if observation_first and (check is None or check["revision"] != fingerprint):
+            item.update(observation_required=True, missing_prerequisites=[])
+            if check is not None:
+                item["status"] = "stale"
+            continue
+        gap = check.get("path_unresolved") if observation_first and check else None
+        if gap is not None:
+            fields(gap, "string_checks[].path_unresolved", ("field", "reason", "source_refs"),
+                   ("field", "reason", "source_refs"))
+            if gap["field"] not in ("route", "order") or not nonempty(gap["reason"]) or not arr(
+                    gap["source_refs"], "path_unresolved.source_refs"):
+                raise TaskError("invalid_book_review", "An unresolved route or order needs a reason and original locators.")
+            for ref in gap["source_refs"]:
+                book.locate(ref)
+        partial = bool(gap and not string["ordered_module_ids"] and string["member_ids"]
+                       and (gap["field"] == "route" or expected["route_ref"]))
+        needs_evidence = mppt_status == "pending" or (not modules and not partial) or not connection["inverter_id"]
+        if needs_evidence and not observation_first:
             item["status"] = "needs_evidence"
             continue
-        check = submitted.get(sid)
         if check is None:
             continue
         if check["revision"] != fingerprint:
             item["status"] = "stale"
             continue
         keys = ("string_id", "revision", "reason", *(key for key in expected if key != "module_ids"))
+        if observation_first:
+            keys = (*keys, "observed_string_id")
         member_key = "module_ids"
         if source_first:
-            member_key = "ordered_module_points" if "ordered_module_points" in check else "ordered_module_refs"
-        fields(check, "string_checks[]", (*keys, member_key), (*keys, member_key))
+            member_key = ("member_refs" if "member_refs" in check else
+                          "ordered_module_points" if "ordered_module_points" in check else "ordered_module_refs")
+        optional = ("path_unresolved",) if observation_first else ()
+        fields(check, "string_checks[]", (*keys, member_key, *optional), (*keys, member_key))
         if not nonempty(check["reason"]):
             raise TaskError("invalid_book_review", "A string recheck needs a reason from the original drawing.")
         differences = []
+        if observation_first and check["observed_string_id"] != (row.get("original_string_id") or sid):
+            differences.append("observed_string_id")
         for key in ("label_ref", "route_ref", "inverter_refs", "mppt_refs"):
             given, proposed = check[key], expected[key]
+            if key == "route_ref" and partial and gap["field"] == "route" and given is None:
+                continue
             if key.endswith("_refs"):
                 a = {book.location_key(ref) for ref in arr(given, key)}
                 b = {book.location_key(ref) for ref in proposed}
@@ -603,7 +646,13 @@ def string_checks(book, review, report, topology, rows, manifest, config, zones)
                 matches = bool(a) and a <= b
             if not matches:
                 differences.append(key)
-        if source_first:
+        if member_key == "member_refs":
+            actual = book.evidence.input(arr(check[member_key], member_key))
+            proposed = [inventory[mid]["source_ref"] for mid in string["member_ids"]]
+            if (not partial or len(actual) != len(proposed) or
+                    not all(any(_same_module_ref(book, seen, ref) for seen in actual) for ref in proposed)):
+                differences.append(member_key)
+        elif source_first:
             seen = (resolved_points[sid] if member_key == "ordered_module_points"
                     else arr(check[member_key], member_key))
             proposed = [inventory[mid].get("source_ref") for mid in modules]
@@ -615,13 +664,18 @@ def string_checks(book, review, report, topology, rows, manifest, config, zones)
                 differences.append(member_key)
                 if member_key == "ordered_module_points":
                     item["observation_issues"] = [problem for problem in problems if problem.startswith(f"{sid}:")]
+            if gap is not None:
+                differences.append("path_unresolved")
         elif check["module_ids"] != modules and not (
                 row["direction_basis"] == "canonical" and check["module_ids"] == modules[::-1]):
             differences.append("module_ids")
         for key in ("inverter_id", "mppt", "mppt_status"):
             if check[key] != expected[key]:
                 differences.append(key)
-        item.update(status="different" if differences else "checked", differences=differences)
+        item.update(status="needs_evidence" if needs_evidence else "different" if differences else "checked",
+                    differences=differences)
+        if partial and item["status"] == "checked":
+            item["path_unresolved"] = book.evidence.output(gap)
     return items
 
 

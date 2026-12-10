@@ -248,6 +248,14 @@ def _access_locator_matches(expected, observed, source_sha256):
             or (source_sha256 is not None and observed.get("sha256") == source_sha256))
 
 
+def _declared_access_block_matches(declared, observed, source_sha256):
+    handles = observed.get("entity_handles", [])
+    if handles and set(handles) <= set(declared.get("entity_handles", [])):
+        # A CAD table reader uses its header as the block anchor; a scope can cite the whole table.
+        observed = {**observed, "entity_handles": declared["entity_handles"]}
+    return _access_locator_matches(declared, observed, source_sha256)
+
+
 def filter_excluded_access_rows(manifest, access):
     excluded_groups = set(access.get("exclude_groups") or [])
     excluded_ids = set(access.get("exclude_string_ids") or [])
@@ -549,8 +557,15 @@ def holdout_issues(scope, rows, region_ids=(), prior_calibration_ids=(), modules
             checked_blocks.update(access_blocks(claims))
     if require_declared_blocks:
         observed_blocks = [json.loads(block) for block in sorted(checked_blocks)]
-        for number, ref in enumerate(scope.get("holdout_access_blocks", []), 1):
-            if not any(_access_locator_matches(ref, block, source_sha256) for block in observed_blocks):
+        declared = scope.get("holdout_access_blocks", [])
+        covered = set()
+        for block in observed_blocks:
+            matches = [index for index, ref in enumerate(declared, 1)
+                       if _declared_access_block_matches(ref, block, source_sha256)]
+            if len(matches) == 1:
+                covered.add(matches[0])
+        for number in range(1, len(declared) + 1):
+            if number not in covered:
                 issues.append(f"Access block {number}: no passing sample cites a confirmed original row of this declared block.")
     if not require_coverage:
         return issues
