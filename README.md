@@ -146,7 +146,7 @@ execute("audit", Path("task.json"), outcome("audit"), publication_id)   # 复算
 
 ## 复核与门禁
 
-发布前执行六道门禁：`scope`、`holdout`、`independent_holdout`、`dc`、`electrical`、`source_count`。
+发布前执行六道门禁：`scope`、`holdout`、`independent_holdout`、`dc`、`electrical`、`source_count`。门禁状态记 `pass`/`fail`/`not_checked`；`scope`、`holdout`、`dc`、`source_count` 不通过会阻止正式发布，`electrical` 与 `independent_holdout` 允许按带未决交付，并在报告中保留失败状态。
 
 - **范围**：每个 PDF 页或 CAD 布局都要有 `extract` / `reference` / `exclude` 决定及原图依据；
 - **留样**：正式提取前冻结独立样串（只能注册一次），分别验收全部抽查与事前预期；

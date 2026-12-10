@@ -10,7 +10,7 @@ from mcp_book_review import (NO_PROGRESS_LIMIT, POLICY_VERSION, WORK_META, bound
                              observation_first_enabled)
 from topology_contract import GATES, TASK_VERSION, VERSION, TaskError
 from topology_mcp import (DEFAULT_BOOK, ReviewWork, TaskConfig, WholeBookConfig, mcp, merge_task,
-                          note_work_attempt)
+                          note_work_attempt, read_artifact_impl)
 
 
 class ContractBaselineTests(unittest.TestCase):
@@ -71,6 +71,12 @@ class ContractBaselineTests(unittest.TestCase):
             note_work_attempt(directory, work, reset=True)
             attempts = (directory / "result/work/work-attempts.json").read_text()
             self.assertIn('"count": 1', attempts)
+
+    def test_guides_are_numbered_and_pageable(self):
+        guide = read_artifact_impl("skill", limit=300)
+        self.assertTrue(guide["data"][0].startswith("1: ---"))
+        workflow = read_artifact_impl("workflow", limit=300)
+        self.assertGreaterEqual(workflow["total"], 100)
 
 
 if __name__ == "__main__":

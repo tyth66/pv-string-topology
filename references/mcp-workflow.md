@@ -51,7 +51,7 @@ PDF 串标用原生文字绘制但编码读错时，在 `extraction.parameters.<
 
 `preflight_report.shared_labels_across_pages` 给出不同提取页的同名串标数量和原图定位。用它核对总图、放大详图和实际续页。确认两处画的是同一批物理串后，保留一处作为 `extract`，另一处记为 `reference` 并提交原图依据。
 
-读取文档不需要任务 ID。可用 `role` 为 `skill`（导航）、`workflow`（本文件）、`fields`（任务契约）、`review_rules`（复核规则）、`calibration`（画法与校准）、`manifest_rules`（清单语义）或 `io_schema`。诊断里的 `guide` 字段直接给出该读哪个；文档按行分页，`limit=100` 可一次读完。
+读取文档不需要任务 ID。可用 `role` 为 `skill`（导航）、`workflow`（本文件）、`fields`（任务契约）、`review_rules`（复核规则）、`calibration`（画法与校准）、`manifest_rules`（清单语义）或 `io_schema`。诊断里的 `guide` 字段直接给出该读哪个；文档每行带行号，`limit` 最高 300，超出返回预算时按 `total`/`next_offset` 分页。
 
 ### PDF 校准
 

@@ -1175,7 +1175,7 @@ def preflight_view(data, section):
 
 def read_artifact(role: str, task_id: str | None = None, section: list[str | int] | None = None,
                   where: dict[str, Any] | None = None, offset: Annotated[int, Field(ge=0)] = 0,
-                  limit: Annotated[int, Field(ge=1, le=100)] = 20,
+                  limit: Annotated[int, Field(ge=1, le=300)] = 20,
                   publication_id: str | None = None, select_fields: list[str] | None = None,
                   brief: bool = False) -> ArtifactResult:
     return guarded("audit" if role == "audit" else None, read_artifact_impl, role, task_id, section, where,
@@ -1184,7 +1184,7 @@ def read_artifact(role: str, task_id: str | None = None, section: list[str | int
 
 def read_artifact_impl(role: str, task_id: str | None = None, section: list[str | int] | None = None,
                        where: dict[str, Any] | None = None, offset: Annotated[int, Field(ge=0)] = 0,
-                       limit: Annotated[int, Field(ge=1, le=100)] = 20,
+                       limit: Annotated[int, Field(ge=1, le=300)] = 20,
                        publication_id: str | None = None, select_fields: list[str] | None = None,
                        brief: bool = False) -> ArtifactResult:
     """Read a reference guide or one saved task artifact. Returns JSON, or the guide lines with numbering.""
@@ -1205,7 +1205,8 @@ def read_artifact_impl(role: str, task_id: str | None = None, section: list[str 
         fault("invalid_config", "Use publication_id with role='audit'.", field="publication_id")
     if role in GUIDES:
         path = SKILL / GUIDES[role]
-        data = read(path) if path.suffix == ".json" else path.read_text(encoding="utf-8").splitlines()
+        data = read(path) if path.suffix == ".json" else [
+            f"{number}: {line}" for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)]
         return select_data(data, section, where, offset, limit, select_fields)
     if task_id is None:
         fault("invalid_config", "Provide task_id for a run artifact.", field="task_id")

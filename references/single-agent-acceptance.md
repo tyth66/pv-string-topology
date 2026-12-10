@@ -4,11 +4,12 @@
 
 入口为项目的 `pv_topology` stdio MCP。`discover` 绑定主图与参考原图。`advance` 提交配置和判断，返回 `task_revision`、`stage`、`next_action` 和 `review_work`。`view_evidence_batch` 返回原图定位和本轮最多四张图。`read_artifact` 分页读取任务证据、工作项及指定发布的审计。兼容入口 `extract`、`finalize` 和单项取证 `view_evidence` 使用同一套任务和门禁。
 
-新任务默认 `source_first`。复核采用 `page_checks`、`string_checks`、`census`、`access_checks`、`inferences` 和 `mppt_unresolved`。`work_id` 标识工作对象，`work_revision` 标识工作输入，`task_revision` 标识提交版本。现有终态为 `completed`、`completed_with_unresolved` 和 `failed`。已登记的阻塞停在 `needs_input`，没有下一执行动作。
+新任务默认 `source_first`、`observation_first` 与 `policy_version: 2`；没有 `policy_version` 的旧任务按版本 1 执行。复核采用 `page_checks`、`string_checks`、`census`、`access_checks`、`inferences` 和 `mppt_unresolved`。`work_id` 标识工作对象，`work_revision` 标识工作输入，`task_revision` 标识提交版本。现有终态为 `completed`、`completed_with_unresolved` 和 `failed`。已登记的阻塞停在 `needs_input`，没有下一执行动作。
 
 ## 首版验收口径
 
 - 同一个子代理依次处理每份图册。每册从本次原图和参考原图开始，运行期间只开放项目 MCP。单独保存会话工具记录和正式发布索引。
+- 样例基线由 `blind/` 五本原图与 `expected/relations.json` 组成，`validate_samples.py` 在运行前核对原件摘要、跨页/多布局引用，以及每类至少一个已确认关系和一个应有定位的未决关系。
 - 每个页、布局和续接区有可复查的范围判断。逐串记录先于差异揭示；取证回执、原图观察、对账结果分别核对。预期答案由验收方保管，在任务终态后用于逐关系评分。
 - 以原图定位和物理组串匹配预期与结果。分别统计正确确认、错误确认、有定位的未决和漏检。已证实的逆变器绑定可以独立交付；缺乏证据的 MPPT、路径或组件顺序保留缺口。关键范围缺失、原图身份变化或复算失败须阻塞发布。
 - 验收 DWG 时核对原件和转换件的摘要及发布复算。单独覆盖引用页失效、超过四张图的串、不同证据来源的补查，以及较新发布缺件时的旧发布复算。
