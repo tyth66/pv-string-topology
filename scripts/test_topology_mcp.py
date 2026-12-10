@@ -21,8 +21,9 @@ except ModuleNotFoundError as exc:
     raise unittest.SkipTest("Install requirements-mcp.txt to run the MCP integration tests.") from exc
 
 from test_compile_topology import sample
-from topology_mcp import (JSON_BYTES, CadAccessRequest, paging_reply, restore_result, result_snapshot,
-                           select_data)
+from run_topology import Run
+from topology_mcp import (JSON_BYTES, CadAccessRequest, ToolFault, paging_reply, restore_result,
+                           result_snapshot, select_data)
 
 SERVER = Path(__file__).with_name("topology_mcp.py").resolve()
 
@@ -290,6 +291,38 @@ class TopologyMCPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(repeated["deduplicated"])
                 self.assertEqual(repeated["status"], replay["status"])
                 self.assertEqual(repeated["task_revision"], replay["task_revision"])
+
+    def test_missing_artifacts_are_reported_as_such(self):
+        from types import SimpleNamespace
+
+        from run_topology import TaskError, publication_receipt
+        from topology_mcp import indexed_artifact
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            result = root / "result"
+            (result / "work").mkdir(parents=True)
+            # A publication the task records but no longer holds is an artifact problem, not a source problem.
+            with self.assertRaises(TaskError) as caught:
+                publication_receipt(result, "0" * 64)
+            self.assertEqual(caught.exception.code, "artifact_not_found")
+            # A deleted file behind an index entry is reported the same way, naming the role to fix.
+            (result / "result.json").write_text(json.dumps({
+                "status": "needs_review", "sources": {}, "artifacts": {
+                    "draft_topology": {"path": "result/work/topology.json", "sha256": "0" * 64}}}))
+            (root / "discovery-result.json").write_text(json.dumps({"artifacts": {}}))
+            with self.assertRaises(ToolFault) as caught:
+                indexed_artifact(root, "draft_topology")
+            self.assertEqual((caught.exception.code, caught.exception.field),
+                             ("artifact_not_found", "role"))
+            # Publishing pins the delivered files by digest; draft level work files are rewritten every submit
+            # and are therefore not pinned.
+            (result / "result.json").write_text(json.dumps({
+                "status": "completed_with_unresolved", "sources": {}, "artifacts": {
+                    "topology": {"path": f"publications/{'0' * 64}/topology.json", "sha256": "0" * 64},
+                    "whole_book_review": {"path": "result/work/whole-book-review.json", "sha256": "0" * 64}}}))
+            self.assertEqual(Run.delivered_issues(SimpleNamespace(root=result)),
+                             ["Delivered artifact 'topology' does not match the task index."])
 
     async def test_pdf_filled_triangle_cable_joins_at_original_mitered_ends(self):
         with TemporaryDirectory() as temp:

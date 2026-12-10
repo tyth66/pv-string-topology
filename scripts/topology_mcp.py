@@ -972,8 +972,14 @@ def indexed_artifact(directory: Path, role: str) -> Path:
         fault("artifact_not_found", f"Artifact {role!r} is unavailable. Available roles in this task: {available}.",
               field="role", retryable=False)
     path = (root / index[role]["path"]).resolve()
+    if not path.is_file():
+        fault("artifact_not_found",
+              f"Artifact {role!r} is indexed at {path} but the file is gone; the task no longer holds what its "
+              f"index promises. Re-run the step that produced it or start a fresh task.",
+              field="role", retryable=False)
     if not path.is_relative_to(root) or source_info(path)["sha256"] != index[role]["sha256"]:
-        raise ValueError(f"Artifact {role!r} no longer matches the current task index.")
+        fault("artifact_not_found", f"Artifact {role!r} no longer matches the current task index: {path}",
+              field="role", retryable=False)
     return path
 
 
@@ -1187,13 +1193,13 @@ def read_artifact_impl(role: str, task_id: str | None = None, section: list[str 
     """
     section = section or []
     if (role == "audit") != (publication_id is not None):
-        raise ValueError("Use publication_id with role='audit'.")
+        fault("invalid_config", "Use publication_id with role='audit'.", field="publication_id")
     if role in GUIDES:
         path = SKILL / GUIDES[role]
         data = read(path) if path.suffix == ".json" else path.read_text(encoding="utf-8").splitlines()
         return select_data(data, section, where, offset, limit, select_fields)
     if task_id is None:
-        raise ValueError("Provide task_id for a run artifact.")
+        fault("invalid_config", "Provide task_id for a run artifact.", field="task_id")
     directory = task_directory(task_id)
     with locked_directory(directory):
         if role == "audit":

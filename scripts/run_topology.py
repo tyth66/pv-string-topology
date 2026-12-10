@@ -136,6 +136,10 @@ def publication_receipt(root, publication_id):
     receipt = directory / "provenance/publication.json"
     if not receipt.is_file():
         receipt = directory / "publication.json"  # Read publications created by task v1.
+    if not receipt.is_file():
+        raise TaskError("artifact_not_found",
+                        f"Publication {publication_id} is no longer on disk ({directory}); its artifacts were "
+                        f"removed after the task recorded them.")
     info = read(receipt)
     if digest(info) != publication_id:
         raise TaskError("publication_inconsistent", "Publication metadata does not match its identity.")
@@ -1256,10 +1260,22 @@ class Run:
         if self.result["action"] == "audit":
             self.result["audit"] = {key: value for key, value in audited.items() if key != "unresolved"}
 
+    def delivered_issues(self):
+        """Verify the delivered artifacts the index promises. Only published files are pinned: draft level work
+        artifacts are rewritten by every submit, so their digest is only meaningful inside that submit."""
+        stored = self.root / "result.json"
+        index = read(stored).get("artifacts") or {} if stored.is_file() else {}
+        return [f"Delivered artifact {role!r} does not match the task index."
+                for role, item in index.items()
+                if item["path"].startswith("publications/")
+                and (not (path := self.root / item["path"]).is_file()
+                     or source_info(path)["sha256"] != item["sha256"])]
+
     def audit(self, publication_id, directory=None, info=None):
         if directory is None:
             directory, info = publication_receipt(self.root, publication_id)
         audited, issues = self.audit_snapshot(directory, info)
+        issues.extend(self.delivered_issues())
         if issues:
             self.audit_failed(issues, publication_id)
             return
