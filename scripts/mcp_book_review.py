@@ -629,7 +629,8 @@ def string_checks(book, review, report, topology, rows, manifest, config, zones)
             # The pending conclusion stays hidden, but the reviewer still needs the original evidence entry
             # points: the label, the traced route and the access rows that carry the device statement.
             item.update(label_ref=row["label_ref"], route_ref=row["route_ref"],
-                        evidence_refs=list({revision(ref): ref for ref in access_refs}.values()))
+                        evidence_refs=list({revision(ref): ref for ref in access_refs}.values()),
+                        inverter_refs=expected["inverter_refs"], mppt_refs=expected["mppt_refs"])
         else:
             item["expected"] = expected
         items.append(item)

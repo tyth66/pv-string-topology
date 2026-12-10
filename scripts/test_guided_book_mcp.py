@@ -334,6 +334,7 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
                 # The conclusion stays hidden, but the original evidence entry points do not: every row names
                 # its label, its route and the access rows to read, and the round plans requests for both.
                 self.assertTrue(all(row["label_ref"] and "evidence_refs" in row
+                                    and "inverter_refs" in row and "mppt_refs" in row
                                     for row in entries["data"]))
                 # The row states which evidence types are missing, without revealing the pending conclusion.
                 self.assertTrue(all(row["observation_required"] and not row["missing_prerequisites"]
