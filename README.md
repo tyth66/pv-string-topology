@@ -25,6 +25,7 @@ read_artifact(task_id, role)        读取 topology / manifest / discovery / uni
 ```json
 {
   "P7": {"roles": ["wiring"], "decision": "extract", "reason": "module rows"},
+  "P10": {"roles": ["wiring"], "decision": "extract", "parameters": "p10"},
   "P12": {"roles": ["access"], "decision": "reference"},
   "P15": {"roles": ["wiring"], "decision": "reference", "duplicate_of": "P7"},
   "P2": {"roles": ["notes"], "decision": "ignore"}
@@ -34,8 +35,29 @@ read_artifact(task_id, role)        读取 topology / manifest / discovery / uni
 - `roles`：`wiring` / `access` / `system` / `drawing` / `notes`，可多选。
 - `decision`：`extract`（需要）、`reference`（补充材料/重复）、`ignore`（无用）。
 - `duplicate_of`：重复单元指向保留单元。
+- `parameters`：该单元使用的参数组；不同页画法不同时分别指定。
+- `labels`：无原生串标的单元，直接给 `[{"id", "bbox", "count"}]`，提取时按 manual 标签挂接。
 
 `extract` 省略 `scope.regions` 时按 `units.json` 展开：只取 `decision=extract` 且 `roles` 含 `wiring` 的单元；`by_role.wiring` 指定参数组，单元可在分诊里用 `parameters` 覆盖参数组；`duplicate_of` 的单元跳过并记入 `duplicates`。给出 `scope.regions` 时完全按显式区域。
+
+### 逐单元提取与部分失败
+
+每个 wiring 单元单独调用一次提取器，使用自己的 `parameters`。一个单元没有模块或参数不匹配，只把该单元记为失败，不中断其他单元：
+
+```json
+{
+  "status": "partial",
+  "units": ["P6", "P7", "P8"],
+  "unit_results": {
+    "P6": {"status": "done", "modules": 1814, "routes": 0, "strings": 0, "error": null},
+    "P10": {"status": "done", "modules": 1814, "routes": 0, "strings": 0, "error": null},
+    "P11": {"status": "failed", "modules": 0, "routes": 0, "strings": 0,
+            "error": "Selected unit produced no modules."}
+  }
+}
+```
+
+`status=partial` 表示部分单元失败；失败单元会写入 `unresolved`（`reason=unit_failed`）。全部单元失败时 `extract` 直接报错，不生成空拓扑。168 PDF 六页用各自尺寸后：9219 个组件、1811 个归属、102 个串，`unit_results` 全部 done；串标仍是已知的轮廓文字限制。
 
 `access` 单元通常标为 `reference`，可以在分诊里直接携带表规格：
 
@@ -168,7 +190,7 @@ cwd = "/path/to/pv-string-topology"
 | `units.json` | 单元台账（`P1`/`L1`）与智能体分诊决定 |
 | `result/manifest.json` | 统一提取清单：`inventory` / `labels` / `routes` / `unresolved` |
 | `result/topology.json` | 四级拓扑：`modules`、`strings`、`electrical_topology`、`unresolved`、`summary` |
-| `result/result.json` | 简单回执：`status=done`、`mode`、`units`、`duplicates`、`merge`、`artifacts` |
+| `result/result.json` | 简单回执：`status=done/partial`、`mode`、`units`、`unit_results`、`duplicates`、`merge`、`artifacts` |
 
 `topology.json` 里每个组串含 `member_ids`、`ordered_module_ids`、`edges`；有序路径才生成串联边。逆变器来自 `source.inverter_groups` 或串级 `inverter_claims`，MPPT/端子来自 `electrical_assignment`，取不到就写 `null`。
 

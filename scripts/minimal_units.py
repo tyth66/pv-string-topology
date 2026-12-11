@@ -209,10 +209,19 @@ def classify_units(directory, decisions):
         access = item.get("access")
         if access is not None and (not isinstance(access, dict) or "access" not in roles):
             raise ValueError(f"access for {unit_id} must be an object on a unit with role=access")
+        labels = item.get("labels")
+        if labels is not None:
+            valid = (isinstance(labels, list) and "wiring" in roles
+                     and all(isinstance(entry, dict) and isinstance(entry.get("id"), str)
+                             and isinstance(entry.get("bbox"), list) and len(entry["bbox"]) == 4
+                             for entry in labels))
+            if not valid:
+                raise ValueError(f"labels for {unit_id} must be a list of {{id, bbox}} on a wiring unit")
         ledger["decisions"][unit_id] = {"roles": roles, "decision": decision,
                                         **({"duplicate_of": duplicate_of} if duplicate_of else {}),
                                         **({"parameters": parameters} if parameters else {}),
                                         **({"access": access} if access else {}),
+                                        **({"labels": labels} if labels else {}),
                                         **({"reason": item["reason"]} if item.get("reason") else {})}
     write_json(directory / "units.json", ledger)
     counts = Counter()

@@ -155,30 +155,78 @@ def _access_specs(ledger):
     return specs
 
 
+def _combine_manifests(manifests):
+    combined = {"source": {}, "inventory": {"type": "explicit", "modules": []},
+                "labels": [], "routes": [], "unresolved": []}
+    for manifest in manifests:
+        combined["inventory"]["modules"].extend((manifest.get("inventory") or {}).get("modules") or [])
+        combined["labels"].extend(manifest.get("labels") or [])
+        combined["routes"].extend(manifest.get("routes") or [])
+        combined["unresolved"].extend(manifest.get("unresolved") or [])
+        for key, value in (manifest.get("source") or {}).items():
+            combined["source"].setdefault(key, value)
+    return combined
+
+
+def _unit_result(manifest=None, error=None):
+    modules = (manifest.get("inventory") or {}).get("modules") if manifest else []
+    return {"status": "failed" if error else "done", "modules": len(modules or []),
+            "routes": len((manifest or {}).get("routes") or []),
+            "strings": len((manifest or {}).get("labels") or []), "error": error}
+
+
 def _pdf_manifest_from_units(source, config, directory):
     ledger = _unit_decisions(directory)
     units, duplicates = _selected_wiring(ledger)
     discovery = read_json(directory / "discovery.json")
     page_bounds = {page["page"]: page["bounds_pt"] for page in discovery["pages"]}
-    regions = []
-    for unit in units:
-        page = unit["source_ref"]["page"]
-        decision = ledger["decisions"].get(unit["unit_id"], {})
-        regions.append({**_preset(config, unit, decision), "page": page, "bounds_pt": page_bounds[page]})
-    calibration = {**(config.get("calibration") or {}), "regions": regions}
+    calibration = config.get("calibration") or {}
     specs = list(calibration.get("access_tables") or [])
     seen = {spec.get("page") for spec in specs}
     for item in _access_specs(ledger):
         if item["page"] is not None and item["page"] not in seen:
             specs.append({"page": item["page"], **item["spec"]})
             seen.add(item["page"])
-    if specs:
-        calibration["access_tables"] = specs
-    prepared_dir = directory / "result/work/prepared"
-    shutil.rmtree(prepared_dir, ignore_errors=True)
-    prepare_pdf(source, calibration, prepared_dir, quiet=True)
-    manifest = build_pdf_manifest(read_json(prepared_dir / "prepared.json"), config.get("glyph_map") or {})
-    return manifest, [unit["unit_id"] for unit in units], duplicates
+    manifests, unit_results = [], {}
+    for unit in units:
+        unit_id = unit["unit_id"]
+        decision = ledger["decisions"].get(unit_id, {})
+        options = _preset(config, unit, decision)
+        if decision.get("labels"):
+            label_config = {**(options.get("label") or {}), "style": "manual",
+                            "labels": decision["labels"]}
+            label_config.setdefault("match_distance_pt", 60)
+            label_config.setdefault("match_margin_pt", 5)
+            options = {**options, "label": label_config}
+        region = {**options, "page": unit["source_ref"]["page"],
+                  "bounds_pt": page_bounds[unit["source_ref"]["page"]]}
+        unit_calibration = {**calibration, "regions": [region]}
+        if specs:
+            unit_calibration["access_tables"] = specs
+        prepared_dir = directory / "result/work" / f"prepared-{unit_id}"
+        shutil.rmtree(prepared_dir, ignore_errors=True)
+        try:
+            prepare_pdf(source, unit_calibration, prepared_dir, quiet=True)
+            manifest = build_pdf_manifest(read_json(prepared_dir / "prepared.json"),
+                                          config.get("glyph_map") or {})
+            if not (manifest.get("inventory") or {}).get("modules"):
+                raise ValueError("Selected unit produced no modules.")
+        except Exception as exc:
+            unit_results[unit_id] = _unit_result(error=str(exc))
+            continue
+        manifests.append(manifest)
+        unit_results[unit_id] = _unit_result(manifest)
+    if not manifests:
+        raise ValueError("No PDF unit extracted: " + "; ".join(
+            f"{unit_id}: {result['error']}" for unit_id, result in unit_results.items()))
+    combined = _combine_manifests(manifests)
+    combined["source"]["unit_results"] = unit_results
+    for unit_id, result in unit_results.items():
+        if result["status"] == "failed":
+            combined["unresolved"].append({"description": f"Unit {unit_id} extraction failed: {result['error']}",
+                                            "reason": "unit_failed", "unit_id": unit_id})
+    return combined, [unit_id for unit_id, result in unit_results.items() if result["status"] == "done"], \
+        duplicates, unit_results
 
 
 def _layout_bounds(drawing, layout_name, module_layer, wire_layer=None, label_layers=()):
@@ -227,28 +275,38 @@ def _cad_manifest_from_units(task, config, mode, directory):
         if item["layout"]:
             access_by_layout.setdefault(item["layout"], {}).update(
                 {key: value for key, value in item["spec"].items() if key in ACCESS_KEYS})
-    regions = []
+    builder = build_polyline_manifest if mode == "cad_polyline" else build_segmented_manifest
+    manifests, unit_results = [], {}
     for unit in units:
+        unit_id = unit["unit_id"]
         layout = unit["source_ref"]["layout"]
-        decision = ledger["decisions"].get(unit["unit_id"], {})
+        decision = ledger["decisions"].get(unit_id, {})
         options = {**_preset(config, unit, decision), **access_by_layout.get(layout, {})}
         labels = options.get("label_layer")
         labels = [labels] if isinstance(labels, str) else list(labels or [])
-        bounds = overrides.get(unit["unit_id"]) or _layout_bounds(
-            task["drawing"], layout, options.get("module_layer") or unit["signals"].get("module_layer"),
-            options.get("wire_layer"), labels)
-        regions.append({**options, "layout": layout, "bounds": bounds})
-    builder = build_polyline_manifest if mode == "cad_polyline" else build_segmented_manifest
-    manifests = [builder(_cad_options(task["drawing"], region, mode)) for region in regions]
-    if len(manifests) == 1:
-        manifest = manifests[0]
-    else:
-        for item in manifests:
-            for module in item["inventory"]["modules"]:
-                module.setdefault("source_entity_handle", module["module_id"])
-        labelled = [{"region_id": f"C{index}", **region} for index, region in enumerate(regions, 1)]
-        manifest = merge_cad_regions(labelled, manifests)
-    return manifest, [unit["unit_id"] for unit in units], duplicates
+        try:
+            bounds = overrides.get(unit_id) or _layout_bounds(
+                task["drawing"], layout, options.get("module_layer") or unit["signals"].get("module_layer"),
+                options.get("wire_layer"), labels)
+            manifest = builder(_cad_options(task["drawing"], {**options, "layout": layout, "bounds": bounds}, mode))
+            if not (manifest.get("inventory") or {}).get("modules"):
+                raise ValueError("Selected unit produced no modules.")
+        except Exception as exc:
+            unit_results[unit_id] = _unit_result(error=str(exc))
+            continue
+        manifests.append(manifest)
+        unit_results[unit_id] = _unit_result(manifest)
+    if not manifests:
+        raise ValueError("No CAD unit extracted: " + "; ".join(
+            f"{unit_id}: {result['error']}" for unit_id, result in unit_results.items()))
+    combined = _combine_manifests(manifests)
+    combined["source"]["unit_results"] = unit_results
+    for unit_id, result in unit_results.items():
+        if result["status"] == "failed":
+            combined["unresolved"].append({"description": f"Unit {unit_id} extraction failed: {result['error']}",
+                                            "reason": "unit_failed", "unit_id": unit_id})
+    return combined, [unit_id for unit_id, result in unit_results.items() if result["status"] == "done"], \
+        duplicates, unit_results
 
 
 def _label_for(route, string_id):
@@ -415,6 +473,7 @@ def extract(task_id, config=None):
     config = dict(config or {})
     mode = _mode(task, config)
     used_units, duplicates = [], []
+    unit_results = None
     regions = (config.get("scope") or {}).get("regions")
     if mode == "manual_pdf":
         manifest = config.get("manifest")
@@ -424,13 +483,14 @@ def extract(task_id, config=None):
         if regions:
             manifest = _pdf_manifest(Path(task["source"]), config, directory)
         else:
-            manifest, used_units, duplicates = _pdf_manifest_from_units(
+            manifest, used_units, duplicates, unit_results = _pdf_manifest_from_units(
                 Path(task["source"]), config, directory)
     elif mode in ("cad_polyline", "cad_segmented"):
         if regions:
             manifest = _cad_manifest(task, config, mode)
         else:
-            manifest, used_units, duplicates = _cad_manifest_from_units(task, config, mode, directory)
+            manifest, used_units, duplicates, unit_results = _cad_manifest_from_units(
+                task, config, mode, directory)
     else:
         raise ValueError(f"Unsupported mode: {mode}")
     merge = None
@@ -441,8 +501,11 @@ def extract(task_id, config=None):
     topology = compile_manifest(manifest)
     write_json(directory / "result/manifest.json", manifest)
     write_json(directory / "result/topology.json", topology)
-    result = {"status": "done", "task_id": task_id, "mode": mode, "source": task["source"],
+    status = "partial" if unit_results and any(
+        item["status"] == "failed" for item in unit_results.values()) else "done"
+    result = {"status": status, "task_id": task_id, "mode": mode, "source": task["source"],
               "units": used_units, "duplicates": duplicates, "merge": merge,
+              "unit_results": unit_results,
               "artifacts": {"topology": "result/topology.json", "manifest": "result/manifest.json"}}
     write_json(directory / "result/result.json", result)
     return {**result, "topology_summary": topology["summary"]}

@@ -13,6 +13,8 @@ description: 从 PDF 图册、DXF 或 DWG 一次性提取光伏电气拓扑（�
 
 `access` 单元可在 `classify_units` 里带 `access` 表规格（PDF 的表头坐标/标题，CAD 的表图层/文字层/逆变器映射），提取时自动并入。
 
+不同页画法不同时，在 `classify_units` 里给每个 wiring 单元 `parameters` 指定自己的参数组；无原生串标的单元可带 `labels: [{id,bbox,count}]`。`extract` 逐单元执行，失败单元只记入 `unit_results`/`unresolved`，不中断其他单元。
+
 多个 wiring 单元的同一串标：相同顺序去重；模块集合不相交或有交集但不相同会重命名为 `ID@n`，并在 `result.json` 的 `merge` 与 `unresolved` 中标记，不自动拼接续接顺序。
 4. `read_artifact(task_id, role)`：读取 `topology`、`manifest`、`discovery`、`units`、`result` 或 `task`。
 

@@ -20,6 +20,17 @@ def wiring_pdf(path):
         doc.save(path)
 
 
+def two_page_pdf(path):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=140, height=90)
+        for x in (32, 60):
+            page.draw_rect((x, 40, x + 20, 50), color=(.4, .4, .4), width=.4)
+        page.draw_line((25, 45), (84, 45), color=(0, .5, 0), width=.65)
+        page.insert_text((34, 41), "Q1-01(2)", fontsize=8)
+        doc.new_page(width=140, height=90)
+        doc.save(path)
+
+
 def wiring_config():
     return {
         "mode": "pdf",
@@ -136,6 +147,8 @@ class PipelineTests(unittest.TestCase):
         config["by_role"] = {"wiring": "view"}
         result = pipeline.extract(task, config)
         self.assertEqual(result["units"], ["P1"])
+        self.assertEqual(result["status"], "done")
+        self.assertEqual(result["unit_results"]["P1"]["status"], "done")
         self.assertEqual(result["topology_summary"]["module_count"], 2)
         self.assertEqual(result["topology_summary"]["series_edge_count"], 1)
 
@@ -149,9 +162,44 @@ class PipelineTests(unittest.TestCase):
         config["by_role"] = {"wiring": "p"}
         result = pipeline.extract(task, config)
         self.assertEqual(result["units"], ["L1"])
+        self.assertEqual(result["unit_results"]["L1"]["status"], "done")
         self.assertEqual(result["topology_summary"]["module_count"], 2)
         self.assertEqual(result["topology_summary"]["string_count"], 1)
         self.assertEqual(result["topology_summary"]["series_edge_count"], 1)
+
+    def test_unit_manual_labels_replace_native_text(self):
+        wiring_pdf(self.root / "book.pdf")
+        found = pipeline.discover("book.pdf")
+        task = found["task_id"]
+        pipeline.classify_units(task, {"P1": {"roles": ["wiring"], "decision": "extract",
+                                             "labels": [{"id": "A-01", "bbox": [34, 35, 60, 42], "count": 2}]}})
+        config = wiring_config()
+        config.pop("scope")
+        config["by_role"] = {"wiring": "view"}
+        result = pipeline.extract(task, config)
+        self.assertEqual(result["status"], "done")
+        topology = pipeline.read_artifact(task, "topology")
+        self.assertEqual(topology["strings"][0]["string_id"], "A-01")
+        self.assertEqual(topology["strings"][0]["label_text"], "A-01")
+
+    def test_partial_unit_failure_is_reported(self):
+        two_page_pdf(self.root / "book.pdf")
+        found = pipeline.discover("book.pdf")
+        task = found["task_id"]
+        pipeline.classify_units(task, {
+            "P1": {"roles": ["wiring"], "decision": "extract"},
+            "P2": {"roles": ["wiring"], "decision": "extract"}})
+        config = wiring_config()
+        config.pop("scope")
+        config["by_role"] = {"wiring": "view"}
+        result = pipeline.extract(task, config)
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["units"], ["P1"])
+        self.assertEqual(result["unit_results"]["P1"]["status"], "done")
+        self.assertEqual(result["unit_results"]["P2"]["status"], "failed")
+        self.assertEqual(result["topology_summary"]["module_count"], 2)
+        topology = pipeline.read_artifact(task, "topology")
+        self.assertTrue(any(item.get("reason") == "unit_failed" for item in topology["unresolved"]))
 
     def test_access_specs_are_read_from_unit_decisions(self):
         ledger = {"units": [{"unit_id": "P2", "source_ref": {"page": 2}},
@@ -180,13 +228,15 @@ class PipelineTests(unittest.TestCase):
 
         with patch.object(pipeline, "prepare_pdf", side_effect=fake_prepare) as prepare, patch.object(
                 pipeline, "build_pdf_manifest", return_value={
-                    "inventory": {"modules": []}, "labels": [], "routes": [], "unresolved": [], "source": {}}):
-            manifest, units, duplicates = pipeline._pdf_manifest_from_units(source, config, directory)
+                    "inventory": {"modules": [{"module_id": "M1", "bbox": [0, 0, 1, 1]}]},
+                    "labels": [], "routes": [], "unresolved": [], "source": {}}):
+            manifest, units, duplicates, unit_results = pipeline._pdf_manifest_from_units(source, config, directory)
         calibration = prepare.call_args[0][1]
         self.assertEqual(calibration["access_tables"][0]["page"], 1)
         self.assertEqual(calibration["access_tables"][0]["title"], "直流配置表")
         self.assertEqual(units, ["P1"])
         self.assertEqual(duplicates, [])
+        self.assertEqual(unit_results["P1"]["status"], "done")
 
     def test_merge_strings_dedupes_and_flags_continuations(self):
         manifest = {"labels": [{"string_id": "A", "expected_count": 2}, {"string_id": "A"}],

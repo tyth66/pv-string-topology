@@ -141,6 +141,18 @@ def region_labels(page, region, bounds, atlas=None, glyph_tolerance=None):
     config = region["label"]
     style = config.get("style")
     source_ref = {"page": page["page"], "region_id": region["region_id"], "coordinate_frame": "pdf_display_pt"}
+    if style == "manual":
+        scope = box(*bounds)
+        labels = []
+        for item in config["labels"]:
+            if not scope.intersects(box(*item["bbox"])):
+                continue
+            label = {"source_ref": {**source_ref, "bbox": item["bbox"], "manual": True},
+                     "label_text": item["id"], "native": True, "parsed_id": item["id"]}
+            if item.get("count"):
+                label["plan_count"] = int(item["count"])
+            labels.append(label)
+        return labels
     if style == "native_text":
         return native_labels(page["words"], config, config.get("group_id") or region.get("group_id"),
                              box(*bounds), source_ref)

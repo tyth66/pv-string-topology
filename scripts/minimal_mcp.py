@@ -13,8 +13,8 @@ mcp = FastMCP("pv_topology", instructions=(
     "discover(source) binds the original and returns a task_id with one unit per page or layout, plus measured signals. "
     "view_unit(task_id, unit_id) renders a page or layout so the agent can decide whether it is wiring, access, "
     "system, drawing, notes, duplicate or useless. classify_units(task_id, units) stores those decisions. "
-    "extract(task_id, config) extracts the classified wiring units when scope.regions is omitted, or explicit "
-    "scope.regions when given, then writes result/topology.json and result/manifest.json. "
+    "extract(task_id, config) runs each classified wiring unit with its own parameters when scope.regions is "
+    "omitted, records unit_results and continues past failed units, or uses explicit scope.regions when given. "
     "read_artifact(task_id, role) reads topology, manifest, discovery, units, result or task JSON. "
     "There are no gates, review steps, audits, locks or revisions: submit the config once and read the result."
 ))
