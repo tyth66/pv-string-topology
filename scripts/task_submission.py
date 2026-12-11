@@ -58,7 +58,10 @@ def restore_result(directory: Path, backup: Path, paths: set[Path], publications
             relative = path.relative_to(directory)
             replacement = stage / relative
             copy_submission_path(backup / relative, replacement)
-            replace_generated(path, replacement)
+            if (replacement.is_file() or replacement.is_symlink()) and (path.is_symlink() or not path.is_dir()):
+                replacement.replace(path)
+            else:
+                replace_generated(path, replacement)
     publications = directory / "result/publications"
     if publications.is_dir():
         for path in set(publications.iterdir()) - publications_before:
@@ -92,6 +95,8 @@ def recover_submission(directory: Path) -> None:
 def locked_task(directory: Path):
     with locked_directory(directory):
         recover_submission(directory)
+        if not (directory / "task.json").is_file():
+            raise ValueError("This task_id does not identify a saved MCP task.")
         yield
 
 

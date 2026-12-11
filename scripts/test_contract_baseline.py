@@ -10,7 +10,7 @@ from mcp_book_review import (NO_PROGRESS_LIMIT, POLICY_VERSION, WORK_META, bound
                              observation_first_enabled)
 from topology_contract import GATES, TASK_VERSION, VERSION, TaskError
 from topology_mcp import (DEFAULT_BOOK, ReviewWork, TaskConfig, WholeBookConfig, mcp, merge_task,
-                          note_answer_progress, note_work_attempt, read_artifact_impl)
+                          apply_answer_progress, note_work_attempt, read_artifact_impl)
 
 
 class ContractBaselineTests(unittest.TestCase):
@@ -88,11 +88,12 @@ class ContractBaselineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
             (directory / "result/work").mkdir(parents=True)
-            answer = {"status": "needs_input",
-                      "next_action": {"action": "extract", "fields": ["scope.regions"]}}
-            self.assertEqual(note_answer_progress(directory, answer, changed=False), 1)
-            self.assertEqual(note_answer_progress(directory, answer, changed=False), 2)
-            self.assertEqual(note_answer_progress(directory, answer, changed=True), 1)
+            for changed, blocked in ((False, False), (False, True), (None, True), (True, False)):
+                answer = {"status": "needs_input", "diagnostics": [],
+                          "next_action": {"action": "extract", "fields": ["scope.regions"]}}
+                apply_answer_progress(directory, answer, changed=changed)
+                self.assertEqual(answer["next_action"] is None, blocked)
+                self.assertEqual(answer["stage"], "blocked" if blocked else "scope")
 
 
 if __name__ == "__main__":

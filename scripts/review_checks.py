@@ -642,18 +642,26 @@ def delivery_coverage(profile, discovery, manifest, topology, report, plan, rows
         review_args = (rows, region_ids, plan["calibration_string_ids"], topology["modules"])
         evidence_options = {"source_sha256": sha, "source_identity": identity,
                             "require_declared_blocks": profile.get("check_declared_access_blocks", False)}
-        coverage["holdout_review"] = holdout_issues(scope, *review_args, **evidence_options)
-        coverage["holdout_pass"] = not coverage["holdout_review"]
-        independent_ids = coverage["holdout_provenance"]["predeclared_expectation_ids"]
-        independent_scope = {**scope, "holdouts": [plan["initial_holdouts"][sid] for sid in independent_ids]}
-        if plan.get("registration") != {"source_sha256": sha, "method": "before_extraction"}:
-            coverage["independent_holdout_review"] = [
-                "No original-drawing holdout plan was locked with --register-holdouts before extraction."]
-        elif independent_ids:
-            coverage["independent_holdout_review"] = holdout_issues(independent_scope, *review_args, **evidence_options)
+        if profile.get("lean"):
+            coverage["holdout_pass"] = None
+            coverage["independent_holdout_pass"] = None
+            coverage["holdout_review"] = []
+            coverage["independent_holdout_review"] = []
+            coverage["lean"] = True
         else:
-            coverage["independent_holdout_review"] = ["No unchanged, complete holdout expectations remain from registration."]
-        coverage["independent_holdout_pass"] = not coverage["independent_holdout_review"]
+            coverage["holdout_review"] = holdout_issues(scope, *review_args, **evidence_options)
+            coverage["holdout_pass"] = not coverage["holdout_review"]
+            independent_ids = coverage["holdout_provenance"]["predeclared_expectation_ids"]
+            independent_scope = {**scope, "holdouts": [plan["initial_holdouts"][sid] for sid in independent_ids]}
+            if plan.get("registration") != {"source_sha256": sha, "method": "before_extraction"}:
+                coverage["independent_holdout_review"] = [
+                    "No original-drawing holdout plan was locked with --register-holdouts before extraction."]
+            elif independent_ids:
+                coverage["independent_holdout_review"] = holdout_issues(independent_scope, *review_args, **evidence_options)
+            else:
+                coverage["independent_holdout_review"] = ["No unchanged, complete holdout expectations remain from registration."]
+            coverage["independent_holdout_pass"] = not coverage["independent_holdout_review"]
     gates = ("scope_pass", "holdout_pass", "independent_holdout_pass", "dc_pass", "electrical_pass")
-    coverage["status"] = "review_required" if status == "complete" and not all(coverage[key] for key in gates) else status
+    required = (("scope_pass", "dc_pass", "electrical_pass", "source_count_pass") if profile.get("lean") else gates)
+    coverage["status"] = "review_required" if status == "complete" and not all(coverage[key] for key in required) else status
     return coverage

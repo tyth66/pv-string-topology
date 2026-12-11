@@ -591,7 +591,7 @@ def run_review(out, source, sha, profile, *, finish_only=False, glyph_map=None, 
         validate_calibration(profile["calibration"])
     if issues := scope_issues(profile, discovery):
         return 2, {"status": "review_scope", "scope_pass": False, "scope_review": issues}
-    if not finish_only and (issues := holdout_evidence_issues(profile["scope"])):
+    if not finish_only and not profile.get("lean") and (issues := holdout_evidence_issues(profile["scope"])):
         return 2, {"status": "review_holdouts", "holdout_review": issues}
     source_issues = reviewed_source_issues(profile)
     proposal_path = cache / CABLE_PROPOSALS_FILE

@@ -25,14 +25,15 @@ from review_checks import (holdout_issues, holdout_registration_issues, pdf_hold
                            scope_evidence_issues, scope_issues, scope_locator_issues)
 from review_workflow import (add_pdf_sample_ids, audit_delivery, compare_pdf_calibration, path_checks,
                              pdf_holdout_refs, pdf_preflight_regions,
-                             pdf_holdout_binding_issues, pdf_shared_labels, prepared_holdout_refs, scope_calibration_candidates,
+                             pdf_holdout_binding_issues, pdf_review_followups, pdf_shared_labels, prepared_holdout_refs,
+                             scope_calibration_candidates,
                              scope_template)
 from source_locators import SourceLocators
 from string_review import review_queue, string_review
 from topology_contract import (Evidence, GATES, TASK_VERSION, TaskError, VERSION, expand_parameters,
                                fields, identity, path_from, public_sources)
 from whole_book_review import WholeBookReview, apply_book_review
-from mcp_book_review import page_checks, pending_observations
+from mcp_book_review import observation_first_enabled, page_checks, pending_observations
 
 
 ACTIONS = ("discover", "extract", "finalize", "audit")
@@ -381,7 +382,7 @@ class Run:
             previous = {}
         if "calibration_probe" in previous:
             report["calibration_probe"] = previous["calibration_probe"]
-        needs_freeze = not (self.cache / HOLDOUT_PLAN_FILE).is_file()
+        needs_freeze = not self.task.get("lean") and not (self.cache / HOLDOUT_PLAN_FILE).is_file()
         required = {}
 
         def need(code, messages, *fields, guide=None):
@@ -402,7 +403,7 @@ class Run:
             message = ("Supply the parameters for the selected regions." if mode_matches
                        else "Select an extraction mode supported by this original.")
             need("extraction_config_required", [message], field, guide="calibration")
-        if not scope["holdouts"]:
+        if not self.task.get("lean") and not scope["holdouts"]:
             need("holdouts_required", ["Record independent source-read samples for the selected regions."], "holdouts.samples")
         if needs_freeze and "calibration_string_ids" not in self.task.get("holdouts", {}):
             need("calibration_strings_required", ["Record the source strings used for calibration, or an empty list if none."],
@@ -579,6 +580,20 @@ class Run:
                 details["regions"], prepared, profile["calibration"].get("glyph_distance"),
                 previous.get("calibration_probe", []),
             )
+            book_policy = self.task.get("whole_book", {})
+            if observation_first_enabled(book_policy):
+                distinct = self.book.distinct_pdf_views(book_policy.get("view_checks", []))
+                followups = pdf_review_followups(details["regions"], scope, details.get("shared_labels_across_pages", []),
+                                                 distinct)
+                if followups:
+                    self.book_report["calibration_followups"] = self.evidence.output(followups)
+                    self.write_book_report()
+                    if followups[0]["kind"] == "review_duplicate_views":
+                        need("review_duplicate_views", ["Compare the original views before counting both as extraction."],
+                             "scope.regions", "review.whole_book.pages", "review.whole_book.view_checks", guide="workflow")
+                    else:
+                        need(followups[0]["kind"], ["Review the located cable calibration or component ownership."],
+                             "extraction.parameters", guide="calibration")
         report.update(self.evidence.output(details), preparation="reused" if reused else "generated",
                       preparation_sha256=digest(read(directory / "key.json")))
         if required:
@@ -624,6 +639,8 @@ class Run:
             profile["rounded_access_plan_refs"] = True
         if self.task.get("whole_book", {}).get("source_first"):
             profile["check_declared_access_blocks"] = True
+        if self.task.get("lean"):
+            profile["lean"] = True
         extraction = self.extraction
         if self.task["schema_version"] == TASK_VERSION:
             extraction = expand_parameters(scope, extraction, mode, read(self.inventory).get("pages", []))
@@ -654,7 +671,11 @@ class Run:
     def draft_inputs(self, scope):
         parameters = {key: value for key, value in self.extraction.items()
                       if key not in ("manifest", "expected_counts")}
-        return {"scope.regions": self.scope_key(scope), "extraction": digest(parameters)}
+        result = {"scope.regions": self.scope_key(scope), "extraction": digest(parameters)}
+        policy = self.task.get("whole_book", {})
+        if self.extraction.get("mode") == "pdf" and observation_first_enabled(policy):
+            result["review.whole_book.view_checks"] = digest(policy.get("view_checks", []))
+        return result
 
     def execute(self, action):
         if action == "discover":
@@ -717,7 +738,7 @@ class Run:
                                "whole-drawing review. Submit review.whole_book.pages before finalize."})
         if action == "finalize":
             changed = [field for field, fingerprint in self.draft_inputs(scope).items()
-                       if saved_inputs[field] != fingerprint]
+                       if saved_inputs.get(field) != fingerprint]
             if changed:
                 blocked(self.result, "draft_inputs_changed",
                         ["Run extract to prepare a new whole-drawing draft for the changed scope or drawing parameters."],
@@ -773,7 +794,7 @@ class Run:
         if self.manual:
             self.book_report["paths"], issues = path_checks(read(self.engine / PRODUCTS["manifest"]), topology)
         else:
-            issues = book_sample_issues(self.engine, self.original["sha256"])
+            issues = [] if self.task.get("lean") else book_sample_issues(self.engine, self.original["sha256"])
         self.book_report["issues"].extend(issues)
         self.write_book_report()
         if finalizing and not self.book_report["issues"] and "guided_blocker" not in self.book_report:
@@ -1237,7 +1258,8 @@ class Run:
                 if manual:
                     review["paths"] = recomputed["paths"]
                 else:
-                    path_issues = book_sample_issues(snapshot, info["sources"]["main"]["sha256"])
+                    path_issues = [] if self.task.get("lean") else book_sample_issues(
+                        snapshot, info["sources"]["main"]["sha256"])
                     review["issues"].extend(path_issues)
                 issues.extend(review["issues"])
                 recomputed["whole_book"] = review
@@ -1246,8 +1268,8 @@ class Run:
                     if "topology" in info["artifacts"] and read(directory / info["artifacts"]["topology"]["path"]) != topology:
                         issues.append("Published topology differs from the recomputed whole-book review.")
                     unresolved_mppt = any(decision["status"] == "unresolved" for decision in review["mppt"].values())
-                    if (unresolved_mppt or review["count_conflicts"] or review["scanned_partial_strings"]
-                            or review.get("path_unresolved")):
+                    if (unresolved_mppt or review["connection_gaps"] or review["count_conflicts"]
+                            or review["scanned_partial_strings"] or review.get("path_unresolved")):
                         recomputed["recomputed_status"] = "review_required"
             recomputed["gates_not_checked"] = (["whole_book"] if engine_changed is not None else []) + [
                 key for key, gate in recomputed.get("gates", {}).items() if gate["status"] == "not_checked"]
@@ -1298,7 +1320,7 @@ def execute(action, task_path, result, publication_id=None):
     base = task_path.parent
     task = fields(read(task_path), "task", ("schema_version", "source", "output_dir", "reference_sources",
                                            "scope", "holdouts", "extraction", "review", "whole_book",
-                                           "task_revision"),
+                                           "task_revision", "lean"),
                   ("schema_version", "source", "output_dir"))
     if task["schema_version"] not in (VERSION, TASK_VERSION):
         raise TaskError("invalid_task", f"Use task schema_version {TASK_VERSION}.")

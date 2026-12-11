@@ -92,6 +92,8 @@ MCP 的输入输出都按固定模型校验，schema 由服务在 `list_tools()`
 
 新任务另有服务端登记的 `whole_book.observation_first` 与 `whole_book.policy_version`。逐页二读后先提交原图的 `observed_string_id`、各项观察及其定位，再查看逐串差异和普查对账。缺路径或顺序时，提交 `member_refs` 和 `path_unresolved`，后者含 `field`（`route` 或 `order`）、`reason` 与已查的 `source_refs`。已证实成员、逆变器和 MPPT 可以保留，未证实的串联边保持空。旧任务没有 `policy_version` 时沿用版本 1 的复核策略，不会被新引擎静默升级。
 
+扫描件在等待原图观察期间，`preflight_report` 保留走线行的原图定位，暂缓公开解析出的组件和 MPPT 匹配。逆变器无法确认时，逐串观察填 `inverter_id: null` 和 `inverter_refs: []`，并用 `mppt_unresolved` 记录原因和查过的位置。已核实的成员和顺序可随带未决发布交付。
+
 | quality_level | 配置 | 复核强度 |
 |---|---|---|
 | `source_first` | `guided: true, source_first: true` | 逐页二读 + 逐串原图独立顺序（`ordered_module_refs`/`ordered_module_points`） |

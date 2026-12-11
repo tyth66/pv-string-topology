@@ -66,6 +66,100 @@ def book_config(found):
 
 
 class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
+    async def test_same_width_conflict_returns_original_axes_and_accepts_a_crossing_correction(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            with pymupdf.open() as doc:
+                page = doc.new_page(width=100, height=100)
+                for x in (22, 48):
+                    page.draw_rect((x, 25, x + 18, 35), color=(.4, .4, .4), width=.4)
+                for y in (30, 32):
+                    page.draw_line((15, y), (75, y), width=.75)
+                page.insert_text((25, 25), "Q1-01", fontsize=8)
+                doc.save(root / "overlap.pdf")
+            preset = {
+                "module": {"stroke": [.4, .4, .4], "size_pt": [18, 10], "size_tolerance_pt": .05},
+                "cable": {"encoding": "stroked-polylines", "stroke": [[0, 0, 0]], "width_range": [.7, .8],
+                          "min_span": 15, "join_tolerance": .05},
+                "label": {"style": "native_text", "id_pattern": r"(Q1-\d+)",
+                          "match_distance_pt": 16, "match_margin_pt": 1},
+            }
+            extraction = {"mode": "pdf", "parameters": {"wiring": preset}}
+            async with connected(root) as session:
+                found, _ = await invoke(session, "discover", source="overlap.pdf")
+                task = {"task_id": found["task_id"]}
+                reply, _ = await invoke(session, "advance", **task, config={
+                    "scope": {"regions": [{"decision": "extract", "pages": [1], "reason": "Original wiring",
+                                           "source_refs": [page_ref(1)], "parameters": "wiring"}]},
+                    "extraction": extraction,
+                })
+                work = reply["review_work"]
+                self.assertEqual(work["kind"], "resolve_component_ownership", reply["diagnostics"])
+                self.assertEqual(work["items"][0]["shared_components"], 2)
+                evidence, _ = await invoke(session, "view_evidence_batch", **task, requests=work["requests"])
+                paths = [item for item in evidence["results"] if item["kind"] == "pdf_objects"]
+                self.assertEqual(paths[0]["data"]["total"], 2)
+                preset["module"]["member_max_center_offset_pt"] = 1
+                corrected, _ = await invoke(session, "advance", **task, config={"extraction": extraction})
+                self.assertNotEqual(corrected["review_work"]["kind"], "resolve_component_ownership")
+                self.assertIsNone(corrected["publication_id"])
+
+    async def test_duplicate_view_and_conflicting_widths_are_executable_preflight_work(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            with pymupdf.open() as doc:
+                for _ in range(2):
+                    page = doc.new_page(width=100, height=100)
+                    for i, y in enumerate((30, 65), 1):
+                        for x in (22, 48):
+                            page.draw_rect((x, y - 5, x + 18, y + 5), color=(.4, .4, .4), width=.4)
+                        for offset, width in ((0, 2), (2, .5)):
+                            a, b = (15, y + offset - width / 2), (15, y + offset + width / 2)
+                            c, d = (75, b[1]), (75, a[1])
+                            for pts in ([a, b, c, a], [a, c, d, a]):
+                                page.draw_polyline(pts, color=None, fill=(0, 0, 0))
+                        page.insert_text((25, y - 5), f"Q1-0{i}", fontsize=8)
+                doc.save(root / "conflicts.pdf")
+            refs = [page_ref(1), page_ref(2)]
+            extraction = {"mode": "pdf", "parameters": {"wiring": {
+                "module": {"stroke": [.4, .4, .4], "size_pt": [18, 10], "size_tolerance_pt": .05},
+                "cable": {"encoding": "filled-triangles", "fill": [[0, 0, 0]], "width_range": [.4, 2.1],
+                          "min_span": 15, "join_tolerance": .05},
+                "label": {"style": "native_text", "id_pattern": r"(Q1-\d+)",
+                          "match_distance_pt": 16, "match_margin_pt": 1},
+            }}}
+            scope = {"regions": [{"decision": "extract", "pages": [ref["page"]], "reason": "Wires",
+                                  "source_refs": [ref], "parameters": "wiring"} for ref in refs]}
+            async with connected(root) as session:
+                found, _ = await invoke(session, "discover", source="conflicts.pdf")
+                task = {"task_id": found["task_id"]}
+                reply, _ = await invoke(session, "advance", **task, config={"scope": scope, "extraction": extraction})
+                work = reply["review_work"]
+                self.assertEqual(work["kind"], "review_duplicate_views", reply["diagnostics"])
+                self.assertEqual({r["crops"][0]["page"] for r in work["requests"]}, {1, 2})
+                self.assertIsNone(reply["publication_id"])
+                distinct, _ = await invoke(session, "advance", **task, config={"review": {"whole_book": {
+                    "view_checks": [{"source_refs": refs, "reason": "Reviewed separate physical device groups."}],
+                }}})
+                self.assertEqual(distinct["review_work"]["kind"], "calibrate_width")
+                scope["regions"][1].update(decision="reference", reason="Same original wiring shown again.")
+                scoped, _ = await invoke(session, "advance", **task, config={"scope": scope, "review": {"whole_book": {
+                    "view_checks": [],
+                }}})
+                work = scoped["review_work"]
+                self.assertEqual(work["kind"], "calibrate_width")
+                item, = work["items"]
+                self.assertEqual(item["shared_components"], 4)
+                self.assertEqual(item["parameter_path"], ["extraction", "parameters", "wiring", "cable", "width_range"])
+                evidence, _ = await invoke(session, "view_evidence_batch", **task, requests=work["requests"])
+                self.assertTrue(evidence["results"])
+                trial = item["trials"][0]
+                self.assertEqual((trial["shared_components"], trial["unassigned"]), (0, 0))
+                extraction["parameters"]["wiring"]["cable"]["width_range"] = trial["width_range_pt"]
+                corrected, _ = await invoke(session, "advance", **task, config={"extraction": extraction})
+                self.assertNotIn(corrected["review_work"]["kind"], {"calibrate_width", "resolve_component_ownership"})
+                self.assertIn("holdouts.samples", corrected["next_action"]["fields"])
+
     async def test_source_first_can_review_and_accept_cad_proposal(self):
         await self.check_cad_proposal(dwg=False)
 
@@ -288,7 +382,10 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
     async def test_source_first_mixed_book_keeps_unordered_members_and_inverter(self):
         await self.check_source_first_book(mixed=True)
 
-    async def check_source_first_book(self, *, mixed):
+    async def test_source_first_publishes_members_with_unresolved_inverter(self):
+        await self.check_source_first_book(mixed=False, unresolved_inverter=True)
+
+    async def check_source_first_book(self, *, mixed, unresolved_inverter=False):
         with TemporaryDirectory() as temp:
             root = Path(temp)
             make_book(root, mixed=mixed)
@@ -297,8 +394,11 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
                 task = {"task_id": found["task_id"]}
                 config = book_config(found)
                 book = config["review"]["whole_book"]
-                book["source_first"] = True
+                book.pop("source_first")
                 manifest = config["extraction"]["manifest"]
+                if unresolved_inverter:
+                    manifest["source"]["inverter_groups"].pop()
+                    book["pages"][1]["access"][0].pop("source_id")
                 boxes = [page_ref(1, (x, y, x + 10, y + 4)) for y, count in ((3, 3), (18, 2))
                          for x in range(0, count * 10, 10)]
                 ids = ["R01C01", "R01C02", "R01C03", "R02C01", "R02C02"]
@@ -339,6 +439,9 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
                 # The row states which evidence types are missing, without revealing the pending conclusion.
                 self.assertTrue(all(row["observation_required"] and not row["missing_prerequisites"]
                                     for row in entries["data"]))
+                if unresolved_inverter:
+                    report, _ = await invoke(session, "read_artifact", **task, role="whole_book_review")
+                    self.assertNotIn("connection_gaps", report["data"])
                 # Guided rounds run page checks before string checks; the string-level round plan is covered
                 # by test_review_work_splits_unresolved_strings_by_dependency.
                 self.assertEqual(draft["review_work"]["kind"], "page_checks")
@@ -366,6 +469,9 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
                     member_read["member_refs"] = list(reversed(member_read.pop("ordered_module_refs")))
                     member_read["path_unresolved"] = {"field": "route", "reason": "Two members shown without a wire.",
                                                       "source_refs": [book["pages"][0]["wiring"][1]]}
+                if unresolved_inverter:
+                    observations[1].update(inverter_id=None, inverter_refs=[],
+                                           reason="The schedule does not tie this original string to an inverter.")
                 reconciled = {
                     "page_checks": [{"target": item["target"], "revision": item["revision"],
                                      "source_ref": page["source_ref"], "reason": "Read full page.",
@@ -377,6 +483,14 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
                     "mppt_unresolved": [{"string_ids": ["A-01", "B-01"], "reason": "Port not stated.",
                                          "source_refs": [table]}],
                 }
+                if unresolved_inverter:
+                    first_read, _ = await invoke(session, "advance", **task, config={"review": {"whole_book": {
+                        "page_checks": reconciled["page_checks"],
+                    }}})
+                    self.assertIsNotNone(first_read["review_work"], first_read["diagnostics"])
+                    self.assertEqual(first_read["review_work"]["kind"], "string_checks", first_read["diagnostics"])
+                    self.assertTrue(any(request["source_id"] == "main" and request["crops"][0]["page"] == 2
+                                        for request in first_read["review_work"]["requests"]))
                 advanced, _ = await invoke(session, "advance", **task, config={"review": {"whole_book": reconciled}})
                 self.assertIsNone(advanced["publication_id"])
                 self.assertEqual(advanced["review_work"]["kind"], "string_checks")
@@ -400,6 +514,19 @@ class GuidedBookMCPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(accepted["status"], "completed_with_unresolved", accepted["diagnostics"])
                 # The published quality level names the strength actually used, not just "guided".
                 self.assertEqual(accepted["quality_level"], "source_first")
+                if unresolved_inverter:
+                    topology, _ = await invoke(session, "read_artifact", **task, role="topology")
+                    first, second = topology["data"]["electrical_topology"]["string_connections"]
+                    self.assertEqual(first["inverter_id"], "INV-A")
+                    self.assertEqual((second["inverter_id"], second["mppt"]), (None, None))
+                    self.assertEqual(topology["data"]["strings"][1]["ordered_module_ids"], ids[3:][::-1])
+                    gaps = [item for item in topology["data"]["unresolved"] if item["code"] == "inverter_unresolved"]
+                    self.assertEqual(len(gaps), 1)
+                    self.assertEqual((gaps[0]["string_id"], gaps[0]["impact"]), ("B-01", ["inverter", "mppt"]))
+                    self.assertEqual({ref["page"] for ref in gaps[0]["source_refs"]}, {1, 2})
+                    audit, _ = await invoke(session, "read_artifact", **task, role="audit",
+                                            publication_id=accepted["publication_id"], brief=True)
+                    self.assertEqual(audit["data"]["status"], "completed_with_unresolved")
                 if mixed:
                     topology, _ = await invoke(session, "read_artifact", **task, role="topology")
                     second = topology["data"]["strings"][1]

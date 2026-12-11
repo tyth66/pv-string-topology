@@ -61,6 +61,12 @@ class WholeBookMCPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(gates["data"]["independent_holdout"]["status"], "pass")
 
     async def test_scanned_wiring_publishes_visible_members_without_series_edges(self):
+        await self.check_scanned_wiring(observation_first=False)
+
+    async def test_scanned_preflight_hides_inferred_matches_during_original_observation(self):
+        await self.check_scanned_wiring(observation_first=True)
+
+    async def check_scanned_wiring(self, *, observation_first):
         with TemporaryDirectory() as temp:
             root = Path(temp)
             with pymupdf.open() as drawing, pymupdf.open() as scan:
@@ -93,7 +99,8 @@ class WholeBookMCPTests(unittest.IsolatedAsyncioTestCase):
                                            "parameters": "scan", "source_refs": [zone]},
                                           {"pages": [2], "decision": "reference", "reason": "General notes",
                                            "source_refs": [notes]}]},
-                    "review": {"whole_book": {"guided": False, "source_first": False, "pages": [
+                    "review": {"whole_book": {**({} if observation_first else {"guided": False, "source_first": False}),
+                        "pages": [
                         {"source_ref": full, "reason": "Scanned wiring", "wiring": [zone]},
                         {"source_ref": notes, "reason": "General notes"}]},
                         "inverter_groups": [{"group_id": "ROOF", "inverter_id": "INV-A",
@@ -137,6 +144,18 @@ class WholeBookMCPTests(unittest.IsolatedAsyncioTestCase):
                 }})
                 self.assertEqual(draft["status"], "needs_review", draft["diagnostics"])
                 report, _ = await invoke(session, "read_artifact", **task, role="whole_book_review")
+                if observation_first:
+                    self.assertTrue(all(row["observation_required"] for row in report["data"]["guided_strings"]))
+                    decoded = await preflight("raster_wiring", "rows")
+                    for earlier, pending in zip(rows, decoded, strict=True):
+                        self.assertEqual(pending["source_ref"], earlier["source_ref"])
+                        self.assertEqual(pending["label_ref"], earlier["label_ref"])
+                        self.assertFalse({"mppt_reading", "port_index", "spans", "observed_module_ids"} & pending.keys())
+                    summary, _ = await invoke(session, "read_artifact", **task, role="preflight_report")
+                    for pending in summary["data"]["regions"][0]["raster_rows"]:
+                        self.assertFalse({"mppt", "observed_module_count"} & pending.keys())
+                    self.assertEqual(len(await preflight("raster_wiring", "ports")), 2)
+                    return
                 reconciliation = {"whole_book": {
                     "census": [{"source_ref": zone, "string_ids": ids}],
                     "verified": {"draft_sha256": report["data"]["draft_sha256"], "string_ids": ids},

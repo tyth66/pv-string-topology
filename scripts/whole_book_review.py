@@ -10,7 +10,7 @@ from topology_contract import TaskError, fields
 
 BOOK_FIELDS = ("pages", "census", "access_checks", "verified", "inferences", "mppt_unresolved",
                "guided", "source_first", "observation_first", "policy_version", "page_checks",
-               "string_checks", "blocker")
+               "string_checks", "view_checks", "blocker")
 
 
 def string_ids(value):
@@ -71,6 +71,24 @@ class WholeBookReview:
             location = self.locate(ref)
         return self.anchor(ref), tuple(location["bbox"] or ()), tuple(location["ids"])
 
+    def distinct_pdf_views(self, checks):
+        distinct = set()
+        for check in arr(checks, "view_checks"):
+            fields(check, "view_checks[]", ("source_refs", "reason"), ("source_refs", "reason"))
+            targets = []
+            for ref in arr(check["source_refs"], "view_checks[].source_refs"):
+                location = self.locate(ref)
+                sid, page, _ = self.anchor(ref)
+                if sid != self.primary or page is None or location["bbox"] is None:
+                    raise TaskError("invalid_book_review", "Cite each compared area on the original PDF.",
+                                    "review.whole_book.view_checks")
+                targets.append((page, tuple(location["bbox"])))
+            if len({page for page, _ in targets}) < 2 or not nonempty(check["reason"]):
+                raise TaskError("invalid_book_review", "Distinct views need two original pages and a reason.",
+                                "review.whole_book.view_checks")
+            distinct.add(frozenset(targets))
+        return distinct
+
     def matching_regions(self, ref, location):
         sid, page, layout = self.anchor(ref)
         if sid != self.primary:
@@ -109,7 +127,7 @@ class WholeBookReview:
                     if (kind != "continuations" and anchor != key) or anchor not in targets:
                         issues.append(f"{key}: {kind} refers to the wrong page or layout {anchor}.")
                         continue
-                    output.append(locator)
+                    output.append(self.evidence.output(locator))
                     matching = self.matching_regions(locator, location)
                     if kind in ("wiring", "continuations"):
                         extracts = [index for index in matching if self.regions[index]["decision"] == "extract"]
@@ -270,8 +288,10 @@ class WholeBookReview:
                     count_conflicts.append({"string_id": sid, "traced_count": row["module_count"],
                                             "claims": differing, "route_ref": row["route_ref"]})
             if not connection.get("inverter_id") or not connection["inverter_refs"]:
+                decision_refs = review_report["mppt"].get(sid, {}).get("source_refs", [])
                 refs = [ref for ref in (row["label_ref"], row["route_ref"],
-                                        *(claim.get("source_ref") for claim in connection.get("claims", [])))
+                                        *(claim.get("source_ref") for claim in connection.get("claims", [])),
+                                        *decision_refs)
                         if ref]
                 if refs:
                     for ref in refs:
@@ -321,6 +341,9 @@ class WholeBookReview:
                 issues.append(f"{sid}: inference must target one unconfirmed draft string, once.")
                 continue
             connection = rows[sid]["connection"]
+            if not connection["inverter_id"]:
+                issues.append(f"{sid}: MPPT inference needs an identified inverter; record an unresolved MPPT instead.")
+                continue
             if not isinstance(candidates, dict) or not candidates or not all(nonempty(mppt) for mppt in candidates):
                 raise TaskError("invalid_book_review", f"{sid}: enumerate original candidate ports and their locators.")
             known = {port["mppt"] for port in graph["mppts"] if port["inverter_id"] == connection.get("inverter_id")}

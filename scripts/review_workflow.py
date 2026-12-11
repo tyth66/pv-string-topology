@@ -139,6 +139,11 @@ def pdf_preflight_regions(prepared, *, include_components=False):
                     elif "cable axis requires review" in issue["description"]:
                         cable_issues["axis_requires_review"].append(issue)
                 current = regions[-1]
+                competing = defaultdict(list)
+                shared = {mid for mid, count in owners.items() if count > 1}
+                for route in region["routes"]:
+                    for mid in shared.intersection(route["ordered_module_ids"]):
+                        competing[mid].append(route["source_ref"])
                 current["calibration_stages"] = {
                     "module_style": region["calibration"]["module"].get("style") or "closed_outlines",
                     "linework": {
@@ -147,6 +152,11 @@ def pdf_preflight_regions(prepared, *, include_components=False):
                         "axes_without_crossings": len(cable_issues["no_component_crossings"]),
                         "axes_requiring_review": len(cable_issues["axis_requires_review"]),
                         "shared_components": len(current["shared_components"]),
+                        "conflict_examples": [
+                            {"source_ref": module["source_ref"], "competing_axes": competing[module["module_id"]][:4]}
+                            for module in region["modules"] if module["module_id"] in competing
+                        ][:3],
+                        "width_trials": region.get("width_trials", []),
                         "examples": {key: issues[:3] for key, issues in cable_issues.items()},
                     },
                     "labels": {"runs": current["labels"], "decoded_runs": sum(
@@ -186,6 +196,62 @@ def pdf_shared_labels(regions):
                            "examples": [{"label_text": token, "source_refs": [left[token], right[token]]}
                                         for token in sorted(common)[:5]]})
     return sorted(shared, key=lambda pair: -pair["shared_count"])
+
+
+def pdf_review_followups(regions, scope, shared_labels, distinct_views):
+    """Compare prepared geometry and possible repeated views before freezing an extraction scope."""
+    pages = defaultdict(list)
+    for region in regions:
+        if "calibration_stages" in region and region["modules"]:
+            pages[region["page"]].append(region)
+    # Pairwise shared labels are evidence even if view scales and component counts differ.
+    overlaps = {tuple(pair["pages"]): pair for pair in shared_labels
+                if set(pair["pages"]) <= pages.keys() and pair["shared_count"] >= min(pair["label_counts"]) * .6}
+    totals = {page: sum(region["modules"] for region in group) for page, group in pages.items()}
+    labels = {page: sum(region["labels"] for region in group) for page, group in pages.items()}
+    views = []
+    for target, total in totals.items():
+        if labels[target] < 4:
+            continue
+        others = [page for page in totals if page != target and totals[page] < total and labels[page]]
+        # A whole view may be repeated in several smaller details. Counts propose a comparison, not a match.
+        if (len(others) >= 2 and sum(totals[page] for page in others) == total
+                and abs(sum(labels[page] for page in others) - labels[target]) <= max(2, labels[target] * .05)):
+            views.append((target, *others))
+    views.extend(overlaps)
+    for group in views:
+        if any(set(group) < set(other) for other in views):
+            continue
+        refs = [{"page": page, "bbox": region["bounds_pt"]} for page in group for region in pages[page]]
+        if frozenset((ref["page"], tuple(ref["bbox"])) for ref in refs) in distinct_views:
+            continue
+        return [{
+            "kind": "review_duplicate_views", "pages": list(group), "source_refs": refs,
+            "module_candidates_by_page": {page: totals[page] for page in group},
+            "label_candidates_by_page": {page: labels[page] for page in group},
+            "shared_label_examples": [example for pair, overlap in overlaps.items() if set(pair) <= set(group)
+                                      for example in overlap["examples"]][:4],
+        }]
+
+    repairs = []
+    for region in (region for group in pages.values() for region in group):
+        linework = region["calibration_stages"]["linework"]
+        preset = next((r.get("parameters") for r in scope["regions"]
+                       if r["decision"] == "extract" and region["page"] in r.get("pages", [])
+                       and r.get("bounds_pt", region["bounds_pt"]) == region["bounds_pt"]), None)
+        if preset is None:
+            continue
+        common = {"region_id": region["region_id"], "source_refs": [{"page": region["page"], "bbox": region["bounds_pt"]}],
+                  "parameter_path": ["extraction", "parameters", preset, "cable"],
+                  "shared_components": linework["shared_components"], "unassigned": region["unassigned"]}
+        if linework["width_trials"]:
+            repairs.append({"kind": "calibrate_width", **common,
+                            "parameter_path": [*common["parameter_path"], "width_range"],
+                            "trials": linework["width_trials"]})
+        elif linework["shared_components"]:
+            repairs.append({"kind": "resolve_component_ownership", **common,
+                            "examples": linework["conflict_examples"]})
+    return repairs
 
 
 def add_pdf_sample_ids(regions, prepared, glyph_map):

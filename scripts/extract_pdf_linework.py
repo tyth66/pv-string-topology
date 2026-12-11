@@ -2,7 +2,7 @@
 """Recover candidate centerlines from filled or stroked vector PDF cable styles."""
 import argparse
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from itertools import pairwise
 from math import dist, isfinite
 from pathlib import Path
@@ -171,12 +171,16 @@ def triangle_strips(paths):
 
 
 def triangle_paths(paths, args):
+    yield from triangle_chains(triangle_strips(paths), args.width_range, args.min_span, args.join_tolerance)
+
+
+def triangle_chains(strips, width_range, min_span, join_tolerance):
     strips_by_fill = {}
     used = set()
-    for seq, fill, ends, width, area in triangle_strips(paths):
+    for seq, fill, ends, width, area in strips:
         length = dist(*ends)
-        if (seq in used or not args.width_range[0] <= width <= args.width_range[1]
-                or length < args.min_span or width * length / area > 1.55):
+        if (seq in used or not width_range[0] <= width <= width_range[1]
+                or length < min_span or width * length / area > 1.55):
             continue
         used.add(seq + 1)
         strips_by_fill.setdefault(fill, []).append(
@@ -184,9 +188,38 @@ def triangle_paths(paths, args):
 
     for fill, strips in strips_by_fill.items():
         segments = [(a, b) for _, a, b in strips]
-        for path, indices in endpoint_chains(segments, args.join_tolerance):
+        for path, indices in endpoint_chains(segments, join_tolerance):
             seqnos = [seq for i in indices for seq in (strips[i][0], strips[i][0] + 1)]
             yield fill, seqnos if path else sorted(seqnos), path, "self_intersection" if path else "endpoint_branch_or_loop"
+
+
+def triangle_width_bands(page, bounds, cable):
+    """Build bounded trial ranges from repeated, measurable strips of the calibrated colors."""
+    fills = [tuple(fill) for fill in cable["fill"]]
+    x0, y0, x1, y1 = bounds
+    paths = []
+    for path in page["paths"]:
+        if path["fill"] is None or not color_in(path["fill"], fills):
+            continue
+        a, b, c, d = path["bbox_pt"]
+        if x0 <= a and c <= x1 and y0 <= b and d <= y1:
+            paths.append({**path, "fill": tuple(path["fill"])})
+    strips = [strip for strip in triangle_strips(paths)
+              if (length := dist(*strip[2])) >= cable["min_span"] and strip[3] * length / strip[4] <= 1.55]
+    widths = Counter(round(strip[3], 2) for strip in strips)
+    peaks = sorted(width for width, count in widths.most_common(8) if count > 1 and width > 0)
+    if len(peaks) < 2:
+        return strips, []
+    low, high = cable["width_range"]
+    measured_high = max(high, peaks[-1] + .015)
+    bands = {(max(.001, width - .015), width + .015) for width in peaks}
+    for left, right in pairwise(peaks):
+        if right - left > .03:
+            boundary = round((left + right) / 2, 3)
+            bands.add((boundary, measured_high))
+            if low < boundary:
+                bands.add((low, boundary))
+    return strips, sorted({tuple(round(value, 3) for value in band) for band in bands - {(low, high)}})
 
 
 def stroked_subpaths(path):

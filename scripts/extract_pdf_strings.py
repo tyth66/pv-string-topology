@@ -16,7 +16,7 @@ from shapely.geometry import LineString, Polygon, box
 from shapely.strtree import STRtree
 
 from compile_topology import compile_file, topology_output_paths, write_json
-from extract_pdf_linework import ENCODINGS, extract
+from extract_pdf_linework import ENCODINGS, extract, triangle_chains, triangle_width_bands
 from inspect_source import pdf_page, source_info
 from drawing_regions import ordered_box, pdf_regions, validate_regions
 from linework_chains import interior_passages
@@ -487,17 +487,20 @@ def prepare_region(page, source, region, x_offset, atlas, glyph_tolerance, multi
     max_offset = module.get("member_max_center_offset_pt", float("inf"))
     interiors = [outline.buffer(-inset) if inset else outline for outline in outlines]
     index = STRtree(interiors)
+    def crossings(line):
+        for i in index.query(line, predicate="intersects"):
+            crossing = line.intersection(interiors[i])
+            center = outlines[i].centroid
+            if crossing.length > min_overlap and line.distance(center) <= max_offset:
+                yield int(i), crossing, center
+
     routes = []
     for candidate in axes["candidates"]:
         line = LineString(candidate["points_pt"])
         hits, ambiguous_crossings = [], []
-        for i in index.query(line, predicate="intersects"):
-            crossing = line.intersection(interiors[i])
-            center = outlines[i].centroid
-            if crossing.length <= min_overlap or line.distance(center) > max_offset:
-                continue
+        for i, crossing, center in crossings(line):
             ranked = interior_passages(line, crossing, center)
-            hits.append((ranked[0][1], int(i)))
+            hits.append((ranked[0][1], i))
             if len(ranked) > 1 and math.isclose(ranked[0][0], ranked[1][0], abs_tol=.001):
                 ambiguous_crossings.append({"module_id": modules[i]["module_id"],
                                             "passages": [{"center_offset_pt": distance, "stations_pt": [start, end]}
@@ -521,6 +524,42 @@ def prepare_region(page, source, region, x_offset, atlas, glyph_tolerance, multi
             route["ambiguous_crossings"] = ambiguous_crossings
         routes.append(route)
 
+    width_trials = []
+    owners = Counter(mid for route in routes for mid in route["ordered_module_ids"])
+    shared = sum(count > 1 for count in owners.values())
+    missing = len(modules) - len(owners)
+    if cable["encoding"] == "filled-triangles" and modules and (shared or not routes):
+        strips, bands = triangle_width_bands(page, bounds, cable)
+        for band in bands:
+            claims = Counter()
+            with_components = 0
+            examples = []
+            for _, seqnos, points, _ in triangle_chains(strips, band, cable["min_span"], cable["join_tolerance"]):
+                if points is None or len(set(points)) < 2:
+                    continue
+                line = LineString(points)
+                if not line.is_simple:
+                    continue
+                members = [i for i, _, _ in crossings(line)]
+                if members:
+                    claims.update(members)
+                    with_components += 1
+                    examples.append((len(members), seqnos, line.bounds))
+            trial_shared = sum(count > 1 for count in claims.values())
+            trial_missing = len(modules) - len(claims)
+            if trial_shared <= shared and trial_missing <= missing and (trial_shared, trial_missing) != (shared, missing):
+                width_trials.append({
+                    "width_range_pt": band, "axes_with_crossings": with_components,
+                    "shared_components": trial_shared, "unassigned": trial_missing,
+                    "source_refs": [
+                        {"page": number, "bbox": [max(bounds[0], x0 - small), max(bounds[1], y0 - small),
+                                                  min(bounds[2], x1 + small), min(bounds[3], y1 + small)],
+                         "seqnos": seqnos}
+                        for _, seqnos, (x0, y0, x1, y1) in sorted(examples, reverse=True)[:2]
+                    ],
+                })
+        width_trials.sort(key=lambda item: (item["unassigned"], item["shared_components"], item["axes_with_crossings"]))
+
     labels = region_labels(page, region, bounds, atlas, glyph_tolerance)
     label_style = region["label"].get("style")
     if not labels and (modules or routes or OUTLINE_CROPS.keys() & region["label"].keys()):
@@ -537,6 +576,7 @@ def prepare_region(page, source, region, x_offset, atlas, glyph_tolerance, multi
         "source_module_count": expected, "modules": modules, "routes": routes, "labels": labels,
         "crosshatched_component_candidates": crosshatched_outlines(page["paths"], modules, outlines, small),
         "boundary_label_candidates": boundary_label_candidates(page, region, labels),
+        "width_trials": width_trials[:3],
         "unresolved": issues,
     }
 

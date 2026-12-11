@@ -51,6 +51,16 @@ PDF 串标用原生文字绘制但编码读错时，在 `extraction.parameters.<
 
 `preflight_report.shared_labels_across_pages` 给出不同提取页的同名串标数量和原图定位。用它核对总图、放大详图和实际续页。确认两处画的是同一批物理串后，保留一处作为 `extract`，另一处记为 `reference` 并提交原图依据。
 
+默认原图先读模式会在留样冻结前调度三种补查。优先完成 `review_work` 给出的工作项，再冻结样串或提交逐串观察。
+
+| 工作项 | 取证与提交 |
+| --- | --- |
+| `review_duplicate_views` | 对照所列页或区域的串标、端点、比例和覆盖范围。确认重复时，通过 `scope.regions` 保留信息更完整的一份提取范围，重复区域记为参考，并同步更新 `review.whole_book.pages`。只在详图出现的线路仍要提取。确认各区域实际独立时，提交 `review.whole_book.view_checks: [{source_refs, reason}]`，`source_refs` 保留工作项中所有对照框。 |
+| `calibrate_width` | 查看 `items[].trials` 内的实测宽度区间、未归属数、重复归属数与样例位置。核对原图确是串联线迹后，按 `parameter_path` 更新对应的 `cable.width_range`。用 `read_artifact(role="task_config")` 取当前 `extraction`，保留其他配置后通过 `advance` 重跑。 |
+| `resolve_component_ownership` | 同批查看组件轮廓和竞争线迹，辨认实际串联路径、邻串跨越及标注线。修改对应参数组的线迹筛选或组件相交判定。原图缺少区分依据时登记带定位的整册 blocker。 |
+
+宽度试算只比较候选几何归属。正式结果还需由原图独立样串、逐串观察、整册对账和审计支持。
+
 读取文档不需要任务 ID。可用 `role` 为 `skill`（导航）、`workflow`（本文件）、`fields`（任务契约）、`review_rules`（复核规则）、`calibration`（画法与校准）、`manifest_rules`（清单语义）或 `io_schema`。诊断里的 `guide` 字段直接给出该读哪个；文档每行带行号，`limit` 最高 300，超出返回预算时按 `total`/`next_offset` 分页。
 
 ### PDF 校准

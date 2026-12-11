@@ -183,6 +183,7 @@ class WholeBookConfig(BaseModel):
     observation_first: bool | None = None
     policy_version: int | None = None
     page_checks: list[PageCheck] | None = None
+    view_checks: list[dict[str, Any]] | None = None
     string_checks: list[StringCheck] | None = None
     blocker: dict[str, Any] | None = None
     reset_string_checks: bool | None = None
@@ -273,7 +274,7 @@ class ReviewWork(BaseModel):
 
     kind: Literal["pages", "page_checks", "string_checks", "continuations", "census", "access_checks", "access",
                   "resolve_route", "resolve_inverter", "resolve_mppt", "resolve_difference", "blocked",
-                  "configuration"]
+                  "configuration", "review_duplicate_views", "calibrate_width", "resolve_component_ownership"]
     remaining: int | None = None
     section: list[str] | None = None
     items: list[dict[str, Any]] | None = None
@@ -429,7 +430,7 @@ def task_directory(task_id: str) -> Path:
     if not re.fullmatch(r"[a-f0-9]{32}", task_id):
         raise ValueError("Use the task_id returned by discover.")
     directory = (RUNS / task_id).resolve()
-    if directory.parent != RUNS or not (directory / "task.json").is_file():
+    if directory.parent != RUNS or not directory.is_dir():
         raise ValueError("This task_id does not identify a saved MCP task.")
     return directory
 
@@ -767,24 +768,11 @@ def submit_locked(directory: Path, task_id: str, action: str, config, *,
                           "request_status": "applied" if configured else "observed"}
                 if advancing and (work := review_work(directory, answer)) is not None:
                     note_work_attempt(directory, work, reset=configured or result_changed)
-                    work = review_work(directory, answer)
-                    answer["review_work"] = work
-                    if work.get("kind") == "blocked":
-                        answer["next_action"] = None
+                    answer["review_work"] = review_work(directory, answer)
                 if advancing:
-                    progress = note_answer_progress(directory, answer, changed=configured)
-                    if progress >= 2 and answer.get("next_action") is not None:
-                        fields = list((answer["next_action"] or {}).get("fields", []))
-                        answer["diagnostics"].append({
-                            "code": "no_progress", "field": None, "fields": fields, "guide": "fields",
-                            "message": "The same next action was returned twice without a submission. Submit the "
-                                       "listed fields or record a located blocker; the MCP will not advance by "
-                                       "repeating this call."})
-                        answer["next_action"] = None
-                answer["stage"] = pipeline_stage(answer)
-                if (answer.get("next_action") is None and (answer.get("review_work") or {}).get("kind") == "blocked") \
-                        or any(item.get("code") == "no_progress" for item in answer["diagnostics"]):
-                    answer["stage"] = "blocked"
+                    apply_answer_progress(directory, answer, changed=configured)
+                else:
+                    answer["stage"] = pipeline_stage(answer)
                 if new_revision != revision:
                     write_json(task_path, {**candidate, "task_revision": new_revision})
                 record_request(directory, request_id, request, answer, log)
@@ -998,17 +986,34 @@ def work_attempts(directory: Path) -> dict:
     return read(path) if path.is_file() else {}
 
 
-def note_answer_progress(directory: Path, answer: dict, *, changed: bool) -> int:
+def apply_answer_progress(directory: Path, answer: dict, *, changed: bool | None = None) -> None:
+    """Apply stop signals from the progress ledger. Only advance records a new attempt."""
     path = directory / "result" / WORK_PROGRESS
     saved = read(path) if path.is_file() else {}
     work = answer.get("review_work") or {}
+    if work.get("kind") == "blocked":
+        answer["next_action"] = None
     signature = {key: work.get(key) for key in ("work_id", "kind", "reason_code", "requests", "items",
                                                "remaining", "evidence_pending", "section", "fields")}
     fingerprint = digest({"status": answer.get("status"), "next_action": answer.get("next_action"),
                           "work": signature})
-    count = 1 if changed or saved.get("fingerprint") != fingerprint else saved.get("count", 0) + 1
-    write_json(path, {"fingerprint": fingerprint, "count": count})
-    return count
+    count = saved["count"] if saved.get("fingerprint") == fingerprint else 0
+    revision = answer.get("task_revision")
+    if changed is not None:
+        count = 1 if changed else count + 1
+        write_json(path, {"fingerprint": fingerprint, "count": count, "task_revision": revision})
+    elif saved.get("task_revision", revision) != revision:
+        count = 0
+    answer["stage"] = pipeline_stage(answer)
+    if count >= NO_PROGRESS_LIMIT and (action := answer.get("next_action")) is not None:
+        message = ("The same next action was returned twice without a submission. Submit the listed fields "
+                   "or record a located blocker; the MCP will not advance by repeating this call.")
+        answer["diagnostics"].append({"code": "no_progress", "field": None, "fields": action.get("fields", []),
+                                      "guide": "fields", "message": message})
+        answer.update(next_action=None, stage="blocked")
+        if work:
+            answer["review_work"] = {**work, "kind": "blocked", "reason_code": "no_progress",
+                                     "why": message, "bounded": True}
 
 
 def note_work_attempt(directory: Path, work: dict, *, reset: bool) -> None:
@@ -1176,10 +1181,16 @@ def select_data(data: Any, section: list[str | int], where: dict | None, offset:
     return {"data": data}
 
 
-def preflight_view(data, section):
+def preflight_view(data, section, *, hide_raster_matches=False):
     """Project old section paths and keep the default read small."""
     locations = ("region_id", "page", "layout", "bounds_pt", "bounds")
     regions = data.get("regions", [])
+    if hide_raster_matches:
+        for region in regions:
+            if "raster_wiring" in region:
+                wiring = region["raster_wiring"]
+                wiring["rows"] = [{key: row[key] for key in ("label_ref", "source_ref") if key in row}
+                                  for row in wiring["rows"]]
     if not section:
         keys = (*locations, "modules", "routes", "labels", "holdout_status", "unassigned")
         summaries = []
@@ -1191,11 +1202,12 @@ def preflight_view(data, section):
             if "calibration_comparison" in region:
                 summary["calibration_comparison"] = region["calibration_comparison"]
             if "raster_wiring" in region:
-                summary["raster_rows"] = [
+                rows = region["raster_wiring"]["rows"]
+                summary["raster_rows"] = rows if hide_raster_matches else [
                     {"label_text": row.get("label_text"), "status": row["status"],
                      "observed_module_count": len(row["observed_module_ids"]),
                      "mppt": (row.get("mppt_reading") or {}).get("mppt")}
-                    for row in region["raster_wiring"]["rows"]
+                    for row in rows
                 ]
             summaries.append(summary)
         return {**{key: value for key, value in data.items() if not isinstance(value, (list, dict))},
@@ -1262,7 +1274,10 @@ def read_artifact_impl(role: str, task_id: str | None = None, section: list[str 
         elif role in ("result", "review_work"):
             result, _ = task_results(directory)
             result["task_revision"] = read(directory / "task.json").get("task_revision", 0)
-            data = result if role == "result" else review_work(directory, result)
+            result["review_work"] = review_work(directory, result)
+            apply_answer_progress(directory, result)
+            work = result.pop("review_work")
+            data = result if role == "result" else work
         elif role == "task_config":
             data = read(directory / "task.json")
             for section_name, key in (("extraction", "manifest"), ("review", "glyph_map")):
@@ -1277,17 +1292,22 @@ def read_artifact_impl(role: str, task_id: str | None = None, section: list[str 
             if path.suffix != ".json":
                 raise ValueError("Use view_evidence for image artifacts.")
             data = read(path)
+            original_observations_pending = False
             if source_first and observation_first_enabled(book):
                 if role == "whole_book_review" and (pending := pending_observations(data)):
-                    for key in ("census_gaps", "unregistered_access_blocks", "count_conflicts", "mppt",
+                    for key in ("census_gaps", "unregistered_access_blocks", "count_conflicts", "mppt", "connection_gaps",
                                 "scanned_partial_strings", "unverified_strings"):
                         data.pop(key, None)
                     data["issues"] = [f"Submit original observations for the remaining {len(pending)} strings."]
-                if role == "review_queue" and pending_observations(read(indexed_artifact(directory, "whole_book_review"))):
+                if role in ("preflight_report", "review_queue"):
+                    latest, _ = task_results(directory)
+                    original_observations_pending = "whole_book_review" in latest["artifacts"] and bool(
+                        pending_observations(read(indexed_artifact(directory, "whole_book_review"))))
+                if role == "review_queue" and original_observations_pending:
                     fault("evidence_missing", "Submit the original observations before reading draft differences.",
                           field="review.whole_book.string_checks")
             if role == "preflight_report":
-                data = preflight_view(data, section)
+                data = preflight_view(data, section, hide_raster_matches=original_observations_pending)
                 if source_first:
                     for region in data.get("regions", []):
                         for row in region.get("raster_wiring", {}).get("rows", []):

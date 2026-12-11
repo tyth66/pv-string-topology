@@ -157,12 +157,42 @@ WORK_META = {
         "completion": "All listed fields are submitted and the stage advances.",
         "recovery": "A rejected field reports error.field with the exact path to fix.",
     },
+    "review_duplicate_views": {
+        "reason_code": "possible_repeated_wiring",
+        "why": "The original pages may show the same physical strings at different scales. Compare the located views before counting them.",
+        "submission": {"config_field": "scope.regions",
+                       "shape": "Retain the evidence-rich view for extraction and mark the overlapping view or area as reference. "
+                                "Update review.whole_book.pages to match and retain every page. If the areas show distinct "
+                                "physical strings, submit review.whole_book.view_checks with source_refs and reason."},
+        "completion": "The current extraction scope no longer counts the same original wiring twice, or the located comparison records distinct wiring.",
+        "recovery": "Compare the same printed string and endpoints across the views. Keep unique wiring regions on detail pages and resolve genuinely missing coverage before publishing.",
+    },
+    "calibrate_width": {
+        "reason_code": "measured_width_alternatives",
+        "why": "Trials on original cable widths reduce unassigned or overlapping component claims. These measurements are not string assignments.",
+        "submission": {"config_field": "extraction.parameters",
+                       "shape": "Use the original samples to select cable.width_range at items[0].parameter_path. "
+                                "Resubmit the existing extraction config with that change and preserve unrelated parameters."},
+        "completion": "Re-run preparation with the independently chosen width and check the resulting ownership counts.",
+        "recovery": "Compare the original strip examples with a traceable string from its endpoints. Try another measured range only if it has different coverage.",
+    },
+    "resolve_component_ownership": {
+        "reason_code": "competing_cable_axes",
+        "why": "Several original cable candidates pass through the same component. A unique string owner is required.",
+        "submission": {"config_field": "extraction.parameters",
+                       "shape": "Locate the competing cable axes and correct cable filtering or the calibrated component crossing criteria. "
+                                "Preserve other presets. A located manual manifest can express independently confirmed connections."},
+        "completion": "Prepared geometry no longer has competing claims, or a new extraction scope isolates the source of the conflict.",
+        "recovery": "Compare the original endpoints, strip width and crossing at the cited outline. Register a located whole-book blocker if the original cannot settle the competing claims.",
+    },
 }
 STAGES = {"pages": "whole_book_pages", "page_checks": "page_review", "continuations": "continuations",
           "census": "census", "access_checks": "access_review", "access": "access_registration",
           "string_checks": "string_review", "resolve_route": "route_evidence",
           "resolve_inverter": "inverter_evidence", "resolve_mppt": "mppt_evidence",
-          "resolve_difference": "string_reread", "blocked": "blocked", "configuration": "configuration"}
+          "resolve_difference": "string_reread", "blocked": "blocked", "configuration": "configuration",
+          "review_duplicate_views": "scope", "calibrate_width": "calibration",
+          "resolve_component_ownership": "calibration"}
 
 
 def pipeline_stage(result):
@@ -229,6 +259,24 @@ def _next_review_work(result, report, seen=()):
         return None
     if "guided_blocker" in report:
         return annotate_work({"kind": "blocked", "section": ["guided_blocker"], "items": []}, **context)
+    if followups := report.get("calibration_followups"):
+        item = followups[0]
+        refs = [*item["source_refs"],
+                *(ref for trial in item.get("trials", []) for ref in trial["source_refs"]),
+                *(record["source_ref"] for record in item.get("examples", []))]
+        new_refs = {evidence_key(ref): ref for ref in refs if evidence_key(ref) not in seen}
+        requests = [view_request(ref) for ref in list(new_refs.values())[:IMAGE_BUDGET]]
+        if requests and item["kind"] == "resolve_component_ownership":
+            example = item["examples"][0]
+            axes = sorted({seq for ref in example["competing_axes"] for seq in ref["seqnos"]})
+            ref = example["source_ref"]
+            requests = requests[:IMAGE_BUDGET - 1] + [
+                {"kind": "pdf_objects", "objects": "paths", "source_id": ref["source_id"], "page": ref["page"],
+                 "seqnos": axes, "include_items": True},
+            ]
+        return annotate_work({"kind": item["kind"], "section": ["calibration_followups"],
+                              "remaining": len(followups), "items": [item], "requests": requests},
+                             **context)
     if "guided_pages" not in report and report.get("missing_pages"):
         return annotate_work({"kind": "pages", "remaining": len(report["missing_pages"]),
                               "section": ["missing_pages"], "items": report["missing_pages"][:4]}, **context)
@@ -651,7 +699,9 @@ def string_checks(book, review, report, topology, rows, manifest, config, zones)
                 book.locate(ref)
         partial = bool(gap and not string["ordered_module_ids"] and string["member_ids"]
                        and (gap["field"] == "route" or expected["route_ref"]))
-        needs_evidence = mppt_status == "pending" or (not modules and not partial) or not connection["inverter_id"]
+        inverter_unresolved = observation_first and mppt_status == "unresolved"
+        needs_evidence = (mppt_status == "pending" or (not modules and not partial)
+                          or (not connection["inverter_id"] and not inverter_unresolved))
         if needs_evidence and not observation_first:
             item["status"] = "needs_evidence"
             continue

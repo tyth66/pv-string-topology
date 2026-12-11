@@ -256,6 +256,49 @@ class TopologyMCPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(second["next_action"])
                 self.assertEqual(second["stage"], "blocked")
 
+            async with connected(root) as session:
+                saved, _ = await invoke(session, "read_artifact", task_id=task_id, role="result")
+                saved_work, _ = await invoke(session, "read_artifact", task_id=task_id, role="review_work")
+                for key in ("stage", "next_action", "task_revision"):
+                    self.assertEqual(saved["data"][key], second[key])
+                for key in ("kind", "reason_code", "work_id", "work_revision", "items"):
+                    self.assertEqual(saved_work["data"][key], second["review_work"][key])
+                resumed, _ = await invoke(session, "advance", task_id=task_id, config={"review": {"whole_book": {
+                    "pages": [{"source_ref": {"page": 1, "bbox": [0, 0, 100, 100]}, "reason": "Read the page."}],
+                }}})
+                self.assertEqual(resumed["review_work"]["kind"], "page_checks")
+                self.assertIsNotNone(resumed["next_action"])
+                saved, _ = await invoke(session, "read_artifact", task_id=task_id, role="result")
+                self.assertEqual(saved["data"]["stage"], resumed["stage"])
+
+    async def test_reconnected_configuration_keeps_the_no_progress_stop(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            with pymupdf.open() as doc:
+                doc.new_page(width=100, height=100).insert_text((10, 20), "Drawing")
+                doc.save(root / "plan.pdf")
+            async with connected(root) as session:
+                found, _ = await invoke(session, "discover", source="plan.pdf")
+                task = {"task_id": found["task_id"]}
+                waiting, _ = await invoke(session, "advance", **task, config={"review": {"whole_book": {
+                    "guided": False, "source_first": False,
+                    "pages": [{"source_ref": {"page": 1, "bbox": [0, 0, 100, 100]}, "reason": "Read the page."}],
+                }}})
+                self.assertEqual(waiting["review_work"]["kind"], "configuration")
+                stopped, _ = await invoke(session, "advance", **task)
+                self.assertEqual(stopped["stage"], "blocked")
+                self.assertIn("no_progress", {item["code"] for item in stopped["diagnostics"]})
+            async with connected(root) as session:
+                saved, _ = await invoke(session, "read_artifact", **task, role="result")
+                for key in ("stage", "next_action", "task_revision"):
+                    self.assertEqual(saved["data"][key], stopped[key])
+                diagnostic, = [item for item in saved["data"]["diagnostics"] if item["code"] == "no_progress"]
+                self.assertEqual(diagnostic["fields"], ["scope.regions"])
+                work, _ = await invoke(session, "read_artifact", **task, role="review_work")
+                for key in ("kind", "reason_code", "work_id", "work_revision", "fields"):
+                    self.assertEqual(work["data"][key], stopped["review_work"][key])
+                self.assertEqual(work["data"]["kind"], "blocked")
+
     async def test_fetched_evidence_is_remembered_for_the_plan(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)
@@ -1285,6 +1328,25 @@ server.mcp.run(transport="stdio")
                     await session.call_tool("advance", request)
             self.assertEqual(len(list(publications.iterdir())), 1)
 
+            server.write_text(imports + """
+from pathlib import Path
+
+replace = Path.replace
+
+def interrupted(path, target):
+    if target.name == "task.json" and ".submission-pending" in path.parts:
+        os.kill(os.getpid(), signal.SIGKILL)
+    return replace(path, target)
+
+Path.replace = interrupted
+server.mcp.run(transport="stdio")
+""")
+            async with connected(root, server) as session:
+                with self.assertRaisesRegex(Exception, "Connection closed"):
+                    await session.call_tool("read_artifact", {"task_id": task_id, "role": "result"})
+            self.assertTrue((task_dir / "task.json").is_file())
+            # Also recover a journal left by an older build that removed task.json before renaming the backup.
+            (task_dir / "task.json").unlink()
             async with connected(root) as session:
                 restored, _ = await invoke(session, "read_artifact", task_id=task_id, role="result")
                 self.assertEqual(restored["data"]["status"], "needs_review")
