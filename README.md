@@ -2,17 +2,40 @@
 
 从整册光伏施工图（PDF 图册、DXF/DWG）提取 **逆变器 → MPPT → 组串 → 组件** 关系，一次配置、一次提取、直接落盘。
 
-本版本只保留基础流程：**discover → extract → compile → write**。没有门禁、复核、审计、任务锁、版本号、指纹、幂等与严格配置校验。原图证据字段（`source_ref`）作为数据保留，但不做校验或复核。
+本版本只保留基础流程：**discover → 单元分诊 → extract → compile → write**。没有门禁、复核、审计、任务锁、版本号、指纹、幂等与严格配置校验。原图证据字段（`source_ref`）作为数据保留，但不做校验或复核。
 
 ## 流程
 
 ```text
-discover(source)                    绑定一份原图，返回 task_id 与页/布局盘点
-extract(task_id, config)            执行一次提取，编译并写入 result/
-read_artifact(task_id, role)        读取 topology / manifest / discovery / result / task
+discover(source)                    绑定一份原图，返回 task_id、页/布局盘点与单元台账
+view_unit(task_id, unit_id)         渲染一页或一个布局，供智能体看图
+classify_units(task_id, units)      记录智能体对每个单元的分诊决定
+extract(task_id, config)            按显式 scope.regions 执行一次提取，编译并写入 result/
+read_artifact(task_id, role)        读取 topology / manifest / discovery / units / result / task
 ```
 
 没有阶段推进、没有第二次调用要求、没有发布目录：`extract` 成功即完成。失败直接抛异常。
+
+## 单元分诊
+
+`discover` 把每一页 PDF（`P1`）或每一个 CAD 布局（`L1`）作为一个基础单元，写入 `units.json`。每个单元带测量信号（模块轮廓数、线迹数、串标数、接入表标题/MPPT、文字量、栅格覆盖、视觉哈希）和一个 `suggested` 提示；提示只用于排序，不是最终决定。
+
+智能体用 `view_unit` 看图后，用 `classify_units` 提交：
+
+```json
+{
+  "P7": {"roles": ["wiring"], "decision": "extract", "reason": "module rows"},
+  "P12": {"roles": ["access"], "decision": "reference"},
+  "P15": {"roles": ["wiring"], "decision": "reference", "duplicate_of": "P7"},
+  "P2": {"roles": ["notes"], "decision": "ignore"}
+}
+```
+
+- `roles`：`wiring` / `access` / `system` / `drawing` / `notes`，可多选。
+- `decision`：`extract`（需要）、`reference`（补充材料/重复）、`ignore`（无用）。
+- `duplicate_of`：重复单元指向保留单元。
+
+`extract` 目前仍按显式 `scope.regions` 提取；下一步才会按 `units.json` 自动展开需要提取的单元。
 
 ## 仓库结构
 
@@ -20,6 +43,7 @@ read_artifact(task_id, role)        读取 topology / manifest / discovery / res
 scripts/minimal_mcp.py       三工具 MCP（stdio）
 scripts/minimal_pipeline.py  绑定、提取、落盘
 scripts/minimal_compile.py   清单 → 四级拓扑（无校验）
+scripts/minimal_units.py     页/布局单元台账与智能体分诊
 scripts/extract_pdf_*.py     矢量 PDF 组件轮廓、线迹、串标
 scripts/pdf_raster_*.py      扫描 PDF 轮廓与走线
 scripts/extract_dxf_*.py     CAD 两种画法（polyline / segmented）
@@ -120,6 +144,7 @@ cwd = "/path/to/pv-string-topology"
 |---|---|
 | `task.json` | 原图路径、DWG 转换件路径、参考件 |
 | `discovery.json` | 页/布局盘点、线型与文字候选 |
+| `units.json` | 单元台账（`P1`/`L1`）与智能体分诊决定 |
 | `result/manifest.json` | 统一提取清单：`inventory` / `labels` / `routes` / `unresolved` |
 | `result/topology.json` | 四级拓扑：`modules`、`strings`、`electrical_topology`、`unresolved`、`summary` |
 | `result/result.json` | 简单回执：`status=done`、`mode`、`artifacts` |
@@ -132,6 +157,8 @@ cwd = "/path/to/pv-string-topology"
 - `source_ref` 只作为数据保留，不核对原图、页码或图元是否存在。
 - 无任务锁与幂等：同一任务不要并发调用 `extract`。
 - 输入只支持 PDF、DXF、DWG；DWG 需要 `dwg2dxf`。位图输入已移除。
+- `extract` 还没有按 `units.json` 自动展开；需要提取的单元仍要写进 `scope.regions`。
+- `view_unit` 一次渲染一个单元；大 CAD 布局渲染约 9 秒，整册浏览逐页调用。
 
 ## 测试
 

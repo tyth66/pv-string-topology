@@ -111,6 +111,20 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(len(string["ordered_module_ids"]), 2)
         self.assertEqual(len(string["edges"]), 1)
 
+    def test_units_can_be_classified_and_viewed(self):
+        wiring_pdf(self.root / "book.pdf")
+        found = pipeline.discover("book.pdf")
+        task = found["task_id"]
+        self.assertEqual([unit["unit_id"] for unit in found["units"]], ["P1"])
+        data, meta = pipeline.view_unit(task, "P1")
+        self.assertTrue(data.startswith(b"\x89PNG"))
+        self.assertEqual(meta["page"], 1)
+        summary = pipeline.classify_units(task, {
+            "P1": {"roles": ["wiring"], "decision": "extract", "reason": "module array"}})
+        self.assertEqual(summary["extract"], 1)
+        ledger = pipeline.read_artifact(task, "units")
+        self.assertEqual(ledger["decisions"]["P1"]["decision"], "extract")
+
     def test_read_artifact_rejects_unknown_role(self):
         wiring_pdf(self.root / "book.pdf")
         found = pipeline.discover("book.pdf")

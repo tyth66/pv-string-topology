@@ -16,12 +16,14 @@ from extract_pdf_strings import build_manifest as build_pdf_manifest
 from extract_pdf_strings import prepare as prepare_pdf
 from merge_cad_regions import merge_cad_regions
 from minimal_compile import compile_manifest, read_json, write_json
+from minimal_units import build_units, classify_units as classify_ledger, render_layout
 
 WORKSPACE = Path.cwd().resolve()
 RUNS = WORKSPACE / "runs"
 DRAWINGS = {".pdf", ".dxf", ".dwg"}
 ROLES = {"topology": "result/topology.json", "manifest": "result/manifest.json",
-         "discovery": "discovery.json", "result": "result/result.json", "task": "task.json"}
+         "discovery": "discovery.json", "units": "units.json",
+         "result": "result/result.json", "task": "task.json"}
 
 
 def _source_path(value):
@@ -70,7 +72,39 @@ def discover(source, reference_sources=None, label_pattern=None):
     write_json(directory / "task.json", {"source": str(original), "drawing": str(drawing),
                                          "references": {name: str(path) for name, path in references.items()}})
     write_json(directory / "discovery.json", inventory)
-    return {"task_id": task_id, "source": str(original), "inventory": inventory}
+    units = build_units(inventory)
+    write_json(directory / "units.json", {"units": units, "decisions": {}})
+    return {"task_id": task_id, "source": str(original), "inventory": inventory, "units": units}
+
+
+def classify_units(task_id, decisions):
+    """Store the agent's page/layout triage decisions in units.json."""
+    directory = _task_directory(task_id)
+    return classify_ledger(directory, decisions)
+
+
+def view_unit(task_id, unit_id, bbox=None, scale=2.0):
+    """Render one page or layout as PNG so an agent can judge it visually."""
+    directory = _task_directory(task_id)
+    task = read_json(directory / "task.json")
+    ledger = read_json(directory / "units.json")
+    unit = next((item for item in ledger["units"] if item["unit_id"] == unit_id), None)
+    if unit is None:
+        raise ValueError(f"Unknown unit_id {unit_id!r}")
+    if unit["kind"] == "page":
+        import pymupdf
+
+        with pymupdf.open(task["source"]) as document:
+            page = document[unit["source_ref"]["page"] - 1]
+            rect = pymupdf.Rect(bbox) if bbox else page.rect
+            pixmap = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=rect,
+                                     colorspace=pymupdf.csRGB)
+        return pixmap.tobytes("png"), {"unit_id": unit_id, "kind": "page",
+                                       "page": unit["source_ref"]["page"],
+                                       "bbox": list(rect), "scale": scale}
+    data, meta = render_layout(Path(task["drawing"]), unit["source_ref"]["layout"], bbox,
+                               unit["signals"].get("module_layer"))
+    return data, {"unit_id": unit_id, "kind": "layout", **meta}
 
 
 def _pdf_manifest(source, config, directory):
