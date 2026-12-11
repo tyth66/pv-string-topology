@@ -125,6 +125,33 @@ class PipelineTests(unittest.TestCase):
         ledger = pipeline.read_artifact(task, "units")
         self.assertEqual(ledger["decisions"]["P1"]["decision"], "extract")
 
+    def test_units_drive_pdf_extraction(self):
+        wiring_pdf(self.root / "book.pdf")
+        found = pipeline.discover("book.pdf")
+        task = found["task_id"]
+        pipeline.classify_units(task, {"P1": {"roles": ["wiring"], "decision": "extract"}})
+        config = wiring_config()
+        config.pop("scope")
+        config["by_role"] = {"wiring": "view"}
+        result = pipeline.extract(task, config)
+        self.assertEqual(result["units"], ["P1"])
+        self.assertEqual(result["topology_summary"]["module_count"], 2)
+        self.assertEqual(result["topology_summary"]["series_edge_count"], 1)
+
+    def test_units_drive_cad_extraction(self):
+        wiring_dxf(self.root / "probe.dxf")
+        found = pipeline.discover("probe.dxf")
+        task = found["task_id"]
+        pipeline.classify_units(task, {"L1": {"roles": ["wiring"], "decision": "extract"}})
+        config = cad_config()
+        config.pop("scope")
+        config["by_role"] = {"wiring": "p"}
+        result = pipeline.extract(task, config)
+        self.assertEqual(result["units"], ["L1"])
+        self.assertEqual(result["topology_summary"]["module_count"], 2)
+        self.assertEqual(result["topology_summary"]["string_count"], 1)
+        self.assertEqual(result["topology_summary"]["series_edge_count"], 1)
+
     def test_read_artifact_rejects_unknown_role(self):
         wiring_pdf(self.root / "book.pdf")
         found = pipeline.discover("book.pdf")

@@ -10,7 +10,7 @@
 discover(source)                    绑定一份原图，返回 task_id、页/布局盘点与单元台账
 view_unit(task_id, unit_id)         渲染一页或一个布局，供智能体看图
 classify_units(task_id, units)      记录智能体对每个单元的分诊决定
-extract(task_id, config)            按显式 scope.regions 执行一次提取，编译并写入 result/
+extract(task_id, config)            按 units.json 或显式 scope.regions 执行一次提取，编译并写入 result/
 read_artifact(task_id, role)        读取 topology / manifest / discovery / units / result / task
 ```
 
@@ -35,7 +35,9 @@ read_artifact(task_id, role)        读取 topology / manifest / discovery / uni
 - `decision`：`extract`（需要）、`reference`（补充材料/重复）、`ignore`（无用）。
 - `duplicate_of`：重复单元指向保留单元。
 
-`extract` 目前仍按显式 `scope.regions` 提取；下一步才会按 `units.json` 自动展开需要提取的单元。
+`extract` 省略 `scope.regions` 时按 `units.json` 展开：只取 `decision=extract` 且 `roles` 含 `wiring` 的单元；`by_role.wiring` 指定参数组，单元可在分诊里用 `parameters` 覆盖参数组；`duplicate_of` 的单元跳过并记入 `duplicates`。给出 `scope.regions` 时完全按显式区域。
+
+`access` 单元通常标为 `reference`；接入表解析参数仍由 `calibration.access_tables`（PDF）或参数组里的 `access_table_layer`（CAD）提供，因为表头坐标需要显式给出。
 
 ## 仓库结构
 
@@ -147,7 +149,7 @@ cwd = "/path/to/pv-string-topology"
 | `units.json` | 单元台账（`P1`/`L1`）与智能体分诊决定 |
 | `result/manifest.json` | 统一提取清单：`inventory` / `labels` / `routes` / `unresolved` |
 | `result/topology.json` | 四级拓扑：`modules`、`strings`、`electrical_topology`、`unresolved`、`summary` |
-| `result/result.json` | 简单回执：`status=done`、`mode`、`artifacts` |
+| `result/result.json` | 简单回执：`status=done`、`mode`、`units`、`duplicates`、`artifacts` |
 
 `topology.json` 里每个组串含 `member_ids`、`ordered_module_ids`、`edges`；有序路径才生成串联边。逆变器来自 `source.inverter_groups` 或串级 `inverter_claims`，MPPT/端子来自 `electrical_assignment`，取不到就写 `null`。
 
@@ -157,7 +159,6 @@ cwd = "/path/to/pv-string-topology"
 - `source_ref` 只作为数据保留，不核对原图、页码或图元是否存在。
 - 无任务锁与幂等：同一任务不要并发调用 `extract`。
 - 输入只支持 PDF、DXF、DWG；DWG 需要 `dwg2dxf`。位图输入已移除。
-- `extract` 还没有按 `units.json` 自动展开；需要提取的单元仍要写进 `scope.regions`。
 - `view_unit` 一次渲染一个单元；大 CAD 布局渲染约 9 秒，整册浏览逐页调用。
 
 ## 测试

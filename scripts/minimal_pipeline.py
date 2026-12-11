@@ -107,6 +107,124 @@ def view_unit(task_id, unit_id, bbox=None, scale=2.0):
     return data, {"unit_id": unit_id, "kind": "layout", **meta}
 
 
+def _unit_decisions(directory):
+    ledger = read_json(directory / "units.json")
+    if not ledger.get("decisions"):
+        raise ValueError("Classify units first: discover, view_unit, then classify_units.")
+    return ledger
+
+
+def _selected_wiring(ledger):
+    selected, duplicates = [], []
+    for unit in ledger["units"]:
+        decision = ledger["decisions"].get(unit["unit_id"], {})
+        if decision.get("duplicate_of"):
+            duplicates.append(unit["unit_id"])
+            continue
+        if decision.get("decision") == "extract" and "wiring" in (decision.get("roles") or []):
+            selected.append(unit)
+    if not selected:
+        raise ValueError("No unit is marked decision=extract with role=wiring in units.json.")
+    return selected, duplicates
+
+
+def _preset(config, unit, decision):
+    presets = config.get("parameters") or {}
+    name = (decision.get("parameters")
+            or (config.get("unit_parameters") or {}).get(unit["unit_id"])
+            or (config.get("by_role") or {}).get("wiring"))
+    if name is None and len(presets) == 1:
+        name = next(iter(presets))
+    if name is None:
+        raise ValueError(f"Set by_role.wiring or one parameters group for unit {unit['unit_id']}.")
+    if name not in presets:
+        raise ValueError(f"Unknown parameters group {name!r} for unit {unit['unit_id']}.")
+    return presets[name]
+
+
+def _pdf_manifest_from_units(source, config, directory):
+    ledger = _unit_decisions(directory)
+    units, duplicates = _selected_wiring(ledger)
+    discovery = read_json(directory / "discovery.json")
+    page_bounds = {page["page"]: page["bounds_pt"] for page in discovery["pages"]}
+    regions = []
+    for unit in units:
+        page = unit["source_ref"]["page"]
+        decision = ledger["decisions"].get(unit["unit_id"], {})
+        regions.append({**_preset(config, unit, decision), "page": page, "bounds_pt": page_bounds[page]})
+    calibration = {**(config.get("calibration") or {}), "regions": regions}
+    prepared_dir = directory / "result/work/prepared"
+    shutil.rmtree(prepared_dir, ignore_errors=True)
+    prepare_pdf(source, calibration, prepared_dir, quiet=True)
+    manifest = build_pdf_manifest(read_json(prepared_dir / "prepared.json"), config.get("glyph_map") or {})
+    return manifest, [unit["unit_id"] for unit in units], duplicates
+
+
+def _layout_bounds(drawing, layout_name, module_layer, wire_layer=None, label_layers=()):
+    from ezdxf import recover
+    from ezdxf import bbox as ezbbox
+
+    document, _ = recover.readfile(drawing)
+    layout = document.layout(layout_name)
+    points = []
+    for entity in layout:
+        if entity.dxftype() == "LWPOLYLINE" and entity.dxf.layer == module_layer:
+            vertices = [tuple(point)[:2] for point in entity.vertices_in_wcs()]
+            if len(vertices) >= 3 and (entity.closed or vertices[0] == vertices[-1]):
+                points.extend(vertices)
+        elif entity.dxf.layer == wire_layer and entity.dxftype() in ("LINE", "LWPOLYLINE"):
+            if entity.dxftype() == "LINE":
+                points.extend([(entity.dxf.start.x, entity.dxf.start.y),
+                               (entity.dxf.end.x, entity.dxf.end.y)])
+            else:
+                points.extend(tuple(point)[:2] for point in entity.vertices_in_wcs())
+        elif entity.dxftype() in ("TEXT", "MTEXT") and entity.dxf.layer in label_layers:
+            extent = ezbbox.extents([entity])
+            if extent.has_data:
+                points.extend([(extent.extmin.x, extent.extmin.y), (extent.extmax.x, extent.extmax.y)])
+            else:
+                point = entity.dxf.insert
+                points.append((point.x, point.y))
+    if not points:
+        for entity in layout:
+            if entity.dxftype() == "LINE":
+                points.extend([(entity.dxf.start.x, entity.dxf.start.y),
+                               (entity.dxf.end.x, entity.dxf.end.y)])
+    if not points:
+        raise ValueError(f"Layout {layout_name!r} has no line geometry to bound.")
+    xs, ys = [point[0] for point in points], [point[1] for point in points]
+    pad = max(max(xs) - min(xs), max(ys) - min(ys)) * .02 or 1
+    return [min(xs) - pad, min(ys) - pad, max(xs) + pad, max(ys) + pad]
+
+
+def _cad_manifest_from_units(task, config, mode, directory):
+    ledger = _unit_decisions(directory)
+    units, duplicates = _selected_wiring(ledger)
+    overrides = config.get("unit_bounds") or {}
+    regions = []
+    for unit in units:
+        layout = unit["source_ref"]["layout"]
+        decision = ledger["decisions"].get(unit["unit_id"], {})
+        options = _preset(config, unit, decision)
+        labels = options.get("label_layer")
+        labels = [labels] if isinstance(labels, str) else list(labels or [])
+        bounds = overrides.get(unit["unit_id"]) or _layout_bounds(
+            task["drawing"], layout, options.get("module_layer") or unit["signals"].get("module_layer"),
+            options.get("wire_layer"), labels)
+        regions.append({**options, "layout": layout, "bounds": bounds})
+    builder = build_polyline_manifest if mode == "cad_polyline" else build_segmented_manifest
+    manifests = [builder(_cad_options(task["drawing"], region, mode)) for region in regions]
+    if len(manifests) == 1:
+        manifest = manifests[0]
+    else:
+        for item in manifests:
+            for module in item["inventory"]["modules"]:
+                module.setdefault("source_entity_handle", module["module_id"])
+        labelled = [{"region_id": f"C{index}", **region} for index, region in enumerate(regions, 1)]
+        manifest = merge_cad_regions(labelled, manifests)
+    return manifest, [unit["unit_id"] for unit in units], duplicates
+
+
 def _pdf_manifest(source, config, directory):
     discovery = read_json(directory / "discovery.json")
     page_bounds = {page["page"]: page["bounds_pt"] for page in discovery["pages"]}
@@ -201,14 +319,23 @@ def extract(task_id, config=None):
     task = read_json(directory / "task.json")
     config = dict(config or {})
     mode = _mode(task, config)
+    used_units, duplicates = [], []
+    regions = (config.get("scope") or {}).get("regions")
     if mode == "manual_pdf":
         manifest = config.get("manifest")
         if not isinstance(manifest, dict):
             raise ValueError("manual_pdf needs extraction.manifest as an object.")
     elif mode == "pdf":
-        manifest = _pdf_manifest(Path(task["source"]), config, directory)
+        if regions:
+            manifest = _pdf_manifest(Path(task["source"]), config, directory)
+        else:
+            manifest, used_units, duplicates = _pdf_manifest_from_units(
+                Path(task["source"]), config, directory)
     elif mode in ("cad_polyline", "cad_segmented"):
-        manifest = _cad_manifest(task, config, mode)
+        if regions:
+            manifest = _cad_manifest(task, config, mode)
+        else:
+            manifest, used_units, duplicates = _cad_manifest_from_units(task, config, mode, directory)
     else:
         raise ValueError(f"Unsupported mode: {mode}")
     manifest.pop("schema_version", None)
@@ -217,6 +344,7 @@ def extract(task_id, config=None):
     write_json(directory / "result/manifest.json", manifest)
     write_json(directory / "result/topology.json", topology)
     result = {"status": "done", "task_id": task_id, "mode": mode, "source": task["source"],
+              "units": used_units, "duplicates": duplicates,
               "artifacts": {"topology": "result/topology.json", "manifest": "result/manifest.json"}}
     write_json(directory / "result/result.json", result)
     return {**result, "topology_summary": topology["summary"]}
