@@ -251,6 +251,75 @@ def _cad_manifest_from_units(task, config, mode, directory):
     return manifest, [unit["unit_id"] for unit in units], duplicates
 
 
+def _label_for(route, string_id):
+    return {"string_id": string_id, "group_id": None, "expected_count": None,
+            "label_text": None, "source_ref": route.get("source_ref")}
+
+
+def _merge_strings(manifest):
+    """Drop identical duplicate strings and rename conflicting/continued IDs before compile."""
+    labels = manifest.get("labels") or []
+    routes = manifest.get("routes") or []
+    labels_by_id, routes_by_id = {}, {}
+    for label in labels:
+        labels_by_id.setdefault(label["string_id"], []).append(label)
+    for route in routes:
+        routes_by_id.setdefault(route["string_id"], []).append(route)
+    known = set(labels_by_id) | set(routes_by_id)
+    kept_labels, kept_routes = [], []
+    duplicates, continuations, conflicts = [], [], []
+    for string_id in [*labels_by_id, *routes_by_id]:
+        if string_id not in known:
+            continue
+        known.discard(string_id)
+        id_labels = labels_by_id.get(string_id, [])
+        id_routes = routes_by_id.get(string_id, [])
+        if not id_routes:
+            kept_labels.append(id_labels[0])
+            if len(id_labels) > 1:
+                duplicates.append({"string_id": string_id, "kind": "label", "count": len(id_labels) - 1})
+            continue
+        base = id_routes[0]
+        base_ids = tuple(base.get("ordered_module_ids") or base.get("member_ids") or [])
+        kept_routes.append(base)
+        kept_labels.append(id_labels[0] if id_labels else _label_for(base, string_id))
+        for index in range(1, len(id_routes)):
+            route = id_routes[index]
+            module_ids = tuple(route.get("ordered_module_ids") or route.get("member_ids") or [])
+            if module_ids == base_ids:
+                duplicates.append({"string_id": string_id, "kind": "route",
+                                   "source_ref": route.get("source_ref")})
+                continue
+            suffix = index + 1
+            new_id = f"{string_id}@{suffix}"
+            while new_id in known:
+                suffix += 1
+                new_id = f"{string_id}@{suffix}"
+            known.add(new_id)
+            route["string_id"] = new_id
+            label = id_labels[index] if index < len(id_labels) else _label_for(route, new_id)
+            label["string_id"] = new_id
+            kept_labels.append(label)
+            kept_routes.append(route)
+            kind = "continuation" if not set(module_ids) & set(base_ids) else "conflict"
+            entry = {"string_id": string_id, "renamed_to": new_id, "kind": kind,
+                     "module_count": len(module_ids),
+                     "source_ref": route.get("source_ref"), "base_source_ref": base.get("source_ref")}
+            (continuations if kind == "continuation" else conflicts).append(entry)
+            manifest.setdefault("unresolved", []).append({
+                "description": f"String {string_id} appears with a different module set; renamed to {new_id}.",
+                "reason": f"string_id_{kind}", "string_id": string_id, "renamed_to": new_id,
+                "source_refs": [base.get("source_ref"), route.get("source_ref")]})
+    manifest["labels"] = kept_labels
+    manifest["routes"] = kept_routes
+    merge = {"duplicates": duplicates, "continuations": continuations, "conflicts": conflicts}
+    manifest.setdefault("source", {})["unit_merge"] = merge
+    return {"duplicate_routes": len([item for item in duplicates if item["kind"] == "route"]),
+            "duplicate_labels": len([item for item in duplicates if item["kind"] == "label"]),
+            "continuations": len(continuations), "conflicts": len(conflicts),
+            "renamed": [item["renamed_to"] for item in continuations + conflicts]}
+
+
 def _pdf_manifest(source, config, directory):
     discovery = read_json(directory / "discovery.json")
     page_bounds = {page["page"]: page["bounds_pt"] for page in discovery["pages"]}
@@ -364,13 +433,16 @@ def extract(task_id, config=None):
             manifest, used_units, duplicates = _cad_manifest_from_units(task, config, mode, directory)
     else:
         raise ValueError(f"Unsupported mode: {mode}")
+    merge = None
+    if not regions and mode != "manual_pdf":
+        merge = _merge_strings(manifest)
     manifest.pop("schema_version", None)
     manifest.setdefault("source", {}).pop("sha256", None)
     topology = compile_manifest(manifest)
     write_json(directory / "result/manifest.json", manifest)
     write_json(directory / "result/topology.json", topology)
     result = {"status": "done", "task_id": task_id, "mode": mode, "source": task["source"],
-              "units": used_units, "duplicates": duplicates,
+              "units": used_units, "duplicates": duplicates, "merge": merge,
               "artifacts": {"topology": "result/topology.json", "manifest": "result/manifest.json"}}
     write_json(directory / "result/result.json", result)
     return {**result, "topology_summary": topology["summary"]}

@@ -12,6 +12,8 @@ description: 从 PDF 图册、DXF 或 DWG 一次性提取光伏电气拓扑（�
 3. `extract(task_id, config)`：省略 `scope.regions` 时按 `units.json` 只提 `decision=extract` 且含 `wiring` 的单元；`by_role.wiring` 给参数组；显式 `scope.regions` 仍完全优先。服务端提取、编译并写入 `result/topology.json`。
 
 `access` 单元可在 `classify_units` 里带 `access` 表规格（PDF 的表头坐标/标题，CAD 的表图层/文字层/逆变器映射），提取时自动并入。
+
+多个 wiring 单元的同一串标：相同顺序去重；模块集合不相交或有交集但不相同会重命名为 `ID@n`，并在 `result.json` 的 `merge` 与 `unresolved` 中标记，不自动拼接续接顺序。
 4. `read_artifact(task_id, role)`：读取 `topology`、`manifest`、`discovery`、`units`、`result` 或 `task`。
 
 判断依据仍然只有原图：参数按实际线色、线宽、图层和串标格式填写；无法确定的成员或接入写成 `null` 或放进清单的 `unresolved`。详细的配置字段见 README。

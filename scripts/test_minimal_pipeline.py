@@ -188,6 +188,20 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(units, ["P1"])
         self.assertEqual(duplicates, [])
 
+    def test_merge_strings_dedupes_and_flags_continuations(self):
+        manifest = {"labels": [{"string_id": "A", "expected_count": 2}, {"string_id": "A"}],
+                    "routes": [{"string_id": "A", "ordered_module_ids": ["M1", "M2"]},
+                               {"string_id": "A", "ordered_module_ids": ["M1", "M2"]},
+                               {"string_id": "A", "ordered_module_ids": ["M3", "M4"]}],
+                    "inventory": {"modules": []}, "unresolved": [], "source": {}}
+        merge = pipeline._merge_strings(manifest)
+        self.assertEqual(merge["duplicate_routes"], 1)
+        self.assertEqual(merge["continuations"], 1)
+        self.assertEqual([route["string_id"] for route in manifest["routes"]], ["A", "A@3"])
+        self.assertEqual([label["string_id"] for label in manifest["labels"]], ["A", "A@3"])
+        self.assertEqual(manifest["source"]["unit_merge"]["continuations"][0]["renamed_to"], "A@3")
+        self.assertEqual(len(manifest["unresolved"]), 1)
+
     def test_read_artifact_rejects_unknown_role(self):
         wiring_pdf(self.root / "book.pdf")
         found = pipeline.discover("book.pdf")

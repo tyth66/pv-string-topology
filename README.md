@@ -48,6 +48,16 @@ read_artifact(task_id, role)        读取 topology / manifest / discovery / uni
 
 `extract` 会把它并入 `calibration.access_tables`。CAD 同布局的 `access` 单元可以给 `access_table_layer`、`access_text_layer`、`access_line_tolerance`、`inverter_group`，提取时并入该布局的参数组。
 
+### 多单元合并
+
+同一个 `string_id` 在多个 wiring 单元出现时：
+
+- 模块顺序完全相同：视为重复，保留一条，记入 `merge.duplicate_routes`。
+- 模块集合不相交：视为跨页续接候选，重命名为 `ID@n`，记入 `merge.continuations`，并写一条 `unresolved`。
+- 有交集但不相同：视为冲突，重命名为 `ID@n`，记入 `merge.conflicts`，并写一条 `unresolved`。
+
+重命名不会丢数据；原始单元证据保留在 `manifest.source.unit_merge`。续接只标记，不自动拼接顺序。
+
 ## 仓库结构
 
 ```text
@@ -158,7 +168,7 @@ cwd = "/path/to/pv-string-topology"
 | `units.json` | 单元台账（`P1`/`L1`）与智能体分诊决定 |
 | `result/manifest.json` | 统一提取清单：`inventory` / `labels` / `routes` / `unresolved` |
 | `result/topology.json` | 四级拓扑：`modules`、`strings`、`electrical_topology`、`unresolved`、`summary` |
-| `result/result.json` | 简单回执：`status=done`、`mode`、`units`、`duplicates`、`artifacts` |
+| `result/result.json` | 简单回执：`status=done`、`mode`、`units`、`duplicates`、`merge`、`artifacts` |
 
 `topology.json` 里每个组串含 `member_ids`、`ordered_module_ids`、`edges`；有序路径才生成串联边。逆变器来自 `source.inverter_groups` 或串级 `inverter_claims`，MPPT/端子来自 `electrical_assignment`，取不到就写 `null`。
 
