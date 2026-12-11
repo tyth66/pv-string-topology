@@ -23,6 +23,7 @@ RUNS = WORKSPACE / "runs"
 DRAWINGS = {".pdf", ".dxf", ".dwg"}
 ROLES = {"topology": "result/topology.json", "manifest": "result/manifest.json",
          "discovery": "discovery.json", "units": "units.json",
+         "labels": "result/label_candidates.json",
          "result": "result/result.json", "task": "task.json"}
 
 
@@ -378,6 +379,33 @@ def _merge_strings(manifest):
             "renamed": [item["renamed_to"] for item in continuations + conflicts]}
 
 
+def _label_candidates(manifest, directory):
+    labels = {label["string_id"]: label for label in manifest.get("labels") or []}
+    page_bounds = {}
+    discovery_path = directory / "discovery.json"
+    if discovery_path.is_file():
+        page_bounds = {page["page"]: page["bounds_pt"] for page in read_json(discovery_path).get("pages") or []}
+    candidates = {}
+    for route in manifest.get("routes") or []:
+        label = labels.get(route.get("string_id"))
+        if label and label.get("label_text"):
+            continue
+        points = route.get("source_polyline_pt") or []
+        if not points:
+            continue
+        x, y = min(points, key=lambda point: point[0])
+        page = (route.get("source_ref") or {}).get("page")
+        bbox = [x - 12, y - 10, x + 90, y + 10]
+        if page in page_bounds:
+            x0, y0, x1, y1 = page_bounds[page]
+            bbox = [max(x0, bbox[0]), max(y0, bbox[1]), min(x1, bbox[2]), min(y1, bbox[3])]
+        unit_id = f"P{page}" if page else "L?"
+        candidates.setdefault(unit_id, []).append({"route_id": route.get("string_id"),
+                                                   "bbox": [round(value, 2) for value in bbox],
+                                                   "page": page})
+    return candidates
+
+
 def _pdf_manifest(source, config, directory):
     discovery = read_json(directory / "discovery.json")
     page_bounds = {page["page"]: page["bounds_pt"] for page in discovery["pages"]}
@@ -496,6 +524,8 @@ def extract(task_id, config=None):
     merge = None
     if not regions and mode != "manual_pdf":
         merge = _merge_strings(manifest)
+    label_candidates = _label_candidates(manifest, directory)
+    write_json(directory / "result/label_candidates.json", label_candidates)
     manifest.pop("schema_version", None)
     manifest.setdefault("source", {}).pop("sha256", None)
     topology = compile_manifest(manifest)
@@ -506,6 +536,7 @@ def extract(task_id, config=None):
     result = {"status": status, "task_id": task_id, "mode": mode, "source": task["source"],
               "units": used_units, "duplicates": duplicates, "merge": merge,
               "unit_results": unit_results,
+              "label_candidates": sum(len(items) for items in label_candidates.values()),
               "artifacts": {"topology": "result/topology.json", "manifest": "result/manifest.json"}}
     write_json(directory / "result/result.json", result)
     return {**result, "topology_summary": topology["summary"]}

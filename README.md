@@ -59,6 +59,16 @@ read_artifact(task_id, role)        读取 topology / manifest / discovery / uni
 
 `status=partial` 表示部分单元失败；失败单元会写入 `unresolved`（`reason=unit_failed`）。全部单元失败时 `extract` 直接报错，不生成空拓扑。168 PDF 六页用各自尺寸后：9219 个组件、1811 个归属、102 个串，`unit_results` 全部 done；串标仍是已知的轮廓文字限制。
 
+### 无标签路由与标签补录
+
+没有原生标签的单元，提取仍会保留电缆路由并生成合成 ID，同时写 `result/label_candidates.json`：
+
+```json
+{"P7": [{"route_id": "P7-wire4164.0", "bbox": [544, 125, 646, 145], "page": 7}]}
+```
+
+用 `read_artifact(task, "labels")` 读取；用 `view_unit(task, unit, bbox)` 看标签裁片；把 `[{id, bbox, count}]` 写进该单元的 `classify_units` 决定，再跑 `extract`，合成 ID 就会被真实串号替换。
+
 `access` 单元通常标为 `reference`，可以在分诊里直接携带表规格：
 
 ```json
@@ -190,7 +200,7 @@ cwd = "/path/to/pv-string-topology"
 | `units.json` | 单元台账（`P1`/`L1`）与智能体分诊决定 |
 | `result/manifest.json` | 统一提取清单：`inventory` / `labels` / `routes` / `unresolved` |
 | `result/topology.json` | 四级拓扑：`modules`、`strings`、`electrical_topology`、`unresolved`、`summary` |
-| `result/result.json` | 简单回执：`status=done/partial`、`mode`、`units`、`unit_results`、`duplicates`、`merge`、`artifacts` |
+| `result/result.json` | 简单回执：`status=done/partial`、`mode`、`units`、`unit_results`、`duplicates`、`merge`、`label_candidates`、`artifacts` |
 
 `topology.json` 里每个组串含 `member_ids`、`ordered_module_ids`、`edges`；有序路径才生成串联边。逆变器来自 `source.inverter_groups` 或串级 `inverter_claims`，MPPT/端子来自 `electrical_assignment`，取不到就写 `null`。
 

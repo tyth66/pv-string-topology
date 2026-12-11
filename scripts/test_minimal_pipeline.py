@@ -31,6 +31,15 @@ def two_page_pdf(path):
         doc.save(path)
 
 
+def unlabeled_pdf(path):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=140, height=90)
+        for x in (32, 60):
+            page.draw_rect((x, 40, x + 20, 50), color=(.4, .4, .4), width=.4)
+        page.draw_line((25, 45), (84, 45), color=(0, .5, 0), width=.65)
+        doc.save(path)
+
+
 def wiring_config():
     return {
         "mode": "pdf",
@@ -181,6 +190,21 @@ class PipelineTests(unittest.TestCase):
         topology = pipeline.read_artifact(task, "topology")
         self.assertEqual(topology["strings"][0]["string_id"], "A-01")
         self.assertEqual(topology["strings"][0]["label_text"], "A-01")
+
+    def test_unlabeled_routes_get_label_candidates(self):
+        unlabeled_pdf(self.root / "book.pdf")
+        found = pipeline.discover("book.pdf")
+        task = found["task_id"]
+        pipeline.classify_units(task, {"P1": {"roles": ["wiring"], "decision": "extract"}})
+        config = wiring_config()
+        config.pop("scope")
+        config["by_role"] = {"wiring": "view"}
+        result = pipeline.extract(task, config)
+        self.assertEqual(result["label_candidates"], 1)
+        candidates = pipeline.read_artifact(task, "labels")
+        self.assertEqual(len(candidates["P1"]), 1)
+        self.assertEqual(len(candidates["P1"][0]["bbox"]), 4)
+        self.assertTrue(candidates["P1"][0]["route_id"])
 
     def test_partial_unit_failure_is_reported(self):
         two_page_pdf(self.root / "book.pdf")
