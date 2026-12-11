@@ -1,4 +1,4 @@
 interface:
-  display_name: "光伏电气拓扑提取"
-  short_description: "从当前原图提取并核对光伏四级电气拓扑"
-  default_prompt: "委派 pv_topology 子代理从本次原图出发，只通过项目的 pv_topology MCP 独立完成整册盘点、提取、证据复核和审计，交付已证实的关系、未决和正式发布索引。"
+  display_name: "光伏电气拓扑提取（精简）"
+  short_description: "从当前原图一次性提取并编译光伏四级拓扑"
+  default_prompt: "委派 pv_topology 子代理：discover 绑定原图，extract 提交一次配置，read_artifact 读取 topology。"

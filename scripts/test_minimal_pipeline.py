@@ -1,0 +1,121 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+import ezdxf
+import pymupdf
+
+import minimal_pipeline as pipeline
+
+
+def wiring_pdf(path):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=140, height=90)
+        for x in (32, 60):
+            page.draw_rect((x, 40, x + 20, 50), color=(.4, .4, .4), width=.4)
+        page.draw_line((25, 45), (84, 45), color=(0, .5, 0), width=.65)
+        page.insert_text((34, 41), "Q1-01(2)", fontsize=8)
+        doc.save(path)
+
+
+def wiring_config():
+    return {
+        "mode": "pdf",
+        "scope": {"regions": [{"pages": [1], "parameters": "view"}]},
+        "parameters": {"view": {
+            "module": {"stroke": [.4, .4, .4], "size_pt": [20, 10], "size_tolerance_pt": .05},
+            "cable": {"encoding": "stroked-polylines", "stroke": [[0, .5, 0]],
+                      "width_range": [.62, .67], "min_span": 15, "join_tolerance": .05},
+            "label": {"style": "native_text", "id_pattern": r"(Q1-\d+)\((\d+)\)",
+                      "match_distance_pt": 12, "match_margin_pt": 2},
+        }},
+    }
+
+
+def manual_manifest():
+    return {
+        "source": {"name": "manual.png", "coordinate_frame": "image_px",
+                   "inverter_groups": [{"group_id": "A", "inverter_id": "INV-A"}]},
+        "inventory": {"type": "explicit", "modules": [
+            {"module_id": "M1", "bbox": [0, 0, 10, 4]},
+            {"module_id": "M2", "bbox": [20, 0, 30, 4]},
+        ]},
+        "labels": [{"string_id": "A-01", "group_id": "A", "expected_count": 2,
+                    "label_text": "A-01(2)", "electrical_assignment": {"mppt": "MPPT1"}}],
+        "routes": [{"string_id": "A-01", "status": "traced",
+                    "ordered_module_ids": ["M1", "M2"]}],
+        "unresolved": [],
+    }
+
+
+def wiring_dxf(path):
+    doc = ezdxf.new()
+    model = doc.modelspace()
+    for x in (0, 10):
+        model.add_lwpolyline([(x, 0), (x + 8, 0), (x + 8, 4), (x, 4)], close=True, dxfattribs={"layer": "MOD"})
+    model.add_lwpolyline([(2, 2), (16, 2)], dxfattribs={"layer": "WIRE"})
+    model.add_text("A-01(2)", dxfattribs={"layer": "TXT", "insert": (4, 6), "height": 1.5})
+    doc.saveas(path)
+
+
+def cad_config():
+    return {"mode": "cad_polyline",
+            "scope": {"regions": [{"layout": "Model", "bounds": [-2, -2, 20, 10], "parameters": "p"}]},
+            "parameters": {"p": {"module_layer": "MOD", "wire_layer": "WIRE", "label_layer": ["TXT"]}}}
+
+
+class PipelineTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.saved = (pipeline.WORKSPACE, pipeline.RUNS)
+        pipeline.WORKSPACE = self.root
+        pipeline.RUNS = self.root / "runs"
+
+    def tearDown(self):
+        pipeline.WORKSPACE, pipeline.RUNS = self.saved
+        self.temp.cleanup()
+
+    def test_pdf_extraction_writes_topology(self):
+        wiring_pdf(self.root / "book.pdf")
+        found = pipeline.discover("book.pdf")
+        result = pipeline.extract(found["task_id"], wiring_config())
+        self.assertEqual(result["status"], "done")
+        topology = pipeline.read_artifact(found["task_id"], "topology")
+        self.assertEqual(topology["summary"]["module_count"], 2)
+        self.assertEqual(topology["summary"]["string_count"], 1)
+        string = topology["strings"][0]
+        self.assertEqual(string["string_id"], "Q1-01")
+        self.assertEqual(len(string["ordered_module_ids"]), 2)
+        self.assertEqual(string["edges"], [[string["ordered_module_ids"][0], string["ordered_module_ids"][1]]])
+        self.assertNotIn("sha256", topology["source"])
+
+    def test_manual_manifest_skips_extraction(self):
+        wiring_pdf(self.root / "book.pdf")
+        found = pipeline.discover("book.pdf")
+        pipeline.extract(found["task_id"], {"mode": "manual_pdf", "manifest": manual_manifest()})
+        topology = pipeline.read_artifact(found["task_id"], "topology")
+        self.assertEqual(topology["summary"]["assigned_module_count"], 2)
+        self.assertEqual(topology["strings"][0]["module_count"], 2)
+        self.assertEqual(pipeline.read_artifact(found["task_id"], "result")["status"], "done")
+
+    def test_cad_extraction_orders_members(self):
+        wiring_dxf(self.root / "probe.dxf")
+        found = pipeline.discover("probe.dxf")
+        pipeline.extract(found["task_id"], cad_config())
+        topology = pipeline.read_artifact(found["task_id"], "topology")
+        self.assertEqual(topology["summary"]["module_count"], 2)
+        string = topology["strings"][0]
+        self.assertEqual(string["string_id"], "A-01")
+        self.assertEqual(len(string["ordered_module_ids"]), 2)
+        self.assertEqual(len(string["edges"]), 1)
+
+    def test_read_artifact_rejects_unknown_role(self):
+        wiring_pdf(self.root / "book.pdf")
+        found = pipeline.discover("book.pdf")
+        with self.assertRaises(ValueError):
+            pipeline.read_artifact(found["task_id"], "audit")
+
+
+if __name__ == "__main__":
+    unittest.main()

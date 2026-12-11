@@ -15,10 +15,10 @@ import pymupdf
 from shapely.geometry import LineString, Polygon, box
 from shapely.strtree import STRtree
 
-from compile_topology import compile_file, topology_output_paths, write_json
-from extract_pdf_linework import ENCODINGS, extract
+from minimal_compile import write_json
+from extract_pdf_linework import extract
 from inspect_source import pdf_page, source_info
-from drawing_regions import ordered_box, pdf_regions, validate_regions
+from drawing_regions import pdf_regions
 from linework_chains import interior_passages
 from pdf_access_tables import attach_pdf_access, parse_access_page, pdf_access_specs
 from pdf_glyph_runs import (fragmented_runs, glyph_runs, glyph_text, outlined_text_runs, record_fragments, record_glyph,
@@ -30,240 +30,6 @@ from pdf_text_outlines import text_outline_paths
 
 
 OUTLINE_CROPS = {"outline_bounds_pt": "text_outline_paths", "raster_outline_bounds_pt": "raster_outline_paths"}
-
-
-def _number(value):
-    return type(value) in (int, float) and math.isfinite(value)
-
-
-def _pair(value, where):
-    if not (isinstance(value, list) and len(value) == 2 and all(_number(item) for item in value)):
-        raise ValueError(f"{where} must be a pair of finite numbers")
-    return value
-
-
-def _color(value, where):
-    if not (isinstance(value, list) and len(value) == 3 and all(_number(item) for item in value)
-            and all(0 <= item <= 1 for item in value)):
-        raise ValueError(f"{where} must be an RGB triple in [0, 1]")
-    return value
-
-
-def _positive(value, where):
-    if not _number(value) or value <= 0:
-        raise ValueError(f"{where} must be a positive number")
-    return value
-
-
-def validate_raster_wiring(region, where):
-    raster = region["raster_wiring"]
-    name = f"{where}.raster_wiring"
-    if not isinstance(raster, dict):
-        raise ValueError(f"{name} must be an object")
-    if "module" in region or "cable" in region:
-        raise ValueError(f"{where} must choose raster_wiring or vector module and cable parameters")
-    for key in ("component_bounds_pt", "port_bounds_pt"):
-        bounds = raster.get(key)
-        if not ordered_box(bounds) or not box(*region["bounds_pt"]).covers(box(*bounds)):
-            raise ValueError(f"{name}.{key} must be an ordered box inside the extraction region")
-    if raster["component_bounds_pt"][2] >= raster["port_bounds_pt"][0]:
-        raise ValueError(f"{name} needs the component area to the left of the port bracket area")
-    sizes = raster.get("component_size_pt")
-    if not isinstance(sizes, list) or len(sizes) != 2:
-        raise ValueError(f"{name}.component_size_pt needs two [min, max] size bands")
-    for size in sizes:
-        low, high = _pair(size, f"{name}.component_size_pt")
-        if not 0 < low <= high:
-            raise ValueError(f"{name}.component_size_pt needs 0 < min <= max")
-    left, right = _pair(raster.get("port_text_offsets_pt"), f"{name}.port_text_offsets_pt")
-    if not 0 < left < right:
-        raise ValueError(f"{name}.port_text_offsets_pt needs 0 < left < right")
-    for key in ("port_min_height_pt", "port_arm_min_pt", "row_tolerance_pt", "trace_deviation_pt"):
-        _positive(raster.get(key), f"{name}.{key}")
-    for key in ("max_gap_pt", "port_max_gap_pt"):
-        if not _number(raster.get(key)) or raster[key] < 0:
-            raise ValueError(f"{name}.{key} must be nonnegative")
-    for key in ("ink_threshold", "port_ink_threshold"):
-        if type(raster.get(key)) is not int or not 0 < raster[key] <= 255:
-            raise ValueError(f"{name}.{key} must be an integer in [1, 255]")
-
-
-def validate_calibration(config):
-    if not isinstance(config, dict):
-        raise ValueError("calibration must be an object")
-    distance = config.get("glyph_distance")
-    if "glyph_distance" in config and (not _number(distance) or not 0 <= distance < 1):
-        raise ValueError("calibration.glyph_distance must be a number in [0, 1)")
-    regions = config.get("regions")
-    if not isinstance(regions, list) or not regions:
-        raise ValueError("calibration.regions must be a non-empty array")
-    for index, region in enumerate(regions, 1):
-        where = f"calibration.regions[{index}]"
-        if not isinstance(region, dict):
-            raise ValueError(f"{where} must be an object")
-        if type(region.get("page")) is not int or region["page"] < 1:
-            raise ValueError(f"{where}.page must be an integer >= 1")
-        if not ordered_box(region.get("bounds_pt")):
-            raise ValueError(f"{where}.bounds_pt needs ordered finite limits")
-        if "raster_wiring" in region:
-            validate_raster_wiring(region, where)
-        else:
-            module = region.get("module")
-            if not isinstance(module, dict):
-                raise ValueError(f"{where}.module must be an object")
-            style = module.get("style")
-            if style not in (None, "segmented_rectangles"):
-                raise ValueError(f"{where}.module.style must be omitted for closed outlines "
-                                 "or set to segmented_rectangles for split outlines")
-            if style is None or module.keys() & {"stroke", "strokes"}:
-                strokes = module.get("strokes") or ([module.get("stroke")] if module.get("stroke") is not None else [])
-                if not strokes or not all(isinstance(stroke, list) and len(stroke) == 3
-                                          and all(_number(channel) for channel in stroke) for stroke in strokes):
-                    raise ValueError(f"{where}.module needs stroke or strokes")
-            if style == "segmented_rectangles":
-                bands = module.get("size_bands_pt")
-                if not (isinstance(bands, list) and len(bands) == 2 and all(_pair(band, where) for band in bands)):
-                    raise ValueError(f"{where}.module.size_bands_pt needs two [min, max] bands")
-            else:
-                _pair(module.get("size_pt"), f"{where}.module.size_pt")
-                tolerance = module.get("size_tolerance_pt")
-                if not _number(tolerance) or tolerance < 0:
-                    raise ValueError(f"{where}.module.size_tolerance_pt must be nonnegative")
-            if "expected_count" in module and (type(module["expected_count"]) is not int or module["expected_count"] < 1):
-                raise ValueError(f"{where}.module.expected_count must be a positive integer")
-            for key in ("member_inset_pt", "member_min_intersection_pt", "member_max_center_offset_pt"):
-                if key in module and not _number(module[key]):
-                    raise ValueError(f"{where}.module.{key} must be a finite number")
-            excluded = module.get("exclude_outlines", [])
-            if not isinstance(excluded, list) or any(
-                not isinstance(item, dict) or not isinstance(item.get("seqnos"), list) or not item["seqnos"]
-                or any(type(seq) is not int or seq < 0 for seq in item["seqnos"])
-                or not isinstance(item.get("reason"), str) or not item["reason"].strip()
-                for item in excluded
-            ):
-                raise ValueError(f"{where}.module.exclude_outlines needs source seqnos and a reason for each outline")
-            cable = region.get("cable")
-            if not isinstance(cable, dict):
-                raise ValueError(f"{where}.cable must be an object")
-            if cable.get("encoding") not in ENCODINGS:
-                raise ValueError(f"{where}.cable.encoding is unsupported")
-            paint = "stroke" if cable["encoding"] == "stroked-polylines" else "fill"
-            colors = cable.get(paint)
-            if not isinstance(colors, list) or not colors:
-                raise ValueError(f"{where}.cable.{paint} must be a non-empty array")
-            for color_index, color in enumerate(colors, 1):
-                _color(color, f"{where}.cable.{paint}[{color_index}]")
-            low, high = _pair(cable.get("width_range"), f"{where}.cable.width_range")
-            if not (0 <= low <= high and high > 0):
-                raise ValueError(f"{where}.cable.width_range needs 0 <= min <= max and max > 0")
-            _positive(cable.get("min_span"), f"{where}.cable.min_span")
-            _positive(cable.get("join_tolerance"), f"{where}.cable.join_tolerance")
-            if "ribbon_join_tolerance" in cable:
-                if cable["encoding"] != "filled-stroked-ribbons":
-                    raise ValueError(f"{where}.cable.ribbon_join_tolerance requires filled-stroked-ribbons")
-                _positive(cable["ribbon_join_tolerance"], f"{where}.cable.ribbon_join_tolerance")
-        label = region.get("label")
-        if not isinstance(label, dict):
-            raise ValueError(f"{where}.label must be an object")
-        style = label.get("style")
-        if "raster_wiring" in region and (style != "outlined_text" or "raster_outline_bounds_pt" not in label):
-            raise ValueError(f"{where}.raster_wiring needs an outlined_text label with raster_outline_bounds_pt")
-        if style not in (None, "fragmented_three_dashes", "native_text", "outlined_text", "stroked_glyphs"):
-            raise ValueError(f"{where}.label.style is unsupported")
-        if style in ("native_text", "outlined_text") and not isinstance(label.get("id_pattern"), str):
-            raise ValueError(f"{where}.label.id_pattern must be a string for {style}")
-        if style != "native_text" and "glyph_distance" not in config:
-            raise ValueError("calibration.glyph_distance is required for outline labels")
-        crop_keys = OUTLINE_CROPS.keys() & label.keys()
-        if len(crop_keys) > 1:
-            raise ValueError(f"{where}.label must choose one outline crop source")
-        for key in crop_keys:
-            if style != "outlined_text" or not ordered_box(label[key]):
-                raise ValueError(f"{where}.label.{key} needs outlined_text and an ordered box")
-            if not box(*region["bounds_pt"]).covers(box(*label[key])):
-                raise ValueError(f"{where}.label.{key} must lie inside the extraction region")
-        if style == "outlined_text":
-            low, high = _pair(label.get("glyph_height_pt"), f"{where}.label.glyph_height_pt")
-            if not 0 < low <= high:
-                raise ValueError(f"{where}.label.glyph_height_pt needs 0 < min <= max")
-            _positive(label.get("character_gap_pt"), f"{where}.label.character_gap_pt")
-        elif style != "native_text":
-            prefix = label.get("prefix_glyphs", 3)
-            if style == "stroked_glyphs" and isinstance(prefix, list):
-                low, high = _pair(prefix, f"{where}.label.prefix_glyphs")
-                if not (type(low) is int and type(high) is int and 1 <= low <= high):
-                    raise ValueError(f"{where}.label.prefix_glyphs range needs positive integers")
-            elif type(prefix) is not int or prefix < 1:
-                raise ValueError(f"{where}.label.prefix_glyphs must be a positive integer")
-            serial_low, serial_high = _pair(label.get("serial_glyphs", [1, 2]), f"{where}.label.serial_glyphs")
-            if not (type(serial_low) is int and type(serial_high) is int and 1 <= serial_low <= serial_high):
-                raise ValueError(f"{where}.label.serial_glyphs needs positive integers")
-            _pair(label.get("dash_width_pt"), f"{where}.label.dash_width_pt")
-            _positive(label.get("dash_max_height_pt"), f"{where}.label.dash_max_height_pt")
-            if style == "fragmented_three_dashes":
-                _positive(label.get("glyph_height_pt"), f"{where}.label.glyph_height_pt")
-                _positive(label.get("pitch_pt"), f"{where}.label.pitch_pt")
-            else:
-                _pair(label.get("glyph_height_pt"), f"{where}.label.glyph_height_pt")
-        if style == "stroked_glyphs":
-            colors = label.get("strokes")
-            if not isinstance(colors, list) or not colors:
-                raise ValueError(f"{where}.label.strokes must be a non-empty array")
-            for color_index, color in enumerate(colors, 1):
-                _color(color, f"{where}.label.strokes[{color_index}]")
-            a, b = _pair(label.get("stroke_width_range"), f"{where}.label.stroke_width_range")
-            if not 0 <= a <= b or b <= 0:
-                raise ValueError(f"{where}.label.stroke_width_range needs 0 <= min <= max and max > 0")
-            for key in ("character_gap_pt", "fragment_gap_pt", "overprint_tolerance_pt"):
-                if key in label:
-                    _positive(label[key], f"{where}.label.{key}")
-        match_keys = ("match_distance_pt", "match_margin_pt")
-        if style != "native_text":
-            match_keys = ("baseline_tolerance_pt", *match_keys)
-        if style not in ("native_text", "outlined_text"):
-            match_keys = ("reach_pt", *match_keys)
-        for key in match_keys:
-            if not _number(label.get(key)) or label[key] < 0:
-                raise ValueError(f"{where}.label.{key} must be a nonnegative number")
-        if "suffix_glyphs" in label and (type(label["suffix_glyphs"]) is not int or label["suffix_glyphs"] < 0):
-            raise ValueError(f"{where}.label.suffix_glyphs must be a nonnegative integer")
-        if "fills" in label:
-            if not isinstance(label["fills"], list) or not label["fills"]:
-                raise ValueError(f"{where}.label.fills must be a non-empty array")
-            for fill_index, fill in enumerate(label["fills"], 1):
-                _color(fill, f"{where}.label.fills[{fill_index}]")
-        if label.get("id_pattern") is not None:
-            if not isinstance(label["id_pattern"], str):
-                raise ValueError(f"{where}.label.id_pattern must be a string")
-            try:
-                pattern = re.compile(label["id_pattern"])
-            except re.error as exc:
-                raise ValueError(f"{where}.label.id_pattern is invalid: {exc}") from exc
-            if not pattern.groups:
-                raise ValueError(f"{where}.label.id_pattern must capture the string ID")
-    validate_access_calibration(config)
-
-
-def validate_access_calibration(config):
-    for index, table in enumerate(pdf_access_specs(config), 1):
-        spot = f"calibration.access_tables[{index}]"
-        if not isinstance(table, dict):
-            raise ValueError(f"{spot} must be an object")
-        if type(table.get("page")) is not int or table["page"] < 1:
-            raise ValueError(f"{spot}.page must be an integer >= 1")
-        _pair(table.get("data_x_bounds_pt"), f"{spot}.data_x_bounds_pt")
-        _positive(table.get("row_tolerance_pt"), f"{spot}.row_tolerance_pt")
-        _positive(table.get("column_tolerance_pt"), f"{spot}.column_tolerance_pt")
-        if not isinstance(table.get("inverter_id_pattern"), str):
-            raise ValueError(f"{spot}.inverter_id_pattern must be a string")
-        if "title" in table and not isinstance(table["title"], str):
-            raise ValueError(f"{spot}.title must be a string")
-        if "divider_fill" in table:
-            _color(table["divider_fill"], f"{spot}.divider_fill")
-        if "divider_max_width_pt" in table:
-            _positive(table["divider_max_width_pt"], f"{spot}.divider_max_width_pt")
-
-
 
 
 def module_outlines(paths, module, bounds):
@@ -590,10 +356,6 @@ def prepare_raster_region(original_page, page, region, x_offset, atlas, glyph_to
 
 
 def read_access_tables(source_path, config, *, tables_only=False):
-    if tables_only:
-        validate_access_calibration(config)
-    else:
-        validate_calibration(config)
     tables = []
     with ExitStack() as stack:
         documents = {}
@@ -602,8 +364,6 @@ def read_access_tables(source_path, config, *, tables_only=False):
             if table_path not in documents:
                 documents[table_path] = (stack.enter_context(pymupdf.open(table_path)), source_info(table_path))
             table_doc, table_source = documents[table_path]
-            if table.get("source_sha256", table_source["sha256"]) != table_source["sha256"]:
-                raise ValueError(f"Access-table PDF changed: {table_path}")
             number = table["page"]
             if not 1 <= number <= len(table_doc):
                 raise ValueError(f"Access-table page must be in 1..{len(table_doc)}: {number}")
@@ -911,26 +671,11 @@ def build_manifest(prepared, glyph_map):
         "label_completeness": "partial" if issues else "complete",
         "label_evidence": "Outlined label glyphs and nearest distinct source cable on each page.",
     }
-    manifest = {"schema_version": "1.0", "source": source, "inventory": {"type": "explicit", "modules": modules},
+    manifest = {"source": source, "inventory": {"type": "explicit", "modules": modules},
                 "labels": labels, "routes": routes, "unresolved": issues}
     if access := prepared.get("access_table"):
         attach_pdf_access(manifest, access)
     return manifest
-
-
-def glyph_map_issues(prepared, glyph_map):
-    if not isinstance(glyph_map, dict):
-        return ["Glyph map must be an object"]
-    issues = []
-    ids = {g["id"] for g in prepared["glyphs"]}
-    if stale := sorted(glyph_map.keys() - ids):
-        issues.append(f"Glyph map IDs absent from the current atlas: {', '.join(stale)}. "
-                      "Review the current glyph-atlas.png before applying a mapping.")
-    if invalid := [key for key, value in glyph_map.items()
-                   if not isinstance(value, str) or len(value) != 1 or not value.isprintable()
-                   or value.isspace() or value == "?"]:
-        issues.append("Assign a single visible character other than '?' to each atlas ID: " + ", ".join(invalid))
-    return issues
 
 
 def parser_for():
@@ -951,8 +696,6 @@ def run(args):
     if args.command == "prepare":
         try:
             config = json.loads(args.calibration.read_text(encoding="utf-8"))
-            validate_calibration(config)
-            validate_regions(pdf_regions(config), lambda region: region["page"], "bounds_pt")
         except (OSError, ValueError) as exc:
             raise SystemExit(str(exc)) from None
     else:
@@ -961,10 +704,6 @@ def run(args):
             glyph_map = json.loads(args.glyph_map.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise SystemExit(str(exc)) from None
-        if not isinstance(prepared, dict) or not isinstance(prepared.get("glyphs"), list):
-            raise SystemExit("Prepared data must contain a glyphs array")
-        if issues := glyph_map_issues(prepared, glyph_map):
-            raise SystemExit("\n".join(issues))
     if args.command == "prepare":
         try:
             prepare(args.pdf, config, args.out_dir)
@@ -978,9 +717,8 @@ def run(args):
         raise SystemExit("--out-dir must be a new directory") from None
     except (KeyError, TypeError) as exc:
         raise SystemExit(f"prepared data is malformed: {exc}") from None
-    path = args.out_dir / "extraction_manifest.json"
-    write_json(path, manifest)
-    return compile_file(path, topology_output_paths(args.out_dir))
+    write_json(args.out_dir / "extraction_manifest.json", manifest)
+    return 0
 
 
 def main():

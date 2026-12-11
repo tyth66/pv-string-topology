@@ -15,7 +15,7 @@ from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import substring
 from shapely.strtree import STRtree
 
-from compile_topology import compile_file, topology_output_paths, write_json
+from minimal_compile import write_json
 from inspect_source import source_info
 from linework_chains import interior_passages
 from read_dxf_access_tables import attach_access_tables
@@ -337,45 +337,33 @@ def parser_for():
     return parser
 
 
-def run(args):
-    x0, y0, x1, y1 = args.bounds
-    if not (all(isfinite(v) for v in args.bounds) and x0 < x1 and y0 < y1):
-        raise SystemExit("--bounds requires finite, ordered X and Y limits")
-    if args.terminal_blocks is not None and len(set(args.terminal_blocks)) != 2:
-        raise SystemExit("--terminal-blocks requires two distinct block names")
-    if args.module_layer == args.wire_layer:
-        raise SystemExit("Choose different module and cable layers")
-    if args.access_text_layer and args.access_table_layer is None:
-        raise SystemExit("--access-text-layer requires --access-table-layer")
-    if args.inverter_group and args.access_table_layer is None:
-        raise SystemExit("--inverter-group requires --access-table-layer")
-    if not isfinite(args.access_line_tolerance) or args.access_line_tolerance <= 0:
-        raise SystemExit("--access-line-tolerance must be finite and positive")
-    for name, value in (("--label-distance", args.label_distance), ("--label-margin", args.label_margin)):
-        if value is not None and (not isfinite(value) or value <= 0):
-            raise SystemExit(f"{name} must be finite and positive")
-    inverter_groups = {}
-    for value in args.inverter_group:
+def _inverter_groups(values):
+    groups = {}
+    for value in values:
         group, separator, inverter = value.partition("=")
         if not separator or not group.strip() or not inverter.strip():
-            raise SystemExit("--inverter-group requires GROUP=INVERTER")
-        inverter_groups[group.strip()] = inverter.strip()
+            raise ValueError("--inverter-group requires GROUP=INVERTER")
+        groups[group.strip()] = inverter.strip()
+    return groups
 
+
+def build_manifest(args):
+    """Read one layout region and return its extraction manifest."""
+    inverter_groups = _inverter_groups(args.inverter_group)
     doc, audit = recover.readfile(args.drawing)
     layout = doc.layout(args.layout)
     diagnostics = [{"kind": "dxf_audit", "message": item.message} for item in audit.errors]
     issues = []
     modules, wires, terminals, labels = inspect_view(layout, args, issues)
     if not modules or not wires or not labels:
-        raise SystemExit("Selected view must contain module outlines, cable polylines, and string labels")
+        raise ValueError("Selected view must contain module outlines, cable polylines, and string labels")
     label_ids = Counter(label["string_id"] for _, label in labels)
     if any(count > 1 for count in label_ids.values()):
-        raise SystemExit("Duplicate string IDs in selected view. Inspect repeated views or labels.")
+        raise ValueError("Duplicate string IDs in selected view. Inspect repeated views or labels.")
     routes = match_routes(modules, wires, terminals, labels, args.terminal_blocks, issues,
                           args.label_distance, args.label_margin)
     incomplete = {issue.get("source_section") for issue in issues}
     manifest = {
-        "schema_version": "1.0",
         "source": {"name": args.drawing.name, **source_info(args.drawing),
                    "coordinate_frame": "drawing_xy", "layout": layout.name, "crop_xy": args.bounds,
                    "layer_roles": {"module": args.module_layer, "wire": args.wire_layer,
@@ -396,14 +384,34 @@ def run(args):
         attach_access_tables(manifest, layout, args.access_table_layer,
                              args.access_text_layer, args.access_line_tolerance,
                              inverter_groups or None)
+    return manifest
+
+
+def run(args):
+    x0, y0, x1, y1 = args.bounds
+    if not (all(isfinite(v) for v in args.bounds) and x0 < x1 and y0 < y1):
+        raise SystemExit("--bounds requires finite, ordered X and Y limits")
+    if args.terminal_blocks is not None and len(set(args.terminal_blocks)) != 2:
+        raise SystemExit("--terminal-blocks requires two distinct block names")
+    if args.module_layer == args.wire_layer:
+        raise SystemExit("Choose different module and cable layers")
+    if args.access_text_layer and args.access_table_layer is None:
+        raise SystemExit("--access-text-layer requires --access-table-layer")
+    if args.inverter_group and args.access_table_layer is None:
+        raise SystemExit("--inverter-group requires --access-table-layer")
+    if not isfinite(args.access_line_tolerance) or args.access_line_tolerance <= 0:
+        raise SystemExit("--access-line-tolerance must be finite and positive")
+    for name, value in (("--label-distance", args.label_distance), ("--label-margin", args.label_margin)):
+        if value is not None and (not isfinite(value) or value <= 0):
+            raise SystemExit(f"{name} must be finite and positive")
+    manifest = build_manifest(args)
     if args.out_dir is not None:
         try:
             args.out_dir.mkdir(parents=True)
         except FileExistsError:
             raise SystemExit("--out-dir must be a new directory") from None
-        manifest_path = args.out_dir / "extraction_manifest.json"
-        write_json(manifest_path, manifest)
-        return compile_file(manifest_path, topology_output_paths(args.out_dir))
+        write_json(args.out_dir / "extraction_manifest.json", manifest)
+        return 0
     json.dump(manifest, sys.stdout, ensure_ascii=False, indent=2, allow_nan=False)
     print()
     return 0
