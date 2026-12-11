@@ -142,6 +142,19 @@ def _preset(config, unit, decision):
     return presets[name]
 
 
+ACCESS_KEYS = ("access_table_layer", "access_text_layer", "access_line_tolerance", "inverter_group")
+
+
+def _access_specs(ledger):
+    specs = []
+    for unit in ledger["units"]:
+        decision = ledger["decisions"].get(unit["unit_id"], {})
+        if "access" in (decision.get("roles") or []) and decision.get("access"):
+            specs.append({"unit_id": unit["unit_id"], "page": unit["source_ref"].get("page"),
+                          "layout": unit["source_ref"].get("layout"), "spec": decision["access"]})
+    return specs
+
+
 def _pdf_manifest_from_units(source, config, directory):
     ledger = _unit_decisions(directory)
     units, duplicates = _selected_wiring(ledger)
@@ -153,6 +166,14 @@ def _pdf_manifest_from_units(source, config, directory):
         decision = ledger["decisions"].get(unit["unit_id"], {})
         regions.append({**_preset(config, unit, decision), "page": page, "bounds_pt": page_bounds[page]})
     calibration = {**(config.get("calibration") or {}), "regions": regions}
+    specs = list(calibration.get("access_tables") or [])
+    seen = {spec.get("page") for spec in specs}
+    for item in _access_specs(ledger):
+        if item["page"] is not None and item["page"] not in seen:
+            specs.append({"page": item["page"], **item["spec"]})
+            seen.add(item["page"])
+    if specs:
+        calibration["access_tables"] = specs
     prepared_dir = directory / "result/work/prepared"
     shutil.rmtree(prepared_dir, ignore_errors=True)
     prepare_pdf(source, calibration, prepared_dir, quiet=True)
@@ -201,11 +222,16 @@ def _cad_manifest_from_units(task, config, mode, directory):
     ledger = _unit_decisions(directory)
     units, duplicates = _selected_wiring(ledger)
     overrides = config.get("unit_bounds") or {}
+    access_by_layout = {}
+    for item in _access_specs(ledger):
+        if item["layout"]:
+            access_by_layout.setdefault(item["layout"], {}).update(
+                {key: value for key, value in item["spec"].items() if key in ACCESS_KEYS})
     regions = []
     for unit in units:
         layout = unit["source_ref"]["layout"]
         decision = ledger["decisions"].get(unit["unit_id"], {})
-        options = _preset(config, unit, decision)
+        options = {**_preset(config, unit, decision), **access_by_layout.get(layout, {})}
         labels = options.get("label_layer")
         labels = [labels] if isinstance(labels, str) else list(labels or [])
         bounds = overrides.get(unit["unit_id"]) or _layout_bounds(

@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import ezdxf
 import pymupdf
@@ -151,6 +152,41 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result["topology_summary"]["module_count"], 2)
         self.assertEqual(result["topology_summary"]["string_count"], 1)
         self.assertEqual(result["topology_summary"]["series_edge_count"], 1)
+
+    def test_access_specs_are_read_from_unit_decisions(self):
+        ledger = {"units": [{"unit_id": "P2", "source_ref": {"page": 2}},
+                            {"unit_id": "L1", "source_ref": {"layout": "Model"}}],
+                  "decisions": {"P2": {"roles": ["access"], "access": {"title": "直流配置表"}},
+                                "L1": {"roles": ["access"], "access": {"access_table_layer": "01"}}}}
+        specs = pipeline._access_specs(ledger)
+        self.assertEqual(specs[0]["page"], 2)
+        self.assertEqual(specs[0]["spec"]["title"], "直流配置表")
+        self.assertEqual(specs[1]["layout"], "Model")
+
+    def test_pdf_units_merge_access_specs(self):
+        wiring_pdf(self.root / "book.pdf")
+        found = pipeline.discover("book.pdf")
+        task = found["task_id"]
+        pipeline.classify_units(task, {"P1": {"roles": ["wiring", "access"], "decision": "extract",
+                                             "access": {"title": "直流配置表", "data_x_bounds_pt": [0, 10]}}})
+        config = wiring_config()
+        config.pop("scope")
+        config["by_role"] = {"wiring": "view"}
+        directory = pipeline._task_directory(task)
+        source = Path(pipeline.read_json(directory / "task.json")["source"])
+        def fake_prepare(source, calibration, prepared_dir, quiet=True):
+            prepared_dir.mkdir(parents=True)
+            (prepared_dir / "prepared.json").write_text("{}")
+
+        with patch.object(pipeline, "prepare_pdf", side_effect=fake_prepare) as prepare, patch.object(
+                pipeline, "build_pdf_manifest", return_value={
+                    "inventory": {"modules": []}, "labels": [], "routes": [], "unresolved": [], "source": {}}):
+            manifest, units, duplicates = pipeline._pdf_manifest_from_units(source, config, directory)
+        calibration = prepare.call_args[0][1]
+        self.assertEqual(calibration["access_tables"][0]["page"], 1)
+        self.assertEqual(calibration["access_tables"][0]["title"], "直流配置表")
+        self.assertEqual(units, ["P1"])
+        self.assertEqual(duplicates, [])
 
     def test_read_artifact_rejects_unknown_role(self):
         wiring_pdf(self.root / "book.pdf")

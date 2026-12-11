@@ -49,11 +49,13 @@ class UnitLedgerTests(unittest.TestCase):
             (directory / "units.json").write_text(json.dumps({"units": build_units(DISCOVERY), "decisions": {}}))
             summary = classify_units(directory, {
                 "P1": {"roles": ["wiring"], "decision": "extract", "reason": "modules"},
-                "P2": {"roles": ["access"], "decision": "reference", "duplicate_of": "P1"},
+                "P2": {"roles": ["access"], "decision": "reference", "duplicate_of": "P1",
+                       "access": {"title": "直流配置表"}},
             })
             self.assertEqual((summary["extract"], summary["reference"]), (1, 1))
             ledger = json.loads((directory / "units.json").read_text())
             self.assertEqual(ledger["decisions"]["P2"]["duplicate_of"], "P1")
+            self.assertEqual(ledger["decisions"]["P2"]["access"]["title"], "直流配置表")
             with self.assertRaises(ValueError):
                 classify_units(directory, {"P1": {"roles": ["cover"], "decision": "ignore"}})
 

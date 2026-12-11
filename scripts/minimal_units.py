@@ -206,9 +206,13 @@ def classify_units(directory, decisions):
         parameters = item.get("parameters")
         if parameters is not None and not isinstance(parameters, str):
             raise ValueError(f"parameters for {unit_id} must be a parameter-group name")
+        access = item.get("access")
+        if access is not None and (not isinstance(access, dict) or "access" not in roles):
+            raise ValueError(f"access for {unit_id} must be an object on a unit with role=access")
         ledger["decisions"][unit_id] = {"roles": roles, "decision": decision,
                                         **({"duplicate_of": duplicate_of} if duplicate_of else {}),
                                         **({"parameters": parameters} if parameters else {}),
+                                        **({"access": access} if access else {}),
                                         **({"reason": item["reason"]} if item.get("reason") else {})}
     write_json(directory / "units.json", ledger)
     counts = Counter()

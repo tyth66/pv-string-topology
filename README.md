@@ -37,7 +37,16 @@ read_artifact(task_id, role)        读取 topology / manifest / discovery / uni
 
 `extract` 省略 `scope.regions` 时按 `units.json` 展开：只取 `decision=extract` 且 `roles` 含 `wiring` 的单元；`by_role.wiring` 指定参数组，单元可在分诊里用 `parameters` 覆盖参数组；`duplicate_of` 的单元跳过并记入 `duplicates`。给出 `scope.regions` 时完全按显式区域。
 
-`access` 单元通常标为 `reference`；接入表解析参数仍由 `calibration.access_tables`（PDF）或参数组里的 `access_table_layer`（CAD）提供，因为表头坐标需要显式给出。
+`access` 单元通常标为 `reference`，可以在分诊里直接携带表规格：
+
+```json
+"P2": {"roles": ["access"], "decision": "reference",
+       "access": {"title": "直流配置表", "data_x_bounds_pt": [65, 120],
+                  "row_tolerance_pt": 1, "column_tolerance_pt": 3,
+                  "inverter_id_pattern": "Q[0-9]+"}}
+```
+
+`extract` 会把它并入 `calibration.access_tables`。CAD 同布局的 `access` 单元可以给 `access_table_layer`、`access_text_layer`、`access_line_tolerance`、`inverter_group`，提取时并入该布局的参数组。
 
 ## 仓库结构
 
