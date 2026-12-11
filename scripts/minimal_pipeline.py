@@ -19,7 +19,7 @@ from minimal_compile import compile_manifest, read_json, write_json
 
 WORKSPACE = Path.cwd().resolve()
 RUNS = WORKSPACE / "runs"
-DRAWINGS = {".pdf", ".dxf", ".dwg", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
+DRAWINGS = {".pdf", ".dxf", ".dwg"}
 ROLES = {"topology": "result/topology.json", "manifest": "result/manifest.json",
          "discovery": "discovery.json", "result": "result/result.json", "task": "task.json"}
 
@@ -52,13 +52,6 @@ def _convert_dwg(source, directory):
     return target
 
 
-def _image_size(source):
-    from PIL import Image
-
-    with Image.open(source) as image:
-        return list(image.size)
-
-
 def discover(source, reference_sources=None, label_pattern=None):
     """Bind one drawing and return a task_id with its page or layout inventory."""
     original = _source_path(source)
@@ -69,13 +62,11 @@ def discover(source, reference_sources=None, label_pattern=None):
     drawing = original
     if original.suffix.lower() == ".pdf":
         inventory = pdf_candidates(original, directory)
-    elif original.suffix.lower() in (".dxf", ".dwg"):
+    else:
         if original.suffix.lower() == ".dwg":
             drawing = _convert_dwg(original, directory)
         inventory = cad_candidates(drawing, label_pattern)
         inventory["drawing"] = str(drawing)
-    else:
-        inventory = {"mode": "image", "image_size_px": _image_size(original)}
     write_json(directory / "task.json", {"source": str(original), "drawing": str(drawing),
                                          "references": {name: str(path) for name, path in references.items()}})
     write_json(directory / "discovery.json", inventory)
@@ -167,9 +158,7 @@ def _mode(task, config):
         return mode
     if suffix == ".pdf":
         return "pdf"
-    if suffix in (".dxf", ".dwg"):
-        return "cad_segmented"
-    return "manual_image"
+    return "cad_segmented"
 
 
 def extract(task_id, config=None):
@@ -178,10 +167,10 @@ def extract(task_id, config=None):
     task = read_json(directory / "task.json")
     config = dict(config or {})
     mode = _mode(task, config)
-    if mode in ("manual_pdf", "manual_image"):
+    if mode == "manual_pdf":
         manifest = config.get("manifest")
         if not isinstance(manifest, dict):
-            raise ValueError("Manual modes need extraction.manifest as an object.")
+            raise ValueError("manual_pdf needs extraction.manifest as an object.")
     elif mode == "pdf":
         manifest = _pdf_manifest(Path(task["source"]), config, directory)
     elif mode in ("cad_polyline", "cad_segmented"):

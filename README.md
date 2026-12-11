@@ -1,6 +1,6 @@
 # 光伏电气拓扑提取（精简版）
 
-从整册光伏施工图（PDF 图册、DXF/DWG、位图）提取 **逆变器 → MPPT → 组串 → 组件** 关系，一次配置、一次提取、直接落盘。
+从整册光伏施工图（PDF 图册、DXF/DWG）提取 **逆变器 → MPPT → 组串 → 组件** 关系，一次配置、一次提取、直接落盘。
 
 本版本只保留基础流程：**discover → extract → compile → write**。没有门禁、复核、审计、任务锁、版本号、指纹、幂等与严格配置校验。原图证据字段（`source_ref`）作为数据保留，但不做校验或复核。
 
@@ -34,7 +34,7 @@ python3 -m pip install -r requirements.txt       # 提取与编译
 python3 -m pip install -r requirements-mcp.txt   # 额外安装 MCP 服务端
 ```
 
-DWG 输入需要 LibreDWG 的 `dwg2dxf`；DXF、PDF、位图不需要外部二进制。
+DWG 输入需要 LibreDWG 的 `dwg2dxf`；DXF 与 PDF 不需要外部二进制。
 
 ## MCP 注册
 
@@ -53,12 +53,12 @@ cwd = "/path/to/pv-string-topology"
 
 | 字段 | 内容 |
 |---|---|
-| `mode` | `pdf` / `cad_polyline` / `cad_segmented` / `manual_pdf` / `manual_image`；省略时 PDF 用 `pdf`，CAD 用 `cad_segmented` |
+| `mode` | `pdf` / `cad_polyline` / `cad_segmented` / `manual_pdf`；省略时 PDF 用 `pdf`，CAD 用 `cad_segmented` |
 | `scope.regions` | 提取区列表；带 `parameters` 的区域会被提取，`pages`/`layout` 指定位置，`bounds_pt`/`bounds` 可覆盖整页/整布局 |
 | `parameters` | 具名提取参数组，按画法填写 |
 | `calibration` | PDF 的 `glyph_distance`、`access_tables` |
 | `glyph_map` | 描边字形串标的映射对象（`label.style` 非 `native_text` 时） |
-| `manifest` | 手工模式（`manual_pdf` / `manual_image`）直接提交的清单 |
+| `manifest` | `manual_pdf` 直接提交的清单 |
 
 ### 矢量 PDF
 
@@ -97,8 +97,8 @@ cwd = "/path/to/pv-string-topology"
 ### 手工清单
 
 ```json
-{"mode": "manual_image", "manifest": {
-  "source": {"name": "manual.png", "coordinate_frame": "image_px",
+{"mode": "manual_pdf", "manifest": {
+  "source": {"name": "manual.pdf", "coordinate_frame": "drawing_xy",
              "inverter_groups": [{"group_id": "A", "inverter_id": "INV-A"}]},
   "inventory": {"type": "explicit", "modules": [
     {"module_id": "M1", "bbox": [0, 0, 10, 4]},
@@ -131,7 +131,7 @@ cwd = "/path/to/pv-string-topology"
 - 不做结构校验、门禁、整册复核与审计：输出是否正确只取决于输入的清单和参数。
 - `source_ref` 只作为数据保留，不核对原图、页码或图元是否存在。
 - 无任务锁与幂等：同一任务不要并发调用 `extract`。
-- DWG 需要 `dwg2dxf`；位图不自动识别，只接受手工清单。
+- 输入只支持 PDF、DXF、DWG；DWG 需要 `dwg2dxf`。位图输入已移除。
 
 ## 测试
 

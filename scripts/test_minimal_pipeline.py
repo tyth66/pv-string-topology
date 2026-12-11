@@ -4,6 +4,7 @@ from pathlib import Path
 
 import ezdxf
 import pymupdf
+from PIL import Image
 
 import minimal_pipeline as pipeline
 
@@ -34,7 +35,7 @@ def wiring_config():
 
 def manual_manifest():
     return {
-        "source": {"name": "manual.png", "coordinate_frame": "image_px",
+        "source": {"name": "manual.pdf", "coordinate_frame": "drawing_xy",
                    "inverter_groups": [{"group_id": "A", "inverter_id": "INV-A"}]},
         "inventory": {"type": "explicit", "modules": [
             {"module_id": "M1", "bbox": [0, 0, 10, 4]},
@@ -115,6 +116,11 @@ class PipelineTests(unittest.TestCase):
         found = pipeline.discover("book.pdf")
         with self.assertRaises(ValueError):
             pipeline.read_artifact(found["task_id"], "audit")
+
+    def test_bitmap_input_is_rejected(self):
+        Image.new("RGB", (8, 8), "white").save(self.root / "scan.png")
+        with self.assertRaisesRegex(ValueError, "Unsupported drawing format"):
+            pipeline.discover("scan.png")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 ---
 name: pv-string-topology
-description: 从 PDF 图册、DXF、DWG 或位图一次性提取光伏电气拓扑（逆变器、MPPT、组串、组件），只保留 discover → extract → read_artifact 的基础流程。
+description: 从 PDF 图册、DXF 或 DWG 一次性提取光伏电气拓扑（逆变器、MPPT、组串、组件），只保留 discover → extract → read_artifact 的基础流程。
 ---
 
 # 光伏电气拓扑提取（精简版）

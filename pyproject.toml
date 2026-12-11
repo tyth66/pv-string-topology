@@ -4,7 +4,7 @@
 [project]
 name = "pv-string-topology"
 version = "0.1.0"
-description = "从 PDF、DXF、DWG 或位图一次性提取光伏电气拓扑的精简 MCP 服务"
+description = "从 PDF、DXF 或 DWG 一次性提取光伏电气拓扑的精简 MCP 服务"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
