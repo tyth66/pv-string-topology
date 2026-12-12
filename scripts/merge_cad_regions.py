@@ -44,5 +44,5 @@ def merge_cad_regions(regions, manifests):
             routes.append(route)
         for issue in manifest["unresolved"]:
             issues.append({**rename_issue_ids(issue, renamed), "region_id": rid})
-    return {"schema_version": "1.0", "source": source, "inventory": {"type": "explicit", "modules": modules},
+    return {"source": source, "inventory": {"type": "explicit", "modules": modules},
             "labels": labels, "routes": routes, "unresolved": issues}

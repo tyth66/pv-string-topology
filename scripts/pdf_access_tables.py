@@ -108,7 +108,7 @@ def parse_access_page(page, data_x_bounds, row_tolerance, column_tolerance, inve
                                            "string_id": sid, "source_ref": ref(tag), "candidates": list(map(ref, options))})
                 rows.append(row)
     if not rows:
-        issues.append({"description": "No supported PDF access-table entries found; check the row-label layout or use reviewed_access.", "source_ref": page_ref})
+        issues.append({"description": "No supported PDF access-table entries found; check the row-label layout.", "source_ref": page_ref})
     return {"page": page["page"], "source_ref": page_ref, "inverters": inverters, "mppt_inventory": mppt_inventory,
             "rows": rows, "unresolved": issues}
 

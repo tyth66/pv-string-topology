@@ -1,23 +1,18 @@
 """Verify triangulated cable paths preserve source identity and ambiguous junctions."""
 from argparse import Namespace
-import copy
 from math import dist
-from pathlib import Path
-import tempfile
 import unittest
 
-from PIL import Image
 import pymupdf
 from shapely.geometry import box
 
 from extract_pdf_linework import color_in, extract
 from extract_pdf_strings import (associate_labels, build_manifest, module_outlines, native_labels,
-                                 prepare_region, region_labels, validate_calibration)
-from inspect_source import pdf_page, source_info
+                                 prepare_region, region_labels)
+from inspect_source import pdf_page
 from pdf_access_tables import attach_pdf_access, parse_access_page
 from pdf_glyph_runs import fragmented_runs, glyph_runs, record_fragments, record_glyph
 from pdf_split_shapes import rectangle_outlines
-from render_pdf_source_overlay import render
 
 
 def strip(start, end):
@@ -107,51 +102,7 @@ class PdfLineworkTests(unittest.TestCase):
         self.assertIn((30, 20), merged["points_pt"])
         self.assertEqual(separate["seqnos"], [3])
 
-    def test_calibration_validation_reports_missing_and_out_of_range_fields(self):
-        config = {
-            "glyph_distance": .1,
-            "regions": [{
-                "page": 1, "bounds_pt": [0, 0, 10, 10],
-                "module": {"size_pt": [2, 4], "stroke": [0, 0, 0], "size_tolerance_pt": .1},
-                "cable": {"encoding": "filled-triangles", "fill": [[0, 0, 0]], "width_range": [0, 2],
-                          "min_span": 1, "join_tolerance": .1},
-                "label": {"prefix_glyphs": 2, "serial_glyphs": [1, 2], "dash_width_pt": [1, 2],
-                          "dash_max_height_pt": .5, "glyph_height_pt": [2, 5], "reach_pt": 5,
-                          "baseline_tolerance_pt": 1, "match_distance_pt": 5, "match_margin_pt": 1,
-                          "fills": [[1, 0, 0]]},
-            }],
-        }
-        validate_calibration(config)
-        broken = copy.deepcopy(config)
-        broken["glyph_distance"] = 1.5
-        with self.assertRaisesRegex(ValueError, "glyph_distance"):
-            validate_calibration(broken)
-        broken = copy.deepcopy(config)
-        del broken["regions"][0]["label"]["match_distance_pt"]
-        with self.assertRaisesRegex(ValueError, "match_distance_pt"):
-            validate_calibration(broken)
-        broken = copy.deepcopy(config)
-        broken["regions"][0]["module"].pop("stroke")
-        with self.assertRaisesRegex(ValueError, "stroke"):
-            validate_calibration(broken)
-
-    def test_native_text_calibration_and_label_association(self):
-        config = {
-            "glyph_distance": .1,
-            "regions": [{
-                "page": 1, "bounds_pt": [0, 0, 10, 10],
-                "module": {"size_pt": [2, 4], "stroke": [0, 0, 0], "size_tolerance_pt": .1},
-                "cable": {"encoding": "filled-triangles", "fill": [[0, 0, 0]], "width_range": [0, 2],
-                          "min_span": 1, "join_tolerance": .1},
-                "label": {"style": "native_text", "id_pattern": r"([A-Za-z0-9]+)\(([0-9]+)\)",
-                          "match_distance_pt": 5, "match_margin_pt": 1},
-            }],
-        }
-        validate_calibration(config)
-        broken = copy.deepcopy(config)
-        del broken["regions"][0]["label"]["id_pattern"]
-        with self.assertRaisesRegex(ValueError, "id_pattern"):
-            validate_calibration(broken)
+    def test_native_text_label_association(self):
         region = {
             "page": 1,
             "routes": [{"source_polyline_pt": [[0, 0], [10, 0]], "source_ref": {"seqnos": [1]}}],
@@ -201,7 +152,6 @@ class PdfLineworkTests(unittest.TestCase):
                   "label": {"style": "outlined_text", "id_pattern": r"(K[79])", "glyph_height_pt": [5, 9],
                             "baseline_tolerance_pt": .4, "character_gap_pt": 2,
                             "match_distance_pt": 6, "match_margin_pt": 1}}
-        validate_calibration({"glyph_distance": .01, "regions": [region]})
         atlas = []
         labels = region_labels({"page": 1, "paths": paths[::-1]}, region, bounds, atlas, .01)
         self.assertCountEqual([label["source_ref"]["seqnos"] for label in labels], [[0, 1], [2, 3], [4, 5]])
@@ -234,7 +184,6 @@ class PdfLineworkTests(unittest.TestCase):
             "label": {"style": "native_text", "id_pattern": r"(Q\d+)",
                       "match_distance_pt": 5, "match_margin_pt": 1},
         }
-        validate_calibration({"glyph_distance": .1, "regions": [region]})
         exclusions = region["module"].pop("exclude_outlines")
         prepared = prepare_region(drawing, {}, region, 0, [], .1)
         self.assertEqual(len(prepared["modules"]), 2)
@@ -671,26 +620,6 @@ class PdfLineworkTests(unittest.TestCase):
         self.assertEqual((access["mppt"], access["terminal"]), ("MPPT7", None))
         self.assertEqual({claim["terminal"] for claim in access["claims"]}, {"2", "3"})
         self.assertTrue(all(claim["terminal_source_ref"]["page"] == 2 for claim in access["claims"]))
-
-    def test_source_overlay_uses_rotated_display_coordinates_and_crop_origin(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            path = root / "drawing.pdf"
-            with pymupdf.open() as doc:
-                page = doc.new_page(width=60, height=80)
-                page.set_rotation(90)
-                doc.save(path)
-            manifest = {
-                "source": {**source_info(path), "regions": [
-                    {"page": 1, "bounds_pt": [10, 20, 50, 40], "offset_x_pt": 0, "page_height_pt": 60}]},
-                "inventory": {"modules": []},
-                "routes": [{"source_ref": {"page": 1}, "source_polyline_pt": [[15, 25], [30, 25]]}],
-            }
-            render(path, manifest, [], root / "out", 80)
-            with Image.open(root / "out" / "source-page-01.png") as im:
-                red, green, blue = im.getpixel((30, 10))
-                self.assertGreater(red - green, 80)
-                self.assertEqual(im.getpixel((30, 30)), (255, 255, 255))
 
     def test_fragmented_three_dashes_requires_the_three_anchors(self):
         def piece(seq, x, y, width, height):

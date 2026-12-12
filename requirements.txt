@@ -6,5 +6,3 @@ Pillow>=10,<13
 shapely>=2.0,<3
 # Scanned PDF contour and wire extraction
 opencv-python-headless>=4.10,<5
-# Optional CAD source-overlay rendering
-matplotlib>=3.8,<4

@@ -14,7 +14,7 @@ from ezdxf import recover
 from shapely.geometry import LineString, Point, Polygon, box
 from shapely.strtree import STRtree
 
-from compile_topology import compile_file, topology_output_paths, write_json
+from minimal_compile import write_json
 from inspect_source import source_info
 from linework_chains import endpoint_chains, interior_passages
 
@@ -205,29 +205,22 @@ def parser_for():
     return parser
 
 
-def run(args):
+def build_manifest(args):
+    """Scan one layout region and return its extraction manifest."""
     pattern = re.compile(args.label_pattern)
     if "group" not in pattern.groupindex:
-        raise SystemExit("--label-pattern requires a named group called group")
-    x0, y0, x1, y1 = args.bounds
-    positive = (*args.module_size, args.size_tolerance, args.join_tolerance, args.min_intersection,
-                args.max_center_offset, args.match_distance, args.match_margin)
-    if (not all(isfinite(v) for v in args.bounds) or not (x0 < x1 and y0 < y1)
-            or not all(isfinite(v) and v > 0 for v in positive) or args.module_size[0] > args.module_size[1]
-            or not 0 <= args.wire_color <= 256 or args.min_members < 1):
-        raise SystemExit("Use ordered bounds and sizes, positive tolerances and a valid ACI color")
+        raise ValueError("--label-pattern requires a named group called group")
     doc, audit = recover.readfile(args.drawing)
     layout = doc.layout(args.layout)
     modules, anchors, segments, handles, issues = scan(layout, args, pattern)
     diagnostics = [{"kind": "dxf_audit", "message": item.message} for item in audit.errors]
     if not modules or not anchors or not segments:
-        raise SystemExit("Selected region must contain modules, cable segments and string labels")
+        raise ValueError("Selected region must contain modules, cable segments and string labels")
     labels = [label for _, label in anchors]
     if any(n > 1 for n in Counter(l["string_id"] for l in labels).values()):
-        raise SystemExit("Duplicate string IDs in selected region. Inspect overlapping drawing views.")
+        raise ValueError("Duplicate string IDs in selected region. Inspect overlapping drawing views.")
     routes = trace(modules, anchors, segments, handles, args, issues)
     manifest = {
-        "schema_version": "1.0",
         "source": {"name": args.drawing.name, **source_info(args.drawing), "coordinate_frame": "drawing_xy",
                    "layout": layout.name, "crop_xy": args.bounds, "insunits_code": doc.units,
                    "diagnostics": diagnostics,
@@ -247,13 +240,25 @@ def run(args):
         manifest["source"]["module_block"] = args.module_block
         manifest["source"]["geometry_evidence"] = (
             f"One dimension-matched outline transformed from each {args.module_block} INSERT on {args.module_layer}.")
+    return manifest
+
+
+def run(args):
+    x0, y0, x1, y1 = args.bounds
+    positive = (*args.module_size, args.size_tolerance, args.join_tolerance, args.min_intersection,
+                args.max_center_offset, args.match_distance, args.match_margin)
+    if (not all(isfinite(v) for v in args.bounds) or not (x0 < x1 and y0 < y1)
+            or not all(isfinite(v) and v > 0 for v in positive) or args.module_size[0] > args.module_size[1]
+            or not 0 <= args.wire_color <= 256 or args.min_members < 1):
+        raise SystemExit("Use ordered bounds and sizes, positive tolerances and a valid ACI color")
+    manifest = build_manifest(args)
     try:
         args.out_dir.mkdir(parents=True)
     except FileExistsError:
         raise SystemExit("--out-dir must be a new directory") from None
     path = args.out_dir / "extraction_manifest.json"
     write_json(path, manifest)
-    return compile_file(path, topology_output_paths(args.out_dir))
+    return 0
 
 
 def main():

@@ -9,7 +9,6 @@ import ezdxf
 from inspect_source import inspect_dxf
 from merge_cad_regions import merge_cad_regions
 from read_dxf_access_tables import apply_access_tables, attach_access_tables, extract_tables
-from review_dxf_candidates import propose
 
 
 class AccessTableTests(unittest.TestCase):
@@ -193,66 +192,6 @@ class AccessTableTests(unittest.TestCase):
         for candidate in merged["candidates"]:
             self.assertEqual(candidate["cell_y_range"], (0, 20))
             self.assertEqual(len(candidate["boundary_handles"]), 2)
-
-    def test_review_proposal_uses_source_intersection_order(self):
-        modules = [
-            {"module_id": "first", "polygon": [[5, -1], [7, -1], [7, 7], [5, 7]]},
-            {"module_id": "second", "polygon": [[11, -1], [13, -1], [13, 1], [11, 1]]},
-        ]
-        manifest = {
-            "inventory": {"modules": modules},
-            "labels": [{"string_id": "G-1", "group_id": "G", "expected_count": 2}],
-            "routes": [],
-            "unresolved": [{
-                "label_candidates": [{"string_id": "G-1"}],
-                "candidate_paths": [{
-                    "source_line_handle": "wire", "terminal_handles": ["positive", "negative"],
-                    "direction_basis": "verified_polarity", "direction_evidence": "Named end blocks",
-                    "source_polyline_xy": [[0, 0], [18, 0], [18, 10], [7.5, 10], [7.5, 1]],
-                    "module_intersections": [{"module_id": "first", "stations": [5, 7]},
-                                             {"module_id": "second", "stations": [11, 13]}],
-                }],
-            }],
-        }
-        table = {"tables": [{"group_id": "G", "header_handle": "header", "rows": [
-            {"string_id": "G-1", "count_candidates": [{"count": 2}]}
-        ]}]}
-        result = propose(manifest, table)["wire"]
-        self.assertEqual(result["ordered_module_ids"], ["first", "second"])
-        self.assertEqual(result["direction_basis"], "verified_polarity")
-        self.assertEqual(result["direction_evidence"], "Named end blocks")
-
-    def test_review_proposal_excludes_modules_owned_by_locked_routes(self):
-        modules = [
-            {"module_id": mid, "polygon": [[x, 0], [x + 4, 0], [x + 4, 2], [x, 2]]}
-            for mid, x in (("A", 0), ("B", 8), ("N", 16))
-        ]
-        manifest = {
-            "inventory": {"modules": modules},
-            "labels": [{"string_id": "G-1", "group_id": "G", "expected_count": 2}],
-            "routes": [{"string_id": "L-1", "source_line_handle": "locked",
-                        "source_polyline_xy": [[8, 1], [12, 1]],
-                        "ordered_module_ids": ["B"]}],
-            "unresolved": [{
-                "label_candidates": [{"string_id": "G-1"}],
-                "candidate_paths": [{
-                    "source_line_handle": "wire", "terminal_handles": [],
-                    "source_polyline_xy": [[0, 1], [20, 1]],
-                    "module_intersections": [
-                        {"module_id": "B", "center_offset": 0.0, "stations": [8, 12]},
-                        {"module_id": "N", "center_offset": 0.0, "stations": [16, 20]},
-                        {"module_id": "A", "center_offset": 0.0, "stations": [0, 4]},
-                    ],
-                }],
-            }],
-        }
-        table = {"tables": [{"group_id": "G", "header_handle": "header", "rows": [
-            {"string_id": "G-1", "count_candidates": [{"count": 2}]}
-        ]}]}
-        result = propose(manifest, table)["wire"]
-        self.assertEqual(result["ordered_module_ids"], ["A", "N"])
-        excluded, = result["excluded_bridge_intersections"]
-        self.assertEqual((excluded["module_id"], excluded["owner"]), ("B", "L-1"))
 
     def test_layout_text_search_finds_count_layer_with_full_width_digits(self):
         doc = ezdxf.new()

@@ -15,8 +15,7 @@ from shapely.geometry import LineString, Point, box
 from discover_topology import cad_candidates
 from extract_dxf_segmented import scan, trace
 from extract_dxf_strings import match_routes
-from inspect_source import source_info
-from render_dxf_source_overlay import render
+from minimal_compile import compile_manifest
 
 
 class DxfExtractionTests(unittest.TestCase):
@@ -155,26 +154,6 @@ class DxfExtractionTests(unittest.TestCase):
             self.assertEqual(route["direction_basis"], "canonical")
             self.assertEqual(route["terminal_handles"], [])
 
-    def test_dxf_overlay_renders_module_outlines_and_routes(self):
-        doc = ezdxf.new()
-        doc.modelspace().add_lwpolyline([(0, 0), (10, 0), (10, 5), (0, 5)],
-                                        close=True, dxfattribs={"layer": "modules"})
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            drawing = root / "overlay.dxf"
-            doc.saveas(drawing)
-            manifest = {
-                "source": {"name": "overlay.dxf", "sha256": source_info(drawing)["sha256"],
-                           "layout": "Model", "coordinate_frame": "drawing_xy",
-                           "crop_xy": [0, 0, 10, 5]},
-                "inventory": {"modules": [{"module_id": "M1",
-                                           "polygon": [[1, 1], [9, 1], [9, 4], [1, 4]]}]},
-                "routes": [{"string_id": "A-1", "source_polyline_xy": [[1, 2.5], [9, 2.5]]}],
-            }
-            output = render(drawing, manifest, root / "overlay", 200)
-            self.assertTrue(output.is_file())
-            self.assertGreater(output.stat().st_size, 1000)
-
     def test_discovery_keeps_insert_anchor_samples(self):
         doc = ezdxf.new()
         doc.blocks.new("terminal")
@@ -258,14 +237,12 @@ class DxfExtractionTests(unittest.TestCase):
             self.assertEqual(clipped["entity_bounds"], [470, 0, 570, 180])
             self.assertEqual(clipped["source_ref"]["entity_handles"], [handles[-1]])
             output_dir = Path(directory) / "topology"
-            bundled = subprocess.run([*command, "--out-dir", str(output_dir)], check=True, capture_output=True, text=True)
+            subprocess.run([*command, "--out-dir", str(output_dir)], check=True, capture_output=True, text=True)
             repeated = subprocess.run([*command, "--out-dir", str(output_dir)], capture_output=True, text=True)
             self.assertNotEqual(repeated.returncode, 0)
-            self.assertEqual((output_dir / "extraction_manifest.json").read_text(encoding="utf-8"), proc.stdout)
-            self.assertEqual(json.loads(bundled.stdout)["status"], "complete")
-            self.assertTrue((output_dir / "topology_preview.svg").read_text(encoding="utf-8").startswith("<svg"))
-            report = json.loads((output_dir / "validation_report.json").read_text(encoding="utf-8"))
-            self.assertEqual(report["summary"]["series_edge_count"], 2)
+            saved = json.loads((output_dir / "extraction_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved, json.loads(proc.stdout))
+            self.assertEqual(compile_manifest(saved)["summary"]["series_edge_count"], 2)
             other_label = model.add_text("QA01-02（3）", dxfattribs={
                 "layer": "cables", "insert": (150, 108), "height": 14,
             })

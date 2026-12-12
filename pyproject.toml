@@ -4,7 +4,7 @@
 [project]
 name = "pv-string-topology"
 version = "0.1.0"
-description = "从 PDF、DXF、DWG 或位图提取整册光伏电气拓扑的技能包与本地 MCP 服务"
+description = "按页面或布局从 PDF、DXF 或 DWG 提取光伏电气拓扑的 MCP 服务"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -24,7 +24,6 @@ dependencies = [
   "Pillow>=10,<13",
   "shapely>=2.0,<3",
   "opencv-python-headless>=4.10,<5",
-  "matplotlib>=3.8,<4",
 ]
 
 [project.optional-dependencies]
