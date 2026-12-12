@@ -147,8 +147,12 @@ def region_labels(page, region, bounds, atlas=None, glyph_tolerance=None):
         for item in config["labels"]:
             if not scope.intersects(box(*item["bbox"])):
                 continue
+            group_id = item.get("group_id") or item["id"].rsplit("-", 1)[0]
             label = {"source_ref": {**source_ref, "bbox": item["bbox"], "manual": True},
-                     "label_text": item["id"], "native": True, "parsed_id": item["id"]}
+                     "label_text": item["id"], "native": True, "parsed_id": item["id"],
+                     "group_id": group_id,
+                     "inverter_claims": [{"inverter_id": item.get("inverter_id") or group_id,
+                                          "source": "manual_label"}]}
             if item.get("count"):
                 label["plan_count"] = int(item["count"])
             labels.append(label)
@@ -640,6 +644,8 @@ def build_manifest(prepared, glyph_map):
             evidence = f"PDF page {page}, label bbox {ref.get('bbox')}."
         label = {"string_id": sid, "group_id": group, "expected_count": None, "source_ref": ref,
                  "evidence": evidence}
+        if reading is not None and reading.get("inverter_claims"):
+            label["inverter_claims"] = reading["inverter_claims"]
         if raw is not None:
             label["label_text"] = raw
         if reading is not None and ("plan_count" in reading or "plan_mppt" in reading):

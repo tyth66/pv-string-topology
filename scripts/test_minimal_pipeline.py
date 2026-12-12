@@ -190,6 +190,8 @@ class PipelineTests(unittest.TestCase):
         topology = pipeline.read_artifact(task, "topology")
         self.assertEqual(topology["strings"][0]["string_id"], "A-01")
         self.assertEqual(topology["strings"][0]["label_text"], "A-01")
+        self.assertEqual(topology["strings"][0]["group_id"], "A")
+        self.assertEqual(topology["summary"]["strings_with_inverter"], 1)
 
     def test_unlabeled_routes_get_label_candidates(self):
         unlabeled_pdf(self.root / "book.pdf")

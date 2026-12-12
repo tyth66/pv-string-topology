@@ -69,6 +69,8 @@ read_artifact(task_id, role)        读取 topology / manifest / discovery / uni
 
 用 `read_artifact(task, "labels")` 读取；用 `view_unit(task, unit, bbox)` 看标签裁片；把 `[{id, bbox, count}]` 写进该单元的 `classify_units` 决定，再跑 `extract`，合成 ID 就会被真实串号替换。
 
+manual 标签会自动从 `id` 前缀推导组和逆变器：`12NB1-01` → `group_id=12NB1`、`inverter_id=12NB1`；也可显式给 `group_id`/`inverter_id` 覆盖。这样 168 P7 的 98 条真实串会生成 98 条逆变器连接，MPPT 仍留空（该册无接入表）。
+
 `access` 单元通常标为 `reference`，可以在分诊里直接携带表规格：
 
 ```json
