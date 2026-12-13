@@ -27,7 +27,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-mcp = ["mcp>=1.30,<2"]
+mcp = ["mcp>=1.30,<2", "matplotlib>=3.7,<4"]
 
 [tool.uv]
 # 本仓库不是可安装包：uv 仅创建环境并安装依赖，不构建项目本身。

@@ -343,12 +343,17 @@ def prepare_region(page, source, region, x_offset, atlas, glyph_tolerance, multi
         width_trials.sort(key=lambda item: (item["unassigned"], item["shared_components"], item["axes_with_crossings"]))
 
     labels = region_labels(page, region, bounds, atlas, glyph_tolerance)
+    if region.get("labels"):
+        additions = region_labels(page, {**region, "label": {"style": "manual", "labels": region["labels"]}}, bounds)
+        replaced = [box(*entry["source_ref"]["bbox"]) for entry in additions]
+        labels = [entry for entry in labels if not any(
+            patch.intersects(box(*entry["source_ref"]["bbox"])) for patch in replaced)] + additions
     label_style = region["label"].get("style")
     if not labels and (modules or routes or OUTLINE_CROPS.keys() & region["label"].keys()):
         detail = {"native_text": "native text labels",
                   "outlined_text": "outlined label runs; check fills, glyph_height_pt, character_gap_pt and baseline_tolerance_pt"
                   }.get(label_style, "label glyph runs; check label colors, prefix_glyphs and glyph_height_pt")
-        issues.append({"description": f"Page {number} has no {detail} in the calibrated crop.",
+        issues.append({"description": f"Page {number} has no {detail} in the calibrated crop.", "reason": "no_labels",
                        "source_ref": {"page": number, "region_id": region_id, "bounds_pt": bounds}})
 
     return {
@@ -425,7 +430,7 @@ def read_access_tables(source_path, config, *, tables_only=False):
                 raise ValueError(f"Access-table page must be in 1..{len(table_doc)}: {number}")
             tables.append(parse_access_page(pdf_page(table_doc[number - 1], detailed=True),
                                             table["data_x_bounds_pt"], table["row_tolerance_pt"],
-                                            table["column_tolerance_pt"], table["inverter_id_pattern"],
+                                            table["column_tolerance_pt"], table.get("inverter_id_pattern"),
                                             table.get("title", "逆变器接入表格"), table_source,
                                             table.get("divider_fill"),
                                             table.get("divider_max_width_pt", 1.0)))
@@ -464,7 +469,7 @@ def prepare(source_path, config, output, *, quiet=False):
                 regions.append(prepare_raster_region(document[number - 1], page, region, page_offset, atlas,
                                                      config["glyph_distance"]))
             else:
-                regions.append(prepare_region(page, source, region, page_offset, atlas, config.get("glyph_distance"),
+                regions.append(prepare_region(page, source, region, page_offset, atlas, config.get("glyph_distance", .25),
                                               duplicates[number] > 1))
     tables = read_access_tables(source_path, config)
     try:
@@ -505,7 +510,8 @@ def associate_labels(region, glyph_map, issues):
         ref = label["source_ref"]
         token = label.get("label_text") or glyph_text(label["glyphs"], glyph_map)
         label = {**label, "label_text": token}
-        point = box(*ref["bbox"]).centroid
+        bounds = box(*ref["bbox"])
+        point = bounds.centroid
         rank = sorted((lines[i].distance(point), int(i))
                       for i in index.query(point, predicate="dwithin", distance=reach + margin))
         close = [(d, i) for d, i in rank if d == rank[0][0] or d - rank[0][0] < margin]
@@ -519,18 +525,25 @@ def associate_labels(region, glyph_map, issues):
             label["plan_count"] = int(parsed[2])
         if not label_id or not fits:
             tied = [(d, i) for d, i in close if d <= reach]
-            observed = [routes[i].get("ordered_module_ids", []) for _, i in tied]
             count = label.get("plan_count")
+            external = not rank and label_id and count is not None
+            if external:
+                rank = sorted((lines[idx].distance(bounds), int(idx))
+                              for idx in index.query(bounds, predicate="dwithin", distance=reach + margin))
+                if len(rank) == 1 and rank[0][0] <= reach:
+                    tied = rank
+            observed = [routes[i].get("ordered_module_ids", []) for _, i in tied]
             issue = {"description": f"Page {region['page']} label or cable match requires review.",
                      "reason": "pdf_label_route_match", "label_text": token, "source_ref": ref,
                      "candidate_paths": [{"distance_pt": d, "member_count": len(routes[i].get("ordered_module_ids", [])),
                                           **routes[i]["source_ref"]} for d, i in (tied or rank[:2])]}
-            if (label_id and count is not None and len(tied) > 1 and all(observed)
+            if (label_id and count is not None and (external or len(tied) > 1) and all(observed)
                     and not any(routes[i].get("ambiguous_crossings") for _, i in tied)
                     and len({mid for ids in observed for mid in ids}) == sum(map(len, observed))):
                 matches = [i for (_, i), ids in zip(tied, observed) if len(ids) == count]
                 if len(matches) == 1:
-                    label["match_evidence"] = {"method": "unique_nearby_declared_count",
+                    method = "unique_bbox_declared_count" if external else "unique_nearby_declared_count"
+                    label["match_evidence"] = {"method": method,
                                                "declared_count": count, "candidates": issue["candidate_paths"]}
                     pending[matches[0]].append((label, issue))
                     continue
@@ -617,8 +630,6 @@ def add_raster_manifest_rows(region, glyph_map, labels, routes, issues):
 def build_manifest(prepared, glyph_map):
     issues, linked, modules, source_regions = [], [], [], []
     labels, routes = [], []
-    ownership = Counter(mid for region in prepared["regions"] for route in region["routes"]
-                        for mid in route["ordered_module_ids"])
     geometry_verified = True
     for region in prepared["regions"]:
         issues.extend(region["unresolved"])
@@ -638,14 +649,10 @@ def build_manifest(prepared, glyph_map):
             continue
         matched = associate_labels(region, glyph_map, issues)
         for i, route in enumerate(region["routes"]):
-            if any(ownership[mid] > 1 for mid in route["ordered_module_ids"]):
-                issues.append({"description": "Multiple PDF cable axes claim at least one component.",
-                               "source_ref": route["source_ref"], "candidate_paths": [route]})
-                continue
             chosen = matched.get(i, [])
             label = chosen[0] if len(chosen) == 1 else None
             if label is None:
-                issues.append({"description": "A PDF cable has no uniquely matched string label.",
+                issues.append({"description": "A PDF cable has no uniquely matched string label.", "reason": "missing_label",
                                "source_ref": route["source_ref"], "candidate_labels": chosen})
             linked.append((route, label))
 
@@ -669,7 +676,7 @@ def build_manifest(prepared, glyph_map):
         else:
             raw, ref = reading["label_text"], reading["source_ref"]
             sid = reading["parsed_id"]
-            group = reading.get("group_id") or sid.split("-")[0]
+            group = reading.get("group_id") or (sid.split("-")[0] if "-" in sid else None)
             if names[sid] > 1:
                 location = reading["dash_seqno"] if "dash_seqno" in reading else wire
                 sid = f"{sid}@P{page}-{location}"
@@ -697,6 +704,7 @@ def build_manifest(prepared, glyph_map):
                     label["expected_count"] = claimed
                 else:
                     issues.append({"description": "PDF plan count differs from the traced component count.",
+                                   "reason": "pdf_plan_count",
                                    "string_id": sid, "declared_count": claimed, "traced_count": traced,
                                    "source_ref": ref, "route_source_ref": path["source_ref"]})
             if reading.get("plan_mppt"):
@@ -707,6 +715,7 @@ def build_manifest(prepared, glyph_map):
         labels.append(label)
         if ambiguous := path.get("ambiguous_crossings"):
             issues.append({"description": "PDF route has multiple equally close interior crossings of a component.",
+                           "reason": "ambiguous_crossings",
                            "string_id": sid, "source_ref": path["source_ref"], "candidate_crossings": ambiguous})
             routes.append({"string_id": sid, "status": "membership_only", "member_ids": path["ordered_module_ids"],
                            "trace_evidence": [f"PDF page {page}, cable sequences {seqnos} and interior crossings."],
@@ -716,7 +725,10 @@ def build_manifest(prepared, glyph_map):
             match = reading.get("match_evidence") if reading is not None else None
             evidence = [f"PDF page {page}, cable sequences {seqnos} and ordered interior crossings."]
             if match:
-                evidence.append("One nearby cable matched the printed string count among disjoint candidate paths.")
+                if match["method"] == "unique_bbox_declared_count":
+                    evidence.append("Only one cable was near the label bounds and matched the printed module count.")
+                else:
+                    evidence.append("One nearby cable matched the printed string count among disjoint candidate paths.")
                 label["match_evidence"] = match
             routes.append({"string_id": sid, "status": "inferred" if match else "traced", "direction_basis": "canonical",
                            "trace_evidence": evidence, **path})

@@ -391,6 +391,33 @@ class PdfLineworkTests(unittest.TestCase):
         self.assertEqual([row["parsed_id"] for row in matched[1]], ["A-2"])
         self.assertIn("A-1", issues[-1]["label_text"])
 
+    def test_external_label_requires_one_unclaimed_cable_and_matching_count(self):
+        route = {"source_ref": {"page": 1, "seqnos": [10]}, "source_polyline_pt": [[44, 0], [44, 20]],
+                 "ordered_module_ids": ["a", "b"]}
+        label = {"label_text": "AB01-02-MTTP3-02", "source_ref": {"page": 1, "bbox": [0, 8, 36, 12]}}
+        region = {"page": 1, "routes": [route], "labels": [label],
+                  "calibration": {"label": {"style": "fragmented_three_dashes", "match_distance_pt": 12,
+                                            "match_margin_pt": 1}}}
+        issues = []
+        matched = associate_labels(region, {}, issues)
+        self.assertFalse(issues)
+        reading, = matched[0]
+        self.assertEqual(reading["parsed_id"], "AB01-02")
+        self.assertEqual(reading["match_evidence"]["method"], "unique_bbox_declared_count")
+        self.assertEqual(reading["match_evidence"]["candidates"][0]["distance_pt"], 8)
+
+        for routes in ([{**route, "ordered_module_ids": ["a"]}], [{**route, "ambiguous_crossings": [1]}],
+                       [{**route, "source_polyline_pt": [[50, 0], [50, 20]]}],
+                       [route, {**route, "source_polyline_pt": [[45, 0], [45, 20]], "ordered_module_ids": ["c"]}]):
+            self.assertFalse(associate_labels({**region, "routes": routes}, {}, []))
+        region["labels"].append({**label, "label_text": "AB01-03-MTTP3-02"})
+        self.assertFalse(associate_labels(region, {}, issues))
+        self.assertEqual(len(issues), 2)
+        region["labels"][1]["source_ref"] = {"page": 1, "bbox": [42, 8, 46, 12]}
+        matched = associate_labels(region, {}, issues)
+        self.assertEqual([item["parsed_id"] for item in matched[0]], ["AB01-03"])
+        self.assertEqual(issues[-1]["label_text"], label["label_text"])
+
     def test_endpoint_chain_keeps_crossing_separate_and_reports_branch(self):
         pairs = [((1, 10), (9, 10)), ((9, 10), (21, 10)), ((15, 2), (15, 18))]
         paths = []

@@ -5,6 +5,79 @@ from itertools import pairwise
 import re
 
 
+def region_spec(region):
+    access = region.get("access")
+    if not isinstance(access, dict):
+        raise ValueError("An access region needs an access table spec object.")
+    spec = dict(access)
+    if "page" in spec and spec["page"] != region["page"]:
+        raise ValueError("The table must be on the classified page.")
+    spec["page"] = region["page"]
+    if "data_x_bounds_pt" not in spec:
+        bounds = region.get("bounds")
+        if bounds is None:
+            raise ValueError("An access region needs bounds or access.data_x_bounds_pt.")
+        spec["data_x_bounds_pt"] = [bounds[0], bounds[2]]
+    missing = [key for key in ("row_tolerance_pt", "column_tolerance_pt") if key not in spec]
+    if missing:
+        raise ValueError(f"PDF access spec is missing {', '.join(missing)}.")
+    return spec
+
+
+def access_rows(table, source_id=None, region_id=None):
+    rows = []
+    for row in table["rows"]:
+        entry = {"string_id": row["string_id"], "group_id": row["group_id"],
+                 "inverter_id": row["group_id"], "mppt": row.get("mppt"), "terminal": row.get("terminal"),
+                 "count": row.get("count"), "source_id": source_id, "region_id": region_id,
+                 "source_ref": row["source_ref"], "label_source_ref": row["source_ref"],
+                 "block_source_ref": row.get("access_block_ref")}
+        for field, key in (("mppt", "mppt_source_ref"), ("terminal", "terminal_source_ref"),
+                           ("count", "count_source_ref")):
+            if key in row:
+                entry[key] = row[key]
+        candidates = [{"field": "terminal", "value": item["terminal"], "source_ref": item["terminal_source_ref"]}
+                      for item in row.get("terminal_candidates") or []]
+        if candidates:
+            entry["candidates"] = candidates
+        rows.append(entry)
+    return rows
+
+
+def clip_to_bounds(page, bounds):
+    x0, y0, x1, y1 = bounds
+
+    def covered(bbox):
+        return x0 <= (bbox[0] + bbox[2]) / 2 <= x1 and y0 <= (bbox[1] + bbox[3]) / 2 <= y1
+
+    def overlaps(bbox):
+        return not (bbox[2] < x0 or x1 < bbox[0] or bbox[3] < y0 or y1 < bbox[1])
+
+    return {**page, "words": [word for word in page["words"] if covered(word["bbox_pt"])],
+            "paths": [path for path in page["paths"] if overlaps(path["bbox_pt"])]}
+
+
+def read_page_access(drawing, spec, source_id=None, region_id=None, bounds=None):
+    import pymupdf
+
+    from inspect_source import pdf_page
+
+    source = {"file": str(drawing), "source_id": source_id, "region_id": region_id}
+    with pymupdf.open(drawing) as document:
+        number = spec["page"]
+        if not 1 <= number <= len(document):
+            raise ValueError(f"Access-table page must be in 1..{len(document)}: {number}")
+        page = pdf_page(document[number - 1], detailed=True)
+    if bounds is not None:
+        page = clip_to_bounds(page, bounds)
+    table = parse_access_page(page, spec["data_x_bounds_pt"], spec["row_tolerance_pt"],
+                              spec["column_tolerance_pt"], spec.get("inverter_id_pattern"),
+                              spec.get("title", "逆变器接入表格"), source, spec.get("divider_fill"),
+                              spec.get("divider_max_width_pt", 1.0))
+    table.update(source_id=source_id, region_id=region_id)
+    return table
+
+
 def pdf_access_specs(config):
     if "access_tables" in config:
         if "access_table" in config:
@@ -25,7 +98,7 @@ def parse_access_page(page, data_x_bounds, row_tolerance, column_tolerance, inve
                 for i in path["items"] if i[0] == "re"
                 and 0 < i[1][2] - i[1][0] < divider_max_width_pt]
     starts = sorted({w["bbox_pt"][1] for w in words if w["text"] == title})
-    inverter_label = re.compile(inverter_id_pattern)
+    inverter_label = re.compile(inverter_id_pattern) if inverter_id_pattern is not None else None
     inverters, mppt_inventory, rows, issues = [], [], [], []
 
     def center(word, axis):
@@ -37,15 +110,33 @@ def parse_access_page(page, data_x_bounds, row_tolerance, column_tolerance, inve
 
     page_ref = {**(source or {}), "page": page["page"]}
 
+    if not starts:
+        issues.append({"description": f"PDF access-table header title {title!r} matches no word in the region; "
+                                     "check the printed header and the region bounds, then use the exact header "
+                                     "text in the spec.",
+                       "configured_title": title, "source_ref": page_ref})
+
     for top, bottom in pairwise([*starts, page["display_bbox_pt"][3]]):
         section = [w for w in words if top - 0.15 <= w["bbox_pt"][1] < bottom - 0.15]
-        groups = {w["text"] for w in section if inverter_label.fullmatch(w["text"])}
-        if len(groups) != 1:
-            issues.append({"description": "PDF access-table section has no unique inverter heading.",
-                           "source_ref": {**page_ref, "y_range_pt": [top, bottom]}})
+        headings = [word for word in section if word["text"] == "逆变器编号"]
+        location = {**page_ref, "y_range_pt": [top, bottom]}
+        if len(headings) == 1:
+            heading, = headings
+            left, _, right, base = heading["bbox_pt"]
+            location.update(ref(heading))
+            candidates = [word for word in section if word["bbox_pt"][1] > base
+                          and left < center(word, 0) < right and word["text"] != "/"]
+            valid = len(candidates) == 1 and (inverter_label is None or inverter_label.fullmatch(candidates[0]["text"]))
+        else:
+            candidates = [word for word in section if inverter_label and inverter_label.fullmatch(word["text"])]
+            valid = not headings and len({word["text"] for word in candidates}) == 1
+        if not valid:
+            issues.append({"description": "Check the inverter number column and any configured inverter_id_pattern.",
+                           "source_ref": location, "inverter_id_pattern": inverter_id_pattern,
+                           "candidates": [{"value": word["text"], "source_ref": ref(word)} for word in candidates]})
             continue
-        group, = groups
-        inverters.append({"inverter_id": group, "source_refs": [ref(w) for w in section if w["text"] == group]})
+        group = candidates[0]["text"]
+        inverters.append({"inverter_id": group, "source_refs": [ref(word) for word in candidates]})
         mppt_headers = sorted((w for w in section if w["text"] == "MPPT编号"), key=lambda w: center(w, 1))
         for i, header in enumerate(mppt_headers):
             end = center(mppt_headers[i + 1], 1) if i + 1 < len(mppt_headers) else bottom

@@ -1,34 +1,36 @@
-"""Minimal PV topology pipeline: discover one drawing, extract once, write the topology.
+"""One booklet ledger, regional extractions and a single station topology."""
 
-No locks, revisions, idempotency, gates, review or audit.
-"""
-
+import re
 import shutil
 import subprocess
-from argparse import Namespace
+from collections import Counter
+from copy import deepcopy
 from pathlib import Path
 from uuid import uuid4
 
+from calibration import pdf_overlap_review
+from corrections import apply_electrical, apply_geometry, correct_rows, review_issues, update_changes
 from discover_topology import cad_candidates, pdf_candidates
-from extract_dxf_segmented import build_manifest as build_segmented_manifest
-from extract_dxf_strings import build_manifest as build_polyline_manifest
-from extract_pdf_strings import build_manifest as build_pdf_manifest
-from extract_pdf_strings import prepare as prepare_pdf
-from merge_cad_regions import merge_cad_regions
-from minimal_compile import compile_manifest, read_json, write_json
-from minimal_units import build_units, classify_units as classify_ledger, render_layout
+from inspect_source import source_info
+from merge_topology import merge_manifests
+from minimal_compile import compile_manifest, expand_grid, read_json, write_json
+from minimal_units import (access_spec_error, build_units, classify_units as classify_ledger, plan_regions, record_view,
+                           render_layout, scan_without_outlines)
+from region_access import apply_region_access
+from region_extraction import extract_region, locate_objects, source_ref
+from topology_checks import collect_issues
 
 WORKSPACE = Path.cwd().resolve()
 RUNS = WORKSPACE / "runs"
 DRAWINGS = {".pdf", ".dxf", ".dwg"}
 ROLES = {"topology": "result/topology.json", "manifest": "result/manifest.json",
-         "discovery": "discovery.json", "units": "units.json",
-         "labels": "result/label_candidates.json",
+         "discovery": "discovery.json", "units": "units.json", "issues": "result/issues.json",
+         "labels": "result/label_candidates.json", "corrections": "corrections.json",
          "result": "result/result.json", "task": "task.json"}
 
 
 def _source_path(value):
-    path = (WORKSPACE / value).resolve() if not Path(value).is_absolute() else Path(value).resolve()
+    path = (WORKSPACE / value).resolve()
     if path.suffix.lower() not in DRAWINGS:
         raise ValueError(f"Unsupported drawing format: {path.suffix}")
     if not path.is_file():
@@ -37,7 +39,7 @@ def _source_path(value):
 
 
 def _task_directory(task_id):
-    if not isinstance(task_id, str) or len(task_id) != 32 or not set(task_id) <= set("0123456789abcdef"):
+    if not isinstance(task_id, str) or not re.fullmatch("[0-9a-f]{32}", task_id):
         raise ValueError("Use the task_id returned by discover.")
     directory = RUNS / task_id
     if not directory.is_dir():
@@ -56,494 +58,394 @@ def _convert_dwg(source, directory):
 
 
 def discover(source, reference_sources=None, label_pattern=None):
-    """Bind one drawing and return a task_id with its page or layout inventory."""
-    original = _source_path(source)
     references = {name: _source_path(value) for name, value in (reference_sources or {}).items()}
+    if "main" in references or "" in references:
+        raise ValueError("Use a non-empty reference name other than main.")
     task_id = uuid4().hex
     directory = RUNS / task_id
-    directory.mkdir(parents=True)
-    drawing = original
-    if original.suffix.lower() == ".pdf":
-        inventory = pdf_candidates(original, directory)
-    else:
-        if original.suffix.lower() == ".dwg":
-            drawing = _convert_dwg(original, directory)
-        inventory = cad_candidates(drawing, label_pattern)
-        inventory["drawing"] = str(drawing)
-    write_json(directory / "task.json", {"source": str(original), "drawing": str(drawing),
-                                         "references": {name: str(path) for name, path in references.items()}})
+    units, sources, inventories = [], {}, {}
+    for index, (name, original) in enumerate({"main": _source_path(source), **references}.items()):
+        output = directory if index == 0 else directory / f"ref{index}"
+        output.mkdir(parents=True)
+        drawing = _convert_dwg(original, output) if original.suffix.lower() == ".dwg" else original
+        sources[name] = {"source": str(original), "drawing": str(drawing), "sha256": source_info(original)["sha256"]}
+        if drawing.suffix.lower() == ".pdf":
+            inventory = pdf_candidates(drawing, output)
+            if index:
+                inventory["contact_sheet"] = f"ref{index}/pages.png"
+                inventory["page_review_sheets"] = [f"ref{index}/{path}" for path in inventory["page_review_sheets"]]
+        else:
+            inventory = cad_candidates(drawing, re.compile(label_pattern) if label_pattern else None)
+            inventory["drawing"] = str(drawing)
+        inventories[name] = inventory
+        for unit in build_units(inventory):
+            unit["source_ref"]["source_id"] = name
+            if index:
+                unit["unit_id"] = f"ref{index}-{unit['unit_id']}"
+            units.append(unit)
+    inventory = {**inventories.pop("main"), "references": inventories}
+    task = {**sources["main"], "sources": sources, "references": {key: str(path) for key, path in references.items()}}
+    write_json(directory / "task.json", task)
     write_json(directory / "discovery.json", inventory)
-    units = build_units(inventory)
     write_json(directory / "units.json", {"units": units, "decisions": {}})
-    return {"task_id": task_id, "source": str(original), "inventory": inventory, "units": units}
+    write_json(directory / "corrections.json", {"corrections": []})
+    return {"task_id": task_id, "source": task["source"], "inventory": inventory, "units": units}
+
+
+def _invalidate(directory):
+    for path in ROLES.values():
+        if path.startswith("result/"):
+            (directory / path).unlink(missing_ok=True)
 
 
 def classify_units(task_id, decisions):
-    """Store the agent's page/layout triage decisions in units.json."""
     directory = _task_directory(task_id)
-    return classify_ledger(directory, decisions)
+    summary = classify_ledger(directory, decisions)
+    _invalidate(directory)
+    if not summary["pending"] and len(summary["wiring_units"]) >= 2:
+        ledger = read_json(directory / "units.json")
+        selected = set(summary["wiring_units"])
+        pages, references = {}, {}
+        for unit in ledger["units"]:
+            unit_id = unit["unit_id"]
+            source = unit["source_ref"]
+            decision = ledger["decisions"][unit_id]
+            if unit["kind"] != "page" or source["source_id"] != "main" or decision.get("regions"):
+                continue
+            if unit_id in selected:
+                pages[unit_id] = source["page"]
+            elif (decision["decision"] == "reference" and not decision.get("duplicate_of")
+                  and "wiring" in unit["suggested"]["roles"]):
+                references[unit_id] = source["page"]
+        if len(pages) == 2 and len(references) == 1:
+            pages.update(references)
+        if len(pages) >= 3:
+            review = pdf_overlap_review(read_json(directory / "task.json")["drawing"], pages)
+            if review:
+                summary["overlap_review"] = review
+    return summary
 
 
-def view_unit(task_id, unit_id, bbox=None, scale=2.0):
-    """Render one page or layout as PNG so an agent can judge it visually."""
+def _overlay(directory, unit_id):
+    result = read_json(directory / ROLES["result"])
+    shapes = []
+    for region_id, entry in result["region_results"].items():
+        if entry["unit_id"] != unit_id or entry["status"] != "done" or entry["role"] != "wiring":
+            continue
+        extracted = read_json(directory / "regions" / region_id / "extraction.json")["manifest"]
+        for module in extracted["inventory"]["modules"]:
+            shapes.append({"bbox": module["source_ref"]["bbox"]})
+        for route in extracted["routes"]:
+            points = route.get("source_polyline_pt") or route.get("source_polyline_xy")
+            if points:
+                shapes.append({"points": points})
+    return shapes
+
+
+def view_unit(task_id, unit_id, bbox=None, scale=2.0, overlay=False):
     directory = _task_directory(task_id)
     task = read_json(directory / "task.json")
     ledger = read_json(directory / "units.json")
     unit = next((item for item in ledger["units"] if item["unit_id"] == unit_id), None)
     if unit is None:
         raise ValueError(f"Unknown unit_id {unit_id!r}")
-    if unit["kind"] == "page":
-        import pymupdf
+    if not scale > 0 or (bbox is not None and (len(bbox) != 4 or bbox[0] >= bbox[2] or bbox[1] >= bbox[3])):
+        raise ValueError("Use positive scale and bounds [xmin, ymin, xmax, ymax].")
+    drawing = Path(task["sources"][unit["source_ref"]["source_id"]]["drawing"])
+    shapes = _overlay(directory, unit_id) if overlay else []
+    meta = {"unit_id": unit_id, "kind": unit["kind"], **unit["source_ref"], "overlay": overlay}
+    if unit["kind"] == "layout":
+        data, details = render_layout(drawing, unit["source_ref"]["layout"], bbox,
+                                      unit["signals"].get("module_layer"), overlay=shapes)
+        record_view(directory, unit_id)
+        return data, {**meta, **details, "source_ref": source_ref({**meta, **details})}
+    import pymupdf
 
-        with pymupdf.open(task["source"]) as document:
-            page = document[unit["source_ref"]["page"] - 1]
-            rect = pymupdf.Rect(bbox) if bbox else page.rect
-            pixmap = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=rect,
-                                     colorspace=pymupdf.csRGB)
-        return pixmap.tobytes("png"), {"unit_id": unit_id, "kind": "page",
-                                       "page": unit["source_ref"]["page"],
-                                       "bbox": list(rect), "scale": scale}
-    data, meta = render_layout(Path(task["drawing"]), unit["source_ref"]["layout"], bbox,
-                               unit["signals"].get("module_layer"))
-    return data, {"unit_id": unit_id, "kind": "layout", **meta}
-
-
-def _unit_decisions(directory):
-    ledger = read_json(directory / "units.json")
-    if not ledger.get("decisions"):
-        raise ValueError("Classify units first: discover, view_unit, then classify_units.")
-    return ledger
-
-
-def _selected_wiring(ledger):
-    selected, duplicates = [], []
-    for unit in ledger["units"]:
-        decision = ledger["decisions"].get(unit["unit_id"], {})
-        if decision.get("duplicate_of"):
-            duplicates.append(unit["unit_id"])
-            continue
-        if decision.get("decision") == "extract" and "wiring" in (decision.get("roles") or []):
-            selected.append(unit)
-    if not selected:
-        raise ValueError("No unit is marked decision=extract with role=wiring in units.json.")
-    return selected, duplicates
-
-
-def _preset(config, unit, decision):
-    presets = config.get("parameters") or {}
-    name = (decision.get("parameters")
-            or (config.get("unit_parameters") or {}).get(unit["unit_id"])
-            or (config.get("by_role") or {}).get("wiring"))
-    if name is None and len(presets) == 1:
-        name = next(iter(presets))
-    if name is None:
-        raise ValueError(f"Set by_role.wiring or one parameters group for unit {unit['unit_id']}.")
-    if name not in presets:
-        raise ValueError(f"Unknown parameters group {name!r} for unit {unit['unit_id']}.")
-    return presets[name]
-
-
-ACCESS_KEYS = ("access_table_layer", "access_text_layer", "access_line_tolerance", "inverter_group")
-
-
-def _access_specs(ledger):
-    specs = []
-    for unit in ledger["units"]:
-        decision = ledger["decisions"].get(unit["unit_id"], {})
-        if "access" in (decision.get("roles") or []) and decision.get("access"):
-            specs.append({"unit_id": unit["unit_id"], "page": unit["source_ref"].get("page"),
-                          "layout": unit["source_ref"].get("layout"), "spec": decision["access"]})
-    return specs
-
-
-def _combine_manifests(manifests):
-    combined = {"source": {}, "inventory": {"type": "explicit", "modules": []},
-                "labels": [], "routes": [], "unresolved": []}
-    for manifest in manifests:
-        combined["inventory"]["modules"].extend((manifest.get("inventory") or {}).get("modules") or [])
-        combined["labels"].extend(manifest.get("labels") or [])
-        combined["routes"].extend(manifest.get("routes") or [])
-        combined["unresolved"].extend(manifest.get("unresolved") or [])
-        for key, value in (manifest.get("source") or {}).items():
-            combined["source"].setdefault(key, value)
-    return combined
-
-
-def _unit_result(manifest=None, error=None):
-    modules = (manifest.get("inventory") or {}).get("modules") if manifest else []
-    return {"status": "failed" if error else "done", "modules": len(modules or []),
-            "routes": len((manifest or {}).get("routes") or []),
-            "strings": len((manifest or {}).get("labels") or []), "error": error}
-
-
-def _pdf_manifest_from_units(source, config, directory):
-    ledger = _unit_decisions(directory)
-    units, duplicates = _selected_wiring(ledger)
-    discovery = read_json(directory / "discovery.json")
-    page_bounds = {page["page"]: page["bounds_pt"] for page in discovery["pages"]}
-    calibration = config.get("calibration") or {}
-    specs = list(calibration.get("access_tables") or [])
-    seen = {spec.get("page") for spec in specs}
-    for item in _access_specs(ledger):
-        if item["page"] is not None and item["page"] not in seen:
-            specs.append({"page": item["page"], **item["spec"]})
-            seen.add(item["page"])
-    manifests, unit_results = [], {}
-    for unit in units:
-        unit_id = unit["unit_id"]
-        decision = ledger["decisions"].get(unit_id, {})
-        options = _preset(config, unit, decision)
-        if decision.get("labels"):
-            label_config = {**(options.get("label") or {}), "style": "manual",
-                            "labels": decision["labels"]}
-            label_config.setdefault("match_distance_pt", 60)
-            label_config.setdefault("match_margin_pt", 5)
-            options = {**options, "label": label_config}
-        region = {**options, "page": unit["source_ref"]["page"],
-                  "bounds_pt": page_bounds[unit["source_ref"]["page"]]}
-        unit_calibration = {**calibration, "regions": [region]}
-        if specs:
-            unit_calibration["access_tables"] = specs
-        prepared_dir = directory / "result/work" / f"prepared-{unit_id}"
-        shutil.rmtree(prepared_dir, ignore_errors=True)
-        try:
-            prepare_pdf(source, unit_calibration, prepared_dir, quiet=True)
-            manifest = build_pdf_manifest(read_json(prepared_dir / "prepared.json"),
-                                          config.get("glyph_map") or {})
-            if not (manifest.get("inventory") or {}).get("modules"):
-                raise ValueError("Selected unit produced no modules.")
-        except Exception as exc:
-            unit_results[unit_id] = _unit_result(error=str(exc))
-            continue
-        manifests.append(manifest)
-        unit_results[unit_id] = _unit_result(manifest)
-    if not manifests:
-        raise ValueError("No PDF unit extracted: " + "; ".join(
-            f"{unit_id}: {result['error']}" for unit_id, result in unit_results.items()))
-    combined = _combine_manifests(manifests)
-    combined["source"]["unit_results"] = unit_results
-    for unit_id, result in unit_results.items():
-        if result["status"] == "failed":
-            combined["unresolved"].append({"description": f"Unit {unit_id} extraction failed: {result['error']}",
-                                            "reason": "unit_failed", "unit_id": unit_id})
-    return combined, [unit_id for unit_id, result in unit_results.items() if result["status"] == "done"], \
-        duplicates, unit_results
-
-
-def _layout_bounds(drawing, layout_name, module_layer, wire_layer=None, label_layers=()):
-    from ezdxf import recover
-    from ezdxf import bbox as ezbbox
-
-    document, _ = recover.readfile(drawing)
-    layout = document.layout(layout_name)
-    points = []
-    for entity in layout:
-        if entity.dxftype() == "LWPOLYLINE" and entity.dxf.layer == module_layer:
-            vertices = [tuple(point)[:2] for point in entity.vertices_in_wcs()]
-            if len(vertices) >= 3 and (entity.closed or vertices[0] == vertices[-1]):
-                points.extend(vertices)
-        elif entity.dxf.layer == wire_layer and entity.dxftype() in ("LINE", "LWPOLYLINE"):
-            if entity.dxftype() == "LINE":
-                points.extend([(entity.dxf.start.x, entity.dxf.start.y),
-                               (entity.dxf.end.x, entity.dxf.end.y)])
+    with pymupdf.open(drawing) as document:
+        page = document[unit["source_ref"]["page"] - 1]
+        rect = pymupdf.Rect(bbox) & page.rect if bbox else page.rect
+        if rect.is_empty:
+            raise ValueError("Crop does not intersect the page.")
+        for shape in shapes:
+            if "points" in shape:
+                page.draw_polyline([pymupdf.Point(point) * page.derotation_matrix for point in shape["points"]],
+                                   color=(.9, .1, .05), width=1)
             else:
-                points.extend(tuple(point)[:2] for point in entity.vertices_in_wcs())
-        elif entity.dxftype() in ("TEXT", "MTEXT") and entity.dxf.layer in label_layers:
-            extent = ezbbox.extents([entity])
-            if extent.has_data:
-                points.extend([(extent.extmin.x, extent.extmin.y), (extent.extmax.x, extent.extmax.y)])
-            else:
-                point = entity.dxf.insert
-                points.append((point.x, point.y))
-    if not points:
-        for entity in layout:
-            if entity.dxftype() == "LINE":
-                points.extend([(entity.dxf.start.x, entity.dxf.start.y),
-                               (entity.dxf.end.x, entity.dxf.end.y)])
-    if not points:
-        raise ValueError(f"Layout {layout_name!r} has no line geometry to bound.")
-    xs, ys = [point[0] for point in points], [point[1] for point in points]
-    pad = max(max(xs) - min(xs), max(ys) - min(ys)) * .02 or 1
-    return [min(xs) - pad, min(ys) - pad, max(xs) + pad, max(ys) + pad]
+                page.draw_rect(pymupdf.Rect(shape["bbox"]) * page.derotation_matrix, color=(0, .4, 1), width=.6)
+        pixmap = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=rect, colorspace=pymupdf.csRGB)
+    record_view(directory, unit_id)
+    reference = source_ref({**meta, "bounds": list(rect)})
+    return pixmap.tobytes("png"), {**meta, "bbox": reference["bbox"], "scale": scale, "source_ref": reference}
 
 
-def _cad_manifest_from_units(task, config, mode, directory):
-    ledger = _unit_decisions(directory)
-    units, duplicates = _selected_wiring(ledger)
-    overrides = config.get("unit_bounds") or {}
-    access_by_layout = {}
-    for item in _access_specs(ledger):
-        if item["layout"]:
-            access_by_layout.setdefault(item["layout"], {}).update(
-                {key: value for key, value in item["spec"].items() if key in ACCESS_KEYS})
-    builder = build_polyline_manifest if mode == "cad_polyline" else build_segmented_manifest
-    manifests, unit_results = [], {}
-    for unit in units:
-        unit_id = unit["unit_id"]
-        layout = unit["source_ref"]["layout"]
-        decision = ledger["decisions"].get(unit_id, {})
-        options = {**_preset(config, unit, decision), **access_by_layout.get(layout, {})}
-        labels = options.get("label_layer")
-        labels = [labels] if isinstance(labels, str) else list(labels or [])
-        try:
-            bounds = overrides.get(unit_id) or _layout_bounds(
-                task["drawing"], layout, options.get("module_layer") or unit["signals"].get("module_layer"),
-                options.get("wire_layer"), labels)
-            manifest = builder(_cad_options(task["drawing"], {**options, "layout": layout, "bounds": bounds}, mode))
-            if not (manifest.get("inventory") or {}).get("modules"):
-                raise ValueError("Selected unit produced no modules.")
-        except Exception as exc:
-            unit_results[unit_id] = _unit_result(error=str(exc))
-            continue
-        manifests.append(manifest)
-        unit_results[unit_id] = _unit_result(manifest)
-    if not manifests:
-        raise ValueError("No CAD unit extracted: " + "; ".join(
-            f"{unit_id}: {result['error']}" for unit_id, result in unit_results.items()))
-    combined = _combine_manifests(manifests)
-    combined["source"]["unit_results"] = unit_results
-    for unit_id, result in unit_results.items():
-        if result["status"] == "failed":
-            combined["unresolved"].append({"description": f"Unit {unit_id} extraction failed: {result['error']}",
-                                            "reason": "unit_failed", "unit_id": unit_id})
-    return combined, [unit_id for unit_id, result in unit_results.items() if result["status"] == "done"], \
-        duplicates, unit_results
-
-
-def _label_for(route, string_id):
-    return {"string_id": string_id, "group_id": None, "expected_count": None,
-            "label_text": None, "source_ref": route.get("source_ref")}
-
-
-def _merge_strings(manifest):
-    """Drop identical duplicate strings and rename conflicting/continued IDs before compile."""
-    labels = manifest.get("labels") or []
-    routes = manifest.get("routes") or []
-    labels_by_id, routes_by_id = {}, {}
-    for label in labels:
-        labels_by_id.setdefault(label["string_id"], []).append(label)
-    for route in routes:
-        routes_by_id.setdefault(route["string_id"], []).append(route)
-    known = set(labels_by_id) | set(routes_by_id)
-    kept_labels, kept_routes = [], []
-    duplicates, continuations, conflicts = [], [], []
-    for string_id in [*labels_by_id, *routes_by_id]:
-        if string_id not in known:
-            continue
-        known.discard(string_id)
-        id_labels = labels_by_id.get(string_id, [])
-        id_routes = routes_by_id.get(string_id, [])
-        if not id_routes:
-            kept_labels.append(id_labels[0])
-            if len(id_labels) > 1:
-                duplicates.append({"string_id": string_id, "kind": "label", "count": len(id_labels) - 1})
-            continue
-        base = id_routes[0]
-        base_ids = tuple(base.get("ordered_module_ids") or base.get("member_ids") or [])
-        kept_routes.append(base)
-        kept_labels.append(id_labels[0] if id_labels else _label_for(base, string_id))
-        for index in range(1, len(id_routes)):
-            route = id_routes[index]
-            module_ids = tuple(route.get("ordered_module_ids") or route.get("member_ids") or [])
-            if module_ids == base_ids:
-                duplicates.append({"string_id": string_id, "kind": "route",
-                                   "source_ref": route.get("source_ref")})
-                continue
-            suffix = index + 1
-            new_id = f"{string_id}@{suffix}"
-            while new_id in known:
-                suffix += 1
-                new_id = f"{string_id}@{suffix}"
-            known.add(new_id)
-            route["string_id"] = new_id
-            label = id_labels[index] if index < len(id_labels) else _label_for(route, new_id)
-            label["string_id"] = new_id
-            kept_labels.append(label)
-            kept_routes.append(route)
-            kind = "continuation" if not set(module_ids) & set(base_ids) else "conflict"
-            entry = {"string_id": string_id, "renamed_to": new_id, "kind": kind,
-                     "module_count": len(module_ids),
-                     "source_ref": route.get("source_ref"), "base_source_ref": base.get("source_ref")}
-            (continuations if kind == "continuation" else conflicts).append(entry)
-            manifest.setdefault("unresolved", []).append({
-                "description": f"String {string_id} appears with a different module set; renamed to {new_id}.",
-                "reason": f"string_id_{kind}", "string_id": string_id, "renamed_to": new_id,
-                "source_refs": [base.get("source_ref"), route.get("source_ref")]})
-    manifest["labels"] = kept_labels
-    manifest["routes"] = kept_routes
-    merge = {"duplicates": duplicates, "continuations": continuations, "conflicts": conflicts}
-    manifest.setdefault("source", {})["unit_merge"] = merge
-    return {"duplicate_routes": len([item for item in duplicates if item["kind"] == "route"]),
-            "duplicate_labels": len([item for item in duplicates if item["kind"] == "label"]),
-            "continuations": len(continuations), "conflicts": len(conflicts),
-            "renamed": [item["renamed_to"] for item in continuations + conflicts]}
-
-
-def _label_candidates(manifest, directory):
-    labels = {label["string_id"]: label for label in manifest.get("labels") or []}
-    page_bounds = {}
-    discovery_path = directory / "discovery.json"
-    if discovery_path.is_file():
-        page_bounds = {page["page"]: page["bounds_pt"] for page in read_json(discovery_path).get("pages") or []}
+def _label_candidates(manifest, references):
+    labelled = {label["string_id"] for label in manifest["labels"] if label.get("label_text")}
     candidates = {}
-    for route in manifest.get("routes") or []:
-        label = labels.get(route.get("string_id"))
-        if label and label.get("label_text"):
+    for route in manifest["routes"]:
+        ref = route.get("source_ref") or {}
+        if route["string_id"] in labelled or "unit_id" not in ref:
             continue
-        points = route.get("source_polyline_pt") or []
-        if not points:
+        bounds = references.get(ref["region_id"], {}).get("bbox")
+        crop = ref.get("bbox") or bounds
+        if not crop:
             continue
-        x, y = min(points, key=lambda point: point[0])
-        page = (route.get("source_ref") or {}).get("page")
-        bbox = [x - 12, y - 10, x + 90, y + 10]
-        if page in page_bounds:
-            x0, y0, x1, y1 = page_bounds[page]
-            bbox = [max(x0, bbox[0]), max(y0, bbox[1]), min(x1, bbox[2]), min(y1, bbox[3])]
-        unit_id = f"P{page}" if page else "L?"
-        candidates.setdefault(unit_id, []).append({"route_id": route.get("string_id"),
-                                                   "bbox": [round(value, 2) for value in bbox],
-                                                   "page": page})
+        margin = max(crop[2] - crop[0], crop[3] - crop[1]) * .3 or 1
+        crop = [crop[0] - margin, crop[1] - margin, crop[2] + margin, crop[3] + margin]
+        if bounds:
+            crop = [max(crop[0], bounds[0]), max(crop[1], bounds[1]),
+                    min(crop[2], bounds[2]), min(crop[3], bounds[3])]
+        candidates.setdefault(ref["unit_id"], []).append({**ref, "route_id": route["route_id"], "bbox": crop})
     return candidates
 
 
-def _pdf_manifest(source, config, directory):
-    discovery = read_json(directory / "discovery.json")
-    page_bounds = {page["page"]: page["bounds_pt"] for page in discovery["pages"]}
-    presets = config.get("parameters") or {}
-    regions = []
-    for region in (config.get("scope") or {}).get("regions", []):
-        name = region.get("parameters")
-        if not name:
-            continue
-        options = presets[name]
-        for page in region.get("pages") or []:
-            bounds = region.get("bounds_pt") or page_bounds[page]
-            regions.append({**options, "page": page, "bounds_pt": bounds})
-    if not regions:
-        raise ValueError("No extraction regions: give scope.regions[].parameters for at least one page.")
-    calibration = {**(config.get("calibration") or {}), "regions": regions}
-    prepared_dir = directory / "result/work/prepared"
-    shutil.rmtree(prepared_dir, ignore_errors=True)
-    prepare_pdf(source, calibration, prepared_dir, quiet=True)
-    glyph_map = config.get("glyph_map") or {}
-    return build_pdf_manifest(read_json(prepared_dir / "prepared.json"), glyph_map)
+def _run_regions(directory, task, ledger, regions, config):
+    manifests, tables, results, problems, references = [], [], {}, [], {}
+    signals = {unit["unit_id"]: unit["signals"] for unit in ledger["units"]}
+    errors = {}
+    for name, info in task["sources"].items():
+        try:
+            if source_info(Path(info["source"]))["sha256"] != info["sha256"]:
+                errors[name] = "Drawing changed since discovery. Rediscover the booklet."
+        except OSError as error:
+            errors[name] = str(error)
+    for name, message in errors.items():
+        problems.append({"type": "source_changed", "source_ref": {"source_id": name}, "description": message})
+    for region in regions:
+        region_id, unit_id, name = region["region_id"], region["unit_id"], region["source_id"]
+        info = task["sources"][name]
+        drawing = Path(info["drawing"])
+        mode = region.get("mode") or config.get("mode")
+        if drawing.suffix.lower() == ".pdf":
+            mode = "pdf"
+        elif mode not in ("cad_polyline", "cad_segmented"):
+            mode = None
+        region = {**region, "visual_hash": signals[unit_id].get("visual_hash"), "mode": mode}
+        try:
+            if name in errors:
+                raise ValueError(errors[name])
+            extracted = extract_region(directory, drawing, region, config, info["sha256"])
+        except (OSError, ValueError, KeyError, TypeError, re.error) as error:
+            extracted = {"status": "failed", "error": str(error)}
+        references[region_id] = source_ref(extracted.get("region", region))
+        result = {"unit_id": unit_id, "role": region["role"], "status": extracted["status"],
+                  "reused": extracted.get("reused", False), "error": extracted.get("error")}
+        results[region_id] = result
+        if result["status"] != "done":
+            if "outline_review" in extracted:
+                result.update(outline_review=extracted["outline_review"], parameters=extracted["parameters"])
+            reason = "unit_failed" if result["status"] == "failed" else "no_calibration"
+            problems.append({"type": reason, "reason": reason, "region_id": region_id, "unit_id": unit_id,
+                             "source_ref": references[region_id], "description": result["error"],
+                             "candidates": extracted.get("candidates", [])})
+        elif region["role"] == "access":
+            tables.append(extracted["table"])
+        else:
+            manifest = extracted["manifest"]
+            result.update(modules=len(manifest["inventory"]["modules"]), routes=len(manifest["routes"]),
+                          strings=len(manifest["labels"]), parameters=extracted["parameters"])
+            manifests.append(manifest)
+    return manifests, tables, results, problems, references
 
 
-def _cad_options(drawing, region, mode):
-    bounds = region.get("bounds")
-    if bounds is None:
-        raise ValueError("Each CAD extraction region needs bounds [xmin, ymin, xmax, ymax].")
-    labels = region.get("label_layer")
-    labels = [labels] if isinstance(labels, str) else list(labels or [])
-    access_text = region.get("access_text_layer")
-    access_text = [access_text] if isinstance(access_text, str) else list(access_text or [])
-    values = {"drawing": Path(drawing), "layout": region.get("layout") or "Model", "bounds": bounds,
-              "module_layer": region["module_layer"], "wire_layer": region["wire_layer"],
-              "label_layer": labels, "access_table_layer": region.get("access_table_layer"),
-              "access_text_layer": access_text,
-              "access_line_tolerance": region.get("access_line_tolerance", 0.05),
-              "inverter_group": list(region.get("inverter_group") or [])}
-    if mode == "cad_polyline":
-        values.update(terminal_blocks=region.get("terminal_blocks"),
-                      label_distance=region.get("label_distance"),
-                      label_margin=region.get("label_margin"))
-    else:
-        values.update(module_block=region.get("module_block"), module_size=region.get("module_size"),
-                      size_tolerance=region.get("size_tolerance"), wire_color=region.get("wire_color"),
-                      label_pattern=region.get("label_pattern"),
-                      label_unmatched=region.get("label_unmatched", "issue"),
-                      join_tolerance=region.get("join_tolerance"),
-                      min_intersection=region.get("min_intersection"),
-                      max_center_offset=region.get("max_center_offset"),
-                      min_members=region.get("min_members", 1),
-                      match_distance=region.get("match_distance"),
-                      match_margin=region.get("match_margin"))
-    return Namespace(**values)
+def _unit_results(results):
+    units = {}
+    for record in results.values():
+        entry = units.setdefault(record["unit_id"], {"status": "done", "error": None,
+                                                     "modules": 0, "strings": 0, "routes": 0})
+        if record["status"] != "done" and entry["status"] != "failed":
+            entry.update(status=record["status"], error=record["error"])
+        for key in ("modules", "strings", "routes"):
+            entry[key] += record.get(key, 0)
+    return units
 
 
-def _cad_manifest(task, config, mode):
-    drawing = task["drawing"]
-    presets = config.get("parameters") or {}
-    regions = []
-    for region in (config.get("scope") or {}).get("regions", []):
-        name = region.get("parameters")
-        if not name:
-            continue
-        regions.append({**presets[name], "layout": region.get("layout") or "Model",
-                        "bounds": region.get("bounds")})
-    if not regions:
-        raise ValueError("No extraction regions: give scope.regions[].parameters for at least one layout.")
-    builder = build_polyline_manifest if mode == "cad_polyline" else build_segmented_manifest
-    manifests = [builder(_cad_options(drawing, region, mode)) for region in regions]
-    if len(manifests) == 1:
-        return manifests[0]
-    for manifest in manifests:
-        for module in manifest["inventory"]["modules"]:
-            module.setdefault("source_entity_handle", module["module_id"])
-    labelled = [{"region_id": f"C{index}", **region} for index, region in enumerate(regions, 1)]
-    return merge_cad_regions(labelled, manifests)
+def _module_check(topology, config, checks, complete):
+    summary = topology["summary"]
+    counts = [item["declared_module_count"] for item in topology["strings"]]
+    totals = {"design": config.get("declared_totals", {}).get("module_count"),
+              "inventory": summary["module_count"], "assigned": summary["assigned_module_count"],
+              "string_total": sum(counts) if counts and None not in counts else None}
+    known = {value for value in totals.values() if value is not None}
+    consistent = None
+    if complete:
+        if len(known) > 1 or any(item["type"] == "count_mismatch" for item in checks):
+            consistent = False
+        elif None not in totals.values():
+            consistent = True
+    return {**totals, "consistent": consistent}
 
 
-def _mode(task, config):
-    suffix = Path(task["source"]).suffix.lower()
-    mode = config.get("mode")
-    if mode:
-        return mode
-    if suffix == ".pdf":
-        return "pdf"
-    return "cad_segmented"
+def _coverage(ledger, pending, config, topology, units):
+    problems = [{"type": "unclassified", "unit_id": unit["unit_id"],
+                 "source_ref": {**unit["source_ref"], "unit_id": unit["unit_id"]},
+                 "description": ("Inspect the scan. Use reference/system for schematic connections or supply "
+                                 "raster_wiring for a full-page scanned array." if scan_without_outlines(unit)
+                                 else "Classify this page or layout before delivery.")}
+                for unit in ledger["units"] if unit["unit_id"] in pending]
+    for unit in ledger["units"]:
+        decision = ledger["decisions"].get(unit["unit_id"], {})
+        measured = unit["signals"].get("array_like")
+        result = units.get(unit["unit_id"])
+        if (result and result["status"] == "done" and measured and measured > result["modules"]
+                and any(entry["role"] == "wiring" and entry["unit_id"] == unit["unit_id"]
+                        for entry in ledger["regions"])):
+            problems.append({"type": "unexplained_array", "unit_id": unit["unit_id"],
+                             "source_ref": {**unit["source_ref"], "unit_id": unit["unit_id"]},
+                             "outline_candidates": measured, "observed": result["modules"],
+                             "description": "Check unaccounted outlines against wiring crops and repeated views."})
+        if (decision.get("decision") in ("ignore", "reference") and not decision.get("duplicate_of")
+                and not decision.get("reason") and "wiring" in unit["suggested"]["roles"]):
+            problems.append({"type": "unexplained_array", "unit_id": unit["unit_id"],
+                             "source_ref": {**unit["source_ref"], "unit_id": unit["unit_id"]},
+                             "description": "Explain the excluded wiring candidate or add its regions."})
+    declared = config.get("declared_totals", {})
+    for field in ("module_count", "string_count"):
+        if field in declared and declared[field] != topology["summary"][field]:
+            problems.append({"type": "declared_total_mismatch", "field": field, "expected": declared[field],
+                             "observed": topology["summary"][field], "source_ref": declared.get("source_ref"),
+                             "description": f"Booklet {field} differs from the design total."})
+    return problems
+
+
+def _table_strings(tables):
+    labels = {}
+    for table in tables:
+        for row in table["rows"]:
+            string_id = row["string_id"]
+            labels.setdefault(string_id, {"string_id": string_id, "label_text": string_id,
+                                          "group_id": row.get("group_id"), "source_ref": row["source_ref"],
+                                          "region_id": table["region_id"], "evidence": "access_row"})
+    return list(labels.values())
+
+
+def _review_outlines(directory, regions, reviews):
+    active = {region["region_id"]: region for region in regions if region["role"] == "wiring"}
+    resolved = {}
+    for region_id, exclusions in reviews.items():
+        region = active.get(region_id)
+        if not region or region.get("parameters"):
+            raise ValueError(f"{region_id}: select an automatically measured wiring region.")
+        path = directory / "regions" / region_id / "extraction.json"
+        record = read_json(path) if path.exists() else {}
+        if not record.get("outline_review") or source_ref(record["region"]) != source_ref(region):
+            raise ValueError(f"{region_id}: no pending outline review for this region.")
+        candidates = [item["source_ref"]["seqnos"] for item in record["outline_review"]]
+        if not isinstance(exclusions, list) or any(
+                not isinstance(item, dict) or item.get("seqnos") not in candidates or not item.get("reason")
+                for item in exclusions):
+            raise ValueError(f"{region_id}: give each reviewed outline's seqnos and reason.")
+        options = record["parameters"]
+        options["module"]["exclude_outlines"] = exclusions
+        resolved[region_id] = {"source_ref": source_ref(region), "parameters": options}
+    return resolved
 
 
 def extract(task_id, config=None):
-    """Extract one task and write its manifest and topology under result/."""
     directory = _task_directory(task_id)
     task = read_json(directory / "task.json")
-    config = dict(config or {})
-    mode = _mode(task, config)
-    used_units, duplicates = [], []
-    unit_results = None
-    regions = (config.get("scope") or {}).get("regions")
-    if mode == "manual_pdf":
-        manifest = config.get("manifest")
-        if not isinstance(manifest, dict):
-            raise ValueError("manual_pdf needs extraction.manifest as an object.")
-    elif mode == "pdf":
-        if regions:
-            manifest = _pdf_manifest(Path(task["source"]), config, directory)
-        else:
-            manifest, used_units, duplicates, unit_results = _pdf_manifest_from_units(
-                Path(task["source"]), config, directory)
-    elif mode in ("cad_polyline", "cad_segmented"):
-        if regions:
-            manifest = _cad_manifest(task, config, mode)
-        else:
-            manifest, used_units, duplicates, unit_results = _cad_manifest_from_units(
-                task, config, mode, directory)
-    else:
+    settings_path = directory / "settings.json"
+    previous = read_json(settings_path) if settings_path.exists() else {}
+    config = {**previous, **deepcopy(config or {})}
+    if config.get("parameters"):
+        config["parameters"] = {**previous.get("parameters", {}), **config["parameters"]}
+    mode = config.get("mode", "pdf" if Path(task["drawing"]).suffix.lower() == ".pdf" else "cad_auto")
+    if mode not in ("manual_pdf", "pdf", "cad_auto", "cad_polyline", "cad_segmented"):
         raise ValueError(f"Unsupported mode: {mode}")
-    merge = None
-    if not regions and mode != "manual_pdf":
-        merge = _merge_strings(manifest)
-    label_candidates = _label_candidates(manifest, directory)
-    write_json(directory / "result/label_candidates.json", label_candidates)
+    if mode == "manual_pdf" and not isinstance(config.get("manifest"), dict):
+        raise ValueError("manual_pdf needs manifest as an object.")
+    issues_path = directory / ROLES["issues"]
+    corrections_path = directory / ROLES["corrections"]
+    changes = update_changes(read_json(corrections_path)["corrections"], config.pop("corrections", []),
+                             read_json(issues_path)["issues"] if issues_path.exists() else [])
+    if mode == "manual_pdf":
+        ledger = read_json(directory / "units.json")
+        main_units = [unit for unit in ledger["units"] if unit["source_ref"]["source_id"] == "main"]
+    regions, pending, duplicates = plan_regions(directory, config)
+    for region in regions:
+        if region["role"] == "access" and "page" in region and (error := access_spec_error(region)):
+            raise ValueError(f"{region['region_id']}: {error}")
+    reviews = config.pop("outline_reviews", {})
+    if reviews:
+        config["reviewed_outlines"] = {**previous.get("reviewed_outlines", {}),
+                                       **_review_outlines(directory, regions, reviews)}
+    ledger = read_json(directory / "units.json")
+    _invalidate(directory)
+    if mode == "manual_pdf":
+        regions = [region for region in regions if region["role"] == "access"]
+    manifests, tables, results, problems, references = _run_regions(directory, task, ledger, regions, config)
+    if mode == "manual_pdf":
+        manifest = deepcopy(config["manifest"])
+        manifest.setdefault("unresolved", [])
+        manifest.setdefault("routes", [])
+        manifest.setdefault("labels", [])
+        manifest.setdefault("inventory", {"type": "explicit", "modules": []})
+        expand_grid(manifest)
+        region = {"source_id": "main", "region_id": "manual", "bounds": None}
+        if len(main_units) == 1:
+            unit = main_units[0]
+            region.update(unit["source_ref"], unit_id=unit["unit_id"], bounds=unit["signals"]["bounds"])
+        locate_objects(manifest, region)
+        references["manual"] = source_ref(region)
+        manifests.append(manifest)
+    problems.extend(apply_geometry(manifests, changes))
+    continuations = [item for item in changes if item["type"] == "continuation"]
+    manifest, merge = merge_manifests(manifests, continuations)
+    problems.extend(correct_rows(tables, changes))
+    if tables:
+        if not manifests and not problems and not pending:
+            manifest["labels"] = _table_strings(tables)
+        apply_region_access(manifest, tables)
+        manifest["source"].setdefault("regions", []).extend(
+            {**references[entry["region_id"]], "role": "access"} for entry in tables if entry.get("region_id"))
+    apply_electrical(manifest, changes)
+    manifest["unresolved"].extend(problems)
     manifest.pop("schema_version", None)
-    manifest.setdefault("source", {}).pop("sha256", None)
+    manifest["source"].pop("sha256", None)
     topology = compile_manifest(manifest)
-    write_json(directory / "result/manifest.json", manifest)
-    write_json(directory / "result/topology.json", topology)
-    status = "partial" if unit_results and any(
-        item["status"] == "failed" for item in unit_results.values()) else "done"
+    checks = collect_issues(topology, manifest)
+    units = _unit_results(results)
+    checks.extend(_coverage(ledger, pending, config, topology, units))
+    if not pending and not problems and not topology["strings"] and not topology["modules"]:
+        checks.append({"type": "empty_scope", "description": "No wiring or string observations. Check scope."})
+    candidates = _label_candidates(manifest, references)
+    crops = {entry["route_id"]: entry["bbox"] for entries in candidates.values() for entry in entries}
+    for issue in checks:
+        if issue.get("type") == "missing_label" and issue.get("route_id") in crops:
+            issue["source_ref"] = {**(issue.get("source_ref") or {}), "bbox": crops[issue["route_id"]]}
+    issues = review_issues(checks, changes, references)
+    topology["unresolved"] = issues["issues"]
+    if any(record["status"] == "failed" for record in results.values()) or any(
+            item["type"] == "source_changed" for item in problems):
+        status = "failed"
+    elif pending:
+        status = "needs_classification"
+    elif issues["open"]:
+        status = "needs_correction"
+    else:
+        status = "completed_with_unresolved" if issues["unresolved"] else "completed"
+    relations = topology["electrical_topology"]["string_connections"]
     result = {"status": status, "task_id": task_id, "mode": mode, "source": task["source"],
-              "units": used_units, "duplicates": duplicates, "merge": merge,
-              "unit_results": unit_results,
-              "label_candidates": sum(len(items) for items in label_candidates.values()),
-              "artifacts": {"topology": "result/topology.json", "manifest": "result/manifest.json"}}
-    write_json(directory / "result/result.json", result)
-    return {**result, "topology_summary": topology["summary"]}
+              "units": [uid for uid, record in units.items() if record["status"] == "done"],
+              "pending_units": pending, "duplicates": duplicates, "merge": merge,
+              "coverage": {"total": len(ledger["units"]), "classified": len(ledger["units"]) - len(pending)},
+              "unit_results": units, "region_results": results, "topology_summary": topology["summary"],
+              "module_check": _module_check(topology, config, checks, not pending and not problems),
+              "relations": {name: dict(Counter(row[f"{name}_status"] for row in relations))
+                            for name in ("inverter", "mppt", "terminal")},
+              "label_candidates": sum(len(items) for items in candidates.values()),
+              "open_issues": issues["open"], "unresolved_issues": issues["unresolved"], "artifacts": ROLES}
+    config.pop("scope", None)
+    config.pop("unit_bounds", None)
+    if "calibration" in config:
+        config["calibration"].pop("access_tables", None)
+    write_json(settings_path, config)
+    for role, data in (("corrections", {"corrections": changes}), ("manifest", manifest), ("topology", topology),
+                       ("issues", issues), ("labels", candidates), ("result", result)):
+        write_json(directory / ROLES[role], data)
+    return result
 
 
 def read_artifact(task_id, role):
-    """Read one saved task artifact."""
     if role not in ROLES:
         raise ValueError(f"Unknown role {role!r}. Use one of: {', '.join(ROLES)}")
     path = _task_directory(task_id) / ROLES[role]

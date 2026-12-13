@@ -57,7 +57,7 @@ class DxfExtractionTests(unittest.TestCase):
         self.assertEqual(issues, [])
         self.assertEqual(len(modules), 2)
         self.assertEqual(len(labels), 1)
-        self.assertEqual(labels[0][1]["string_id"], "A-01(3)")
+        self.assertEqual((labels[0][1]["string_id"], labels[0][1]["expected_count"]), ("A-01", 3))
         self.assertEqual(labels[0][1]["label_text"], "A-01（3）")
 
     def test_segmented_modules_are_cropped_after_transforming_the_block_outline(self):

@@ -1,6 +1,7 @@
 """Collect source evidence for selecting drawing views and calibrating extractors."""
 
 from collections import Counter, defaultdict
+import hashlib
 from math import dist
 import re
 from statistics import median
@@ -15,6 +16,9 @@ PDF_HEADINGS = ("逆变器接入", "逆变器编号", "MPPT编号", "MPPT端子�
 PDF_TOPOLOGY_TITLES = ("组串平面布置图", "组串平面图", "组串接线图", "直流组串图", "组件串接示意图")
 PDF_ACCESS_TITLES = ("光伏发电侧电气连接图", "直流侧系统图", "组串接入表")
 PDF_MPPT_PORT = re.compile(r"(?<![A-Z0-9])MPPT\s*[0-9IL]+(?![A-Z0-9])", re.IGNORECASE)
+STRING_LABEL = re.compile(r"[A-Za-z0-9]+-[0-9]+|[Ss]\d+\(\d+\)")
+SYSTEM_TOKENS = ("逆变器", "汇流", "直流", "交流", "变压器", "母线", "MPPT", "MTTP",
+                 "组串", "配电", "开关", "箱变", "电缆", "接地", "系统图", "电气连接")
 LARGE_RASTER_FRACTION = .45
 
 
@@ -39,6 +43,7 @@ def pdf_candidates(source, out):
             titles = [token for token in PDF_TOPOLOGY_TITLES if token in compact_text]
             access_titles = [token for token in PDF_ACCESS_TITLES if token in compact_text]
             signatures, examples, fills, fill_examples = Counter(), {}, Counter(), {}
+            stroke_counts = Counter()
             bbox_sides, strip_widths = defaultdict(list), defaultdict(list)
             strokes = multisegment = 0
             min_span = max(8, min(page.rect.width, page.rect.height) * .018)
@@ -57,6 +62,7 @@ def pdf_candidates(source, out):
                         examples.setdefault(key, {"seqno": path["seqno"], "bbox_pt": list(rect)})
                     elif any(item[0] == "l" for item in items):
                         strokes += 1
+                        stroke_counts[path.get("color"), path.get("width")] += 1
                 elif max(path["rect"].width, path["rect"].height) >= min_span and all(item[0] == "l" for item in items):
                     if path["type"] == "f" and len(items) == 3:
                         key = "filled-triangles", path["fill"]
@@ -79,11 +85,16 @@ def pdf_candidates(source, out):
             image_boxes = [(pymupdf.Rect(image["bbox"]) * page.rotation_matrix) & page.rect for image in images]
             raster_fraction = max((rect.get_area() / page_area for rect in image_boxes), default=0)
             raster_coverage = unary_union([box(*rect) for rect in image_boxes if not rect.is_empty]).area / page_area
-            pages.append({"page": number, "bounds_pt": list(page.rect), "word_count": len(words),
+            scale = min(286 / page.rect.width, 201 / page.rect.height)
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB)
+            pages.append({"page": number, "bounds_pt": list(page.rect), "rotation": page.rotation, "word_count": len(words),
                           "has_raster": bool(images), "largest_image_fraction": round(raster_fraction, 3),
                           "raster_coverage_fraction": round(raster_coverage, 3),
                           "topology_title_hints": titles, "access_title_hints": access_titles,
                           "access_headings": headings, "mppt_port_mentions": len(PDF_MPPT_PORT.findall(normalized)),
+                          "string_label_count": sum(1 for word in words if STRING_LABEL.search(word[4])),
+                          "system_tokens": sum(compact_text.count(token) for token in SYSTEM_TOKENS),
+                          "visual_hash": hashlib.blake2b(pix.samples, digest_size=16).hexdigest(),
                           "outline_signatures": outline, "stroke_paths": strokes,
                           "multisegment_ribbon_candidates": multisegment,
                           "linework_signatures": [{"encoding": mode, "fill": fill, "count": count,
@@ -92,9 +103,10 @@ def pdf_candidates(source, out):
                                                    **({"strip_width_median_pt": round(median(strip_widths[(mode, fill)]), 3)}
                                                       if (mode, fill) in strip_widths else {}),
                                                    "sample": fill_examples[(mode, fill)]}
-                                                  for (mode, fill), count in fills.most_common(8)]})
-            scale = min(286 / page.rect.width, 201 / page.rect.height)
-            pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB)
+                                                  for (mode, fill), count in fills.most_common(8)]
+                                                 + [{"encoding": "stroked-polylines", "stroke": color,
+                                                     "width_pt": width, "count": count}
+                                                    for (color, width), count in stroke_counts.most_common(8)]})
             x, y = (number - 1) % columns * 300, (number - 1) // columns * 228
             sheet.paste(Image.frombytes("RGB", (pix.width, pix.height), pix.samples),
                         (x + (300 - pix.width) // 2, y + 4))
@@ -146,10 +158,14 @@ def cad_candidates(drawing, pattern=None):
         modules, wires, blocks, grid = Counter(), Counter(), Counter(), Counter()
         block_samples = defaultdict(list)
         occurrences = defaultdict(list)
+        system_tokens = 0
+        signature = []
         for entity in layout:
             kind, layer, handle = entity.dxftype(), entity.dxf.layer, entity.dxf.handle
             if kind in ("TEXT", "MTEXT"):
                 raw = normalize("NFKC", entity.plain_text()).strip()
+                system_tokens += sum(raw.count(token) for token in SYSTEM_TOKENS)
+                signature.append(("text", layer, raw))
                 roles = []
                 if HEADER.fullmatch(raw):
                     roles.append("access_header")
@@ -174,15 +190,19 @@ def cad_candidates(drawing, pattern=None):
                     occurrences[raw].append({"layer": layer, **hit})
             elif kind == "INSERT":
                 blocks[layer, entity.dxf.name] += 1
+                insertion = entity.dxf.insert
+                signature.append(("insert", layer, entity.dxf.name, round(insertion.x, 3), round(insertion.y, 3)))
                 if len(block_samples[layer, entity.dxf.name]) < 4:
                     block_samples[layer, entity.dxf.name].append(cad_entity(entity)["anchor"][:2])
             elif kind in ("LINE", "LWPOLYLINE"):
                 if kind == "LINE":
                     a, b = entity.dxf.start, entity.dxf.end
+                    signature.append(("line", layer, round(a.x, 3), round(a.y, 3), round(b.x, 3), round(b.y, 3)))
                     if (a.x == b.x) != (a.y == b.y):
                         grid[layer] += 1
                 else:
                     points = [tuple(v)[:2] for v in entity.vertices_in_wcs()]
+                    signature.append(("poly", layer, tuple((round(v[0], 3), round(v[1], 3)) for v in points)))
                     closes = len(points) > 2 and dist(points[0], points[-1]) < 1e-7
                     if entity.closed or closes:
                         if closes:
@@ -203,6 +223,11 @@ def cad_candidates(drawing, pattern=None):
             normalize("NFKC", hits[0]["text"]).strip()) is None))
         layouts.append({
             "layout": layout.name,
+            "string_label_count": sum(entry["count"] for (role, _), entry in text_candidates.items()
+                                       if role == "string_label"),
+            "system_tokens": system_tokens,
+            "visual_hash": hashlib.blake2b(repr(sorted(signature, key=repr)).encode("utf-8"),
+                                           digest_size=16).hexdigest(),
             "text_candidates": [{"role": role, "layer": layer, **entry}
                                 for (role, layer), entry in sorted(text_candidates.items())],
             "sample_string_candidates": [{"occurrence_count": len(hits), **hits[0]} for hits in samples[:8]],

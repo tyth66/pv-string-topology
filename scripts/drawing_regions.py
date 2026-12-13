@@ -2,5 +2,9 @@
 
 
 def pdf_regions(config):
-    return [{**region, "region_id": f"P{region['page']}R{i}"}
-            for i, region in enumerate(config["regions"], 1)]
+    counters, regions = {}, []
+    for region in config["regions"]:
+        page = region["page"]
+        counters[page] = counters.get(page, 0) + 1
+        regions.append({**region, "region_id": region.get("region_id") or f"P{page}-R{counters[page]}"})
+    return regions

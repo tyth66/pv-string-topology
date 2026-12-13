@@ -18,10 +18,11 @@ from shapely.strtree import STRtree
 from minimal_compile import write_json
 from inspect_source import source_info
 from linework_chains import interior_passages
-from read_dxf_access_tables import attach_access_tables
+from region_access import apply_region_access, read_region_access
 
 
 LABEL = re.compile(r"(?P<group>[A-Za-z0-9]+)-(?P<serial>[0-9]+)\s*\(\s*(?P<count>[1-9][0-9]*)\s*\)")
+LABEL_REACH_FACTOR = 2.0
 
 
 def xy(point):
@@ -122,11 +123,13 @@ def match_routes(modules, wires, terminals, labels, terminal_blocks, issues,
     interiors = [poly.buffer(-tolerance) for poly in geometries]
     index = STRtree(interiors)
     matches = []
+    unlabeled = []
 
     for handle, line in wires:
-        ranking = sorted((line.distance(center), i) for i, (center, _) in enumerate(labels))
-        distance, label_index = ranking[0]
-        label = labels[label_index][1]
+        nearest = sorted((line.distance(center), i) for i, (center, _) in enumerate(labels))[:2]
+        distance, label_index = nearest[0] if nearest else (None, None)
+        label = labels[label_index][1] if label_index is not None else None
+        missing_label = distance is None or distance > maximum_distance * LABEL_REACH_FACTOR
 
         if terminal_blocks is None:
             first = last = None
@@ -139,7 +142,7 @@ def match_routes(modules, wires, terminals, labels, terminal_blocks, issues,
             ]
             if any(len(end) != 1 for end in ends) or {end[0][1] for end in ends} != set(terminal_blocks):
                 issues.append({"description": f"Cable {handle} has no unique positive/negative terminal pair.",
-                               "label_candidates": nearby_label_evidence(ranking, labels),
+                               "label_candidates": nearby_label_evidence(nearest, labels),
                                "candidate_paths": [{
                                    "source_line_handle": handle, "source_polyline_xy": list(line.coords),
                                    "terminal_candidates": [[{"handle": t[0], "block": t[1]} for t in end]
@@ -184,26 +187,35 @@ def match_routes(modules, wires, terminals, labels, terminal_blocks, issues,
             issues.append({"description": f"Cable {handle} has multiple equally close interior crossings of a component.",
                            "candidate_paths": [candidate], "candidate_crossings": ambiguous_crossings})
             continue
-        ambiguous_label = (distance > maximum_distance
-                           or (len(ranking) > 1 and ranking[1][0] - distance < minimum_margin))
-        if ambiguous_label or len(hits) != label["expected_count"]:
-            evidence = nearby_label_evidence(ranking, labels)
+        ambiguous_label = (missing_label or distance > maximum_distance
+                           or (len(nearest) > 1 and nearest[1][0] - distance < minimum_margin))
+        if ambiguous_label or (label is not None and len(hits) != label["expected_count"]):
+            evidence = nearby_label_evidence(nearest, labels)
+            candidate["module_intersections"] = [
+                {"module_id": modules[j][0], "length": length, "stations": [start, end],
+                 "center_offset": path.distance(geometries[j].centroid)}
+                for start, end, j, length in hits
+            ]
+            if missing_label:
+                route = {"string_id": f"W{handle}", "status": "traced", "trace_evidence": [path_evidence],
+                         **candidate}
+                issues.append({"description": f"Cable {handle} carries no printed string label in the selected bounds.",
+                               "reason": "missing_label", "string_id": route["string_id"],
+                               "candidate_string_ids": [entry["string_id"] for entry in evidence],
+                               "label_candidates": evidence, "candidate_paths": [route]})
+                unlabeled.append(route)
+                continue
             if ambiguous_label:
                 issue = {"description": f"Cable {handle} has no unique nearby label.",
                          "distance": distance,
-                         "second_distance": ranking[1][0] if len(ranking) > 1 else None,
-                         "margin": ranking[1][0] - distance if len(ranking) > 1 else None,
+                         "second_distance": nearest[1][0] if len(nearest) > 1 else None,
+                         "margin": nearest[1][0] - distance if len(nearest) > 1 else None,
                          "maximum_distance": maximum_distance, "minimum_margin": minimum_margin,
                          "candidate_string_ids": [entry["string_id"] for entry in evidence]}
             else:
                 issue = {"description": f"Cable {handle} does not cover the printed module count.",
                          "string_id": label["string_id"], "declared_count": label["expected_count"],
                          "candidate_module_ids": candidate["ordered_module_ids"]}
-            candidate["module_intersections"] = [
-                {"module_id": modules[j][0], "length": length, "stations": [start, end],
-                 "center_offset": path.distance(geometries[j].centroid)}
-                for start, end, j, length in hits
-            ]
             issues.append({**issue, "candidate_paths": [candidate], "label_candidates": evidence})
             continue
 
@@ -310,7 +322,7 @@ def match_routes(modules, wires, terminals, labels, terminal_blocks, issues,
                            }})
         else:
             routes.append(route)
-    return routes
+    return routes + unlabeled
 
 
 def parser_for():
@@ -337,31 +349,28 @@ def parser_for():
     return parser
 
 
-def _inverter_groups(values):
-    groups = {}
-    for value in values:
-        group, separator, inverter = value.partition("=")
-        if not separator or not group.strip() or not inverter.strip():
-            raise ValueError("--inverter-group requires GROUP=INVERTER")
-        groups[group.strip()] = inverter.strip()
-    return groups
-
-
 def build_manifest(args):
     """Read one layout region and return its extraction manifest."""
-    inverter_groups = _inverter_groups(args.inverter_group)
     doc, audit = recover.readfile(args.drawing)
     layout = doc.layout(args.layout)
     diagnostics = [{"kind": "dxf_audit", "message": item.message} for item in audit.errors]
     issues = []
     modules, wires, terminals, labels = inspect_view(layout, args, issues)
-    if not modules or not wires or not labels:
-        raise ValueError("Selected view must contain module outlines, cable polylines, and string labels")
+    if not modules or not wires:
+        raise ValueError("Selected view must contain module outlines and cable polylines")
     label_ids = Counter(label["string_id"] for _, label in labels)
     if any(count > 1 for count in label_ids.values()):
         raise ValueError("Duplicate string IDs in selected view. Inspect repeated views or labels.")
     routes = match_routes(modules, wires, terminals, labels, args.terminal_blocks, issues,
                           args.label_distance, args.label_margin)
+    label_entries = [label for _, label in labels]
+    known = {label["string_id"] for label in label_entries}
+    label_entries += [{"string_id": route["string_id"], "group_id": None, "expected_count": None,
+                       "source_ref": {"layout": layout.name, "layer": args.wire_layer,
+                                      "entity_handles": [route["source_line_handle"]]},
+                       "evidence": f"Provisional string id for DXF cable {route['source_line_handle']}; "
+                                   "no printed label."}
+                      for route in routes if route["string_id"] not in known]
     incomplete = {issue.get("source_section") for issue in issues}
     manifest = {
         "source": {"name": args.drawing.name, **source_info(args.drawing),
@@ -378,12 +387,8 @@ def build_manifest(args):
             {"module_id": handle, "polygon": [xy(p) for p in poly.exterior.coords[:-1]],
              "source_entity_handle": handle} for handle, poly in modules
         ]},
-        "labels": [label for _, label in labels], "routes": routes, "unresolved": issues,
+        "labels": label_entries, "routes": routes, "unresolved": issues,
     }
-    if args.access_table_layer is not None:
-        attach_access_tables(manifest, layout, args.access_table_layer,
-                             args.access_text_layer, args.access_line_tolerance,
-                             inverter_groups or None)
     return manifest
 
 
@@ -405,6 +410,13 @@ def run(args):
         if value is not None and (not isfinite(value) or value <= 0):
             raise SystemExit(f"{name} must be finite and positive")
     manifest = build_manifest(args)
+    if args.access_table_layer is not None:
+        region = {"region_id": args.layout, "layout": args.layout, "bounds": list(args.bounds),
+                  "access": {"access_table_layer": args.access_table_layer,
+                             "access_text_layer": args.access_text_layer,
+                             "access_line_tolerance": args.access_line_tolerance,
+                             "inverter_group": args.inverter_group}}
+        apply_region_access(manifest, [read_region_access(args.drawing, region)])
     if args.out_dir is not None:
         try:
             args.out_dir.mkdir(parents=True)

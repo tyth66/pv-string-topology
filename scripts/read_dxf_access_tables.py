@@ -18,13 +18,97 @@ MPPT = re.compile(r"MPPT\s*([0-9]+)")
 COUNT = re.compile(r"([0-9]+)\s*块\s*/\s*串")
 
 
-def extract_tables(layout, table_layer, text_layers, tolerance):
+def inverter_groups(value):
+    if value is None:
+        return {}
+    if isinstance(value, dict):
+        return dict(value)
+    groups = {}
+    for item in value:
+        group, separator, inverter = str(item).partition("=")
+        if not separator or not group.strip() or not inverter.strip():
+            raise ValueError("access.inverter_group entries need GROUP=INVERTER.")
+        groups[group.strip()] = inverter.strip()
+    return groups
+
+
+def region_options(region):
+    access = region.get("access")
+    if not isinstance(access, dict):
+        raise ValueError("An access region needs an access table spec object.")
+    table_layer = access.get("access_table_layer")
+    if not table_layer:
+        raise ValueError("A CAD access region needs access.access_table_layer.")
+    text_layers = access.get("access_text_layer") or []
+    text_layers = [text_layers] if isinstance(text_layers, str) else list(text_layers)
+    tolerance = access.get("access_line_tolerance", 0.05)
+    if not isfinite(tolerance) or tolerance <= 0:
+        raise ValueError("access.access_line_tolerance must be finite and positive.")
+    return table_layer, text_layers, tolerance, inverter_groups(access.get("inverter_group"))
+
+
+def access_rows(layout_name, table_layer, tables, groups, source_id=None, region_id=None):
+    def ref(handles):
+        return {"source_id": source_id, "region_id": region_id, "layout": layout_name, "layer": table_layer,
+                "coordinate_frame": "drawing_xy", "entity_handles": handles}
+
+    rows = []
+    for table in tables:
+        group = table["group_id"]
+        for row in table["rows"]:
+            entry = {"string_id": row["string_id"], "group_id": group,
+                     "inverter_id": groups.get(group), "mppt": None, "terminal": None, "count": None,
+                     "source_id": source_id, "region_id": region_id,
+                     "source_ref": ref([table["header_handle"], row["label_handle"]]),
+                     "label_source_ref": ref([row["label_handle"]]),
+                     "block_source_ref": ref([table["header_handle"]])}
+            candidates = []
+            cells = row["mppt_candidates"]
+            if len({cell["mppt"] for cell in cells}) == 1:
+                cell = cells[0]
+                entry["mppt"] = cell["mppt"]
+                entry["mppt_source_ref"] = ref([table["header_handle"], cell["handle"]])
+            else:
+                candidates.extend({"field": "mppt", "value": cell["mppt"],
+                                   "source_ref": ref([table["header_handle"], cell["handle"]]),
+                                   **{key: cell[key] for key in ("cell_y_range", "boundary_handles",
+                                                                  "column_anchor_x") if key in cell}}
+                                  for cell in cells)
+            counts = {candidate["count"] for candidate in row["count_candidates"]}
+            if len(counts) == 1:
+                candidate = row["count_candidates"][0]
+                entry["count"] = candidate["count"]
+                entry["count_source_ref"] = ref([table["header_handle"], candidate["handle"]])
+            else:
+                candidates.extend({"field": "count", "value": candidate["count"],
+                                   "source_ref": ref([table["header_handle"], candidate["handle"]])}
+                                  for candidate in row["count_candidates"])
+            if candidates:
+                entry["candidates"] = candidates
+            rows.append(entry)
+    return rows
+
+
+def _overlaps(bbox, bounds):
+    x0, y0, x1, y1 = bounds
+    return not (bbox[2] < x0 or x1 < bbox[0] or bbox[3] < y0 or y1 < bbox[1])
+
+
+def _covered(point, bounds):
+    x0, y0, x1, y1 = bounds
+    return x0 <= point[0] <= x1 and y0 <= point[1] <= y1
+
+
+def extract_tables(layout, table_layer, text_layers, tolerance, bounds=None):
     horizontal, vertical, texts = [], [], []
     for entity in layout:
         kind, layer = entity.dxftype(), entity.dxf.layer
         handle = entity.dxf.handle
         if kind == "LINE" and layer == table_layer:
             a, b = entity.dxf.start, entity.dxf.end
+            if bounds is not None and not _overlaps((min(a.x, b.x), min(a.y, b.y), max(a.x, b.x), max(a.y, b.y)),
+                                                     bounds):
+                continue
             if abs(a.y - b.y) <= tolerance and abs(a.x - b.x) > tolerance:
                 horizontal.append((min(a.x, b.x), max(a.x, b.x), (a.y + b.y) / 2, handle))
             elif abs(a.x - b.x) <= tolerance and abs(a.y - b.y) > tolerance:
@@ -32,6 +116,8 @@ def extract_tables(layout, table_layer, text_layers, tolerance):
         if kind in ("TEXT", "MTEXT") and layer in text_layers:
             raw = entity.plain_text()
             anchor = entity.ocs().to_wcs(entity.get_placement()[1]) if kind == "TEXT" else entity.dxf.insert
+            if bounds is not None and not _covered((anchor.x, anchor.y), bounds):
+                continue
             texts.append((normalize("NFKC", raw).strip(), raw, anchor.x, anchor.y, handle))
     tables, issues = [], []
     for name, raw_name, x, y, header in texts:
@@ -134,6 +220,7 @@ def table_bottom(verticals, horizontal, left, right, tolerance):
         if count > support:
             best, support = value, count
     return best
+
 
 
 def attach_access_tables(manifest, layout, table_layer, text_layers, tolerance, inverter_groups=None):

@@ -1,4 +1,4 @@
 interface:
   display_name: "光伏电气拓扑提取"
   short_description: "逐页或逐布局提取逆变器、MPPT、组串和组件关系"
-  default_prompt: "委派 pv_topology 子代理用 discover 盘点原图，逐单元用 view_unit 看图并用 classify_units 分类。用 extract 提取，使用 read_artifact 核对拓扑和未决项。需要补录串标时在同一任务中更新分类并重跑。"
+  default_prompt: "委派 pv_topology 子代理逐册独立完成盘点、看图、区域分类和提取。用 read_artifact 读取 issues，回查原图并在同一任务中向 extract 提交局部修正。交付一份整站拓扑，区分已确认、推断、未决和计算失败。"

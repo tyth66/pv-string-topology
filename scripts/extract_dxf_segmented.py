@@ -20,6 +20,20 @@ from linework_chains import endpoint_chains, interior_passages
 
 
 CLOSE_TOLERANCE = 1e-7
+LABEL_REACH_FACTOR = 2.0
+COUNT = re.compile(r"([^(（]+)[(（]([0-9]+)[)）]")
+
+
+def label_candidates(axis, labels, limit=2):
+    ranking = sorted(((axis.distance(anchor), label) for anchor, label in labels), key=lambda pair: pair[0])[:limit]
+    return [{"string_id": label["string_id"], "distance_to_cable": distance,
+             "source_ref": label.get("source_ref")} for distance, label in ranking]
+
+
+def needs_label(axis, labels, match_distance):
+    if not labels:
+        return True
+    return min(axis.distance(anchor) for anchor, _ in labels) > match_distance * LABEL_REACH_FACTOR
 
 
 def component_outline(entity, size, tolerance):
@@ -67,8 +81,11 @@ def scan(layout, args, pattern):
                                "source_ref": {"layout": layout.name, "layer": layer,
                                               "entity_handles": [handle]}})
                 continue
+            counted = COUNT.fullmatch(value)
             labels.append((anchor, {
-                "string_id": value, "group_id": match["group"], "label_text": raw, "expected_count": None,
+                "string_id": value if counted is None else counted[1],
+                "group_id": match["group"], "label_text": raw,
+                "expected_count": None if counted is None else int(counted[2]),
                 "evidence": f"DXF {layout.name}/{layer} {handle}.",
                 "source_ref": {"layout": layout.name, "layer": layer, "entity_handles": [handle]},
             }))
@@ -163,6 +180,22 @@ def trace(modules, labels, segments, handles, args, issues):
     for i, (axis, refs, members, ambiguous_crossings) in enumerate(cables):
         matched = proposed[i]
         if len(matched) != 1 or any(uses[mid] != 1 for mid in members):
+            if not matched and not any(uses[mid] != 1 for mid in members):
+                if needs_label(axis, labels, args.match_distance):
+                    temp = f"W{refs[0]}"
+                    candidates = label_candidates(axis, labels)
+                    route = {"string_id": temp, "status": "traced", "direction_basis": "canonical",
+                             "ordered_module_ids": members, "source_entity_handles": refs,
+                             "source_polyline_xy": list(axis.coords),
+                             "trace_evidence": [f"DXF cable segments {refs} carry no printed string label."]}
+                    issues.append({"description": f"CAD cable {refs[0]} carries no printed string label in the "
+                                                  "selected region.", "reason": "missing_label", "string_id": temp,
+                                   "source_entity_handles": refs, "candidate_module_ids": members,
+                                   "candidate_string_ids": [entry["string_id"] for entry in candidates],
+                                   "label_candidates": candidates,
+                                   "candidate_paths": [route]})
+                    routes.append(route)
+                    continue
             issues.append({"description": "CAD cable has ambiguous label or overlapping component membership.",
                            "source_section": "label",
                            "source_entity_handles": refs, "candidate_module_ids": members,
@@ -214,12 +247,19 @@ def build_manifest(args):
     layout = doc.layout(args.layout)
     modules, anchors, segments, handles, issues = scan(layout, args, pattern)
     diagnostics = [{"kind": "dxf_audit", "message": item.message} for item in audit.errors]
-    if not modules or not anchors or not segments:
-        raise ValueError("Selected region must contain modules, cable segments and string labels")
+    if not modules or not segments:
+        raise ValueError("Selected region must contain modules and cable segments")
     labels = [label for _, label in anchors]
     if any(n > 1 for n in Counter(l["string_id"] for l in labels).values()):
         raise ValueError("Duplicate string IDs in selected region. Inspect overlapping drawing views.")
     routes = trace(modules, anchors, segments, handles, args, issues)
+    known = {label["string_id"] for label in labels}
+    labels += [{"string_id": route["string_id"], "group_id": None, "expected_count": None,
+                "source_ref": {"layout": layout.name, "layer": args.wire_layer,
+                               "entity_handles": route["source_entity_handles"]},
+                "evidence": f"Provisional string id for DXF cable segments {route['source_entity_handles']}; "
+                            "no printed label."}
+               for route in routes if route["string_id"] not in known]
     manifest = {
         "source": {"name": args.drawing.name, **source_info(args.drawing), "coordinate_frame": "drawing_xy",
                    "layout": layout.name, "crop_xy": args.bounds, "insunits_code": doc.units,
