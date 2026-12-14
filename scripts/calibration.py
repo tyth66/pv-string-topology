@@ -17,7 +17,7 @@ from pdf_split_shapes import rectangle_outlines
 
 MODULE_MIN_SIDE_PT = 3.0
 MODULE_MAX_RATIO = 6.0
-NATIVE_LABEL_PATTERN = r"([A-Za-z0-9][A-Za-z0-9#_]*-\d+|[Ss]\d+(?=\())(?:\((\d+)\))?"
+NATIVE_LABEL_PATTERN = r"([A-Za-z0-9][A-Za-z0-9#_]*-\d+|[A-Za-z0-9][A-Za-z0-9#_]*\d(?=\())(?:\((\d+)\))?"
 CAD_LABEL_PATTERN = r"(?P<group>[A-Za-z0-9]+)-[0-9]+(?:\([0-9]+\))?"
 PDF_MODES = ("pdf", "manual_pdf")
 CAD_MODES = ("cad_polyline", "cad_segmented")
