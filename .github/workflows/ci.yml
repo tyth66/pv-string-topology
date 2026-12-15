@@ -27,16 +27,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-          cache: pip
-          cache-dependency-path: |
-            requirements.txt
-            requirements-mcp.txt
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
       - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements-mcp.txt "pytest>=9,<10"
+        run: uv sync --extra mcp --frozen --python ${{ matrix.python-version }}
       - name: Run tests
-        run: python -m pytest -q
+        run: uv run --no-sync --python ${{ matrix.python-version }} pytest -q
 
   lint:
     name: ruff
@@ -47,7 +45,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - name: Install ruff
-        run: python -m pip install "ruff==0.14.8"
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Sync environment
+        run: uv sync --extra mcp --frozen --python 3.13
       - name: Lint
-        run: ruff check scripts
+        run: uv run --no-sync --python 3.13 ruff check pv_topology tests

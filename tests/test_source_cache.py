@@ -1,0 +1,102 @@
+"""Verify cached PDF page records and source digests invalidate on file changes."""
+
+import hashlib
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import ezdxf
+import pymupdf
+
+import pv_topology.extract.sources as inspect_source
+def write_pdf(path: Path, text: str) -> None:
+    with pymupdf.open() as document:
+        page = document.new_page(width=100, height=60)
+        page.insert_text((10, 20), text, fontsize=8)
+        document.save(path)
+
+
+def bump_mtime(path: Path, previous_ns: int) -> None:
+    stat = path.stat()
+    if stat.st_mtime_ns == previous_ns:
+        os.utime(path, ns=(stat.st_atime_ns, previous_ns + 1_000_000))
+
+
+class SourceCacheTests(unittest.TestCase):
+    def setUp(self):
+        inspect_source._dxf_document_cached.cache_clear()
+        inspect_source._pdf_page_cached.cache_clear()
+        inspect_source._source_info_cached.cache_clear()
+
+    def tearDown(self):
+        inspect_source._dxf_document_cached.cache_clear()
+        inspect_source._pdf_page_cached.cache_clear()
+        inspect_source._source_info_cached.cache_clear()
+
+    def test_pdf_page_cache_reuses_result_and_returns_isolated_copy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "page.pdf"
+            write_pdf(path, "first")
+            before = path.stat().st_mtime_ns
+            with patch("pv_topology.extract.sources.pdf_page", wraps=inspect_source.pdf_page) as parse:
+                first = inspect_source.load_pdf_page(path, 1, detailed=True)
+                second = inspect_source.load_pdf_page(path, 1, detailed=True)
+                self.assertEqual(parse.call_count, 1)
+                self.assertEqual(first, second)
+                self.assertIsNot(first, second)
+                first["words"].append({"text": "mutated"})
+                self.assertEqual(len(inspect_source.load_pdf_page(path, 1, detailed=True)["words"]),
+                                 len(second["words"]))
+                with pymupdf.open(path) as document:
+                    document[0].insert_text((10, 40), "second", fontsize=8)
+                    document.saveIncr()
+                bump_mtime(path, before)
+                changed = inspect_source.load_pdf_page(path, 1, detailed=True)
+                self.assertEqual(parse.call_count, 2)
+                self.assertNotEqual(changed["word_count"], second["word_count"])
+
+    def test_source_info_cache_hashes_once_until_file_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "source.pdf"
+            write_pdf(path, "first")
+            before = path.stat().st_mtime_ns
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            with patch("pv_topology.extract.sources.hashlib.sha256", wraps=hashlib.sha256) as sha:
+                first = inspect_source.source_info(path)
+                second = inspect_source.source_info(path)
+                self.assertEqual(sha.call_count, 1)
+                self.assertEqual(first, second)
+                self.assertEqual(first["sha256"], digest)
+                with pymupdf.open(path) as document:
+                    document[0].insert_text((10, 40), "second", fontsize=8)
+                    document.saveIncr()
+                bump_mtime(path, before)
+                changed = inspect_source.source_info(path)
+                self.assertEqual(sha.call_count, 2)
+                self.assertNotEqual(changed["sha256"], digest)
+
+    def test_dxf_document_cache_reuses_document_and_invalidates_on_file_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "drawing.dxf"
+            document = ezdxf.new()
+            document.modelspace().add_line((0, 0), (10, 0), dxfattribs={"layer": "0"})
+            document.saveas(path)
+            before = path.stat().st_mtime_ns
+            with patch("ezdxf.recover.readfile", wraps=ezdxf.recover.readfile) as readfile:
+                first, first_audit = inspect_source.load_dxf_document(path)
+                second, second_audit = inspect_source.load_dxf_document(path)
+                self.assertEqual(readfile.call_count, 1)
+                self.assertIs(first, second)
+                self.assertIs(first_audit, second_audit)
+                document = ezdxf.new()
+                document.saveas(path)
+                bump_mtime(path, before)
+                third, _ = inspect_source.load_dxf_document(path)
+                self.assertEqual(readfile.call_count, 2)
+                self.assertIsNot(first, third)
+
+
+if __name__ == "__main__":
+    unittest.main()

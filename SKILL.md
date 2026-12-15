@@ -5,26 +5,96 @@ description: 用 pv_topology MCP 逐页或逐布局查看 PDF、DXF 或 DWG，�
 
 # 光伏电气拓扑提取
 
-一册图纸用一个任务，由同一智能体独立完成看图、判断、提取和自检。只使用本次原图、指定参考图和本任务提取的证据。先保证不漏页、不漏区域，再核对逐串成员和顺序。操作字段和示例见 [README](README.md)。
+一册图纸用一个任务，由一个多模态模型自主看图、判断用途和关系并安排顺序，`pv_topology` MCP 负责测量、试提取、合并、检查和保存。交付一份整站拓扑，覆盖每页、每布局和相关图框，逐串给出成员、顺序、相邻边、正负和电气关联。只以本册原图、指定参考图和本任务结果为依据，已确认、推断、未决分开记录，计算失败单独报告。
 
-1. `discover(source, reference_sources)` 盘点全部单元。核对目录、图号、版本和图框，记录实际适用范围。候选信号只用于安排查看顺序。
-2. `view_unit(task_id, unit_id)` 查看每个页面和布局，包括无文字页、参考图和未命中候选的单元。拼图用于初筛。放大 PDF 局部时，在当前单页预览选框，用该页返回的 `bbox` 和 `scale` 换算显示坐标，换页重新选框。结合标题、阵列、串标和穿越组件的线路判断用途。对照相邻图框、轴网及阵列缺口辨别重复视图与局部放大图。
-3. 看完原图后调用 `classify_units(task_id, units)`。整页组串接线用 `decision=extract` 和 `roles=["wiring"]`，混合用途按 `regions` 划分。为 `access` 区域给出本图表格规格。对照目录区分复用组件底图的支架、接地及线路走向图。核查所有图框均有归属，补看并重新提交任何待分类页。显式范围也要先核对原图。
-   - `reason` 每种用途只写一个可见事实。整页提取 `wiring` 只记页码或局部位置与串线穿行、折返或端点特征。`access` 写表头或分组。航拍底图要看叠加的阵列、线条和说明。建筑名称和设备去向留到区分实体或核对接入时另附完整原图，不能从相邻页、串标、端点圆圈或线槽推断。目录和图内名称不一致时保留各自出处。
-   - 非重复整页 `reference/notes` 只记录页码和可见用途，如 `P2 图纸目录`。确需按图号区分实体时另行放大同页原图核读。
-   - 先看分类返回的 `wiring_units`、`access_units` 和 `duplicate_of`，核实整册接线覆盖和接入页。总图与分图有重叠时，先确认覆盖再提交分类调整，确认重复的分图设为 `reference` 并用 `duplicate_of` 指向保留页。核对清单后单独调用 `extract`。
-   - `label_count=0` 仍可能有描边串标。拟提取接线的 PDF 整页或混合页若 `word_count` 和 `label_count` 均为零，分类前逐页用 `view_unit` 局部放大原图，核读阵列、折返线路和串标。分类只记录线路特征，精确拼写留到字形图集核读。将盘点建议接线的页判为无串标前也要放大核读。
-   - 出现 `overlap_review` 时，逐张查看提示中的页面，包括参考页。放大 `overview` 上各分图对应的区域，分别对照阵列缺口、线路端点和串标。`outline_counts` 仅提示可能重复；`label_counts` 只统计同用三横线的页面，表示完整串标候选数。覆盖等价且某页串标更完整时，从该页提取并保留其余页为参考，不能据数量删页、补写缺失字形或把总图文字写成分图原文。整页覆盖重复时更新分类，局部重叠按区域保留独有部分，确认独立则保留各页。图名、比例和图层不同不能证明物理位置不同。
-   - 核对 `scan_review`。省略中间组件、只示意串到 MPPT 的系统图用 `reference/system`。纯系统页 `reason` 只记同页已核读的局部视图名或取景框及图形特征，如简化组件串接至输入端、开关柜一次接线。串号、设备号和端口编号留到放大完整设备框后逐串反查。整页扫描接线图确有实体阵列时配置 `raster_wiring`。
-   - 若返回 `access_review`，按区域检查原图行距和列间隔，用 `classify_units` 补交完整的 `access` 对象，包含 `row_tolerance_pt` 和 `column_tolerance_pt`。确认缺项清零再提取。
-   - 整页接线去重时放大两侧对应区域，确认覆盖完整再选一套接线图。`reason` 记录两侧页码、局部原图位置和对应的阵列缺口、折返或端点。分类不抄串标、块数或端口，也不按设备编号范围划分覆盖。精确读数留到字形、线路和接入核对。接入表 `access.title` 只填表内实际重复的标题，使用默认表头时省略。有“逆变器编号”列时省略 `inverter_id_pattern`，由工具按分区读取原文。空表和编号歧义必须回查。
-4. `extract(task_id)` 自动测量和试提取。新任务只核对总量时仅传 `declared_totals`，不填 `by_role`。需要指定画法时提供本图参数、字形映射或扫描件参数。组名必须在 `config.parameters` 中定义，只有一组时自动选用。检查 `coverage`、`region_results`、`relations`、`merge`。继续处理 `pending_units`，计算失败要检查失败原因并保留已成功区域。
-   - 有整站材料表或设计汇总时，首次提取前放大核实。表格取完整行，同一裁片内读清材料名、单位和数量。说明文字取包含组件总量的完整句子。截断时重新取景，向 `config.declared_totals` 提交一次 `module_count` 和完整视图的原始 `source_ref`。没有可信总量时留空。合并后看 `module_check`，按 `issues` 定位数量冲突并回查原图。总数相等仍须检查逐串成员及线路。
-   - 设备关联先做单设备屋面。同批放大完整接入说明和系统图设备框，看到说明中逐串接入的末行、设备号与全部输入端。由串标、末块沿线读到输入端，再从该端反查全部接入串，保留跳号和同端多串。每核实一台立即提交，随后处理多设备分区。`electrical` 按 `region_id` 和 `route_id` 定位，分别引用图注和系统图的 `source_ref`，只提交有依据的字段。推断单列 `status=inferred`。重号时检查 `candidate_group_ids`，线色分组与串标前缀冲突且无独立接入证据时将两种读数写入未决，设备留空。
-   - `region_results` 有 `outline_review` 时，逐处放大 `source_ref.bbox`，查看填充、串长和邻近轮廓。只用 `config.outline_reviews` 按区域提交确认排除的 `seqnos` 和 `reason`，全部保留时给空列表。程序复用实测参数，示例见 [README](README.md#参数与证据)。
-   - 发现 `label.style` 为 `dash` 或 `fragmented_three_dashes` 时，按 `glyph_review_sheets` 顺序查看全部图集和原图，每行六格逐格核对，重复横线分别保留，末行按实际格数。按 [README](README.md#参数与证据) 一次回填 `config.glyph_map`。简报分别引用已解码的 `label_text` 和 `manifest.access_rows`。表内重号或缺号不能用另一张图的编号消除，未解码的串保留待核。
-5. `read_artifact(task_id, "issues")` 读取问题，用 `source_ref` 调用 `view_unit`。先看原图，再用 `overlay=true` 对照路径。扩大裁片，查相邻串、端点、接入表和参考图。用 `manifest` 核对原始候选，用 `topology` 检查组件归属、顺序、端子及设备证据。不能用同一次提取的结果独立证明其正确性。
-6. 修正区域范围或用途时更新 `classify_units`。改串标、成员、表格行、续接或设备关系时使用原 `region_id`、`route_id` 或 `row_id`，按 [修正格式](README.md#根据问题修正) 只提交差异到 `extract(task_id, {"corrections":[...]})`。每轮核对新增问题。只有明确跨页标记、对应端点和方向时才能续接。
-7. 对 `needs_classification` 和 `needs_correction` 自主回查。无新证据时停止重复相同调用。设备关系变化后问题编号可能更新，先提交设备修正，再读取最新 `issues`。仍无法确认时保留推断依据或空值，提交 `type=unresolved`、`issue_id`、`checked_refs` 和 `reason`。复用实际核读的完整原图视图，缺表附目录及相关系统页，表格冲突附设备名、表头、完整行列和线路。串标框只能定位，截断时扩框。计算失败单独报告。
+## 五个工具
 
-交付一份本册整站拓扑。说明覆盖和排除范围、逐串成员和顺序、已确认与推断的设备关系、未决位置及原因。几何顺序不代表电气极性，只有成员时不生成相邻边。状态为 `failed` 时指出失败区域和已有结果。提取中断时只报已返回的结果和待核位置，未返回表位时不报表内端口关系。
+- `discover(source, reference_sources, label_pattern)` 绑定原图，返回 `task_id`、精简 `inventory` 和 `units[]`（`unit_id` 与精简 `signals`，CAD 另有 `source_ref`、`suggested`）用于安排查看；完整单元或原始页/布局用 `read_artifact(role="units"|"discovery", unit_id=...)` 或 `page=N` 读取。
+- `view_unit(task_id, unit_id, bbox, scale, overlay)` 返回原图 PNG 和 `source_ref`。整页或布局用不带 `bbox` 的视图，局部裁剪只补细节；`unit_id` 可传最多 8 个整页 ID，批量返回各幅独立原图，逐张判定，只有成功返回图片的页记为已看。
+- `classify_units(task_id, units)` 保存每页、布局和区域的用途与范围，返回 `classified` 和按原因分组的 `pending_review`。
+- `extract(task_id, config)` 测量并试提取，融合全部区域后检查整站，返回按根因分组的 `issue_groups`；分类未完成时也返回 `pending_review`。
+- `read_artifact(task_id, role, region_id, string_id, page, group, unit_id)` 读取已保存产物、单个问题组或分段清单，role 取 `task`、`discovery`、`units`、`corrections`、`manifest`、`labels`、`issues`、`topology`、`result`、`glyphs`、`skill`。大 `manifest` 不带 `string_id` 时返回摘要，单串详情必须再用 `string_id` 读取。超限单串详情按返回的 `pages`/`next_page` 用同一 `string_id` 加 `page=N` 继续翻页。超限 `discovery` 记录按返回的 `pages`/`next_page` 用 `unit_id=<单元>` 加 `page=N` 翻页，合并各页 `record`（`record_slices` 的 `field/start/end/total` 标明切片列表，按页拼接即可还原；单独 `page=N` 仍指定第 N 个单元）。盲代理用 `read_artifact(role="skill")` 取本 Skill 正文。
+
+大册优先按相近尺寸批量看整页，先完成整册原图覆盖，再集中核对长接入表和修正。每批看图后即可提交该批，或把已看多批一次提交 `classify_units`；每页只记一处已见事实。`read_artifact(role="units")` 的 `views` 只反映成功返回图片的实看记录，批量中未返回的页要单张补看，最终用 `classified`、`units` 和 `pending_review` 核对覆盖。无新证据不重复相同调用。放大 PDF 局部时按整页预览的 `bbox`、`scale` 用 `x = bbox[0] + px / scale`、`y = bbox[1] + py / scale` 换算，证据位置复用返回的 `source_ref`。
+
+## 覆盖与分类
+
+每页、每布局和相关图框都要有决定。`decision` 取 `extract`、`reference`、`ignore`，`roles` 取 `wiring`、`access`、`system`、`drawing`、`notes`。整页单一用途时自动采用整幅边界，混合页用 `regions` 划分，每个区域给出单数 `role`、`region_id` 和 `bounds=[xmin,ymin,xmax,ymax]`（顺序同 `view_unit` 的 `bbox`，缺省整幅，`bbox` 不是区域字段），接入区域把表格规格放在嵌套 `access`。`reason` 每种用途只写一个可见事实，串标、圆形端点或线槽不能证明接入设备，建筑名、图号、设备编号要另附同页放大原图。
+
+已保存的 `decision` 在整页实看后才生效，空布局也要实看。`pending_review` 按原因列出应做动作——`unclassified` 尚未分类、`unviewed` 未看整页、`stale_view` 需对这些 ID 重发 `classify_units`、`missing_reason` 缺 `reason`、`scan_without_outlines` 需给接线区域 `raster_wiring` 或收窄 `bounds`。默认整页预览过大被拒时调低 `scale`。
+
+重发相同分类不清空结果；分类、覆盖或证据变化时旧结果失效（`result_invalidated`），先 `extract` 重算再按新 `issue_groups` 修正。
+
+单张独立接线图优先整页处理，不手裁区域；一页多图才用 `regions`。出现串被区域边界截断时先复核 `bounds`，再考虑重划分。对比总图、分图和参考图时放大两侧对应区域，用阵列缺口、折返、端点和串标判断覆盖。确认整页重复时把被覆盖页设为 `reference` 并用 `duplicate_of` 指向保留页，只局部重叠时按区域保留独有部分；串号相同或图名、比例、图层不同都不能单独证明物理位置。
+
+`overlap_review`、`scan_review`、`access_review` 逐项处理后重分类、重提取；`signals.word_count`、`label_count` 均为零的拟提取 `wiring` 页要放大核读。CAD 多图框按 `discover.units[].signals.frame_candidates` 的 `bbox` 逐框判断，结合 `discover.units[].signals.insert_blocks` 的全布局块名与计数、图框图名、各层线路与端点、接入表核实用途，区分实际串接线与同底图其他专业图，只给具备独立逐串接线的图框设 `wiring` 和 `bounds`，已证实的非接线底图框设 `drawing`，不凭轮廓数判重。若 `signals.access_headings` 或 `signals.mppt_tokens` 非零，用 `signals.access_table_candidates[].bbox` 定位每张表；`access.access_table_layer` 从 `signals.access_layer_candidates.access_table_layer_candidates` 选网格层，`access.access_text_layer` 从同组 `access_text_layer_candidates` 中选原图核实过且 `evidence.count_layers` 含计数字段的文字层。表题或表头有明确机号时，在对应接入区域用 CAD `access.inverter_group` 显式映射，左侧原样使用表头 `group_id`（原表分组），如 `["G1=INV-7"]` 或 `{"G1":"INV-7"}`；表头分组与机号相同也须显式映射，不按 `label_prefix` 确认或猜测。每个表块核对完整网格，access 单元不局限于主图框。
+
+```json
+{"P2": {"decision": "extract", "reason": "左侧串线穿越阵列折返，右侧为直流配置表", "regions": [
+  {"region_id": "roof-A", "role": "wiring", "bounds": [10, 10, 610, 510]},
+  {"region_id": "table-A", "role": "access", "bounds": [630, 10, 810, 510],
+   "access": {"row_tolerance_pt": 1, "column_tolerance_pt": 3}}]},
+ "P3": {"decision": "reference", "roles": ["wiring"], "duplicate_of": "P2", "reason": "P3 折返位置对应 P2 总图"}}
+```
+
+## 提取与逐串还原
+
+`extract(task_id)` 按区域轮廓、线色、宽度、图层和文字自动选参数并试算，检查 `coverage`、`region_results`、`relations`、`merge`、`module_check`，继续处理 `pending_units` 并保留已成功区域。候选不唯一时按原图给出具名参数组，`config.parameters` 是组名到参数对象的映射（PDF、CAD、扫描件各有专用键），组名必须已定义，只有一组时自动选用，`{"parameters": {}}` 恢复自动测量。显式参数组整组替换：补 `terminal_blocks` 等字段时一并保留已用的 `label_layer`、`wire_layer`、`label`。配置改变几何或串标身份后，先重读 `topology` 并按旧键清理或重提修正，再确认关联，避免合并单元误判。
+
+逐串以成功保存的 `topology` 为主清单。用 `read_artifact(role="topology", page=N)` 分段覆盖全部 `string_id`、成员数、边数、极性依据和设备状态，已打印的紧凑行可直接引用；需核对具体成员、顺序、相邻边、端子或证据时，再按 `string_id` 读单串 `topology`/`manifest`（含 `access_rows`）与 `source_refs[].terminal_handles`，不重复回读相同明细。`direction_basis=verified_polarity` 表示原图端子对已确认正负，`inferred_polarity` 表示有依据的推断，其余为未知；`canonical` 只是几何顺序，折线方向不是电气方向，只有成员时不生成相邻边。`summary.polarity_review` 列出极性未知的串数与区域，仅供回查补证。CAD 极性未定前先查源图块名、核对端点，有可靠正负块时按 `parameters[<组>].terminal_blocks` 以 `[正, 负]` 提交。串两端极性不同于逆变器直流输入端 `terminal`。
+
+有整站材料表或设计汇总时首次提取前放大核实。`config.declared_totals.source_ref` 必须是包含可读总量文字的原图非叠加视图，`module_count` 取该视图的实际文字值；不能用轮廓数、目录、自报汇总或另一张表替代。无可信原文时留空。`module_check` 对照 `design`、`inventory`、`assigned`、`string_total`。若总量冲突，回查原始文字和接入表计数层，不能把声明值反写成接入表合计。数量一致仍须逐串核对。`outline_review` 出现时逐处放大原图，用 `config.outline_reviews` 按区域提交确认排除的 `seqnos` 和 `reason`，全部保留给空列表，不按设计总量删减。
+
+`label.style` 为 `dash` 或 `fragmented_three_dashes` 时，用 `read_artifact(role="glyphs", region_id=...)` 逐页 `page=N` 读取图集和 `glyphs`，每行六格、末行按实际格数逐格核读，同形横线分别保留，合并一份 `config.glyph_map` 后重提取，图集 ID 不能代替串标。
+
+## 接入表：模型视觉核读
+
+接入表由模型看原图核读，不依赖其他工具。PDF 视觉表清晰时，直接把实际表格按块以最短列和等长二维行随分类一次或分批保存，随后 `extract`，避免先自动解析再逐行回读；有原生文字需解析时，按表头、分组和行列读取，`data_x_bounds_pt` 覆盖完整 MPPT 单元格，有“逆变器编号”列时省略 `inverter_id_pattern`。
+
+- PDF 最简优先 `columns=["group_id","mppt","terminal","string_id","count"]`；可选 `inverter_id`、`source_ref`、`seq`、`location`、`inverter_capacity_kw`。`group_id`、`mppt`、`terminal` 均须非空，`rows` 等长，字典行仍兼容。
+- `access.source_ref` 复用覆盖完整表块的非叠加 `view_unit` 结果，原样传回；单行 `source_ref` 可更精确，`bbox` 须在区域 `bounds` 内。
+- `count` 用 JSON 整数。无串号空位保留原行（`string_id=null`），`reserved=true` 仅表示原图明确备用，其余默认或显式 `blank=true`（用途未知），`count=0` 与 `null`/省略分别保留“印 0”和“留空”（例 `["A","M1","T1",null,0]`）。按原表序号/总行数核对全量，合并单元格逐列对齐，一路 MPPT 可含多串。
+- 同一页各真实表块用独立 `region_id`，不同块共存，同 `region_id` 重提整块替换。视觉转录误读按原图用 `access_row` 改正并记为确认；原表错印保留原文，跨图可确定的关系显式 `status=inferred`（`access_row` 保留 `original` 并向下传递，或 `electrical` 只改关联），写明非空 `basis` 并可附实看 `source_ref`，不得记为确认。工具保留 `candidates`、`claims`、`candidate_group_ids`。
+- CAD 表先视读完整网格；缺行核对选区，空白行保留原行、含义未知，不据此断言原图明确备用。表内无端口列时 `terminal` 留未知，核实整组依据后用 `unresolved_group` 关闭，不补造端口。
+
+```json
+{"P2": {"decision": "extract", "reason": "右侧直流配置表", "roles": ["access"], "regions": [
+  {"region_id": "table-A", "role": "access", "bounds": [10, 10, 600, 500],
+   "access": {
+     "source_ref": {"source_id": "main", "unit_id": "P2", "page": 2, "coordinate_frame": "pdf_display_pt", "bbox": [12, 12, 590, 480]},
+     "columns": ["group_id", "mppt", "terminal", "string_id", "count"],
+     "rows": [["A", "M1", "T1", null, 0], ["A", "M1", "T2", "A-03", 16]]}}]}}
+```
+
+## 问题分组、清单与修正
+
+`extract` 返回的 `issue_groups` 按根因（`type`，可带 `reason`/`basis`/`source_section`）汇总 `count`、`open`、`unresolved`、`regions` 和 `example`。先用 `read_artifact(task_id, role="issues", group="<group>", page=N)` 定位，从 `page=1` 的 `pages` 确认总页数，仅在还原整组时取齐；`read_artifact(task_id, role="topology", page=N)` 分页列出 `string_id`、`region_id`、`route_id`、`label_text`、模块与边数、`direction_basis`、`status`、设备字段及 `*_status`、`open_issues`。优先按组定位并纠正关联，再按需用 `string_id` 读单串 `topology`/`manifest` 明细。定位后用 `source_ref` 调 `view_unit` 看原图、再 `overlay=true` 对照路径。
+
+改范围或用途时更新 `classify_units`；改串标、成员、顺序、表格行、续接或设备关系时用原 `region_id`、`route_id` 或 `row_id` 只提交差异到 `extract(task_id, {"corrections":[...]})`。类型与最小字段：
+
+- `label`：`region_id`、`route_id`、`string_id`、`bbox`，可带 `group_id`、`count`、`basis`、`status`；`status` 只允许省略或 `inferred`。推断补标须 `status="inferred"`、非空 `basis` 与实看区域 `bbox`。缺串标仅在表格行与唯一未配路径可对应时绑定；改名清旧电气/计数声明、保留路径几何，前缀仅记 `manual_label` 推断，不替代表来源。交付区分 `label_status`（标签本身）与设备 `*_status`（表内关联状态）。
+- `route`：`region_id`、`route_id`、`basis`，给 `ordered_module_ids` 或 `member_ids` 之一；带 `ordered_module_ids` 时可给 `direction_basis`，取 `canonical`、`inferred_polarity`（需 `basis`）或 `verified_polarity`（需实际看过原图正负极证据的 `source_ref` 与 `basis`，无证据不可用）。直接改顺序时要一并保留原 `direction_basis` 与证据，否则会退回 `canonical`。
+- `access_row`：`region_id`、`row_id`、非空 `basis` 及 `string_id`、`count`、`inverter_id`、`mppt`、`terminal` 至少一项；可附实看 `source_ref`；`status` 默认 `confirmed`，推断须显式 `inferred`；改值保留原文于 `original`，推断状态传至对应下游电气字段。
+- `continuation`：`from_route_id`、`to_route_id`、`from_module_id`、`to_module_id`、`marker`、`basis`。
+- `electrical`：`region_id`、`route_id`、非空 `basis` 及 `inverter_id`、`mppt`、`terminal` 至少一项；`confirmed`（默认）须有非叠加原图 `source_ref`，有据推断须显式 `status=inferred`，可附实看 `source_ref`。
+- `unresolved`：`issue_id`、`reason`、非空 `checked_refs`，只关闭 `can_defer` 的既有问题。
+- `unresolved_group`：`group`、`reason`、`checked_refs`，把组内每个问题各自展开成一条 `unresolved`，逐条用同一 `checked_refs` 校验。
+
+`checked_refs` 必须复用实际看过的非叠加 `view_unit` 结果，与问题位置同页且取景相交，组内每个问题的位置都要被覆盖，任一条不过整批失败。漏提或结构性问题（无结果、未分类、失效引用、成员/顺序/边不一致等）不能用 `unresolved`/`unresolved_group` 关闭，要回原图修正或报告计算失败。同类型同目标新修正覆盖旧决定，原定位键加 `remove=true` 撤销，旧键失配产生 `stale_correction`。`electrical`、`label`、`route`、`access_row`、`continuation` 会改写 `issue_id`，不能和 `unresolved_group` 放进同一批 `corrections`；先提交这些关系修正，重读 `issue_groups` 后再单独提交 `unresolved_group`。
+
+```json
+{"corrections": [{"type": "electrical", "region_id": "roof-A", "route_id": "R-07", "mppt": "MPPT2",
+  "terminal": "PV3", "status": "confirmed", "basis": "接入表第三列与线路标注一致",
+  "source_ref": {"source_id": "main", "unit_id": "P2", "page": 2, "coordinate_frame": "pdf_display_pt", "bbox": [712, 20, 740, 105]}}]}
+```
+
+重读 `issue_groups` 后另起一批：
+
+```json
+{"corrections": [{"type": "unresolved_group", "group": "missing_label", "reason": "整页阵列无描边串标",
+  "checked_refs": [{"source_id": "main", "unit_id": "P1", "page": 1, "coordinate_frame": "pdf_display_pt", "bbox": [40, 60, 760, 520]}]}]}
+```
+
+## 交付
+
+状态取 `needs_classification`（仍有 `pending_units`）、`needs_correction`（`open_issues > 0`）、`completed`、`completed_with_unresolved` 或 `failed`（原图变更或区域计算失败，优先于其他状态，其他区域结果保留）。说明和简报只引用成功保存的 `topology` 与 `result` 摘要，中间态不得写成已生效关系。交付一份本册整站拓扑，说明覆盖和排除范围、逐串成员和顺序、已确认与推断的设备关系、未决位置及原因；提取中断时只报已返回的结果和待核位置，未返回表位时不报表内端口关系。

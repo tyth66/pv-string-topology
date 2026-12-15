@@ -1,7 +1,9 @@
 __pycache__/
 *.py[cod]
+*.egg-info/
 .omx/
 .pytest_cache/
 .ruff_cache/
 .codegraph/
 runs/
+.venv/
