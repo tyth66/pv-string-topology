@@ -15,13 +15,17 @@ concurrency:
 
 jobs:
   test:
-    name: pytest (Python ${{ matrix.python-version }})
+    name: pytest (Python ${{ matrix.python-version }}, ${{ matrix.extra }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.13"]
+        include:
+          - python-version: "3.10"
+            extra: mcp
+          - python-version: "3.13"
+            extra: service
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -32,9 +36,19 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - name: Install dependencies
-        run: uv sync --extra mcp --frozen --python ${{ matrix.python-version }}
+        run: uv sync --extra ${{ matrix.extra }} --frozen --no-install-project --python ${{ matrix.python-version }}
+      - name: Expose source checkout to Python subprocesses
+        shell: bash
+        run: |
+          site_packages="$(.venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+          printf '%s\n' "$GITHUB_WORKSPACE" > "$site_packages/pv-string-topology-source.pth"
+      - name: Check MCP entry point from source
+        run: .venv/bin/python -B -c "import asyncio; from pv_topology.interfaces.mcp_server import mcp; assert {'discover', 'extract', 'read_artifact'} <= {tool.name for tool in asyncio.run(mcp.list_tools())}"
+      - name: Check service entry point from source
+        if: matrix.extra == 'service'
+        run: .venv/bin/python -B -c "from pv_service.api import app; assert {'/jobs', '/jobs/{job_id}'} <= {getattr(route, 'path', '') for route in app.routes}"
       - name: Run tests
-        run: uv run --no-sync --python ${{ matrix.python-version }} pytest -q
+        run: .venv/bin/python -B -m pytest -q
 
   lint:
     name: ruff
@@ -49,7 +63,9 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
+      - name: Check lockfile
+        run: uv lock --check
       - name: Sync environment
-        run: uv sync --extra mcp --frozen --python 3.13
+        run: uv sync --extra mcp --frozen --no-install-project --python 3.13
       - name: Lint
-        run: uv run --no-sync --python 3.13 ruff check pv_topology tests
+        run: uv run --no-sync --python 3.13 ruff check pv_topology pv_agent pv_service tests

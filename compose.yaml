@@ -1,0 +1,191 @@
+name: pv-string-topology
+
+x-service-environment: &service-environment
+  PV_DATABASE_URL: ${PV_DATABASE_URL:-mysql+pymysql://pv:pv-local-mysql@mysql:3306/pv_topology?charset=utf8mb4}
+  PV_REDIS_URL: ${PV_REDIS_URL:-redis://redis:6379/0}
+  PV_MONGODB_URI: ${PV_MONGODB_URI:-mongodb://root:pv-local-mongo@mongodb:27017/?authSource=admin}
+  PV_MONGODB_DATABASE: ${PV_MONGODB_DATABASE:-pv_topology}
+  PV_MINIO_ENDPOINT: ${PV_MINIO_ENDPOINT:-minio:9000}
+  PV_MINIO_ACCESS_KEY: ${PV_MINIO_ACCESS_KEY:-pvminio}
+  PV_MINIO_SECRET_KEY: ${PV_MINIO_SECRET_KEY:-pv-local-minio-secret}
+  PV_MINIO_SECURE: ${PV_MINIO_SECURE:-false}
+  PV_MINIO_BUCKET: ${PV_MINIO_BUCKET:-pv-topology}
+  PV_WORK_ROOT: ${PV_WORK_ROOT:-/var/lib/pv/work}
+  PV_API_TOKENS: '${PV_API_TOKENS:-{}}'
+  PV_MAX_UPLOAD_BYTES: ${PV_MAX_UPLOAD_BYTES:-67108864}
+  PV_MAX_REFERENCES: ${PV_MAX_REFERENCES:-16}
+  PV_MAX_PAGE_SIZE: ${PV_MAX_PAGE_SIZE:-200}
+  PV_CELERY_QUEUE: ${PV_CELERY_QUEUE:-pv.extract}
+  PV_JOB_MAX_RETRIES: ${PV_JOB_MAX_RETRIES:-3}
+  PV_JOB_LOCK_TTL_SECONDS: ${PV_JOB_LOCK_TTL_SECONDS:-900}
+  PV_JOB_CACHE_TTL_SECONDS: ${PV_JOB_CACHE_TTL_SECONDS:-900}
+  PV_JOB_RETRY_BASE_SECONDS: ${PV_JOB_RETRY_BASE_SECONDS:-2}
+  PV_WORK_SAVE_INTERVAL_SECONDS: ${PV_WORK_SAVE_INTERVAL_SECONDS:-15}
+  PV_VLM_BASE_URL: ${PV_VLM_BASE_URL:-https://api.deepseek.com}
+  PV_VLM_MODEL: ${PV_VLM_MODEL:-deepseek-flash}
+  PV_VLM_API_KEY: ${PV_VLM_API_KEY:-}
+  PV_VLM_PROVIDER: ${PV_VLM_PROVIDER:-}
+  PV_VLM_TIMEOUT: ${PV_VLM_TIMEOUT:-120}
+  PV_VLM_MAX_RETRIES: ${PV_VLM_MAX_RETRIES:-3}
+  PV_VLM_MAX_TOKENS: ${PV_VLM_MAX_TOKENS:-8192}
+  PV_RECURSION_LIMIT: ${PV_RECURSION_LIMIT:-500}
+  PV_MAX_MODEL_CALLS: ${PV_MAX_MODEL_CALLS:-200}
+  PV_MAX_TOOL_CALLS: ${PV_MAX_TOOL_CALLS:-500}
+  PV_MODEL_RETRIES: ${PV_MODEL_RETRIES:-2}
+  PV_TOOL_RETRIES: ${PV_TOOL_RETRIES:-2}
+  PV_SKILL_MAX_BYTES: ${PV_SKILL_MAX_BYTES:-524288}
+  PV_SKILL_MAX_COUNT: ${PV_SKILL_MAX_COUNT:-32}
+  PV_MAX_MEDIA_MB: ${PV_MAX_MEDIA_MB:-64}
+  PV_REVIEW_MAX_UNITS: ${PV_REVIEW_MAX_UNITS:-64}
+  PV_SANDBOX_DOMAIN: ${PV_SANDBOX_DOMAIN:-}
+  PV_SANDBOX_KEY: ${PV_SANDBOX_KEY:-}
+  PV_SANDBOX_IMAGE: ${PV_SANDBOX_IMAGE:-python:3.12-slim}
+  PV_SANDBOX_PROTOCOL: ${PV_SANDBOX_PROTOCOL:-http}
+  PV_SANDBOX_TIMEOUT: ${PV_SANDBOX_TIMEOUT:-60}
+  PV_LANGFUSE_PUBLIC_KEY: ${PV_LANGFUSE_PUBLIC_KEY:-}
+  PV_LANGFUSE_SECRET_KEY: ${PV_LANGFUSE_SECRET_KEY:-}
+  PV_LANGFUSE_HOST: ${PV_LANGFUSE_HOST:-}
+  PV_OTEL_ENABLED: ${PV_OTEL_ENABLED:-true}
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "3"
+
+services:
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+    environment:
+      MYSQL_DATABASE: ${PV_MYSQL_DATABASE:-pv_topology}
+      MYSQL_USER: ${PV_MYSQL_USER:-pv}
+      MYSQL_PASSWORD: ${PV_MYSQL_PASSWORD:-pv-local-mysql}
+      MYSQL_ROOT_PASSWORD: ${PV_MYSQL_ROOT_PASSWORD:-pv-local-mysql-root}
+    ports:
+      - ${PV_BIND_ADDRESS:-127.0.0.1}:${PV_MYSQL_PORT:-3306}:3306
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    logging: *default-logging
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - ${PV_BIND_ADDRESS:-127.0.0.1}:${PV_REDIS_PORT:-6379}:6379
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    logging: *default-logging
+
+  mongodb:
+    image: mongo:7.0
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${PV_MONGO_ROOT_USERNAME:-root}
+      MONGO_INITDB_ROOT_PASSWORD: ${PV_MONGO_ROOT_PASSWORD:-pv-local-mongo}
+    ports:
+      - ${PV_BIND_ADDRESS:-127.0.0.1}:${PV_MONGO_PORT:-27017}:27017
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand({ping: 1}).ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    logging: *default-logging
+
+  minio:
+    image: ${PV_MINIO_IMAGE:-minio/minio:latest}
+    restart: unless-stopped
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${PV_MINIO_ACCESS_KEY:-pvminio}
+      MINIO_ROOT_PASSWORD: ${PV_MINIO_SECRET_KEY:-pv-local-minio-secret}
+    ports:
+      - ${PV_BIND_ADDRESS:-127.0.0.1}:${PV_MINIO_PORT:-9000}:9000
+      - ${PV_BIND_ADDRESS:-127.0.0.1}:${PV_MINIO_CONSOLE_PORT:-9001}:9001
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    logging: *default-logging
+
+  api:
+    profiles: [backend]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    init: true
+    environment:
+      <<: *service-environment
+    ports:
+      - ${PV_BIND_ADDRESS:-127.0.0.1}:${PV_API_PORT:-8000}:8000
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/docs', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    logging: *default-logging
+
+  worker:
+    profiles: [backend]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    init: true
+    command: ["python", "-m", "celery", "-A", "pv_service.worker:celery_app", "worker", "--loglevel=INFO", "--concurrency=2"]
+    stop_grace_period: 60s
+    environment:
+      <<: *service-environment
+      PV_WORK_ROOT: /var/lib/pv/work
+    volumes:
+      - work_data:/var/lib/pv/work
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    logging: *default-logging
+
+volumes:
+  mysql_data:
+  redis_data:
+  mongo_data:
+  minio_data:
+  work_data:

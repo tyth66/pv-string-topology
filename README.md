@@ -2,18 +2,22 @@
 
 `pv_topology` 从一册 PDF、DXF 或 DWG 施工图及本次指定的参考图中提取逆变器、MPPT、端子、组串和组件关系。每册使用一个任务，所有区域汇入同一份整站拓扑。
 
-[光伏电气拓扑提取架构](docs/光伏电气拓扑提取架构.md) 记录当前分层、任务产物、架构债务、目标 `pv_topology/` 包结构与重构验收口径。[智能体操作说明](SKILL.md) 说明如何从原图判断和纠错。
+- [自主智能体架构与交付边界](docs/自主智能体架构与交付边界.md) 记录服务的自主规划、独立核查、临时 Python 执行和正式发布边界。
+- [光伏电气拓扑提取架构](docs/光伏电气拓扑提取架构.md) 记录现有工具库、自动运行器及包迁移验收。
+- [智能体操作说明](SKILL.md) 说明如何调用现有工具看图、提取和纠错。
+
+服务代码分布在 `pv_service`、`pv_agent` 和 `pv_topology` 三个包中，依赖方向为 `pv_service → pv_agent → pv_topology`。MySQL 管理用户、项目、任务状态、任务所有权和发布索引，MongoDB 保存结构化拓扑证据、工作记录和发布版本。LangGraph 通过 `langgraph-checkpoint-mongodb` 提供的 `MongoDBSaver` 持久化检查点。Redis 承担队列、缓存和分布式锁，MinIO 保存原始图纸、工作文件和发布结果。基础 MCP 工具支持 Python 3.10 及以上，服务与自主智能体支持 Python 3.11 及以上。
 
 ## 启动
 
-项目只保留根目录的 `.venv`，由 uv 按 `pyproject.toml` 和 `uv.lock` 管理：
+以下命令在仓库根目录执行。根目录保留唯一的 `.venv`，由 uv 按 `pyproject.toml` 和 `uv.lock` 管理，本地运行直接从源码导入项目包：
 
 ```bash
-uv sync --extra mcp
-uv run python -m pv_topology.interfaces.mcp_server
+uv sync --frozen --extra mcp --no-install-project
+.venv/bin/python -B -m pv_topology.interfaces.mcp_server
 ```
 
-`uv sync --extra mcp` 会以可编辑方式安装 `pv_topology` 包。安装后可使用包模块或控制台入口 `pv-topology-mcp`、`pv-topology-runner`、`pv-topology-benchmark`、`pv-topology-eval`、`pv-topology-check-api`；`scripts/` 兼容包装已移除。
+`--no-install-project` 只同步锁定的依赖，项目代码由仓库根目录直接导入。各入口通过 `.venv/bin/python -m` 直接从源码运行。
 
 MCP 使用 stdio。在客户端注册时替换项目目录并指向项目 `.venv` 的 Python。DWG 需要 LibreDWG 的 `dwg2dxf`，转换件保存在本次任务内。
 
@@ -24,6 +28,129 @@ args = ["-B", "-m", "pv_topology.interfaces.mcp_server"]
 cwd = "/path/to/pv-string-topology"
 ```
 
+## 服务与自主智能体
+
+服务入口由 FastAPI、Celery 任务执行器和 `pv_agent.runtime.run_booklet` 组成。上传接口创建任务后调用 `extract_booklet.delay(job_id)`。Worker 通过 Redis 任务锁保护同一次执行，在关系库中认领任务，从 MinIO 和 MongoDB 恢复任务工作目录，再把 `MongoDBSaver` 传给 `pv_agent.runtime.run_booklet`。智能体使用 Deep Agents 与 LangGraph 驱动专业 MCP 工具。主智能体通过 `request_delivery` 申请确定性校验，只有校验通过的版本才会发布到 MongoDB 和 MinIO，并在关系库中写入发布索引。
+
+### 依赖安装
+
+```bash
+uv sync --frozen --extra service --no-install-project
+```
+
+`pyproject.toml` 和 `uv.lock` 是依赖的唯一来源。`service` 额外依赖包含 FastAPI、Uvicorn、Celery、Redis、SQLAlchemy、PyMySQL、MongoDB 驱动、`langgraph-checkpoint-mongodb`、MinIO、Deep Agents SDK、FastMCP、OpenTelemetry 和 Langfuse。基础 MCP 环境使用 `uv sync --frozen --extra mcp --no-install-project`，服务相关测试在基础环境中通过 `pytest.importorskip` 自动跳过。
+
+### 配置
+
+服务与智能体统一读取 `PV_` 环境变量。模块导入时不要求提供完整必填配置，API 处理请求或 Worker 执行任务时才加载 `ServiceSettings`。敏感值不要提交到仓库，运行日志和任务状态只保留脱敏信息。
+
+| 环境变量 | 说明 |
+|---|---|
+| `PV_DATABASE_URL` | SQLAlchemy 连接串，生产选型为 MySQL，例如 `mysql+pymysql://USER:PASSWORD@HOST:3306/pv_topology?charset=utf8mb4` |
+| `PV_REDIS_URL` | Redis 连接串，供 Celery 和 Worker 的任务锁、缓存使用 |
+| `PV_MONGODB_URI`、`PV_MONGODB_DATABASE` | MongoDB 连接串和数据库名，数据库名默认 `pv_topology` |
+| `PV_MINIO_ENDPOINT`、`PV_MINIO_ACCESS_KEY`、`PV_MINIO_SECRET_KEY`、`PV_MINIO_SECURE`、`PV_MINIO_BUCKET` | MinIO 连接和桶配置 |
+| `PV_WORK_ROOT` | 服务端任务独占工作目录的根路径 |
+| `PV_API_TOKENS` | 用户名到 Bearer token 的 JSON 对象，例如 `{"alice":"replace-with-token"}` |
+| `PV_MAX_UPLOAD_BYTES`、`PV_MAX_REFERENCES`、`PV_MAX_PAGE_SIZE` | 单个上传文件字节上限（默认 64 MiB）、参考图数量上限（默认 16）、结果分页 `page_size` 上限（默认 200） |
+| `PV_CELERY_QUEUE` | Celery 队列名，默认 `pv.extract` |
+| `PV_JOB_MAX_RETRIES`、`PV_JOB_LOCK_TTL_SECONDS`、`PV_JOB_CACHE_TTL_SECONDS`、`PV_WORK_SAVE_INTERVAL_SECONDS` | 任务重试、锁有效期、进度缓存和工作目录保存间隔 |
+| `PV_VLM_BASE_URL`、`PV_VLM_MODEL`、`PV_VLM_API_KEY`、`PV_VLM_PROVIDER` | 模型网关配置，默认连接 DeepSeek 兼容接口 |
+| `PV_SANDBOX_DOMAIN`、`PV_SANDBOX_KEY`、`PV_SANDBOX_IMAGE`、`PV_SANDBOX_TIMEOUT` | OpenSandbox 临时 Python 分析配置，未配置域时不启用 |
+| `PV_LANGFUSE_PUBLIC_KEY`、`PV_LANGFUSE_SECRET_KEY`、`PV_LANGFUSE_HOST`、`PV_OTEL_ENABLED` | 可选的可观测性配置 |
+
+`compose.yaml` 用于可选的本地部署。默认 profile 只启动 `mysql`、`redis`、`mongodb` 和 `minio` 四项基础设施，`api` 与 `worker` 位于可选的 `backend` profile。后端从宿主机源码启动时使用 Compose 发布到本机的地址，容器内后端使用 Compose 服务名：
+
+| 后端运行位置 | MySQL | Redis | MongoDB | MinIO |
+|---|---|---|---|---|
+| 宿主机源码 | `127.0.0.1:3306` | `127.0.0.1:6379` | `127.0.0.1:27017` | `127.0.0.1:9000` |
+| Compose `backend` profile | `mysql:3306` | `redis:6379` | `mongodb:27017` | `minio:9000` |
+
+宿主机地址对应 Compose 默认的 `127.0.0.1` 绑定和端口映射。修改 `PV_BIND_ADDRESS`、端口变量或 `PV_*` 连接配置时同步调整连接串，具体默认值以 `compose.yaml`、`pv_service/settings.py`、`pv_agent/settings.py` 为准。
+
+启用 OpenSandbox 前应先预拉取 `python:3.12-slim`、`opensandbox/execd:release-1.3.0` 和 `opensandbox/egress:release-1.3.0`，避免首次创建沙箱时因镜像拉取超过默认 30 秒请求超时。
+
+### 启动与接口
+
+在仓库根目录分别启动 FastAPI 和 Celery Worker：
+
+```bash
+.venv/bin/python -B -m uvicorn pv_service.api:app --host 0.0.0.0 --port 8000
+.venv/bin/python -B -m celery -A pv_service.worker:celery_app worker --loglevel=INFO --concurrency=2
+```
+
+这两个模块命令直接加载仓库源码，依赖由上面的 `uv sync` 准备。服务运行时由 Gateway 在任务工作目录启动专业 MCP 子进程；镜像通过 `PYTHONPATH=/app` 暴露源码，使用 `--no-install-project` 的本地环境需让项目根目录位于子进程的 `PYTHONPATH`，或以可编辑方式安装项目包。需要容器化后端时，可通过 Docker Compose 显式启用 `backend` profile。
+
+接口使用 `PV_API_TOKENS` 中配置的 Bearer token 鉴权，任务和结果只允许所属用户访问。当前权限边界仅按任务 `owner` 隔离；`projects` 和 `project_permissions` 表只记录创建者元数据，尚未实现项目共享授权接口或鉴权查询。
+
+上传文件或参考图数量超过限制返回 `413`，结果查询 `page_size` 超过上限返回 `422`。输入登记后若任务创建失败，已写入的输入对象会被清理。
+
+| 接口 | 用途 |
+|---|---|
+| `POST /jobs` | 上传 `project`、主文件 `source`、可选重复字段 `references` 和可选 `expected`，返回 `202` 与任务标识及 `Location` |
+| `GET /jobs/{job_id}` | 查询任务状态、进度和发布索引 |
+| `POST /jobs/{job_id}/cancel` | 取消尚未发布的任务，后续执行写入会被拒绝 |
+| `GET /jobs/{job_id}/results?page=1&page_size=50` | 分页读取已发布版本的组串、连接和原图证据 |
+| `GET /jobs/{job_id}/download` | 下载已发布版本对应的完整 Delivery JSON |
+
+上传文件在服务端命名为 `main.<ext>` 和 `refN.<ext>`，任务记录保存文件名到 SHA-256 的映射。任务未发布时结果和下载接口返回 `409`。任务完成状态为 `completed` 或 `completed_with_unresolved` 时版本可查询。无法满足交付条件时任务保留为 `incomplete`，不会发布部分结果。
+
+### 源码技能位置
+
+MCP 的 `read_artifact(role="skill")` 在源码运行时读取仓库根目录的 [SKILL.md](SKILL.md)，`pv_agent` 从 `pv_agent/skills/pv-booklet/SKILL.md` 加载内置的 `pv-booklet` 技能。`tests/test_minimal_mcp.py` 验证 `role="skill"` 返回根目录 `SKILL.md` 的完整正文。
+
+## 智能体专业工具库
+
+智能体通过 `pv_topology.tools` 调用 Python 函数，或用下面的命令启动专业模式。专业模式提供 5 个整册工具和 12 个专业工具。默认启动方式继续提供 5 个整册工具。两个入口都使用同一套区域提取、接入匹配、编译和校验逻辑。
+
+```bash
+.venv/bin/python -B -m pv_topology.interfaces.mcp_server --professional
+```
+
+| 目的 | MCP 工具 | Python 对应函数 |
+|---|---|---|
+| 从原图读取文字、路径、图层，测量接线参数 | `query_primitives`、`calibrate_region` | 同名 |
+| 预览范围，独立试提取接线或接入表 | `plan_regions`、`trial_regions` | 同名 |
+| 检查参数评分、组件、线路、表行和描边字形 | `read_trial`、`trial_glyphs` | 同名 |
+| 选择各区域的试验，合并接线及匹配设备 | `merge_regions`、`match_access` | `merge_regions`、`match_candidate` |
+| 编译串联边，核查整册覆盖、数量和冲突 | `compile_topology`、`validate_topology` | `compile_candidate`、`validate_candidate` |
+| 查看候选，提交经复核的整站拓扑 | `read_candidate`、`commit_candidate` | 同名 |
+
+### Python 调用
+
+用 `TaskStore` 显式指定工作区，`runs` 可单独指定。以下示例接续已通过 `discover`、`view_unit` 和 `classify_units` 完成原图判读的任务。调用方可随时读取原图或试验记录，分别尝试不同区域参数，并在 `selections` 中选择与最终 `config` 匹配的试验。
+
+```python
+from pv_topology import tools
+
+
+def build_candidate(store: tools.TaskStore, task_id: str, config: dict):
+    scope = tools.plan_regions(store, task_id, config)
+    selections = {}
+    for region in scope["regions"]:
+        region_id = region["region_id"]
+        trial = tools.trial_regions(store, task_id, [region_id], config)
+        if trial["region_results"][region_id]["status"] != "done":
+            return trial
+        selections[region_id] = trial["trial_id"]
+
+    merged = tools.merge_regions(store, task_id, selections, config)
+    candidate = merged["candidate_id"]
+    tools.match_candidate(store, task_id, candidate)
+    tools.compile_candidate(store, task_id, candidate)
+    return tools.validate_candidate(store, task_id, candidate)
+```
+
+主智能体通过 `tools.read_candidate(store, task_id, candidate, section="issues")` 和 `section="topology", string_id=...` 复核疑点。改动仅涉及串标、路线、接入行或电气字段时，可以带上 `config.corrections` 再次合并已有区域。改变测量参数、区域范围或字形映射时，重新试提取受影响的区域。复核后调用 `tools.commit_candidate(store, task_id, candidate)`。直接运行整册用 `tools.extract(store, task_id, config)`。
+
+临时 Python 分析代码也可用 `prepare_plan(store, task_id, config)` 得到 `ExtractionPlan`，调用 `measure_regions(plan)` 取得内存中的 `RegionObservations`，包括 `manifests`、`tables`、`results`、`problems`、`references`。随后按需调用 `merge_wiring(plan, observations)`、`match_access(plan, merged)`、`compile_topology(connected["manifest"])` 和 `validate_station(plan, connected, topology)`。临时测量目录在测量返回时清理。
+
+### 任务与证据
+
+- 试验保存在 `runs/<task_id>/trials/<trial_id>/`，候选保存在 `candidates/<candidate_id>/`。多个候选可以共存。按区域选择试验时，服务检查任务归属、原图摘要、区域身份、参数和试验文件，按图册顺序合并。
+- 提交候选要求全部单元完成分类。服务重建已选试验的拓扑并与已校验版本比较。原图更换、分类或工作结果变化时，旧候选会被拒绝。补看原图裁片可以继续复核当前候选。`extract` 和 `commit_candidate` 都可保存状态为 `needs_correction` 的工作结果。
+- 主智能体负责写入共享工作结果。独立核查者可只获得原图、`query_primitives` 和 `calibrate_region`。现有工具分配由调用方控制。每个任务的试验和候选会随任务保留。
+
 ## 无人值守运行
 
 `pv_topology.automation.runner`（自动运行器）复用同一套任务台账和提取核心，由程序驱动分诊、提取与问题修正；多模态模型只回答受限的看图问题：
@@ -33,7 +160,7 @@ export PV_VLM_API_KEY=...
 export PV_VLM_MODEL=deepseek-flash
 # 可选：PV_VLM_BASE_URL，默认 https://api.deepseek.com；也可覆盖模型名
 
-uv run python -m pv_topology.automation.runner 图纸.pdf \
+.venv/bin/python -B -m pv_topology.automation.runner 图纸.pdf \
   --reference 接入图=连接表.dxf \
   --budget-seconds 900
 ```
@@ -41,7 +168,7 @@ uv run python -m pv_topology.automation.runner 图纸.pdf \
 首次部署可先验证视觉 API 连通性：
 
 ```bash
-uv run python -m pv_topology.model.probe
+.venv/bin/python -B -m pv_topology.model.probe
 ```
 
 该脚本生成一张写着 `PV-OK` 的小图，调用配置好的 `DeepSeekVisionClient` 并打印模型返回的 JSON；需要有效的 `PV_VLM_API_KEY`。
@@ -70,7 +197,7 @@ uv run python -m pv_topology.model.probe
 `pv_topology.evaluation.topology_eval` 用独立基准 JSON 对比预测的 `topology.json`：
 
 ```bash
-uv run python -m pv_topology.evaluation.topology_eval predicted.json truth.json --tolerance 5
+.venv/bin/python -B -m pv_topology.evaluation.topology_eval predicted.json truth.json --tolerance 5
 ```
 
 基准包含组件（中心/bbox/多边形）与组串（成员顺序、可选设备字段）；组件按几何就近一对一匹配，组串按成员重叠匹配，相邻边按无向边集合比较（整串反向等价），输出组件、串成员集合、无向相邻边及逆变器/MPPT/端子字段的准确率和预测未决计数。完整输入格式和统计口径见 [topology_eval.py](pv_topology/evaluation/topology_eval.py) 的模块说明。
@@ -80,7 +207,7 @@ uv run python -m pv_topology.evaluation.topology_eval predicted.json truth.json 
 `pv_topology.evaluation.benchmark` 按清单逐册运行无人值守流程并汇总状态、耗时、模型调用次数和准确率指标：
 
 ```bash
-uv run python -m pv_topology.evaluation.benchmark manifest.json --output results.json --tolerance 5
+.venv/bin/python -B -m pv_topology.evaluation.benchmark manifest.json --output results.json --tolerance 5
 ```
 
 清单格式为 JSON 数组或 `{"booklets": [...]}`，每项至少包含 `source`，可选 `name`、`references`、`truth`、`label_pattern`：
@@ -246,7 +373,9 @@ CAD 自动试算完整多段线和分段线。可显式选择 `cad_polyline` 或
 
 同类型、同目标的新修正更新旧决定。使用原定位键和 `remove=true` 可撤销。路径变化后找不到原对象会产生 `stale_correction`，需要重新定位。重算期间保留其他区域的有效几何。同一任务按顺序调用，原图替换后重新 `discover`。
 
-### 交付
+### 提取引擎的工作状态
+
+下表描述本地任务 `result.json` 的状态。服务层另行校验交付版本并维护发布索引，详见[自主智能体架构与交付边界](docs/自主智能体架构与交付边界.md)。
 
 | `status` | 含义 |
 |---|---|
@@ -263,6 +392,24 @@ CAD 自动试算完整多段线和分段线。可显式选择 `cad_polyline` 或
 ## 开发验证
 
 ```bash
-uv run pytest -q
-uv run ruff check pv_topology tests
+uv sync --frozen --extra service --no-install-project
+uv lock --check
+.venv/bin/python -B -m ruff check pv_topology pv_agent pv_service tests
+.venv/bin/python -B -m pytest -q -p no:cacheprovider
 ```
+
+上述依赖与工具命令显式使用 `uv` 和 `.venv`，项目代码由仓库源码加载。CI 的 `test` 任务在两套环境使用 `--no-install-project`，只安装依赖并从源码运行测试：Python 3.10 使用 `mcp` 额外依赖，Python 3.13 使用 `service` 额外依赖。`lint` 任务检查锁文件并运行 Ruff。`tests/test_service_integration.py` 依赖 service 额外依赖，在 Docker 守护进程或隔离镜像不可用时自动跳过。
+
+当前自动化验证覆盖：
+
+- 持久化与恢复：隔离真实 MongoDB 8.0、MinIO、Redis 和 MySQL 8.0 的分项验证，以及非 eager 独立 Celery Worker smoke，覆盖输入保存、工作区恢复、`MongoDBSaver` 检查点、发布幂等、逐串证据分页、下载完整性、锁和缓存行为。
+- 正常入口跨层链路：`tests/test_service_integration.py` 从 `POST /jobs` 出发，经 Celery `extract_booklet`、Worker 执行器、真实 Deep Agents/LangGraph 图（脚本化模型）、专业 MCP 工具和确定性 `inspect_delivery`，完成发布、`/results` 分页与 `/download`。覆盖已确认交付与 `completed_with_unresolved` 正整数未决计数。该用例使用 SQLite 关系库隔离替代和 Celery eager 执行。
+- 真实统一 VLM 链路：一张合成图经 `run_booklet` 使用真实多模态模型，配合 `MongoDBSaver`、Redis、MinIO 和 SQLite 关系库，完成 `request_delivery`、`Storage.publish`、`Repository.finish`，并通过 FastAPI 状态、分页和下载验证，版本与 SHA-256 一致。该验证限定于合成链路，不代表真实图册的语义准确率。
+- 隔离执行与可选容器部署：OpenSandbox 1.3.1 已真实执行合成 Python，kill 和 close 均成功。当前仅核对 Docker Compose 配置，默认只启动 MySQL、Redis、MongoDB 和 MinIO，`api` 与 `worker` 位于可选的 `backend` profile；未对当前版本重新构建或实测容器镜像。
+- 专项回归：结构化委派范围、工作区版本一致性和重试耗尽三项审查问题已修复；API 鉴权与任务归属、取消竞争、发布完整性、Redis 锁与缓存、网关角色隔离和专业 MCP 工具均有专项测试覆盖。
+
+尚未在本环境验证的范围：
+
+- 真实图册的语义准确率、真实生产规模图册的并发吞吐、超时和故障注入压力。
+- `compose.yaml` 的 `backend` profile 多容器全栈联调，以及 Langfuse 和外部 OpenTelemetry 导出链路。
+- 真实 VLM 合成链路使用 SQLite 关系库，不等同于真实 MySQL 8.0 与全部服务同时接入的端到端部署验证。
