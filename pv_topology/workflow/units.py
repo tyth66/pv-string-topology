@@ -507,7 +507,10 @@ def render_layout(drawing, layout_name, bounds=None, module_layer=None, overlay=
     font = _cjk_font()
     font_size = min(8, max(3, 180 / max(x1 - x0, y1 - y0)))
     for x, y, text in _visible_texts(texts, bounds)[:200]:
-        axes.text(x, y, text[:40], fontsize=font_size, color="black", fontproperties=font, clip_on=True)
+        safe_text = text.encode("utf-8", "ignore").decode("utf-8").strip()
+        if not safe_text:
+            continue
+        axes.text(x, y, safe_text[:40], fontsize=font_size, color="black", fontproperties=font, clip_on=True)
     for x, y in _visible_points(inserts, bounds)[:500]:
         axes.plot([x], [y], marker=".", markersize=1, color="#c0392b")
     for shape, color in overlay_shapes:

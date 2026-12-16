@@ -7,7 +7,16 @@ description: 用 pv_topology MCP 逐页或逐布局查看 PDF、DXF 或 DWG，�
 
 一册图纸用一个任务，由一个多模态模型自主看图、判断用途和关系并安排顺序，`pv_topology` MCP 负责测量、试提取、合并、检查和保存。交付一份整站拓扑，覆盖每页、每布局和相关图框，逐串给出成员、顺序、相邻边、正负和电气关联。只以本册原图、指定参考图和本任务结果为依据，已确认、推断、未决分开记录，计算失败单独报告。
 
-## 五个工具
+## 专业模式的自主调用
+
+工具列表含 `trial_regions` 时，可以先看整册原图、提出不同划分，再选择需要的测量。让独立核查者只看本次原图和中立图元，主智能体核对证据并负责正式提交。图面线缆与文字数量冲突时保留可见连接，把数量矛盾记为问题。
+
+- `query_primitives(task_id, unit_id, kind, bounds, layers)` 按 `text` 或 `geometry` 读原图。`calibrate_region(task_id, unit_id, bounds, mode)` 从原图测量候选参数。两者均可在分类前调用。整页实看记录由 `view_unit` 产生。
+- `plan_regions(task_id, config)` 预览分类、重复项和区域。用相同配置调用 `trial_regions(task_id, region_ids, config)`，按任意顺序试提取接线图和接入表。保留每次的 `trial_id`。用 `read_trial(task_id, trial_id, region_id, section)` 看 `calibration`、`routes`、`modules`、`labels`、`rows` 或 `unresolved`。描边字形可用 `trial_glyphs(task_id, trial_id, region_id, page)` 核读图集，再带 `config.glyph_map` 重试接线区域。
+- `merge_regions(task_id, selections, config)` 中的 `selections` 为每个区域选择一个试验，例如 `{"P1-R1":"<接线试验 ID>","P2-R1":"<表格试验 ID>"}`。用返回的 `candidate_id` 调用 `match_access`、`compile_topology`、`validate_topology`。即使只提取接线，仍由 `match_access` 应用电气修正。
+- 随时用 `read_candidate` 检查当前阶段已有的路线、表行、逐串拓扑和问题。列表跟随 `next_offset`，超大记录在同一偏移跟随 `next_fragment` 并拼接 `json_fragment`。逐串清单和单串详情用 `page`。证据变化时重新选择或合并试验，完成整册覆盖和候选校验后由主智能体调用 `commit_candidate`。核对返回的实际状态，逐项处理开放问题。
+
+## 五个整册工具
 
 - `discover(source, reference_sources, label_pattern)` 绑定原图，返回 `task_id`、精简 `inventory` 和 `units[]`（`unit_id` 与精简 `signals`，CAD 另有 `source_ref`、`suggested`）用于安排查看；完整单元或原始页/布局用 `read_artifact(role="units"|"discovery", unit_id=...)` 或 `page=N` 读取。
 - `view_unit(task_id, unit_id, bbox, scale, overlay)` 返回原图 PNG 和 `source_ref`。整页或布局用不带 `bbox` 的视图，局部裁剪只补细节；`unit_id` 可传最多 8 个整页 ID，批量返回各幅独立原图，逐张判定，只有成功返回图片的页记为已看。

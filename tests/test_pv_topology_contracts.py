@@ -86,13 +86,13 @@ class DocumentationAndPackagingTests(unittest.TestCase):
         self.assertIn("阶段 1", architecture)
         self.assertIn("阶段 2", architecture)
         self.assertNotIn("状态：待评审", architecture)
-        self.assertIn("uv sync --extra mcp", readme)
+        self.assertIn("uv sync --frozen --extra mcp --no-install-project", readme)
         self.assertIn("pv_topology", readme)
 
     def test_pyproject_configures_the_installable_package(self):
         pyproject = (self.root / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn("[build-system]", pyproject)
-        self.assertIn("include = [\"pv_topology*\"]", pyproject)
+        self.assertIn('include = ["pv_topology*", "pv_agent*", "pv_service*"]', pyproject)
         self.assertNotIn("package = false", pyproject)
         self.assertIn('testpaths = ["tests"]', pyproject)
         self.assertIn('pythonpath = ["tests"]', pyproject)

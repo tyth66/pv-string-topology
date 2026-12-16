@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from pv_topology.contracts.units import EXTRACTION_ROLES, UNIT_DECISIONS as DECISIONS, UNIT_ROLES
+from pv_topology.extract.glyph.runs import normalize_glyph_char
 
 
 def glyph_payload(response: dict, count: int) -> list[str] | None:
@@ -15,7 +16,32 @@ def glyph_payload(response: dict, count: int) -> list[str] | None:
     for item in glyphs:
         if not isinstance(item, str) or len(item.strip()) != 1:
             return None
-        parsed.append(item.strip())
+        parsed.append(normalize_glyph_char(item.strip()))
+    return parsed
+
+
+def outline_payload(response: dict, count: int) -> list[dict] | None:
+    items = response.get("items")
+    if not isinstance(items, list) or len(items) != count:
+        return None
+    parsed: list[dict | None] = [None] * count
+    for item in items:
+        if not isinstance(item, dict):
+            return None
+        index = item.get("index")
+        is_module = item.get("is_module")
+        reason = item.get("reason")
+        if isinstance(index, bool) or not isinstance(index, int) or not 1 <= index <= count:
+            return None
+        if not isinstance(is_module, bool):
+            return None
+        if not isinstance(reason, str) or not reason.strip():
+            return None
+        if parsed[index - 1] is not None:
+            return None
+        parsed[index - 1] = {"is_module": is_module, "reason": reason.strip()}
+    if any(entry is None for entry in parsed):
+        return None
     return parsed
 
 

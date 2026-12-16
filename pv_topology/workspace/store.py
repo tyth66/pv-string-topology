@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import os
 from pathlib import Path
 import re
 import threading
@@ -20,6 +21,7 @@ from .io import read_json, write_json_atomic
 _TASK_ID = re.compile(r"[0-9a-f]{32}")
 _LOCKS: dict[str, threading.RLock] = {}
 _LOCKS_GUARD = threading.Lock()
+_HELD = threading.local()
 _RESULT_ROLES = tuple(role for role, relative in ARTIFACT_PATHS.items() if relative.startswith("result/"))
 
 
@@ -36,7 +38,22 @@ def _task_lock(directory: Path) -> Iterator[None]:
     with _LOCKS_GUARD:
         lock = _LOCKS.setdefault(key, threading.RLock())
     with lock:
-        yield
+        # Independent MCP servers may share a task. Nested calls in the same thread
+        # reuse the directory lock, since flock on a second descriptor would block.
+        held = vars(_HELD).setdefault("directories", set())
+        if os.name != "posix" or key in held:
+            yield
+            return
+        import fcntl
+
+        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            held.add(key)
+            yield
+        finally:
+            held.discard(key)
+            os.close(descriptor)
 
 
 class TaskStore:

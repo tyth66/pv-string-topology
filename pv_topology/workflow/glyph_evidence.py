@@ -11,9 +11,13 @@ SAFE_REGION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 
 
 def glyph_region(task_id: str, region_id: str, *, store: TaskStore):
+    return _load_region(store.task_directory(task_id), region_id, store)
+
+
+def _load_region(root, region_id, store):
     if not isinstance(region_id, str) or not SAFE_REGION_ID.fullmatch(region_id):
         raise ValueError("Use a region_id from region_results or issues, not a path.")
-    directory = store.task_directory(task_id) / "regions" / region_id
+    directory = root / "regions" / region_id
     prepared_path = directory / "prepared.json"
     if not prepared_path.is_file():
         raise ValueError(f"Glyph evidence for {region_id!r} has not been produced.")
@@ -38,7 +42,14 @@ def sheet_glyphs(sheets, glyphs, page):
 
 def glyph_evidence(task_id: str, region_id: str, page, *, store: TaskStore):
     """Return the glyph-sheet index, or one sheet's metadata and PNG bytes."""
-    directory, prepared, region = glyph_region(task_id, region_id, store=store)
+    return _sheet(*glyph_region(task_id, region_id, store=store), region_id, page)
+
+
+def region_glyph_evidence(root: Path, region_id: str, page, *, store: TaskStore):
+    return _sheet(*_load_region(root, region_id, store), region_id, page)
+
+
+def _sheet(directory, prepared, region, region_id, page):
     sheets, glyphs = prepared["glyph_review_sheets"], prepared["glyphs"]
     if page is None:
         return {

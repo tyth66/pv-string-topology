@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Five-tool MCP surface: discover, view_unit, classify_units, extract, read_artifact."""
+"""MCP interface for booklet extraction and optional composable drawing tools."""
 
+import argparse
 import json
+import sys
 from functools import wraps
 from pathlib import Path
 
@@ -10,7 +12,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import TextContent
 
 import pv_topology.workflow.pipeline as pipeline
-from pv_topology.topology.compile import read_json
+from pv_topology.tools.booklet import render_unit
+from pv_topology.workflow.units import record_view
 from pv_topology.workflow import issues as _issues_contracts
 from pv_topology.workflow.glyph_evidence import glyph_evidence as _glyph_evidence_data
 from pv_topology.workflow import query as _query
@@ -50,6 +53,15 @@ _json_size = _issues_contracts.json_size
 
 SKILL_DOC = Path(__file__).resolve().parents[2] / "SKILL.md"
 
+
+def _skill_doc_path() -> Path:
+    """Prefer the source checkout file, then the installed data-file location."""
+    fallback = Path(sys.prefix) / "share" / "pv-string-topology" / "SKILL.md"
+    for path in (SKILL_DOC, fallback):
+        if path.is_file():
+            return path
+    raise ValueError("The pv-string-topology SKILL.md is unavailable in this installation.")
+
 mcp = MCPServer("pv_topology", instructions=(
     "Extract one drawing booklet into inverter/MPPT/string/module topology. "
     "discover(source) binds the original and returns a task_id with one unit per page or layout, plus measured "
@@ -59,7 +71,9 @@ mcp = MCPServer("pv_topology", instructions=(
     "extract(task_id, config) measures parameters, merges regional evidence and checks the whole station; its "
     "reply carries issue_groups, a compact root-cause summary of the open issues. "
     "read_artifact(task_id, role) reads a saved artifact, one artifact or one issue group at a time. "
-    "Work as one loop: discover, view and classify every unit, extract, then read issue_groups and correct only "
+    "When trial_regions is available, you may independently inspect primitives, calibrate regions, compare "
+    "trials and merge chosen trials into a candidate. Match, compile and validate it before commit_candidate. "
+    "Review every unit, inspect issue_groups and correct only "
     "what the original shows. Correct a problem directly in extract by submitting label, route, access_row or "
     "electrical corrections with basis and source_ref. Enter a printed access table as structured rows with the "
     "region's table spec instead of transcribing labels from the overview. Inspect the original before quoting "
@@ -153,60 +167,17 @@ def _base64_size(data):
     return 4 * ((len(data) + 2) // 3)
 
 
-def _render_view_unit(task_id, unit_id, bbox, scale, overlay):
-    directory = pipeline.task_store().task_directory(task_id)
-    task = read_json(directory / "task.json")
-    ledger = read_json(directory / "units.json")
-    unit = next((item for item in ledger["units"] if item["unit_id"] == unit_id), None)
-    if unit is None and isinstance(unit_id, str):
-        try:
-            decoded = json.loads(unit_id)
-        except (TypeError, ValueError):
-            decoded = None
-        if isinstance(decoded, str):
-            decoded_unit = next((item for item in ledger["units"] if item["unit_id"] == decoded), None)
-            if decoded_unit is not None:
-                unit, unit_id = decoded_unit, decoded
-    if unit is None:
-        raise ValueError(f"Unknown unit_id {unit_id!r}")
-    if not scale > 0 or (bbox is not None and (
-            len(bbox) != 4 or bbox[0] >= bbox[2] or bbox[1] >= bbox[3])):
-        raise ValueError("Use positive scale and bounds [xmin, ymin, xmax, ymax].")
-    drawing = Path(task["sources"][unit["source_ref"]["source_id"]]["drawing"])
-    shapes = pipeline._overlay(directory, unit_id) if overlay else []
-    meta = {"unit_id": unit_id, "kind": unit["kind"], **unit["source_ref"], "overlay": overlay}
-    if unit["kind"] == "layout":
-        data, details = pipeline.render_layout(
-            drawing, unit["source_ref"]["layout"], bbox, unit["signals"].get("module_layer"), overlay=shapes)
-        reference = pipeline.source_ref({**meta, **details})
-        return {"unit_id": unit_id, "data": data, "directory": directory, "source_ref": reference,
-                "meta": {**meta, **details, "source_ref": reference}}
-    import pymupdf
-
-    with pymupdf.open(drawing) as document:
-        page = document[unit["source_ref"]["page"] - 1]
-        rect = pymupdf.Rect(bbox) & page.rect if bbox is not None else page.rect
-        if rect.is_empty:
-            raise ValueError("Crop does not intersect the page.")
-        for shape in shapes:
-            if "points" in shape:
-                page.draw_polyline([pymupdf.Point(point) * page.derotation_matrix for point in shape["points"]],
-                                   color=(.9, .1, .05), width=1)
-            else:
-                page.draw_rect(pymupdf.Rect(shape["bbox"]) * page.derotation_matrix,
-                               color=(0, .4, 1), width=.6)
-        pixmap = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=rect, colorspace=pymupdf.csRGB)
-    reference = pipeline.source_ref({**meta, "bounds": list(rect)})
-    return {"unit_id": unit_id, "data": pixmap.tobytes("png"), "directory": directory,
-            "source_ref": reference,
-            "meta": {**meta, "bbox": reference["bbox"], "scale": scale, "source_ref": reference}}
+def _record_view(task_id, record, full, overlay):
+    store = pipeline.task_store()
+    with store.lock(task_id):
+        record_view(store.task_directory(task_id), record["unit_id"], record["source_ref"], full, overlay)
 
 
 def _render_views(task_id, unit_ids, bbox, scale, overlay):
     records = []
     for name in unit_ids:
         try:
-            records.append(_render_view_unit(task_id, name, bbox, scale, overlay))
+            records.append(render_unit(pipeline.task_store(), task_id, name, bbox, scale, overlay))
         except Exception as error:
             records.append({"unit_id": name, "error": str(error)})
     return records
@@ -265,7 +236,7 @@ def view_unit(task_id: str, unit_id: str | list[str], bbox: list[float] | None =
                      "error": "Batch image budget exceeded; view this unit separately."},
                     ensure_ascii=False)))
                 continue
-            pipeline.record_view(record["directory"], record["unit_id"], record["source_ref"], True, overlay)
+            _record_view(task_id, record, True, overlay)
             content.append(TextContent(type="text", text=json.dumps(record["meta"], ensure_ascii=False)))
             content.append(Image(data=record["data"], format="png"))
             used += size
@@ -275,8 +246,7 @@ def view_unit(task_id: str, unit_id: str | list[str], bbox: list[float] | None =
         raise ValueError(record["error"])
     if _base64_size(record["data"]) > VIEW_IMAGE_BUDGET:
         raise ValueError("Image exceeds the delivery budget even at the minimum scale.")
-    pipeline.record_view(record["directory"], record["unit_id"], record["source_ref"],
-                         bbox is None, overlay)
+    _record_view(task_id, record, bbox is None, overlay)
     return [TextContent(type="text", text=json.dumps(record["meta"], ensure_ascii=False)),
             Image(data=record["data"], format="png")]
 
@@ -358,7 +328,10 @@ def extract(task_id: str, config: dict | None = None) -> dict:
 
 
 def _glyph_evidence(task_id, region_id, page):
-    evidence = _glyph_evidence_data(task_id, region_id, page, store=pipeline.task_store())
+    return _glyph_reply(_glyph_evidence_data(task_id, region_id, page, store=pipeline.task_store()))
+
+
+def _glyph_reply(evidence):
     if "meta" in evidence:
         return [TextContent(type="text", text=json.dumps(evidence["meta"], ensure_ascii=False)),
                 Image(data=evidence["image"], format="png")]
@@ -515,7 +488,8 @@ def read_artifact(task_id: str, role: str = "topology", region_id: str | None = 
     """
     if role == "skill":
         pipeline.task_store().task_directory(task_id)
-        return {"name": SKILL_DOC.name, "content": SKILL_DOC.read_text(encoding="utf-8")}
+        path = _skill_doc_path()
+        return {"name": path.name, "content": path.read_text(encoding="utf-8")}
     if unit_id is not None and role not in ("discovery", "units"):
         raise ValueError("unit_id selects discovery or units.")
     if role == "glyphs":
@@ -683,6 +657,12 @@ def _discovery_artifact(task_id, role, page, unit_id):
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--professional", action="store_true", help="Expose composable drawing and station tools")
+    if parser.parse_args().professional:
+        from pv_topology.interfaces.professional import register_tools
+
+        register_tools(mcp, pipeline.task_store(), _tool_errors, _glyph_reply)
     mcp.run(transport="stdio")
 
 

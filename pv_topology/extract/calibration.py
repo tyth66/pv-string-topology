@@ -20,6 +20,7 @@ MODULE_MAX_RATIO = 6.0
 NATIVE_LABEL_PATTERN = r"([A-Za-z0-9][A-Za-z0-9#_]*-\d+|(?=[A-Za-z0-9#_]*[A-Za-z])[A-Za-z0-9][A-Za-z0-9#_]*\d(?=\())(?:\((\d+)\))?"
 CAD_LABEL_PATTERN = r"(?P<group>[A-Za-z0-9]+)-[0-9]+(?:\([0-9]+\))?"
 CAD_LABEL_TEXT = re.compile(r"(?:[A-Za-z0-9]+-[0-9]+(?:\([0-9]+\))?|[Ss]\d+\(\d+\))")
+CAD_LABEL_COUNT = re.compile(r"\(\d+\)$")
 PDF_MODES = ("pdf", "manual_pdf")
 CAD_MODES = ("cad_polyline", "cad_segmented")
 BROKEN_STATUS = ("partial", "untraced", "failed")
@@ -330,13 +331,14 @@ def _cad_candidates(drawing, region, mode):
     document, _ = load_dxf_document(drawing)
     layout = document.layout(layout_name)
     bounds = [float(value) for value in (region.get("bounds") or _cad_extents(layout))]
-    modules, blocks, wires, labels = _cad_scan(layout, bounds)
+    modules, blocks, wires, labels, counted_labels = _cad_scan(layout, bounds)
     module_layer, module_size, module_block = _pick_modules(modules, blocks, document)
     module_shapes = _module_shapes(modules, blocks, module_layer, module_block)
     wire_layer, wire_color = _pick_wire(wires, module_layer, set(labels), module_shapes)
     if module_layer is None or wire_layer is None:
         return []
-    label_layers = [layer for layer, _ in sorted(labels.items(), key=lambda item: -item[1])][:2]
+    ranked_labels = counted_labels or labels
+    label_layers = [layer for layer, _ in sorted(ranked_labels.items(), key=lambda item: -item[1])][:2]
     polyline = {"mode": "cad_polyline", "layout": layout_name, "module_layer": module_layer,
                 "wire_layer": wire_layer, "label_layer": label_layers}
     if module_block is not None:
@@ -382,7 +384,7 @@ def _cad_extents(layout):
 
 
 def _cad_scan(layout, bounds):
-    modules, blocks, wires, labels = {}, {}, {}, {}
+    modules, blocks, wires, labels, counted_labels = {}, {}, {}, {}, {}
     for entity in layout:
         kind = entity.dxftype()
         layer = entity.dxf.layer
@@ -419,7 +421,9 @@ def _cad_scan(layout, bounds):
             text = normalize("NFKC", entity.plain_text()).strip()
             if CAD_LABEL_TEXT.fullmatch(text):
                 labels[layer] = labels.get(layer, 0) + 1
-    return modules, blocks, wires, labels
+                if CAD_LABEL_COUNT.search(text):
+                    counted_labels[layer] = counted_labels.get(layer, 0) + 1
+    return modules, blocks, wires, labels, counted_labels
 
 
 def _closed(points):

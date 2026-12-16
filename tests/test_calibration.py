@@ -250,6 +250,18 @@ class CalibrationTests(unittest.TestCase):
         self.assertTrue(all(item["wire_layer"] == "CABLE" for item in chosen))
         self.assertEqual(set(chosen[0]["label_layer"]), {"CABLE", "TXT"})
 
+    def test_label_layers_prefer_labels_with_count_suffix(self):
+        dxf = self.root / "probe.dxf"
+        cad_probe(dxf)
+        doc = ezdxf.readfile(dxf)
+        model = doc.modelspace()
+        for index in range(5):
+            model.add_text(f"A-0{index}", dxfattribs={"layer": "TABLE", "insert": (4, 8 + index), "height": 1.5})
+        doc.saveas(dxf)
+        chosen = calibration.candidates(dxf, self._cad_region())
+        self.assertTrue(chosen)
+        self.assertEqual(chosen[0]["label_layer"], ["TXT"])
+
     def test_block_modules_keep_crossing_cable_selection(self):
         dxf = self.root / "probe.dxf"
         cad_probe(dxf, block_modules=True)

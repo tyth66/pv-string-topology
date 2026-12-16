@@ -1,0 +1,210 @@
+"""Booklet discovery, original views and evidence-backed unit decisions."""
+
+import json
+import re
+import shutil
+import subprocess
+from math import isfinite
+from pathlib import Path
+
+from pv_topology.contracts import ARTIFACT_PATHS as ROLES
+from pv_topology.extract.calibration import pdf_overlap_review
+from pv_topology.extract.discovery import cad_candidates, pdf_candidates
+from pv_topology.extract.region_extraction import source_ref
+from pv_topology.extract.sources import source_info
+from pv_topology.workflow.units import (
+    _resolved_unit_id, build_units, classify_units as classify_ledger,
+    plan_regions, record_view, render_layout,
+)
+from pv_topology.workspace import TaskStore
+from pv_topology.workspace.io import read_json
+
+from .evidence import _access_table_source_error
+
+
+DRAWINGS = {".pdf", ".dxf", ".dwg"}
+
+
+def _source_path(store, value):
+    path = (store.root / value).resolve()
+    if path.suffix.lower() not in DRAWINGS:
+        raise ValueError(f"Unsupported drawing format: {path.suffix}")
+    if not path.is_file():
+        raise ValueError(f"Drawing not found: {path}")
+    return path
+
+
+def _convert_dwg(source, directory):
+    if shutil.which("dwg2dxf") is None:
+        raise ValueError("DWG input requires dwg2dxf from LibreDWG; convert the drawing to DXF instead.")
+    target = directory / "converted.dxf"
+    with (directory / "conversion.log").open("w", encoding="utf-8") as stream:
+        subprocess.run(["dwg2dxf", "--as", "r2004", "-o", str(target), str(source)],
+                       stdout=stream, stderr=subprocess.STDOUT, check=True)
+    return target
+
+
+def discover(store: TaskStore, source: str | Path, reference_sources: dict | None = None,
+             label_pattern: str | None = None) -> dict:
+    """Inventory all pages and layouts of the main source and named references."""
+    references = {name: _source_path(store, value) for name, value in (reference_sources or {}).items()}
+    if "main" in references or "" in references:
+        raise ValueError("Use a non-empty reference name other than main.")
+    task_id = store.new_task_id()
+    directory = store.task_directory(task_id, create=True)
+    units, sources, inventories = [], {}, {}
+    for index, (name, original) in enumerate({"main": _source_path(store, source), **references}.items()):
+        output = directory if index == 0 else directory / f"ref{index}"
+        output.mkdir(parents=True, exist_ok=True)
+        drawing = _convert_dwg(original, output) if original.suffix.lower() == ".dwg" else original
+        sources[name] = {"source": str(original), "drawing": str(drawing), "sha256": source_info(original)["sha256"]}
+        if drawing != original:
+            sources[name]["drawing_sha256"] = source_info(drawing)["sha256"]
+        if drawing.suffix.lower() == ".pdf":
+            inventory = pdf_candidates(drawing, output)
+        else:
+            inventory = cad_candidates(drawing, re.compile(label_pattern) if label_pattern else None)
+            inventory["drawing"] = str(drawing)
+        inventories[name] = inventory
+        for unit in build_units(inventory):
+            unit["source_ref"]["source_id"] = name
+            if index:
+                unit["unit_id"] = f"ref{index}-{unit['unit_id']}"
+            units.append(unit)
+    inventory = {**inventories.pop("main"), "references": inventories}
+    task = {**sources["main"], "sources": sources, "references": {key: str(path) for key, path in references.items()}}
+    store.write_artifact(task_id, "task", task)
+    store.write_artifact(task_id, "discovery", inventory)
+    store.write_artifact(task_id, "units", {"units": units, "decisions": {}})
+    store.write_artifact(task_id, "corrections", {"corrections": []})
+    return {"task_id": task_id, "source": task["source"], "inventory": inventory, "units": units}
+
+
+def _classification_state(ledger):
+    """Normalized saving state: decisions plus viewed records decide what is effectively covered."""
+    return json.dumps({"decisions": ledger.get("decisions") or {}, "views": ledger.get("views") or []},
+                      sort_keys=True, ensure_ascii=False)
+
+
+def classify_units(store: TaskStore, task_id: str, decisions: dict) -> dict:
+    """Apply incremental unit decisions, invalidating results when effective coverage changes."""
+    with store.lock(task_id):
+        return _classify_units(task_id, decisions, store)
+
+
+def _classify_units(task_id, decisions, store):
+    directory = store.task_directory(task_id)
+    before = _classification_state(read_json(directory / "units.json"))
+    summary = classify_ledger(directory, decisions)
+    changed = _classification_state(read_json(directory / "units.json")) != before
+    summary["result_invalidated"] = changed
+    if changed:
+        store.invalidate_results(task_id)
+        summary["next"] = "run extract to recompute before new issue groups or corrections"
+    ledger = read_json(directory / "units.json")
+    parameter_groups = {}
+    for entry in (ledger.get("decisions") or {}).values():
+        if not isinstance(entry, dict):
+            continue
+        names = [entry.get("parameters")]
+        names.extend(region.get("parameters") for region in entry.get("regions") or [] if isinstance(region, dict))
+        for name in names:
+            if isinstance(name, str) and name:
+                parameter_groups[name] = {}
+    regions, _, _ = plan_regions(ledger, {"parameters": parameter_groups})
+    for region in regions:
+        if error := _access_table_source_error(ledger, region):
+            summary.setdefault("access_review", {})[region["region_id"]] = error
+    if not summary["pending"] and len(summary["wiring_units"]) >= 2:
+        selected = set(summary["wiring_units"])
+        pages, references = {}, {}
+        for unit in ledger["units"]:
+            unit_id = unit["unit_id"]
+            source = unit["source_ref"]
+            decision = ledger["decisions"][unit_id]
+            if unit["kind"] != "page" or source["source_id"] != "main" or decision.get("regions"):
+                continue
+            if unit_id in selected:
+                pages[unit_id] = source["page"]
+            elif (decision["decision"] == "reference" and not decision.get("duplicate_of")
+                  and "wiring" in unit["suggested"]["roles"]):
+                references[unit_id] = source["page"]
+        if len(pages) == 2 and len(references) == 1:
+            pages.update(references)
+        if len(pages) >= 3:
+            review = pdf_overlap_review(store.read_task(task_id)["drawing"], pages)
+            if review:
+                summary["overlap_review"] = review
+    return summary
+
+
+def _overlay(directory, unit_id):
+    result = read_json(directory / ROLES["result"])
+    shapes = []
+    for region_id, entry in result["region_results"].items():
+        if entry["unit_id"] != unit_id or entry["status"] != "done" or entry["role"] != "wiring":
+            continue
+        extracted = read_json(directory / "regions" / region_id / "extraction.json")["manifest"]
+        for module in extracted["inventory"]["modules"]:
+            shapes.append({"bbox": module["source_ref"]["bbox"]})
+        for route in extracted["routes"]:
+            points = route.get("source_polyline_pt") or route.get("source_polyline_xy")
+            if points:
+                shapes.append({"points": points})
+    return shapes
+
+
+def view_unit(store: TaskStore, task_id: str, unit_id: str, bbox=None, scale=2.0, overlay=False):
+    """Render the original and record only the returned view as evidence."""
+    with store.lock(task_id):
+        record = render_unit(store, task_id, unit_id, bbox, scale, overlay)
+        record_view(store.task_directory(task_id), record["unit_id"], record["source_ref"], bbox is None, overlay)
+        return record["data"], record["meta"]
+
+
+def render_unit(store: TaskStore, task_id: str, unit_id: str, bbox=None, scale=2.0, overlay=False):
+    """Render without recording a view, e.g. before MCP delivery size checks."""
+    directory = store.task_directory(task_id)
+    task = store.read_task(task_id)
+    ledger = store.read_artifact(task_id, "units")
+    unit_id = _resolved_unit_id(ledger, unit_id)
+    unit = next((item for item in ledger["units"] if item["unit_id"] == unit_id), None)
+    if unit is None:
+        raise ValueError(f"Unknown unit_id {unit_id!r}")
+    if not isfinite(scale) or scale <= 0 or (bbox is not None and (
+            len(bbox) != 4 or not all(map(isfinite, bbox)) or bbox[0] >= bbox[2] or bbox[1] >= bbox[3])):
+        raise ValueError("Use positive scale and bounds [xmin, ymin, xmax, ymax].")
+    drawing = Path(task["sources"][unit["source_ref"]["source_id"]]["drawing"])
+    shapes = _overlay(directory, unit_id) if overlay else []
+    meta = {"unit_id": unit_id, "kind": unit["kind"], **unit["source_ref"], "overlay": overlay}
+    if unit["kind"] == "layout":
+        data, details = render_layout(
+            drawing, unit["source_ref"]["layout"], bbox, unit["signals"].get("module_layer"), overlay=shapes)
+        reference = source_ref({**meta, **details})
+        return {"unit_id": unit_id, "data": data, "source_ref": reference,
+                "meta": {**meta, **details, "source_ref": reference}}
+    import pymupdf
+
+    with pymupdf.open(drawing) as document:
+        page = document[unit["source_ref"]["page"] - 1]
+        rect = pymupdf.Rect(bbox) & page.rect if bbox is not None else page.rect
+        if rect.is_empty:
+            raise ValueError("Crop does not intersect the page.")
+        for shape in shapes:
+            if "points" in shape:
+                page.draw_polyline([pymupdf.Point(point) * page.derotation_matrix for point in shape["points"]],
+                                   color=(.9, .1, .05), width=1)
+            else:
+                page.draw_rect(pymupdf.Rect(shape["bbox"]) * page.derotation_matrix,
+                               color=(0, .4, 1), width=.6)
+        pixmap = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=rect, colorspace=pymupdf.csRGB)
+    reference = source_ref({**meta, "bounds": list(rect)})
+    return {"unit_id": unit_id, "data": pixmap.tobytes("png"),
+            "source_ref": reference,
+            "meta": {**meta, "bbox": reference["bbox"], "scale": scale, "source_ref": reference}}
+
+
+def read_artifact(store: TaskStore, task_id: str, role: str):
+    """Load a saved booklet artifact, including pre-versioned task data."""
+    with store.lock(task_id):
+        return store.read_artifact(task_id, role)

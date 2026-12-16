@@ -32,15 +32,20 @@ GLYPH_SYSTEM = (
     "你是光伏图纸字形图集识读助手。图集每格一个字形，按从左到右、从上到下的顺序排列。"
     "只输出一个 JSON 对象，不要输出 Markdown 代码块、解释或额外文字。"
 )
+OUTLINE_SYSTEM = (
+    "你是光伏施工图识读助手。根据候选轮廓局部原图判断每个轮廓是光伏组件还是非组件构筑物。"
+    "只输出一个 JSON 对象，不要输出 Markdown 代码块、解释或额外文字。"
+)
 
 PROMPT_VERSIONS = {
-    "triage": 1,
+    "triage": 3,
     "access": 1,
     "label": 1,
     "electrical": 1,
     "overlap": 1,
     "scan": 1,
     "glyph": 1,
+    "outline": 1,
 }
 
 
@@ -78,13 +83,18 @@ def triage_prompt(units: list[dict]) -> str:
         ' "regions": [{"role": "wiring|access", "bounds": [x0, y0, x1, y1]}]}]}',
         "规则：",
         "1. decision=extract 表示需要提取接线或接入表；reference 表示作为参考但不提取；ignore 表示空白页、目录或无关内容。",
-        "2. wiring 是组件与组串接线图；access 是逆变器接入表/直流配置表；system 是系统图；drawing 是其他图形底图；notes 是说明、目录或文字页。",
+        "2. wiring 是能够提取组件—组串接入关系的图纸；access 是逐串列出组串编号、MPPT/端子和块数的接入表/直流配置表；system 是系统图/单线图；drawing 是纯图形底图；notes 是说明、目录或文字页。",
         "3. 单元只包含一个提取角色（wiring 或 access）时可省略 regions；同一单元若同时包含多个需要用区域划分的图纸（例如左边接线图、右边接入表；或 CAD 布局中的多个图框），必须给出 regions。",
         "4. regions 的 bounds 是相对该图片的归一化坐标 [x0,y0,x1,y1]，范围 0-1000，原点在图片左上角，x 向右、y 向下；请框住完整接线区域或完整接入表并留少量边距。",
         "5. roles 只能使用 wiring、access、system、drawing、notes；不要编造不可见的设备编号或数量。",
         "6. 必须为以下每个 unit_id 各返回一个对象。",
-        "7. 组件布置图、桥架/电缆敷设图、总平面图、土建/防雷图属于 drawing 或 reference，不要标 wiring；"
-        "只有显示组件—组串串接顺序以及 MPPT/逆变器端点的接线图才标 wiring。",
+        "7. 组件布置图/平面图需要看是否有组串级信息：若只有组件阵列、尺寸、支架、线槽/桥架、土建防雷等内容而没有组串编号标签，"
+        "属于 drawing 或 reference，不要标 wiring；若图上沿组件阵列标有组串编号（可带块数或 MPPT 信息）——"
+        "即使缩略图上连线较细、看不清或标题为组件布置图/组串平面图——应标 wiring，MPPT/逆变器端点可在同册其它页。"
+        "只有逆变器/MPPT 与组串编号示意、没有组件阵列和组件间串接路径的直流侧系统图/单线图，标 system 或 reference，"
+        "不要标 wiring。",
+        "8. access 必须是逐串列出组串编号与 MPPT/端子/块数的表格；设计说明、设备材料表、参数汇总表、单线系统图不是 access："
+        "设计说明/材料表标 notes 或 reference，系统图/单线图标 system 或 reference。",
         "单元与程序信号：",
     ]
     for unit in units:
@@ -185,4 +195,17 @@ def glyph_prompt(glyph_ids: list[str]) -> str:
         f"请按给定顺序识别 {len(glyph_ids)} 个字形，每个只返回一个字符（字母、数字、连字符等）；无法确认用 \"?\"。",
         '返回 JSON：{"glyphs": ["N", "B", ...]}，元素数量必须与给定字形数量一致。',
         "字形顺序：" + ",".join(glyph_ids),
+    ])
+
+
+def outline_prompt(count: int) -> str:
+    return "\n".join([
+        f"图片依次是光伏接线图中被程序标记为斜线交叉填充的 {count} 个候选轮廓局部原图。",
+        "请逐个判断每个轮廓是光伏组件（规则矩形组件/组件阵列的一部分，与周围组件一致）"
+        "还是非组件构筑物（屋面开口、设备/构筑物、阴影、压型钢板屋面纹理等）。",
+        '返回 JSON：{"items": [{"index": 1, "is_module": true|false, "reason": "简短可见依据"}]}。',
+        "规则：",
+        "1. 必须为全部候选各返回一个对象，index 按给定图片顺序从 1 开始；",
+        f"2. 候选总数为 {count}；",
+        "3. reason 只写图像中可见的形态依据。",
     ])

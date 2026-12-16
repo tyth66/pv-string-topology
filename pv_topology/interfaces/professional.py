@@ -1,0 +1,103 @@
+"""Typed MCP arguments for the same operations available from pv_topology.tools."""
+
+from typing import Literal
+
+from pv_topology import tools
+from pv_topology.workflow.issues import expand_group_decisions
+
+
+def register_tools(server, store: tools.TaskStore, tool_errors, glyph_reply):
+    def settings(task_id, config):
+        if not config or not config.get("corrections"):
+            return config
+        changes = expand_group_decisions(config["corrections"], lambda: store.read_artifact(task_id, "issues")["issues"])
+        return {**config, "corrections": changes}
+
+    @server.tool()
+    @tool_errors
+    def query_primitives(task_id: str, unit_id: str, kind: Literal["text", "geometry"],
+                         bounds: list[float] | None = None, layers: list[str] | None = None,
+                         offset: int = 0, limit: int = 50, fragment: int = 0) -> dict:
+        """Inspect original PDF words/paths or CAD entities, optionally by bounds and CAD layers.
+        Use display points or drawing XY. Follow next_offset, or concatenate json_fragment using next_fragment.
+        No classification or recorded view is required. This does not record a view.
+        """
+        return tools.query_primitives(store, task_id, unit_id, kind, bounds, layers, offset, limit, fragment)
+
+    @server.tool()
+    @tool_errors
+    def calibrate_region(task_id: str, unit_id: str, bounds: list[float] | None = None,
+                         mode: Literal["pdf", "cad_polyline", "cad_segmented"] | None = None,
+                         offset: int = 0, limit: int = 50, fragment: int = 0) -> dict:
+        """Measure wiring parameter choices on any original page or layout, even before classification."""
+        return tools.calibrate_region(store, task_id, unit_id, bounds, mode, offset, limit, fragment)
+
+    @server.tool()
+    @tool_errors
+    def plan_regions(task_id: str, config: dict | None = None) -> dict:
+        """Preview region ids, roles, bounds, duplicates and pending units using extract config without writing."""
+        return tools.plan_regions(store, task_id, settings(task_id, config))
+
+    @server.tool()
+    @tool_errors
+    def trial_regions(task_id: str, region_ids: list[str], config: dict | None = None) -> dict:
+        """Measure selected wiring or access regions with plan_regions config. Returns an isolated trial_id."""
+        return tools.trial_regions(store, task_id, region_ids, settings(task_id, config))
+
+    @server.tool()
+    @tool_errors
+    def read_trial(task_id: str, trial_id: str, region_id: str,
+                   section: Literal["calibration", "modules", "routes", "labels", "rows", "unresolved"],
+                   offset: int = 0, limit: int = 50, fragment: int = 0) -> dict:
+        """Inspect regional evidence before selection. Follow next_offset or next_fragment for large records."""
+        return tools.read_trial(store, task_id, trial_id, region_id, section, offset, limit, fragment)
+
+    @server.tool()
+    @tool_errors
+    def trial_glyphs(task_id: str, trial_id: str, region_id: str, page: int | None = None):
+        """List isolated trial glyph sheets or return a numbered PNG. Rerun wiring with config.glyph_map."""
+        return glyph_reply(tools.trial_glyphs(store, task_id, trial_id, region_id, page))
+
+    @server.tool()
+    @tool_errors
+    def merge_regions(task_id: str, selections: dict[str, str], config: dict | None = None) -> dict:
+        """Map every region_id to its chosen trial_id. Supply matching settings and corrections in extract config.
+        Returns a candidate_id for read_candidate and match_access. No official artifacts are replaced.
+        """
+        return tools.merge_regions(store, task_id, selections, settings(task_id, config))
+
+    @server.tool()
+    @tool_errors
+    def match_access(task_id: str, candidate_id: str) -> dict:
+        """Join access tables and apply electrical corrections after merge_regions, including wiring-only stations."""
+        return tools.match_candidate(store, task_id, candidate_id)
+
+    @server.tool()
+    @tool_errors
+    def compile_topology(task_id: str, candidate_id: str) -> dict:
+        """Compile ordered strings, edges and electrical connections after match_access."""
+        return tools.compile_candidate(store, task_id, candidate_id)
+
+    @server.tool()
+    @tool_errors
+    def validate_topology(task_id: str, candidate_id: str) -> dict:
+        """Check the compiled candidate against the entire booklet. Returns coverage and grouped conflicts."""
+        return tools.validate_candidate(store, task_id, candidate_id)
+
+    @server.tool()
+    @tool_errors
+    def read_candidate(task_id: str, candidate_id: str,
+                       section: Literal["strings", "topology", "manifest", "issues", "routes", "labels",
+                                        "access_rows", "unresolved"] = "strings",
+                       string_id: str | None = None, page: int | None = None,
+                       offset: int = 0, limit: int = 50, fragment: int = 0) -> dict:
+        """Inspect merged routes, matched rows, compiled strings or validated issues.
+        Use page for strings and single-string topology/manifest detail. Other lists use offset and fragment.
+        """
+        return tools.read_candidate(store, task_id, candidate_id, section, string_id, page, offset, limit, fragment)
+
+    @server.tool()
+    @tool_errors
+    def commit_candidate(task_id: str, candidate_id: str) -> dict:
+        """Publish a reviewed and validated station. Only the coordinating agent should call this tool."""
+        return tools.commit_candidate(store, task_id, candidate_id)

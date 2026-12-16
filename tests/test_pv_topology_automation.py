@@ -16,6 +16,7 @@ from pv_topology.automation.prompts import (
     SCAN_SYSTEM,
     TRIAGE_SYSTEM,
     access_prompt,
+    outline_prompt,
     triage_prompt,
 )
 from pv_topology.automation.tasks import (
@@ -24,10 +25,12 @@ from pv_topology.automation.tasks import (
     glyph_payload,
     label_payload,
     overlap_payload,
+    outline_payload,
     scan_payload,
     triage_payload,
 )
 from pv_topology.extract.access import native_access_conflict
+from pv_topology.extract.glyph.runs import glyph_text
 
 
 class AutomationPackageTests(unittest.TestCase):
@@ -47,7 +50,7 @@ class AutomationPackageTests(unittest.TestCase):
             self.assertNotIn("pv_topology.model", text, name)
 
     def test_prompt_versions_and_compatibility_exports(self):
-        self.assertEqual(set(PROMPT_VERSIONS), {"triage", "access", "label", "electrical", "overlap", "scan", "glyph"})
+        self.assertEqual(set(PROMPT_VERSIONS), {"triage", "access", "label", "electrical", "overlap", "scan", "glyph", "outline"})
         self.assertTrue(all(isinstance(version, int) and version > 0 for version in PROMPT_VERSIONS.values()))
         self.assertEqual(auto_runner.PROMPT_VERSIONS, PROMPT_VERSIONS)
         self.assertEqual(auto_runner.PIPELINE_VERSION, pv_topology.__version__)
@@ -75,7 +78,15 @@ class AutomationPackageTests(unittest.TestCase):
         self.assertEqual(electrical_payload({"found": True, "mppt": "MPPT1", "terminal": 2}),
                          {"mppt": "MPPT1", "terminal": "2"})
         self.assertEqual(glyph_payload({"glyphs": ["N", "1"]}, 2), ["N", "1"])
+        self.assertEqual(glyph_payload({"glyphs": ["N", "\u2014"]}, 2), ["N", "-"])
+        self.assertEqual(glyph_text(["G1", "G2", "G3"], {"G1": "N", "G2": "\u2014", "G3": "\u2212"}), "N--")
         self.assertIsNone(glyph_payload({"glyphs": ["N"]}, 2))
+        self.assertEqual(outline_payload({"items": [
+            {"index": 2, "is_module": False, "reason": "屋面构筑物"},
+            {"index": 1, "is_module": True, "reason": "组件"},
+        ]}, 2), [{"is_module": True, "reason": "组件"}, {"is_module": False, "reason": "屋面构筑物"}])
+        self.assertIsNone(outline_payload({"items": [{"index": 1, "is_module": "yes", "reason": "x"}]}, 1))
+        self.assertIn("候选轮廓", outline_prompt(2))
         self.assertEqual(overlap_payload({"units": [{"unit_id": "P1", "decision": "extract"}]}, ["P1"]),
                          {"P1": {"decision": "extract", "duplicate_of": None, "reason": "重叠页复核"}})
         self.assertIsNone(native_access_conflict([{"string_id": "S1", "mppt": "MPPT1"}]))

@@ -31,6 +31,7 @@ from pv_topology.automation.prompts import (
     ELECTRICAL_SYSTEM,
     GLYPH_SYSTEM as GLYPH_SYSTEM,
     LABEL_SYSTEM,
+    OUTLINE_SYSTEM,
     OVERLAP_SYSTEM,
     PROMPT_VERSIONS,
     SCAN_SYSTEM,
@@ -38,6 +39,7 @@ from pv_topology.automation.prompts import (
     access_prompt as _access_prompt,
     electrical_prompt as _electrical_prompt,
     label_prompt as _label_prompt,
+    outline_prompt as _outline_prompt,
     overlap_prompt as _overlap_prompt,
     scan_prompt as _scan_prompt,
     triage_prompt as _triage_prompt,
@@ -46,6 +48,7 @@ from pv_topology.automation.tasks import (
     access_payload as _access_payload,
     electrical_payload as _electrical_payload,
     label_payload as _label_payload,
+    outline_payload as _outline_payload,
     overlap_payload as _overlap_payload,
     scan_payload as _scan_payload,
     triage_payload as _triage_payload,
@@ -58,6 +61,7 @@ from pv_topology.extract.access import (
 )
 
 from pv_topology.automation.glyphs import glyph_atlas_jobs, merge_glyph_maps, read_glyph_map
+from pv_topology.model.vision_client import VisionClientError
 from pv_topology.contracts.geometry import (
     as_bbox as _as_bbox,
     expand_bbox as _expand_bbox,
@@ -194,10 +198,26 @@ class AutoRunner:
             except _BudgetExceeded:
                 report["budget_exhausted"] = True
             report["triage_seconds"] = round(self._now() - phase, 3)
+            if not report["budget_exhausted"]:
+                phase = self._now()
+                try:
+                    self._resolve_cad_frames(task_id, report)
+                except _BudgetExceeded:
+                    report["budget_exhausted"] = True
+                report["cad_frames_seconds"] = round(self._now() - phase, 3)
             phase = self._now()
             result = pipeline.extract(task_id)
             report["initial_extract_seconds"] = round(self._now() - phase, 3)
             report["initial"] = self._summarize(result)
+            if not report["budget_exhausted"]:
+                phase = self._now()
+                try:
+                    if self._resolve_outline_reviews(task_id, result, report):
+                        result = pipeline.extract(task_id)
+                        report["initial"] = self._summarize(result)
+                except _BudgetExceeded:
+                    report["budget_exhausted"] = True
+                report["outline_seconds"] = round(self._now() - phase, 3)
             if not report["budget_exhausted"]:
                 phase = self._now()
                 try:
@@ -421,6 +441,63 @@ class AutoRunner:
     def _glyph_map_for_job(self, glyphs: list, images: list[bytes]) -> tuple[dict[str, str] | None, int]:
         return read_glyph_map(self._ask, glyphs, images)
 
+    def _resolve_outline_reviews(self, task_id: str, result: dict, report: dict) -> bool:
+        regions = result.get("region_results") or {}
+        reviews: dict[str, list] = {}
+        entries = report.setdefault("outline_reviews", [])
+        for region_id, record in regions.items():
+            if not isinstance(record, dict) or record.get("role") != "wiring":
+                continue
+            candidates = record.get("outline_review") or []
+            if not candidates:
+                continue
+            self._check_budget()
+            unit_id = record.get("unit_id")
+            images: list[bytes] = []
+            refs: list[dict] = []
+            for item in candidates:
+                source = item.get("source_ref") or {}
+                bbox = _as_bbox(source.get("bbox"))
+                seqnos = source.get("seqnos")
+                if (not isinstance(unit_id, str) or bbox is None
+                        or not isinstance(seqnos, list) or not seqnos):
+                    images = []
+                    break
+                width = max(bbox[2] - bbox[0], bbox[3] - bbox[1], 1.0)
+                pad = width * 0.75
+                crop = [bbox[0] - pad, bbox[1] - pad, bbox[2] + pad, bbox[3] + pad]
+                scale = max(1.0, min(4.0, 360.0 / max(width + 2 * pad, 1.0)))
+                png, _meta = pipeline.view_unit(task_id, unit_id, bbox=crop, scale=scale)
+                images.append(png)
+                refs.append({"seqnos": list(seqnos)})
+            if len(images) != len(candidates) or not images:
+                continue
+
+            def read_outline():
+                response = self._ask(system=OUTLINE_SYSTEM, prompt=_outline_prompt(len(images)), images=images)
+                return _outline_payload(response, len(images))
+
+            parsed, reads = read_keyed_consistent(
+                read_outline, lambda value: None if value is None else tuple(item["is_module"] for item in value),
+                attempts=3, ignore_none=True)
+            entry = {"region_id": region_id, "unit_id": unit_id, "candidates": len(candidates),
+                     "reads": reads, "resolved": parsed is not None}
+            entries.append(entry)
+            if parsed is None:
+                self._append_report(report, "outline_errors",
+                                    {"region_id": region_id, "error": "outline review reads did not agree"})
+                continue
+            exclusions = [{"seqnos": ref["seqnos"], "reason": item["reason"]}
+                          for ref, item in zip(refs, parsed) if not item["is_module"]]
+            reviews[region_id] = exclusions
+            entry["excluded"] = len(exclusions)
+            entry["kept"] = len(parsed) - len(exclusions)
+        if not reviews:
+            return False
+        pipeline.extract(task_id, {"outline_reviews": reviews})
+        report["outline_review_resolution"] = reviews
+        return True
+
     def _resolve_overlap_review(self, task_id: str, review: dict, report: dict) -> None:
         counts = review.get("outline_counts") or {}
         candidates = [unit_id for unit_id in counts if unit_id in self._full_views]
@@ -430,13 +507,23 @@ class AutoRunner:
             return
         images = [self._full_views[unit_id][0] for unit_id in candidates]
         prompt = _overlap_prompt(review)
-        parsed, reads = read_consistent(
-            lambda: _overlap_payload(self._ask(system=OVERLAP_SYSTEM, prompt=prompt, images=images), candidates))
+        try:
+            parsed, reads = read_consistent(
+                lambda: _overlap_payload(self._ask(system=OVERLAP_SYSTEM, prompt=prompt, images=images), candidates))
+        except VisionClientError as error:
+            self._append_report(report, "triage_errors",
+                                {"error": f"overlap review model call failed: {error}"})
+            parsed, reads = None, 0
         report["overlap_reads"] = reads
         if parsed is None:
+            parsed = self._overlap_fallback(review)
+            if parsed is None:
+                self._append_report(report, "triage_errors",
+                                    {"error": "overlap review did not reach a stable majority"})
+                return
             self._append_report(report, "triage_errors",
-                                {"error": "overlap review did not reach a stable majority"})
-            return
+                                {"error": "overlap review did not reach a stable majority; used overview counts fallback"})
+            report["overlap_fallback"] = True
         updates = {unit_id: {"decision": entry["decision"], "duplicate_of": entry["duplicate_of"],
                              "reason": entry["reason"]}
                    for unit_id, entry in parsed.items()}
@@ -444,6 +531,163 @@ class AutoRunner:
         report["classification"] = {key: resolved.get(key) for key in
                                      ("units", "classified", "pending", "wiring_units", "access_units")}
         report["overlap_resolution"] = parsed
+
+    @staticmethod
+    def _bbox_iou(left: list[float], right: list[float]) -> float:
+        x0, y0 = max(left[0], right[0]), max(left[1], right[1])
+        x1, y1 = min(left[2], right[2]), min(left[3], right[3])
+        if x0 >= x1 or y0 >= y1:
+            return 0.0
+        inter = (x1 - x0) * (y1 - y0)
+        area = ((left[2] - left[0]) * (left[3] - left[1])
+                + (right[2] - right[0]) * (right[3] - right[1]) - inter)
+        return inter / area if area > 0 else 0.0
+
+    def _cad_frame_candidates(self, unit: dict) -> list[dict]:
+        signals = unit.get("signals") or {}
+        module_layer = signals.get("module_layer")
+        frames = []
+        for frame in signals.get("frame_candidates") or []:
+            if not isinstance(frame, dict):
+                continue
+            bbox = _as_bbox(frame.get("bbox"))
+            count = frame.get("component_like") or 0
+            if bbox is None or frame.get("layer") == module_layer or count <= 0:
+                continue
+            frames.append({**frame, "bbox": bbox, "component_like": count})
+        if not frames:
+            return []
+        peak = max(frame["component_like"] for frame in frames)
+        eligible = [frame for frame in frames if frame["component_like"] >= max(20, peak * 0.5)]
+        kept = []
+        for frame in eligible:
+            if any(self._bbox_iou(frame["bbox"], other["bbox"]) >= 0.95 for other in kept):
+                continue
+            kept.append(frame)
+        kept.sort(key=lambda frame: -frame["component_like"])
+        return kept[:8]
+
+    def _resolve_cad_frames(self, task_id: str, report: dict) -> None:
+        ledger = pipeline.read_artifact(task_id, "units")
+        decisions = ledger.get("decisions") or {}
+        updates = {}
+        records = report.setdefault("cad_frame_triage", [])
+        for unit in ledger.get("units") or []:
+            unit_id = unit["unit_id"]
+            if unit.get("kind") != "layout" or unit_id not in self._full_views:
+                continue
+            frames = self._cad_frame_candidates(unit)
+            if len(frames) < 2:
+                continue
+            full_image, full_meta = self._full_views[unit_id]
+            pseudo_units = []
+            images = []
+            for index, frame in enumerate(frames):
+                image, _meta = self._render_region(
+                    task_id, unit, frame["bbox"], full_image, full_meta, max_side=self.image_max_px)
+                images.append(image)
+                pseudo_units.append({"unit_id": f"{unit_id}-F{index + 1}", "kind": "layout",
+                                     "signals": {"module_like": frame["component_like"]}})
+            predictions: dict[str, dict] = {}
+            for start in range(0, len(pseudo_units), self.triage_batch_size):
+                batch = pseudo_units[start:start + self.triage_batch_size]
+                batch_images = images[start:start + self.triage_batch_size]
+                expected_ids = {item["unit_id"] for item in batch}
+
+                def read_frame_triage():
+                    self._check_budget()
+                    response = self._ask(system=TRIAGE_SYSTEM, prompt=_triage_prompt(batch), images=batch_images)
+                    parsed, _errors = _triage_payload(response, expected_ids)
+                    return parsed if set(parsed) == expected_ids else None
+
+                def frame_key(parsed):
+                    return None if parsed is None else tuple(sorted(
+                        (unit_id, item["decision"], tuple(sorted(item["roles"])))
+                        for unit_id, item in parsed.items()))
+
+                parsed, reads = read_keyed_consistent(
+                    read_frame_triage, frame_key, attempts=3, ignore_none=True)
+                if parsed is None:
+                    self._append_report(report, "triage_errors",
+                                        {"unit_id": unit_id, "frames": sorted(expected_ids),
+                                         "error": "CAD frame triage did not reach a stable majority"})
+                    continue
+                predictions.update(parsed)
+            entries = []
+            roles: list[str] = []
+            details = []
+            for index, frame in enumerate(frames):
+                crop_id = f"{unit_id}-F{index + 1}"
+                item = predictions.get(crop_id)
+                if not item:
+                    continue
+                details.append({"crop": crop_id, "decision": item["decision"], "roles": item["roles"],
+                                "reason": item["reason"]})
+                if item["decision"] != "extract":
+                    continue
+                for role in [name for name in item["roles"] if name in EXTRACTION_ROLES]:
+                    if role == "access":
+                        spec = self._cad_access_spec(unit)
+                        if spec is None:
+                            self._append_report(report, "triage_errors",
+                                                {"unit_id": unit_id, "error": f"{crop_id} access layers were not identified"})
+                            continue
+                        entries.append({"region_id": f"{crop_id}-access", "role": "access",
+                                        "bounds": list(frame["bbox"]), "access": spec})
+                    else:
+                        entries.append({"region_id": f"{crop_id}-wiring", "role": "wiring",
+                                        "bounds": list(frame["bbox"])})
+                    if role not in roles:
+                        roles.append(role)
+            records.append({"unit_id": unit_id, "frames": details})
+            if not entries:
+                continue
+            table_candidates = (unit.get("signals") or {}).get("access_table_candidates") or []
+            access_spec = self._cad_access_spec(unit)
+            if access_spec is not None:
+                for index, table in enumerate(table_candidates[:12]):
+                    bbox = _as_bbox((table or {}).get("bbox")) if isinstance(table, dict) else None
+                    if bbox is None:
+                        continue
+                    entries.append({"region_id": f"{unit_id}-A{index + 1}", "role": "access",
+                                    "bounds": bbox, "access": access_spec})
+                    if "access" not in roles:
+                        roles.append("access")
+            previous_regions = (decisions.get(unit_id) or {}).get("regions") or []
+            removals = [{"region_id": region["region_id"], "remove": True}
+                        for region in previous_regions if isinstance(region, dict) and region.get("region_id")]
+            reason = "图框级分诊：" + "；".join(
+                f"{entry['crop']} {entry['decision']}/{','.join(entry['roles'])}" for entry in details)
+            updates[unit_id] = {"decision": "extract", "roles": roles, "reason": reason,
+                                "regions": [*removals, *entries]}
+            if unit_id in self._units_by_id:
+                self._units_by_id[unit_id] = {**self._units_by_id[unit_id], "signals": unit.get("signals") or {}}
+        if updates:
+            summary = pipeline.classify_units(task_id, updates)
+            report["classification"] = {key: summary.get(key) for key in
+                                        ("units", "classified", "pending", "wiring_units", "access_units")}
+
+    @staticmethod
+    def _overlap_fallback(review: dict) -> dict[str, dict] | None:
+        counts = review.get("outline_counts") or {}
+        overview = review.get("overview")
+        if overview not in counts or len(counts) < 2:
+            return None
+        others = [unit_id for unit_id in counts if unit_id != overview]
+        labels = review.get("label_counts") or {}
+        if labels:
+            overview_labels = labels.get(overview)
+            if overview_labels is None or overview_labels < sum(labels.get(unit_id, 0) for unit_id in others):
+                return None
+        elif counts[overview] < sum(counts[unit_id] for unit_id in others):
+            return None
+        return {
+            overview: {"decision": "extract", "duplicate_of": None,
+                       "reason": "模型重叠判断未形成多数，按组件/标签数量保留覆盖更完整的图页"},
+            **{unit_id: {"decision": "reference", "duplicate_of": None,
+                         "reason": "模型重叠判断未形成多数，按数量暂以总览页为准作为参考"}
+               for unit_id in others},
+        }
 
     def _decision_for_unit(self, task_id: str, unit: dict, item: dict, report: dict) -> dict | None:
         unit_id = unit["unit_id"]
@@ -485,6 +729,9 @@ class AutoRunner:
                     regions.append({"role": role, "bounds": list(outer)})
                     self._append_report(report, "triage_errors",
                                         {"unit_id": unit_id, "error": f"missing region bounds for {role}; using full unit"})
+        if (decision == "extract" and unit.get("kind") == "page"
+                and len(regions) == 1 and regions[0]["role"] == "wiring"):
+            regions[0]["bounds"] = list(outer)
         entries: list[dict] = []
         supported_roles: set[str] = set()
         for region in regions:
@@ -538,8 +785,11 @@ class AutoRunner:
                                           max_side=self.access_image_max_px)
         source_ref = meta["source_ref"]
         accepted = _as_bbox(source_ref.get("bbox")) or bounds
-        with self._state_lock:
-            self._access_views.append({"unit_id": unit_id, "image": image, "source_ref": source_ref})
+
+        def remember_view():
+            with self._state_lock:
+                self._access_views.append({"unit_id": unit_id, "image": image, "source_ref": source_ref})
+
         native = self._try_native_access(task_id, unit, accepted)
         native_conflict = None
         if native is not None:
@@ -554,6 +804,7 @@ class AutoRunner:
                 })
             else:
                 self._increment_report(report, "access_native")
+                remember_view()
                 return accepted, spec
         images = _access_image_slices(image)
         attempt_number = 0
@@ -585,11 +836,23 @@ class AutoRunner:
                 return None
             return access, canonical
 
-        result, _reads = read_keyed_consistent(read_access_table, lambda item: item[1],
-                                               attempts=3, ignore_none=True)
+        try:
+            result, _reads = read_keyed_consistent(read_access_table, lambda item: item[1],
+                                                   attempts=3, ignore_none=True)
+        except VisionClientError as error:
+            self._append_report(report, "access_errors",
+                                {"unit_id": unit_id, "error": f"VLM access reads failed: {error}"})
+            result = None
         if result is not None:
             self._increment_report(report, "access_tables")
+            remember_view()
             return accepted, result[0]
+        if native is not None:
+            self._append_report(report, "access_errors",
+                                {"unit_id": unit_id,
+                                 "error": "VLM access reads failed; falling back to native access table"})
+            remember_view()
+            return accepted, native[0]
         self._append_report(report, "access_errors",
                             {"unit_id": unit_id, "error": "VLM access reads did not reach a stable majority"})
         return accepted, dict(DEFAULT_ACCESS_SPEC)
@@ -620,7 +883,9 @@ class AutoRunner:
                 rows = parsed.get("rows") or []
                 if not rows:
                     continue
-                score = (len(rows), -len(parsed.get("unresolved") or []))
+                conflict = _native_access_conflict(rows)
+                conflicts = 0 if conflict is None else conflict["compound_strings"]
+                score = (conflict is None, -conflicts, -len(parsed.get("unresolved") or []), len(rows))
                 if best_score is None or score > best_score:
                     best = {"title": title, "row_tolerance_pt": row_tolerance,
                             "column_tolerance_pt": column_tolerance, "data_x_bounds_pt": data_x_bounds}
@@ -637,6 +902,7 @@ class AutoRunner:
                       and issue.get("issue_id") not in self._attempted]
             if not issues:
                 break
+            blocked = self._conflicted_string_ids(pipeline.read_artifact(task_id, "issues"))
             corrections = []
             label_issues, electrical_issues = [], []
             for issue in issues:
@@ -662,6 +928,9 @@ class AutoRunner:
                 prepared = self._prepare_electrical_issue(task_id, issue, report)
                 if prepared is not None:
                     key, pair = prepared
+                    if str(issue.get("string_id")) in blocked:
+                        pair[1]["error"] = "access table conflict"
+                        continue
                     electrical_groups.setdefault(key, []).append(pair)
             keys = list(electrical_groups)
             if len(keys) > 1 and self.concurrency > 1:
@@ -696,6 +965,12 @@ class AutoRunner:
         refs = self._evidence_refs.setdefault(issue_id, [])
         if source_ref not in refs:
             refs.append(source_ref)
+
+    @staticmethod
+    def _conflicted_string_ids(issues_document: dict | None) -> set[str]:
+        conflict_types = {"access_table_conflict", "access_table_count_conflict", "shared_access_row"}
+        return {str(issue["string_id"]) for issue in (issues_document or {}).get("issues") or []
+                if issue.get("type") in conflict_types and issue.get("string_id")}
 
     def _defer_exhausted_issues(self, task_id: str, report: dict) -> None:
         corrections = []

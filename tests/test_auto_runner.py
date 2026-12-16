@@ -12,6 +12,7 @@ import pymupdf
 
 import pv_topology.workflow.pipeline as pipeline
 import pv_topology
+from pv_topology.model.vision_client import VisionNetworkError
 from pv_topology.automation.prompts import PROMPT_VERSIONS
 from pv_topology.automation.runner import (
     ACCESS_SYSTEM,
@@ -343,6 +344,32 @@ class OverlapVLM:
         raise AssertionError(f"unexpected system prompt: {system}")
 
 
+class UnstableOverlapVLM(OverlapVLM):
+    def ask_json(self, *, system, prompt, images=None, max_tokens=None):
+        if system == OVERLAP_SYSTEM:
+            self.overlap_calls += 1
+            self.overlap_images = len(images or [])
+            choices = (
+                ("extract", "reference", "reference"),
+                ("extract", "extract", "reference"),
+                ("reference", "extract", "reference"),
+            )
+            decisions = choices[min(self.overlap_calls - 1, len(choices) - 1)]
+            return {"units": [
+                {"unit_id": f"P{index}", "decision": decision, "duplicate_of": None, "reason": "重叠判断"}
+                for index, decision in enumerate(decisions, 1)
+            ]}
+        return super().ask_json(system=system, prompt=prompt, images=images, max_tokens=max_tokens)
+
+
+class FailingOverlapVLM(OverlapVLM):
+    def ask_json(self, *, system, prompt, images=None, max_tokens=None):
+        if system == OVERLAP_SYSTEM:
+            self.overlap_calls += 1
+            raise VisionNetworkError("overlap timeout")
+        return super().ask_json(system=system, prompt=prompt, images=images, max_tokens=max_tokens)
+
+
 class ScanReviewVLM:
     def __init__(self):
         self.scan_calls = 0
@@ -409,6 +436,18 @@ class AutoRunnerTests(unittest.TestCase):
         self.assertEqual(connection["terminal_status"], "confirmed")
         saved = json.loads((pipeline.RUNS / report["task_id"] / "auto_report.json").read_text())
         self.assertEqual(saved["result"]["status"], "completed")
+
+    def test_single_pdf_wiring_region_uses_full_page_bounds(self):
+        wiring_labeled_pdf(self.root / "booklet.pdf")
+        triage = {"units": [{
+            "unit_id": "P1", "decision": "extract", "roles": ["wiring"], "reason": "组串接线图",
+            "regions": [{"role": "wiring", "bounds": [100, 100, 500, 500]}],
+        }]}
+        runner = AutoRunner(ScriptedVLM(triage), budget_seconds=60.0)
+        report = runner.run_file("booklet.pdf")
+        units = pipeline.read_artifact(report["task_id"], "units")
+        bounds = units["decisions"]["P1"]["regions"][0]["bounds"]
+        self.assertEqual(bounds, [0.0, 0.0, 140.0, 90.0])
 
     def test_missing_label_is_read_from_crop_and_corrected(self):
         wiring_unlabeled_pdf(self.root / "unlabeled.pdf")
@@ -577,6 +616,27 @@ class AutoRunnerTests(unittest.TestCase):
         self.assertEqual(ledger["decisions"]["P2"]["decision"], "reference")
         self.assertEqual(ledger["decisions"]["P3"]["decision"], "reference")
 
+    def test_unstable_overlap_review_falls_back_to_overview_counts(self):
+        overlap_wiring_pages_pdf(self.root / "overlap-fallback.pdf")
+        vlm = UnstableOverlapVLM()
+        report = AutoRunner(vlm, budget_seconds=60.0).run_file("overlap-fallback.pdf")
+        self.assertTrue(report.get("overlap_fallback"))
+        self.assertEqual(report["overlap_resolution"]["P1"]["decision"], "extract")
+        self.assertEqual(report["overlap_resolution"]["P2"]["decision"], "reference")
+        ledger = pipeline.read_artifact(report["task_id"], "units")
+        self.assertEqual(ledger["decisions"]["P1"]["decision"], "extract")
+        self.assertEqual(ledger["decisions"]["P2"]["decision"], "reference")
+        self.assertEqual(ledger["decisions"]["P3"]["decision"], "reference")
+
+    def test_failed_overlap_review_model_call_uses_counts_fallback(self):
+        overlap_wiring_pages_pdf(self.root / "overlap-timeout.pdf")
+        vlm = FailingOverlapVLM()
+        report = AutoRunner(vlm, budget_seconds=60.0).run_file("overlap-timeout.pdf")
+        self.assertTrue(report.get("overlap_fallback"))
+        self.assertEqual(report["overlap_resolution"]["P1"]["decision"], "extract")
+        ledger = pipeline.read_artifact(report["task_id"], "units")
+        self.assertEqual(ledger["decisions"]["P2"]["decision"], "reference")
+
     def test_unhandled_deferrable_issue_is_closed_as_unresolved(self):
         wiring_count_mismatch_pdf(self.root / "count.pdf")
         triage = {"units": [
@@ -658,6 +718,8 @@ class AutoRunnerTests(unittest.TestCase):
     def test_triage_prompt_separates_layout_from_wiring(self):
         prompt = _triage_prompt([{"unit_id": "P1", "kind": "page", "signals": {}}])
         self.assertIn("组件布置图", prompt)
+        self.assertIn("沿组件阵列标有组串编号", prompt)
+        self.assertIn("单线系统图不是 access", prompt)
         self.assertIn("不要标 wiring", prompt)
 
     def test_access_prompt_includes_native_conflict_hint(self):
@@ -711,6 +773,16 @@ class AutoRunnerTests(unittest.TestCase):
         self.assertEqual(connection["mppt_status"], "confirmed")
         self.assertEqual(connection["terminal_status"], "confirmed")
 
+    def test_conflicted_string_ids_blocks_auto_electrical_corrections(self):
+        document = {"issues": [
+            {"type": "access_table_conflict", "string_id": "NB1"},
+            {"type": "access_row_missing", "string_id": "NB3"},
+            {"type": "missing_mppt", "string_id": "NB2"},
+            {"type": "shared_access_row", "string_id": "NB4"},
+            {"type": "access_row_unmatched", "string_id": None},
+        ]}
+        self.assertEqual(AutoRunner._conflicted_string_ids(document), {"NB1", "NB4"})
+
     def test_cad_layout_wiring_and_access_table_are_triaged_and_extracted(self):
         wiring_and_access_dxf(self.root / "booklet.dxf")
         triage = {"units": [
@@ -725,13 +797,28 @@ class AutoRunnerTests(unittest.TestCase):
         self.assertEqual(report["triage_errors"], [])
         self.assertEqual(report["access_errors"], [])
         self.assertEqual(len(vlm.calls), 1)
-        self.assertEqual(report["issues_by_type"]["unresolved"], {"open": 0, "unresolved": 3})
+        self.assertEqual(report["issues_by_type"]["inferred_inverter"], {"open": 0, "unresolved": 1})
+        self.assertEqual(report["issues_by_type"]["missing_terminal"], {"open": 0, "unresolved": 1})
         topology = pipeline.read_artifact(report["task_id"], "topology")
         self.assertEqual([string["string_id"] for string in topology["strings"]], ["INV1-01"])
         connection = topology["electrical_topology"]["string_connections"][0]
         self.assertEqual((connection["inverter_id"], connection["mppt"], connection["terminal"]),
                          ("INV1", "MPPT1", None))
         self.assertEqual(connection["mppt_status"], "confirmed")
+
+    def test_cad_frame_candidates_filter_and_dedupe(self):
+        unit = {"unit_id": "L1", "kind": "layout", "signals": {
+            "module_layer": "组件",
+            "frame_candidates": [
+                {"layer": "组件", "component_like": 24, "bbox": [0, 0, 10, 10]},
+                {"layer": "0", "component_like": 100, "bbox": [0, 0, 10, 10]},
+                {"layer": "0", "component_like": 100, "bbox": [0, 0, 10, 10]},
+                {"layer": "0", "component_like": 10, "bbox": [20, 0, 30, 10]},
+                {"layer": "0", "component_like": 90, "bbox": [20, 0, 30, 10]},
+            ],
+        }}
+        frames = AutoRunner(None)._cad_frame_candidates(unit)
+        self.assertEqual([frame["bbox"] for frame in frames], [[0.0, 0.0, 10.0, 10.0], [20.0, 0.0, 30.0, 10.0]])
 
     def test_native_pdf_access_table_prefers_program_parse_over_vlm(self):
         wiring_and_native_access_pdf(self.root / "native.pdf")

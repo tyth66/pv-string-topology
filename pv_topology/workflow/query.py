@@ -259,6 +259,12 @@ def compact_string_source(detail):
         if isinstance(record.get("group_id"), str):
             group_ids.add(record["group_id"])
 
+    def relevant_device(item):
+        # A single table region can cover many inverters. Prefer the device identity when known.
+        if inverter_ids and item.get("inverter_id"):
+            return item["inverter_id"] in inverter_ids
+        return bool(source_record_regions(item) & region_ids)
+
     compact = dict(source)
     if isinstance(source.get("regions"), list):
         compact["regions"] = [
@@ -268,15 +274,12 @@ def compact_string_source(detail):
     if isinstance(source.get("inverter_groups"), list):
         compact["inverter_groups"] = [
             item for item in source["inverter_groups"]
-            if item.get("inverter_id") in inverter_ids
-            or item.get("group_id") in group_ids
-            or bool(source_record_regions(item) & region_ids)
+            if item.get("group_id") in group_ids or relevant_device(item)
         ]
     if isinstance(source.get("mppt_inventory"), list):
         compact["mppt_inventory"] = [
             item for item in source["mppt_inventory"]
-            if item.get("inverter_id") in inverter_ids
-            or bool(source_record_regions(item) & region_ids)
+            if relevant_device(item)
         ]
     if isinstance(source.get("access_tables"), list):
         compact["access_tables"] = [
@@ -363,7 +366,7 @@ def string_detail(artifact, role, string_id, page):
             return selected
         return paged_string_detail(selected, role, string_id, page, source_scope=False)
     if "source" in selected:
-        selected = {**selected, "source": compact_string_source(selected)}
+        selected = {**selected, "source": compact_string_source(selected), "source_scope": "string_refs"}
     if page is None and json_size(selected) <= STRING_DETAIL_BUDGET:
-        return {**selected, "source_scope": "string_refs"}
+        return selected
     return paged_string_detail(selected, role, string_id, page, source_scope=True)

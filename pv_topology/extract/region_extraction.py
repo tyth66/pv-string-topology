@@ -202,9 +202,8 @@ def _select(drawing, region, settings, directory):
         return {"status": "done", "manifest": manifest, "parameters": trial["parameters"]}
 
 
-def extract_region(directory, drawing, region, config, digest, document_cache=None):
-    directory = directory / "regions" / region["region_id"]
-    directory.mkdir(parents=True, exist_ok=True)
+def region_settings(drawing, region, config, digest):
+    """Derive a shared cache identity for the same measurement in any workspace."""
     settings = {}
     if region["role"] == "wiring":
         settings["options"] = config["parameters"][region["parameters"]] if region.get("parameters") else None
@@ -220,9 +219,15 @@ def extract_region(directory, drawing, region, config, digest, document_cache=No
                    if region["role"] == "access" and "page" not in region
                    else "regional-calibration-v6")
     key = fingerprint([digest, geometry, settings, cache_scope])
-    path = directory / "extraction.json"
-    if path.exists():
-        previous = read_json(path)
+    return key, settings
+
+
+def extract_region(directory, drawing, region, config, digest, document_cache=None, *, cache_root=None):
+    key, settings = region_settings(drawing, region, config, digest)
+    relative = Path("regions") / region["region_id"]
+    cache_path = (cache_root or directory) / relative / "extraction.json"
+    if cache_path.exists():
+        previous = read_json(cache_path)
         if previous["key"] == key and previous["status"] == "done":
             if "manifest" in previous:
                 source = previous["manifest"]["source"]
@@ -231,6 +236,9 @@ def extract_region(directory, drawing, region, config, digest, document_cache=No
                     if field in region:
                         source[field] = region[field]
             return {**previous, "reused": True}
+    directory = directory / relative
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "extraction.json"
     if region.get("bounds") is None and drawing.suffix.lower() == ".dxf":
         region = {**region, "bounds": layout_bounds(drawing, region["layout"])}
     if region["role"] == "access":

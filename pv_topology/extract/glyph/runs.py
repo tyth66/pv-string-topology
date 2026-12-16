@@ -395,8 +395,17 @@ def classify_mask(mask, aspect, page, location, atlas, tolerance, aspect_slack):
     return best["id"]
 
 
+DASH_CHARS = "\u2010\u2011\u2012\u2013\u2014\u2015\u2212\ufe58\ufe63\uff0d"
+DASH_TO_HYPHEN = str.maketrans({char: "-" for char in DASH_CHARS})
+
+
+def normalize_glyph_char(char):
+    """Use the ASCII hyphen for all typographic dash shapes in labels."""
+    return char.translate(DASH_TO_HYPHEN)
+
+
 def glyph_text(glyphs, glyph_map):
-    return "".join(glyph_map.get(glyph, "?") for glyph in glyphs)
+    return "".join(normalize_glyph_char(glyph_map.get(glyph, "?")) for glyph in glyphs)
 
 
 def write_atlas(atlas, path):
