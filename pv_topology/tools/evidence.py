@@ -132,6 +132,11 @@ def _validate_evidence(ledger, item, issue=None):
                                   and _same_original_area(reference, issue_reference))
         if locatable and (issue_unit is None or not related):
             raise ValueError(f"checked_refs needs a view of the issue source: {issue_reference}")
+        if (issue or {}).get("type") == "module_membership_unresolved":
+            for source in issue["source_refs"]:
+                if not any(_reference_unit(ledger, ref) == _issue_unit(ledger, source)
+                           and _same_original_area(ref, source) for ref in item["checked_refs"]):
+                    raise ValueError("Review each unassigned module on the original drawing.")
     elif item["type"] == "electrical":
         reference = item.get("source_ref")
         if reference and not _nonoverlay_view_matches(ledger, reference):

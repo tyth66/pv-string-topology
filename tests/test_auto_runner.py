@@ -803,8 +803,13 @@ class AutoRunnerTests(unittest.TestCase):
         self.assertEqual([string["string_id"] for string in topology["strings"]], ["INV1-01"])
         connection = topology["electrical_topology"]["string_connections"][0]
         self.assertEqual((connection["inverter_id"], connection["mppt"], connection["terminal"]),
-                         ("INV1", "MPPT1", None))
+                         (None, "MPPT1", None))
+        self.assertEqual(connection["inverter_candidate"], "INV1")
+        self.assertEqual(topology["strings"][0]["evidence_status"]["inverter_id"], "unresolved")
+        self.assertEqual(connection["inverter_status"], "unresolved")
         self.assertEqual(connection["mppt_status"], "confirmed")
+        self.assertEqual(topology["electrical_topology"]["mppts"], [])
+        self.assertEqual(topology["summary"]["strings_with_inverter"], 0)
 
     def test_cad_frame_candidates_filter_and_dedupe(self):
         unit = {"unit_id": "L1", "kind": "layout", "signals": {

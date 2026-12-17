@@ -1,6 +1,8 @@
 """Whole-book coverage, electrical checks and issue review."""
 
 from collections import Counter
+from copy import deepcopy
+import hashlib
 from pathlib import Path
 
 from pv_topology.contracts import ARTIFACT_PATHS as ROLES
@@ -9,6 +11,7 @@ from pv_topology.topology.checks import collect_issues
 from pv_topology.topology.corrections import review_issues
 from pv_topology.workflow.glyph_evidence import glyph_review_summary
 from pv_topology.workflow.units import _drawing_document, pending_review, scan_without_outlines
+from pv_topology.workspace.artifacts import ArtifactCache
 
 from .planning import ExtractionPlan
 
@@ -193,32 +196,227 @@ def _station_assignment_issues(ledger, topology):
              "description": "Wiring regions exist but no component has a valid string path."}]
 
 
-def validate_station(plan: ExtractionPlan, assembly: dict, topology: dict) -> dict:
-    """Check a compiled candidate against every page, layout and declared total."""
+def _coverage_ledger(ledger):
+    units = []
+    for unit in ledger["units"]:
+        projected = {"unit_id": unit["unit_id"], "kind": unit.get("kind")}
+        if "source_ref" in unit:
+            projected["source_ref"] = deepcopy(unit["source_ref"])
+        if "signals" in unit:
+            signals = unit["signals"]
+            if isinstance(signals, dict):
+                projected["signals"] = {key: deepcopy(signals[key]) for key in
+                                        ("array_like", "module_layer", "module_like", "raster_fraction",
+                                         "frame_candidates")
+                                        if key in signals}
+            else:
+                projected["signals"] = deepcopy(signals)
+        if "suggested" in unit:
+            suggested = unit["suggested"]
+            if isinstance(suggested, dict) and "roles" in suggested:
+                projected["suggested"] = {"roles": deepcopy(suggested["roles"])}
+            elif isinstance(suggested, dict):
+                projected["suggested"] = {}
+            else:
+                projected["suggested"] = deepcopy(suggested)
+        units.append(projected)
+    regions = [{"unit_id": region["unit_id"], "role": region["role"],
+                "bounds": deepcopy(region.get("bounds"))} for region in ledger["regions"]]
+    raw_decisions = ledger["decisions"]
+    if not isinstance(raw_decisions, dict):
+        return {"units": units, "decisions": deepcopy(raw_decisions), "regions": regions}
+    decisions = {}
+    for unit in ledger["units"]:
+        unit_id = unit["unit_id"]
+        if unit_id not in raw_decisions:
+            continue
+        decision = raw_decisions[unit_id]
+        if isinstance(decision, dict):
+            projected = {key: deepcopy(decision[key]) for key in
+                         ("reason", "decision", "duplicate_of") if key in decision}
+            if "regions" in decision:
+                decision_regions = decision["regions"]
+                if isinstance(decision_regions, list):
+                    projected["regions"] = [
+                        {"role": item["role"],
+                         **({"bounds": deepcopy(item["bounds"])} if "bounds" in item else {})}
+                        if isinstance(item, dict) and "role" in item else deepcopy(item)
+                        for item in decision_regions
+                    ]
+                else:
+                    projected["regions"] = deepcopy(decision_regions)
+            decisions[unit_id] = projected
+        else:
+            decisions[unit_id] = deepcopy(decision)
+    return {"units": units, "decisions": decisions, "regions": regions}
+
+
+def _coverage_drawings(ledger, drawings):
+    if not isinstance(ledger["decisions"], dict):
+        return {}
+    names = set()
+    for unit in ledger["units"]:
+        if unit.get("kind") != "layout":
+            continue
+        decision = ledger["decisions"].get(unit["unit_id"], {})
+        if not isinstance(decision, dict):
+            continue
+        reason = decision.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            continue
+        reference = unit.get("source_ref") or {}
+        if reference.get("layout") != "Model":
+            continue
+        signals = unit.get("signals")
+        if not isinstance(signals, dict) or not signals.get("module_layer"):
+            continue
+        source_id = reference.get("source_id", "main")
+        path = drawings.get(source_id)
+        if path is None or Path(path).suffix.lower() != ".dxf":
+            continue
+        names.add(source_id)
+    projected = {}
+    for name in sorted(names, key=str):
+        candidate = Path(drawings[name])
+        digest = hashlib.sha256(candidate.read_bytes()).hexdigest() if candidate.is_file() else None
+        projected[name] = {"path": str(candidate), "sha256": digest}
+    return projected
+
+
+def _coverage_units(units):
+    return {unit_id: {"status": entry["status"], "modules": entry["modules"]}
+            for unit_id, entry in units.items()}
+
+
+def _build_coverage(dependencies):
+    drawings = {name: entry["path"] for name, entry in dependencies["drawings"].items()}
+    return _coverage(deepcopy(dependencies["ledger"]), deepcopy(dependencies["pending"]),
+                     deepcopy(dependencies["config"]), deepcopy(dependencies["topology"]),
+                     deepcopy(dependencies["units"]), drawings)
+
+
+def _label_dependencies(manifest, references):
+    labels = [{"string_id": label["string_id"], "label_text": label.get("label_text")}
+              for label in manifest["labels"]]
+    routes = []
+    for route in manifest["routes"]:
+        projected = {"string_id": route["string_id"]}
+        if "route_id" in route:
+            projected["route_id"] = deepcopy(route["route_id"])
+        if "source_ref" in route:
+            projected["source_ref"] = deepcopy(route["source_ref"])
+        routes.append(projected)
+    labelled = {label["string_id"] for label in labels if label.get("label_text")}
+    region_ids = set()
+    for route in routes:
+        if route["string_id"] in labelled:
+            continue
+        reference = route.get("source_ref") or {}
+        if (isinstance(reference, dict) and "unit_id" in reference
+                and "region_id" in reference and reference["region_id"] is not None):
+            region_ids.add(reference["region_id"])
+    projected_references = {}
+    for region_id in sorted(region_ids, key=str):
+        if region_id not in references:
+            projected_references[region_id] = {}
+        elif isinstance(references[region_id], dict):
+            projected_references[region_id] = {"bbox": deepcopy(references[region_id].get("bbox"))}
+        else:
+            projected_references[region_id] = deepcopy(references[region_id])
+    return {"labels": labels, "routes": routes, "references": projected_references}
+
+
+def _build_label_candidates(dependencies):
+    manifest = {"labels": deepcopy(dependencies["labels"]),
+                "routes": deepcopy(dependencies["routes"])}
+    return _label_candidates(manifest, deepcopy(dependencies["references"]))
+
+
+def _issue_references(checks, references):
+    region_ids = set()
+    for item in checks:
+        reference = item.get("source_ref") or next(iter(item.get("source_refs") or []), {}) or {}
+        region_id = item.get("region_id") or reference.get("region_id")
+        if region_id is not None:
+            region_ids.add(region_id)
+    return {region_id: deepcopy(references.get(region_id, {}))
+            for region_id in sorted(region_ids, key=str)}
+
+
+def _reviewed_connections(topology, issues):
+    deferred = {(item["string_id"], item["type"].removeprefix("inferred_"))
+                for item in issues if item["status"] == "unresolved"
+                and item["type"] in {"inferred_inverter", "inferred_mppt", "inferred_terminal"}}
+    if not deferred:
+        return topology
+    electrical = topology["electrical_topology"]
+    connections = [dict(row) for row in electrical["string_connections"]]
+    strings = [{**item, "evidence_status": dict(item["evidence_status"])} for item in topology["strings"]]
+    evidence = {item["string_id"]: item["evidence_status"] for item in strings}
+    for row in connections:
+        for field in ("inverter", "mppt", "terminal"):
+            if (row["string_id"], field) in deferred and row[field + "_status"] == "inferred":
+                key = "inverter_id" if field == "inverter" else field
+                row[field + "_candidate"] = row[key]
+                row[key] = None
+                row[field + "_status"] = "unresolved"
+                evidence[row["string_id"]][key] = "unresolved"
+    inverters = {row["inverter_id"] for row in connections if row["inverter_id"]}
+    pairs = {(row["inverter_id"], row["mppt"]) for row in connections}
+    electrical = {
+        **electrical, "string_connections": connections,
+        "inverters": [item for item in electrical["inverters"] if item["inverter_id"] in inverters],
+        "mppts": [item for item in electrical["mppts"] if (item["inverter_id"], item["mppt"]) in pairs],
+    }
+    summary = {**topology["summary"],
+               "strings_with_inverter": sum(row["inverter_id"] is not None for row in connections),
+               "strings_with_mppt": sum(row["mppt"] is not None for row in connections)}
+    return {**topology, "strings": strings, "electrical_topology": electrical, "summary": summary}
+
+
+def _review_contract(plan, manifest, topology, issues):
+    from pv_topology.contracts.bundle import project_snapshot, required_reviews
+    from pv_topology.contracts.drawing import Drawing
+
+    drawing = Drawing(plan.task_id, None, plan.ledger, manifest)
+    snapshot = project_snapshot(plan.task_id, {"topology": topology, "manifest": manifest,
+                                "issues": issues, "settings": plan.config}, {}, drawing, True)
+    units = {unit["uid"]: key for key, unit in drawing.units.items()}
+    extra = []
+    for item in required_reviews(snapshot["issues"]["issues"], topology):
+        references = [drawing.evidence[key] for key in item["evidence_uids"]]
+        evidence = next((ref for ref in references if item["field"] in ref["description"]), references[0])
+        key = units[evidence["unit_uid"]]
+        unit = next(u for u in plan.ledger["units"] if u["unit_id"] == key)
+        ref = {**unit["source_ref"], "unit_id": key, "bbox": evidence["bbox"],
+               "coordinate_frame": "pdf_display_pt" if "page" in unit["source_ref"] else "drawing_xy"}
+        extra.append({"type": item["type"], "contract_issue_uid": item["uid"],
+                      "target_uid": item["target_uid"], "field": item["field"],
+                      "description": item["reason"], "source_ref": ref})
+    if extra:
+        additional = review_issues(extra, plan.changes, {})
+        issues["issues"].extend(additional["issues"])
+        for key in ("open", "unresolved"):
+            issues[key] += additional[key]
+        if additional["unresolved"]:
+            snapshot = project_snapshot(plan.task_id, {"topology": topology, "manifest": manifest,
+                                        "issues": issues, "settings": plan.config}, {}, drawing, True)
+    business = snapshot["topology"]
+    return {**topology, "relations": business["relations"],
+            "devices": {k: business[k] for k in ("inverters", "mppts", "terminals")}}
+
+
+def _validation_result(plan, assembly, topology, checks, issues, candidates, units):
     task_id, task, mode = plan.task_id, plan.task, plan.mode
     config, ledger, pending = plan.config, plan.ledger, plan.pending
-    changes, duplicates = plan.changes, plan.duplicates
+    duplicates = plan.duplicates
     manifest, merge = assembly["manifest"], assembly["merge"]
-    results, references, problems = assembly["results"], assembly["references"], assembly["problems"]
-    checks = collect_issues(topology, manifest)
-    required = {region["region_id"] for region in ledger["regions"]
-                if plan.mode != "manual_pdf" or region["role"] == "access"}
-    if set(results) != required:
-        raise ValueError("Station validation needs observations from every planned region.")
-    units = _unit_results(results)
-    drawings = {name: entry["drawing"] for name, entry in (task.get("sources") or {}).items()
-                if entry.get("drawing")}
-    drawings.setdefault("main", task["drawing"])
-    checks.extend(_coverage(ledger, pending, config, topology, units, drawings))
-    checks.extend(_station_assignment_issues(ledger, topology))
-    if not pending and not problems and not topology["strings"] and not topology["modules"]:
-        checks.append({"type": "empty_scope", "description": "No wiring or string observations. Check scope."})
-    candidates = _label_candidates(manifest, references)
-    crops = {entry["route_id"]: entry["bbox"] for entries in candidates.values() for entry in entries}
-    for issue in checks:
-        if issue.get("type") == "missing_label" and issue.get("route_id") in crops:
-            issue["source_ref"] = {**(issue.get("source_ref") or {}), "bbox": crops[issue["route_id"]]}
-    issues = review_issues(checks, changes, references)
+    results, problems = assembly["results"], assembly["problems"]
+    topology = _reviewed_connections(topology, issues["issues"])
+    if config.get("delivery_schema") == "2.0" and not pending and not problems and not any(
+            i["type"] in {"duplicate_module_ownership", "path_gap", "duplicate_member_in_route"}
+            for i in issues["issues"]):
+        topology = _review_contract(plan, manifest, topology, issues)
     topology = {**topology, "unresolved": issues["issues"]}
     if any(record["status"] == "failed" for record in results.values()) or any(
             item["type"] == "source_changed" for item in problems):
@@ -251,3 +449,122 @@ def validate_station(plan: ExtractionPlan, assembly: dict, topology: dict) -> di
     if pending:
         result["pending_review"] = pending_review(ledger, pending)
     return {"manifest": manifest, "topology": topology, "issues": issues, "labels": candidates, "result": result}
+
+
+def _membership_reviews(checks, config, topology):
+    if config.get("delivery_schema") == "2.0":
+        expected = config.get("external_expected")
+        actual = topology["summary"]["string_count"]
+        if expected is not None and expected != actual and config.get("declared_totals", {}).get("string_count") != expected:
+            checks.append({"type": "declared_total_mismatch", "field": "string_count", "expected": expected,
+                           "observed": actual, "source_ref": next((s["source_ref"] for s in topology["strings"]), None),
+                           "description": "External expected count differs from confirmed strings. Review full booklet."})
+        for item in checks:
+            if item.get("type") == "unassigned_module":
+                item["type"] = "module_membership_unresolved"
+
+
+def _validate_station_uncached(plan: ExtractionPlan, assembly: dict, topology: dict) -> dict:
+    task, ledger, pending = plan.task, plan.ledger, plan.pending
+    config, changes = plan.config, plan.changes
+    manifest = assembly["manifest"]
+    results, references, problems = assembly["results"], assembly["references"], assembly["problems"]
+    checks = collect_issues(topology, manifest)
+    required = {region["region_id"] for region in ledger["regions"]
+                if plan.mode != "manual_pdf" or region["role"] == "access"}
+    if set(results) != required:
+        raise ValueError("Station validation needs observations from every planned region.")
+    units = _unit_results(results)
+    drawings = {name: entry["drawing"] for name, entry in (task.get("sources") or {}).items()
+                if entry.get("drawing")}
+    drawings.setdefault("main", task["drawing"])
+    checks.extend(_coverage(ledger, pending, config, topology, units, drawings))
+    checks.extend(_station_assignment_issues(ledger, topology))
+    if not pending and not problems and not topology["strings"] and not topology["modules"]:
+        checks.append({"type": "empty_scope", "description": "No wiring or string observations. Check scope."})
+    candidates = _label_candidates(manifest, references)
+    crops = {entry["route_id"]: entry["bbox"] for entries in candidates.values() for entry in entries}
+    for issue in checks:
+        if issue.get("type") == "missing_label" and issue.get("route_id") in crops:
+            issue["source_ref"] = {**(issue.get("source_ref") or {}), "bbox": crops[issue["route_id"]]}
+    _membership_reviews(checks, config, topology)
+    issues = review_issues(checks, changes, references)
+    return _validation_result(plan, assembly, topology, checks, issues, candidates, units)
+
+
+def _validate_station_cached(plan: ExtractionPlan, assembly: dict, topology: dict,
+                             cache: ArtifactCache) -> dict:
+    task, ledger, pending = plan.task, plan.ledger, plan.pending
+    config = plan.config
+    manifest = assembly["manifest"]
+    results, references, problems = assembly["results"], assembly["references"], assembly["problems"]
+    raw_dependencies = {"topology": deepcopy(topology), "manifest": deepcopy(manifest)}
+    raw_checks = cache.compute(
+        "validation.raw_checks", raw_dependencies,
+        lambda: collect_issues(deepcopy(raw_dependencies["topology"]),
+                               deepcopy(raw_dependencies["manifest"]), cache=cache),
+        version=3)
+    raw_checks = deepcopy(raw_checks)
+    required = {region["region_id"] for region in ledger["regions"]
+                if plan.mode != "manual_pdf" or region["role"] == "access"}
+    if set(results) != required:
+        raise ValueError("Station validation needs observations from every planned region.")
+    units = _unit_results(results)
+    drawings = {name: entry["drawing"] for name, entry in (task.get("sources") or {}).items()
+                if entry.get("drawing")}
+    drawings.setdefault("main", task["drawing"])
+    coverage_ledger = _coverage_ledger(ledger)
+    declared_totals = config.get("declared_totals", {})
+    raw_summary = topology["summary"]
+    if isinstance(declared_totals, dict) and isinstance(raw_summary, dict):
+        coverage_summary = {key: deepcopy(raw_summary[key]) for key in
+                            ("module_count", "string_count")
+                            if key in declared_totals and key in raw_summary}
+    elif isinstance(raw_summary, dict):
+        coverage_summary = {}
+    else:
+        coverage_summary = deepcopy(raw_summary)
+    coverage_dependencies = {
+        "ledger": coverage_ledger,
+        "pending": sorted(set(pending)),
+        "config": {"declared_totals": deepcopy(declared_totals)},
+        "topology": {"summary": coverage_summary},
+        "units": _coverage_units(units),
+        "drawings": _coverage_drawings(coverage_ledger, drawings),
+    }
+    coverage_checks = cache.compute("validation.coverage", coverage_dependencies,
+                                    lambda: _build_coverage(coverage_dependencies), version=1)
+    coverage_checks = deepcopy(coverage_checks)
+    checks = raw_checks + coverage_checks
+    checks.extend(_station_assignment_issues(ledger, topology))
+    if not pending and not problems and not topology["strings"] and not topology["modules"]:
+        checks.append({"type": "empty_scope", "description": "No wiring or string observations. Check scope."})
+    label_dependencies = _label_dependencies(manifest, references)
+    candidates = cache.compute("validation.label_candidates", label_dependencies,
+                               lambda: _build_label_candidates(label_dependencies), version=1)
+    candidates = deepcopy(candidates)
+    crops = {entry["route_id"]: entry["bbox"] for entries in candidates.values() for entry in entries}
+    for issue in checks:
+        if issue.get("type") == "missing_label" and issue.get("route_id") in crops:
+            issue["source_ref"] = {**(issue.get("source_ref") or {}), "bbox": crops[issue["route_id"]]}
+    unresolved_changes = [deepcopy(change) for change in plan.changes
+                          if change["type"] == "unresolved"]
+    _membership_reviews(checks, config, topology)
+    issue_dependencies = {"checks": deepcopy(checks), "changes": unresolved_changes,
+                          "references": _issue_references(checks, references)}
+    issues = cache.compute(
+        "validation.issues", issue_dependencies,
+        lambda: review_issues(deepcopy(issue_dependencies["checks"]),
+                              deepcopy(issue_dependencies["changes"]),
+                              deepcopy(issue_dependencies["references"])),
+        version=1)
+    issues = deepcopy(issues)
+    return _validation_result(plan, assembly, topology, checks, issues, candidates, units)
+
+
+def validate_station(plan: ExtractionPlan, assembly: dict, topology: dict, *,
+                     cache: ArtifactCache | None = None) -> dict:
+    """Check a compiled candidate against every page, layout and declared total."""
+    if cache is None:
+        return _validate_station_uncached(plan, assembly, topology)
+    return _validate_station_cached(plan, assembly, topology, cache)

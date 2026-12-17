@@ -73,6 +73,11 @@ mcp = MCPServer("pv_topology", instructions=(
     "read_artifact(task_id, role) reads a saved artifact, one artifact or one issue group at a time. "
     "When trial_regions is available, you may independently inspect primitives, calibrate regions, compare "
     "trials and merge chosen trials into a candidate. Match, compile and validate it before commit_candidate. "
+    "Use list_candidates and diff_candidates to compare validated candidates, return to the original image "
+    "to check the differences, then record the choice with select_candidate or commit_candidate using viewed "
+    "non-overlay source_ref evidence and a rationale. "
+    "Submit structured changes through extract(config={\"revisions\": [...]}) with revision_id, action, target, "
+    "change, basis and source_ref; when invalidations are returned, re-analyze affected targets before delivery. "
     "Review every unit, inspect issue_groups and correct only "
     "what the original shows. Correct a problem directly in extract by submitting label, route, access_row or "
     "electrical corrections with basis and source_ref. Enter a printed access table as structured rows with the "
@@ -288,7 +293,14 @@ def classify_units(task_id: str, units: dict) -> dict:
 @mcp.tool()
 @_tool_errors
 def extract(task_id: str, config: dict | None = None) -> dict:
-    """Extract regions or apply corrections and recompute the station checks.
+    """Use delivery_schema="2.0" for UID relations and reviewed partial coverage. Supply device_inventory
+    entries with key, kind, source_ref, basis and optional original_code, parent_key, usage_status, candidate_keys.
+    For reliable alignment use registration_controls with source_ref, target_ref, paired source_points,
+    target_points, basis, tolerance in target units and type affine or projective. Use one target page,
+    at least 4 or 5 independent points respectively. The last pair is reserved for verification.
+    Unordered route corrections may include disjoint confirmed_segments. Use module_updates for original_code.
+
+    Extract regions or apply corrections and recompute the station checks.
 
     Start with no config or only declared_totals (module_count and the unchanged source_ref from view_unit).
     Inspect module_check and topology_summary after merging, use issue_groups to locate conflicting counts, and
@@ -302,6 +314,13 @@ def extract(task_id: str, config: dict | None = None) -> dict:
     {"parameters": {}} to clear saved groups and reuse automatic measurement.
     For outline_review send config.outline_reviews keyed by region_id with a list of exclusions (seqnos, reason).
     Use [] to keep all reviewed outlines. Measured parameters are reused automatically.
+    config.revisions accepts revision_id, action (propose, supersede or revoke), target, change, basis,
+    original source_ref and depends_on. For supersede or revoke set replaces to the prior id. Omit change
+    for revoke. Use target={"kind":"artifact","role":"topology","path":["electrical_topology",
+    "string_connections",{"string_uid":"..."}, "mppt"]} and change={"value":...} to propose a derived
+    value. Supply the upstream corrections or parameters in the same call. Rebuild checks the proposal.
+    Paths use keys, indices or unique selectors. Roles include manifest, topology, issues, labels, result,
+    units, discovery, corrections, settings and region (start with region_id). Revisit invalidations on the original.
     Correct a problem directly in config.corrections. Each electrical entry needs region_id, basis and either
     route_id or rows listing route_id plus device fields, with at least one of inverter_id, mppt, terminal per
     target. An electrical batch shares region_id, basis, status, source_ref and optional inverter_id across its
@@ -320,6 +339,7 @@ def extract(task_id: str, config: dict | None = None) -> dict:
     include candidate_inverter_ids, candidate_mppts or candidate_terminals with non-empty unique device values
     read from the original. Candidates keep the issue unresolved with a null connection value and never replace
     native conflict candidates; omit them when no reviewed candidate exists.
+    Contract 2.0 tracks geometric order without polarity. The instructions below apply only to legacy delivery.
     For CAD drawings with reliable positive/negative terminal blocks, read discover.inventory.layouts[].insert_candidates
     and view_unit, then pass config.parameters[<group>].terminal_blocks as [positive, negative] on the same wire_layer.
     Per string, read manifest and topology for direction_basis, ordered first/last modules and source_refs[].terminal_handles.

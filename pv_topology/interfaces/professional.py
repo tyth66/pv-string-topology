@@ -3,6 +3,7 @@
 from typing import Literal
 
 from pv_topology import tools
+from pv_topology.tools import candidate_versions
 from pv_topology.workflow.issues import expand_group_decisions
 
 
@@ -101,6 +102,32 @@ def register_tools(server, store: tools.TaskStore, tool_errors, glyph_reply):
 
     @server.tool()
     @tool_errors
-    def commit_candidate(task_id: str, candidate_id: str) -> dict:
-        """Publish a reviewed and validated station. Only the coordinating agent should call this tool."""
-        return tools.commit_candidate(store, task_id, candidate_id)
+    def list_candidates(task_id: str) -> dict:
+        """List isolated candidate snapshots, validation state and the current selection."""
+        return candidate_versions.list_candidates(store, task_id)
+
+    @server.tool()
+    @tool_errors
+    def diff_candidates(task_id: str, candidate_a: str, candidate_b: str) -> dict:
+        """Compare two candidate snapshots by stable string, module and issue identity."""
+        return candidate_versions.diff_candidates(store, task_id, candidate_a, candidate_b)
+
+    @server.tool()
+    @tool_errors
+    def select_candidate(task_id: str, candidate_id: str, rationale: str,
+                         evidence_refs: list[dict]) -> dict:
+        """Record an evidence-backed choice among valid candidates using viewed original source_refs."""
+        return candidate_versions.select_candidate(
+            store, task_id, candidate_id, rationale=rationale, evidence_refs=evidence_refs
+        )
+
+    @server.tool()
+    @tool_errors
+    def commit_candidate(task_id: str, candidate_id: str, rationale: str | None = None,
+                         evidence_refs: list[dict] | None = None) -> dict:
+        """Publish a reviewed and validated station. Only the coordinating agent should call this tool.
+        Supply both rationale and evidence_refs to record the original-image choice among candidates.
+        """
+        return tools.commit_candidate(
+            store, task_id, candidate_id, rationale=rationale, evidence_refs=evidence_refs
+        )

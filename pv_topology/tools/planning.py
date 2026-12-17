@@ -1,18 +1,19 @@
 """Normalize a proposed extraction without modifying the saved decisions."""
 
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from pv_topology.contracts import ARTIFACT_PATHS as ROLES
 from pv_topology.extract.region_extraction import source_ref
-from pv_topology.topology.corrections import update_changes
+from pv_topology.topology.artifact_targets import artifact_addresses, artifact_key, bind_artifacts, value_digest
+from pv_topology.topology.revisions import apply_revisions, merge_changes, semantic_state
 from pv_topology.workflow.glyph_evidence import validate_glyph_chars
-from pv_topology.workflow.units import access_spec_error, plan_regions
+from pv_topology.workflow.units import _safe_region_id, access_spec_error, plan_regions
 from pv_topology.workspace import TaskStore
 from pv_topology.workspace.io import read_json
 
-from .evidence import _validate_access_table_sources, _validate_declared_total_source, _validate_evidence
+from .evidence import _nonoverlay_view_matches, _validate_access_table_sources, _validate_declared_total_source, _validate_evidence
 
 
 @dataclass
@@ -26,6 +27,8 @@ class ExtractionPlan:
     pending: list[str]
     duplicates: list[str]
     changes: list[dict]
+    revisions: list[dict] = field(default_factory=list)
+    invalidations: list[dict] = field(default_factory=list)
     cache_root: Path | None = None
 
 
@@ -106,6 +109,70 @@ def _review_outlines(directory, regions, reviews):
     return resolved
 
 
+def saved_settings(config):
+    # Scope and explicit access tables have been resolved into the ledger.
+    settings = {k: v for k, v in config.items() if k not in ("scope", "unit_bounds")}
+    if "calibration" in settings:
+        settings["calibration"] = {k: v for k, v in settings["calibration"].items() if k != "access_tables"}
+    return settings
+
+
+def revision_state(directory, records, ledger, settings, artifacts, *, region_records=None):
+    state = semantic_state(artifacts.get("manifest"), artifacts.get("topology"), artifacts.get("issues"))
+    addresses = list(artifact_addresses(records))
+    if not addresses:
+        return state
+    fields = {"mode", "parameters", "glyph_chars", "glyph_map", "reviewed_outlines", "calibration",
+              "manifest", "declared_totals", "device_inventory", "registration_controls", "by_role"}
+    documents = {**artifacts, "units": ledger,
+                 "settings": {k: v for k, v in settings.items() if k in fields}}
+    active = {region["region_id"] for region in ledger.get("regions", [])}
+    regions = {}
+    for address in addresses:
+        role = address["role"]
+        if role == "region":
+            region_id = address["path"][0]
+            if not _safe_region_id(region_id):
+                raise ValueError("A region artifact path must start with a valid region_id.")
+            if region_id in regions or region_id not in active:
+                continue
+            if region_records is None:
+                path = directory / "regions" / region_id / "extraction.json"
+                if not path.is_file() or path.resolve() != directory.resolve() / path.relative_to(directory):
+                    continue
+                record = read_json(path)
+            else:
+                record = region_records.get(region_id)
+            if record is not None:
+                regions[region_id] = {k: v for k, v in record.items() if k not in {"reused", "cache_schema", "key"}}
+        elif role not in documents:
+            path = directory / ROLES[role]
+            if path.is_file():
+                documents[role] = read_json(path)
+    documents["region"] = regions
+    result = documents.get("result")
+    if result and "region_results" in result:
+        documents["result"] = {**result, "region_results": {
+            key: {k: v for k, v in row.items() if k != "reused"}
+            for key, row in result["region_results"].items()}}
+    return bind_artifacts(state, addresses, documents)
+
+
+def reconcile_revisions(plan, artifacts, region_records):
+    """Recheck judgments against this computation before exposing its result."""
+    if not plan.revisions:
+        return False
+    state = revision_state(plan.cache_root, plan.revisions, plan.ledger, saved_settings(plan.config),
+                           {**artifacts, "corrections": {"corrections": plan.changes}},
+                           region_records=region_records)
+    replay = apply_revisions(plan.revisions, plan.changes, [], artifacts["issues"]["issues"], state=state)
+    changed = plan.changes != replay["changes"]
+    plan.changes = replay["changes"]
+    plan.revisions = plan.config["revision_history"] = replay["history"]
+    plan.invalidations = replay["invalidations"]
+    return changed
+
+
 def prepare_plan(store: TaskStore, task_id: str, config: dict | None = None, *,
                  region_ids: set[str] | None = None) -> ExtractionPlan:
     """Resolve effective settings and validate the requested regions without writing to the task."""
@@ -119,7 +186,17 @@ def _prepare_plan(store, task_id, config, region_ids):
     settings_path = directory / "settings.json"
     previous = read_json(settings_path) if settings_path.exists() else {}
     requested = config or {}
+    if "revision_history" in requested:
+        raise ValueError("revision_history is maintained by prepare_plan and cannot be supplied in config.")
+    incoming_revisions = requested.get("revisions", [])
     config = {**previous, **deepcopy(requested)}
+    config.pop("revisions", None)
+    contract = store.root / ".contract-v2"
+    if contract.is_file():
+        config["delivery_schema"] = "2.0"
+        config["external_expected"] = read_json(contract)["expected"]
+    elif "external_expected" in requested:
+        raise ValueError("External expected is supplied by the job, not extraction parameters.")
     if "glyph_chars" in requested:
         if not isinstance(config["glyph_chars"], dict):
             raise ValueError("config.glyph_chars must be an object keyed by region_id.")
@@ -137,11 +214,43 @@ def _prepare_plan(store, task_id, config, region_ids):
         raise ValueError("manual_pdf needs manifest as an object.")
     ledger = read_json(directory / "units.json")
     _validate_declared_total_source(config, ledger)
+    for item in config.get("registration_controls", []):
+        if not item.get("basis") or not all(_nonoverlay_view_matches(ledger, item[field])
+                                            for field in ("source_ref", "target_ref")):
+            raise ValueError("Registration needs a basis and two viewed originals.")
+    for item in config.get("device_inventory", []):
+        if not _nonoverlay_view_matches(ledger, item["source_ref"]):
+            raise ValueError("device_inventory needs a viewed original source_ref.")
     issues_path = directory / ROLES["issues"]
     corrections_path = directory / ROLES["corrections"]
-    changes = update_changes(read_json(corrections_path)["corrections"], config.pop("corrections", []),
-                             read_json(issues_path)["issues"] if issues_path.exists() else [],
-                             lambda item, issue: _validate_evidence(ledger, item, issue))
+    issues_doc = read_json(issues_path) if issues_path.exists() else None
+    issues = issues_doc["issues"] if issues_doc is not None else []
+    changes = merge_changes(read_json(corrections_path)["corrections"], config.pop("corrections", []),
+                            issues, lambda item, issue: _validate_evidence(ledger, item, issue))
+    history = previous.get("revision_history", [])
+    if not isinstance(incoming_revisions, list) or not isinstance(history, list):
+        raise ValueError("revisions and stored revision_history must be lists.")
+    state = None
+    if history or incoming_revisions:
+        artifacts = {"issues": issues_doc}
+        for role in ("manifest", "topology"):
+            path = directory / ROLES[role]
+            artifacts[role] = read_json(path) if path.is_file() else None
+        state = revision_state(directory, history + incoming_revisions, ledger, saved_settings(config), artifacts)
+        # A proposal compares its base to the previous version, but depends on the new inputs.
+        state["prior_settings"] = {
+            artifact_key(address): value_digest(previous, address["path"])
+            for address in artifact_addresses(incoming_revisions) if address["role"] == "settings"}
+    revision_result = apply_revisions(
+        history, changes, incoming_revisions, issues,
+        evidence=lambda item, issue: _validate_evidence(ledger, item, issue),
+        state=state,
+    )
+    changes = revision_result["changes"]
+    revisions = revision_result["history"]
+    invalidations = revision_result["invalidations"]
+    if revisions:
+        config["revision_history"] = revisions
     regions, pending, duplicates = plan_regions(ledger, config)
     if "glyph_chars" in requested:
         validate_glyph_chars({"glyph_chars": requested["glyph_chars"]}, regions=regions)
@@ -163,4 +272,4 @@ def _prepare_plan(store, task_id, config, region_ids):
         config["reviewed_outlines"] = {**previous.get("reviewed_outlines", {}),
                                        **_review_outlines(directory, regions, reviews)}
     return ExtractionPlan(task_id, task, config, mode, ledger, regions, pending, duplicates, changes,
-                          cache_root=directory)
+                          revisions=revisions, invalidations=invalidations, cache_root=directory)
