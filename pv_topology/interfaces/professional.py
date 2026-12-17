@@ -27,9 +27,12 @@ def register_tools(server, store: tools.TaskStore, tool_errors, glyph_reply):
     @server.tool()
     @tool_errors
     def calibrate_region(task_id: str, unit_id: str, bounds: list[float] | None = None,
-                         mode: Literal["pdf", "cad_polyline", "cad_segmented"] | None = None,
+                         mode: Literal["pdf", "pdf_access", "cad_polyline", "cad_segmented"] | None = None,
                          offset: int = 0, limit: int = 50, fragment: int = 0) -> dict:
-        """Measure wiring parameter choices on any original page or layout, even before classification."""
+        """Measure wiring choices, or with mode=pdf_access read native PDF access-table parameters before classification.
+        Pass bounds to calibrate one crop only; the reply returns pasteable access settings, row/coverage counts and
+        bounded details without writing a view or decision.
+        """
         return tools.calibrate_region(store, task_id, unit_id, bounds, mode, offset, limit, fragment)
 
     @server.tool()

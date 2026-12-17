@@ -302,14 +302,24 @@ def extract(task_id: str, config: dict | None = None) -> dict:
     {"parameters": {}} to clear saved groups and reuse automatic measurement.
     For outline_review send config.outline_reviews keyed by region_id with a list of exclusions (seqnos, reason).
     Use [] to keep all reviewed outlines. Measured parameters are reused automatically.
-    Correct a problem directly in config.corrections. Each electrical entry needs region_id, route_id, basis and
-    at least one of inverter_id, mppt, terminal. Confirmed entries need a source_ref from a viewed original; mark
-    inferences with status="inferred".
+    Correct a problem directly in config.corrections. Each electrical entry needs region_id, basis and either
+    route_id or rows listing route_id plus device fields, with at least one of inverter_id, mppt, terminal per
+    target. An electrical batch shares region_id, basis, status, source_ref and optional inverter_id across its
+    rows; one region and status per batch, so split mixed batches. Confirmed entries need a source_ref from a
+    viewed original; mark inferences with status="inferred".
+    Route corrections need region_id, route_id, basis and exactly one of ordered_module_ids or member_ids.
+    Ordered corrections default to traced, and explicit status="inferred" stays inferred through publication.
+    Omit status on a same-order or reversed direction-only change to keep an existing inferred route.
+    member_ids keeps status="membership_only" without inventing order or series edges.
     Defer many same-cause issues at once with a group entry {"type": "unresolved_group", "group": "<group>",
     "reason": ..., "checked_refs": [...]}. It expands to one unresolved decision per issue in that group, and
     every one must pass the same checked_refs evidence check; nothing is deferred automatically and already
     unresolved issues are skipped. Send relation, route, access or electrical corrections in their own extract
     first, then defer groups in a separate extract: a combined batch rewrites issue_id.
+    For a missing_inverter, missing_mppt or missing_terminal decision or matching unresolved_group, optionally
+    include candidate_inverter_ids, candidate_mppts or candidate_terminals with non-empty unique device values
+    read from the original. Candidates keep the issue unresolved with a null connection value and never replace
+    native conflict candidates; omit them when no reviewed candidate exists.
     For CAD drawings with reliable positive/negative terminal blocks, read discover.inventory.layouts[].insert_candidates
     and view_unit, then pass config.parameters[<group>].terminal_blocks as [positive, negative] on the same wire_layer.
     Per string, read manifest and topology for direction_basis, ordered first/last modules and source_refs[].terminal_handles.

@@ -1,8 +1,15 @@
 """Replay evidence-backed changes against the original regional extractions."""
 
+import json
 from collections import Counter
+from math import isfinite
 
-from pv_topology.contracts.issues import CORRECTION_TYPES, issue_can_defer
+from shapely.geometry import LineString, Polygon
+
+from pv_topology.contracts.issues import (
+    CORRECTION_TYPES, issue_can_defer, validate_unresolved_candidates,
+)
+from pv_topology.extract.linework_chains import interior_passages
 from pv_topology.extract.region_extraction import fingerprint
 from pv_topology.topology.ids import rename_issue_ids
 
@@ -10,6 +17,9 @@ from pv_topology.topology.ids import rename_issue_ids
 ACCESS_ROW_FIELDS = ("string_id", "count", "inverter_id", "mppt", "terminal")
 ACCESS_ROW_INTERNAL = {"original", "corrected", "basis", "correction_status",
                        "correction_source_ref", "candidates"}
+SOURCE_LOCATOR_FIELDS = ("source_id", "unit_id", "region_id", "page", "layout",
+                         "coordinate_frame", "bbox", "seqnos")
+SOURCE_SCOPE_FIELDS = ("source_id", "unit_id", "region_id", "page", "layout")
 
 
 def _access_row_cells(row):
@@ -35,9 +45,63 @@ def correction_key(change):
     raise ValueError(f"Unknown correction type {kind!r}")
 
 
+def _expand_electrical_batches(changes):
+    """Expand same-basis electrical batches into ordinary single-route changes."""
+    expanded = []
+    for index, item in enumerate(changes):
+        if not isinstance(item, dict) or item.get("type") != "electrical" or "rows" not in item:
+            expanded.append(item)
+            continue
+        target = f"corrections[{index}] electrical batch"
+        if "route_id" in item:
+            raise ValueError(f"{target} must use either route_id or rows, not both.")
+        if "remove" in item:
+            raise ValueError(f"{target} cannot use remove.")
+        extra = sorted(set(item) - {"type", "rows", "region_id", "basis", "status",
+                                    "source_ref", "inverter_id"})
+        if extra:
+            raise ValueError(f"{target} has unsupported fields: {extra}. Allowed: region_id, basis, status, "
+                             "source_ref, inverter_id.")
+        if not isinstance(item.get("region_id"), str) or not item["region_id"]:
+            raise ValueError(f"{target} requires one shared region_id.")
+        rows = item["rows"]
+        if not isinstance(rows, list) or not rows:
+            raise ValueError(f"{target} rows must be a non-empty list.")
+        shared = {key: item[key] for key in ("region_id", "basis", "status", "source_ref", "inverter_id")
+                  if key in item}
+        seen = set()
+        for row_index, row in enumerate(rows):
+            row_target = f"{target} rows[{row_index}]"
+            if not isinstance(row, dict):
+                raise ValueError(f"{row_target} must be an object.")
+            if "remove" in row:
+                raise ValueError(f"{row_target} cannot use remove.")
+            extra = sorted(set(row) - {"route_id", "inverter_id", "mppt", "terminal"})
+            if extra:
+                raise ValueError(f"{row_target} only accepts route_id and device fields (inverter_id, mppt, "
+                                 f"terminal); unsupported: {extra}.")
+            route_id = row.get("route_id")
+            if not isinstance(route_id, str) or not route_id:
+                raise ValueError(f"{row_target} requires a non-empty route_id.")
+            if route_id in seen:
+                raise ValueError(f"{row_target} duplicates route_id {route_id!r}.")
+            seen.add(route_id)
+            if ("inverter_id" in shared and "inverter_id" in row
+                    and row["inverter_id"] != shared["inverter_id"]):
+                raise ValueError(f"{row_target} conflicts with the shared inverter_id.")
+            merged = {"type": "electrical", **shared, **row}
+            if not any(field in merged for field in ("inverter_id", "mppt", "terminal")):
+                raise ValueError(f"{row_target} needs at least one of inverter_id, mppt, terminal.")
+            expanded.append(merged)
+    return expanded
+
+
 def update_changes(previous, changes, issues, evidence=None):
+    changes = _expand_electrical_batches(changes)
     stored = {}
     for entry in previous:
+        if entry.get("type") == "route":
+            _route_correction_status(entry)
         key = correction_key(entry)
         if entry["type"] == "electrical":
             field = next(name for name in ("inverter_id", "mppt", "terminal") if name in entry)
@@ -62,6 +126,7 @@ def update_changes(previous, changes, issues, evidence=None):
                     and all(isinstance(ref, dict) and any(ref.get(field) for field in (
                         "page", "layout", "unit_id", "region_id", "route_id", "string_id")) for ref in references)):
                 raise ValueError("An unresolved question needs reason and checked_refs with source locations.")
+            validate_unresolved_candidates(issue.get("type"), item)
             if evidence:
                 evidence(item, issue)
         elif kind == "label":
@@ -76,13 +141,19 @@ def update_changes(previous, changes, issues, evidence=None):
                     isinstance(item.get("basis"), str) and item["basis"].strip()):
                 raise ValueError("An inferred label correction needs a non-empty basis.")
         elif kind == "route":
-            if bool(item.get("ordered_module_ids")) == bool(item.get("member_ids")) or not item.get("basis"):
+            if not item.get("basis"):
                 raise ValueError("A route correction requires basis and one ordered or unordered member list.")
+            _route_correction_status(item)
             basis = item.get("direction_basis")
             if basis is not None and basis not in ("canonical", "inferred_polarity", "verified_polarity"):
                 raise ValueError(f"Unknown direction_basis {basis!r}.")
             if basis == "verified_polarity" and not item.get("source_ref"):
                 raise ValueError("A verified_polarity route correction needs source_ref from a viewed original.")
+            prior = stored.get(key)
+            if (item.get("status") is None and item.get("ordered_module_ids") and prior
+                    and prior.get("status") in ("traced", "inferred")
+                    and _same_ordered_path(item.get("ordered_module_ids"), prior.get("ordered_module_ids"))):
+                item = {**item, "status": prior["status"]}
             if evidence:
                 evidence(item, None)
         elif kind == "access_row":
@@ -119,6 +190,283 @@ def _stale(item):
     return {"type": "stale_correction", "region_id": item.get("region_id"), "route_id": item.get("route_id"),
             "description": "Original target no longer matches. Recheck the source, replace or remove the correction.",
             "correction": item}
+
+
+def _route_members(route):
+    for field in ("ordered_module_ids", "member_ids"):
+        if route.get(field) is not None:
+            return list(route[field])
+    return None
+
+
+def _scope_compatible(left, right):
+    return all(left.get(field) is None or right.get(field) is None or left.get(field) == right.get(field)
+               for field in SOURCE_SCOPE_FIELDS)
+
+
+def _same_scope(source, *references):
+    if not references or not all(
+            isinstance(ref, dict) and isinstance(ref.get("coordinate_frame"), str)
+            and ref["coordinate_frame"] for ref in references):
+        return False
+    frame = references[0]["coordinate_frame"]
+    if any(ref["coordinate_frame"] != frame for ref in references[1:]):
+        return False
+    if any(not _scope_compatible(left, right)
+           for index, left in enumerate(references) for right in references[index + 1:]):
+        return False
+    candidates = [source] if isinstance(source, dict) else []
+    regions = source.get("regions") if isinstance(source, dict) else None
+    if isinstance(regions, list):
+        candidates.extend(region for region in regions if isinstance(region, dict))
+    for candidate in candidates:
+        if (all(_scope_compatible(candidate, ref) for ref in references)
+                and all(any(candidate.get(field) is not None and candidate.get(field) == ref.get(field)
+                            for field in SOURCE_SCOPE_FIELDS) for ref in references)):
+            return True
+    return False
+
+
+def _same_ordered_path(left, right):
+    return (isinstance(left, list) and isinstance(right, list) and bool(left)
+            and (left == right or left == right[::-1]))
+
+
+def _route_lists(change):
+    ordered, members = change.get("ordered_module_ids"), change.get("member_ids")
+    if any(value is not None and not isinstance(value, list) for value in (ordered, members)):
+        raise ValueError("Route member fields must be lists.")
+    ordered, members = ordered or [], members or []
+    if bool(ordered) == bool(members):
+        raise ValueError("A route correction requires one ordered or unordered member list.")
+    if not all(isinstance(module_id, str) and module_id for module_id in (ordered or members)):
+        raise ValueError("Route member lists must contain non-empty module ids.")
+    return ordered, members
+
+
+def _route_correction_status(change, route=None):
+    """Resolve an explicit or legacy route correction without silent upgrades."""
+    ordered, _ = _route_lists(change)
+    status = change.get("status")
+    if not ordered:
+        if status not in (None, "membership_only"):
+            raise ValueError("A member_ids route correction may only keep status 'membership_only'.")
+        return "membership_only"
+    if status not in (None, "traced", "inferred"):
+        raise ValueError("An ordered route correction status may only be 'traced' or 'inferred'.")
+    if status is not None:
+        return status
+    if (route and route.get("status") == "inferred"
+            and _same_ordered_path(ordered, route.get("ordered_module_ids"))):
+        return "inferred"
+    return "traced"
+
+
+def _finite_points(points, minimum):
+    if not isinstance(points, (list, tuple)) or len(points) < minimum:
+        return None
+    coordinates = []
+    for point in points:
+        if not isinstance(point, (list, tuple)) or len(point) < 2:
+            return None
+        try:
+            x, y = float(point[0]), float(point[1])
+        except (TypeError, ValueError):
+            return None
+        if not (isfinite(x) and isfinite(y)):
+            return None
+        coordinates.append((x, y))
+    return coordinates
+
+
+def _native_line(manifest, route):
+    """Return the native vector path in the same drawing frame as module polygons."""
+    source = manifest.get("source") or {}
+    ref = route.get("source_ref") or {}
+    if (source.get("coordinate_frame") != "drawing_xy"
+            or not _same_scope(source, ref)
+            or route.get("status") not in ("traced", "inferred")
+            or route.get("ambiguous_crossings")):
+        return None
+    points = _finite_points(route.get("source_polyline_xy"), 2)
+    if points is None:
+        return None
+    line = LineString(points)
+    if (line.length <= 0 or line.is_ring or not line.is_simple
+            or not all(isfinite(value) for value in line.bounds)):
+        return None
+    return line
+
+
+def _module_polygon(module):
+    points = _finite_points(module.get("polygon"), 3)
+    if points is None:
+        return None
+    polygon = Polygon(points)
+    if (polygon.area <= 0 or not polygon.is_valid
+            or not all(isfinite(value) for value in polygon.bounds)):
+        return None
+    return polygon
+
+
+def _interior_margin(polygon):
+    x0, y0, x1, y1 = polygon.bounds
+    return max(abs(x0), abs(y0), abs(x1), abs(y1), x1 - x0, y1 - y0, 1.0) * 1e-9
+
+
+def _interior_passages(line, polygon):
+    margin = _interior_margin(polygon)
+    interior = polygon.buffer(-margin, join_style="mitre")
+    if interior.is_empty:
+        return []
+    crossing = line.intersection(interior)
+    if crossing.is_empty or crossing.length <= margin:
+        return []
+    return interior_passages(line, crossing, polygon.centroid)
+
+
+def _interior_crossing(line, polygon):
+    """Require a real pass through the module interior, not a border touch or graze."""
+    return bool(_interior_passages(line, polygon))
+
+
+def _unique_interior_passage(line, polygon):
+    passages = _interior_passages(line, polygon)
+    if len(passages) != 1:
+        return None
+    _, start, end = passages[0]
+    return (start, end) if end - start > _interior_margin(polygon) else None
+
+
+def _source_locator(reference):
+    return {field: reference[field] for field in SOURCE_LOCATOR_FIELDS
+            if reference.get(field) is not None}
+
+
+def _drawing_scope(source, route_ref, module_ref):
+    return (source.get("coordinate_frame") == "drawing_xy"
+            and _same_scope(source, route_ref, module_ref))
+
+
+def _ordered_crossings(line, ordered, modules):
+    """Return the unambiguous order along the native path, or None when it cannot be trusted."""
+    intervals = []
+    for module_id in ordered:
+        module = modules.get(module_id)
+        if module is None:
+            return None
+        polygon = _module_polygon(module)
+        if polygon is None:
+            return None
+        passage = _unique_interior_passage(line, polygon)
+        if passage is None:
+            return None
+        intervals.append((*passage, module_id))
+    intervals.sort(key=lambda item: (item[0], item[1], str(item[2])))
+    tolerance = max(line.length, 1.0) * 1e-9
+    for (_, previous_end, _), (next_start, _, _) in zip(intervals, intervals[1:]):
+        if next_start <= previous_end + tolerance:
+            return None
+    return [module_id for _, _, module_id in intervals]
+
+
+def _order_conflict_detail(route, route_ref, modules, observed, submitted):
+    detail = {
+        "reason": "revised route order contradicts the original native vector crossings",
+        "description": "The original vector path crosses these component interiors in source order; keep "
+                       "that order or reverse the whole path.",
+        "original_route_id": route.get("route_id"),
+        "revised_route_id": route.get("route_id"),
+        "source_ordered_module_ids": observed,
+        "submitted_ordered_module_ids": submitted,
+        "route_source_ref": _source_locator(route_ref),
+        "module_source_refs": [
+            {"module_id": module_id, **_source_locator(modules[module_id].get("source_ref") or {})}
+            for module_id in observed
+        ],
+    }
+    for key in ("source_line_handle", "source_entity_handles"):
+        if route.get(key):
+            detail[key] = route[key]
+    return detail
+
+
+def _route_geometry_conflict(manifest, route, change):
+    ordered, member_ids = _route_lists(change)
+    members = ordered or member_ids
+    original = _route_members(route)
+    if original is None:
+        return None
+    original_members = set(original)
+    added = [module_id for module_id in dict.fromkeys(members) if module_id not in original_members]
+    current_ordered = route.get("ordered_module_ids")
+    reordered = (bool(ordered)
+                 and len(set(ordered)) == len(ordered)
+                 and route.get("status") in ("traced", "inferred")
+                 and isinstance(current_ordered, list) and bool(current_ordered)
+                 and _same_ordered_path(ordered, current_ordered) is False)
+    if not added and not reordered:
+        return None
+    source = manifest.get("source") or {}
+    modules = {module["module_id"]: module for module in manifest["inventory"]["modules"]}
+    if not set(members) <= modules.keys():
+        return None
+    route_ref = route.get("source_ref") or {}
+    target_line = None
+    line_loaded = False
+
+    def get_target_line():
+        nonlocal target_line, line_loaded
+        if not line_loaded:
+            target_line = _native_line(manifest, route)
+            line_loaded = True
+        return target_line
+
+    if added:
+        for module_id in added:
+            module = modules[module_id]
+            module_ref = module.get("source_ref") or {}
+            if not _drawing_scope(source, route_ref, module_ref):
+                continue
+            owners = [
+                owner for owner in manifest["routes"]
+                if owner is not route
+                and module_id in (_route_members(owner) or [])
+            ]
+            if not owners:
+                continue
+            if get_target_line() is None:
+                return None
+            polygon = _module_polygon(module)
+            if polygon is None or _interior_crossing(target_line, polygon):
+                continue
+            for owner in sorted(owners, key=lambda item: str(item.get("route_id"))):
+                owner_ref = owner.get("source_ref") or {}
+                if not _drawing_scope(source, owner_ref, module_ref):
+                    continue
+                owner_line = _native_line(manifest, owner)
+                if owner_line is None or not _interior_crossing(owner_line, polygon):
+                    continue
+                detail = {
+                    "reason": "revised route does not cross this component, while its original route does",
+                    "original_route_id": owner.get("route_id"),
+                    "revised_route_id": route.get("route_id"),
+                    "module_id": module_id,
+                    "module_source_ref": _source_locator(module_ref),
+                    "original_route_source_ref": _source_locator(owner_ref),
+                    "revised_route_source_ref": _source_locator(route_ref),
+                }
+                return "drawing_route_conflict: " + json.dumps(detail, sort_keys=True, ensure_ascii=False)
+    if reordered:
+        line = get_target_line()
+        if line is None or not all(_drawing_scope(source, route_ref, modules[module_id].get("source_ref") or {})
+                                   for module_id in ordered):
+            return None
+        observed = _ordered_crossings(line, ordered, modules)
+        if observed is not None and ordered not in (observed, observed[::-1]):
+            detail = _order_conflict_detail(route, route_ref, modules, observed, ordered)
+            return "drawing_route_conflict: " + json.dumps(detail, sort_keys=True, ensure_ascii=False)
+    return None
 
 
 def _label(manifest, route, change):
@@ -175,8 +523,20 @@ def _label(manifest, route, change):
 def apply_geometry(manifests, changes):
     routes = {(manifest["source"]["region_id"], route["route_id"]): (manifest, route)
               for manifest in manifests for route in manifest["routes"]}
+    resolved = {}
+    for index, change in enumerate(changes):
+        if change["type"] != "route":
+            continue
+        target = routes.get((change["region_id"], change["route_id"]))
+        if target is None:
+            continue
+        manifest, route = target
+        resolved[index] = _route_correction_status(change, route)
+        conflict = _route_geometry_conflict(manifest, route, change)
+        if conflict:
+            raise ValueError(conflict)
     problems = []
-    for change in changes:
+    for index, change in enumerate(changes):
         if change["type"] not in ("label", "route"):
             continue
         target = routes.get((change["region_id"], change["route_id"]))
@@ -187,24 +547,25 @@ def apply_geometry(manifests, changes):
         if change["type"] == "label":
             _label(manifest, route, change)
             continue
-        members = change.get("ordered_module_ids") or change["member_ids"]
+        ordered, members = _route_lists(change)
+        selected = ordered or members
         known = {module["module_id"] for module in manifest["inventory"]["modules"]}
-        if set(members) - known:
+        if set(selected) - known:
             problems.append(_stale(change))
             continue
         route.pop("row_runs", None)
         route.pop("member_ids", None)
         route.pop("ordered_module_ids", None)
         route.pop("direction_evidence", None)
-        if "ordered_module_ids" in change:
+        if ordered:
             basis = change.get("direction_basis", "canonical")
-            route.update(ordered_module_ids=change["ordered_module_ids"], status="traced", direction_basis=basis)
+            route.update(ordered_module_ids=ordered, status=resolved[index], direction_basis=basis)
             if basis == "verified_polarity":
                 route["direction_evidence"] = {"basis": change["basis"], "source_ref": change["source_ref"]}
             elif basis == "inferred_polarity":
                 route["direction_evidence"] = {"basis": change["basis"]}
         else:
-            route.update(member_ids=change["member_ids"], status="membership_only")
+            route.update(member_ids=members, status="membership_only")
         route["trace_evidence"] = [change["basis"]]
         for label in manifest["labels"]:
             if label.get("route_id") == route["route_id"] and label.get("count_claims"):
@@ -301,7 +662,13 @@ def review_issues(problems, changes, references):
         item["status"] = "open"
         if item["can_defer"] and issue_id in resolved:
             decision = resolved[issue_id]
+            candidates = validate_unresolved_candidates(kind, decision)
             item.update(status="unresolved", checked_refs=decision["checked_refs"], resolution=decision["reason"])
+            if candidates:
+                field, values = candidates
+                if field in item and item[field] != values:
+                    raise ValueError(f"Unresolved decision would overwrite native {field}.")
+                item.setdefault(field, values)
         results[issue_id] = item
     counts = Counter(item["status"] for item in results.values())
     return {"issues": list(results.values()), "open": counts["open"], "unresolved": counts["unresolved"]}

@@ -350,6 +350,19 @@ def match_routes(modules, wires, terminals, labels, terminal_blocks, issues,
             label = labels[item["label_index"]][1]
             margin = item["competitors"][0][0] - item["distance"]
             competing = ", ".join(f"{labels[i][1]['string_id']} at {d:.1f}" for d, i in item["competitors"])
+            label["match_evidence"] = {
+                "method": "margin_only_claimed_competitors",
+                "declared_count": label["expected_count"],
+                "distance_to_cable": item["distance"],
+                "margin": margin,
+                "competitors": [
+                    {"string_id": labels[i][1]["string_id"],
+                     "expected_count": labels[i][1].get("expected_count"),
+                     "distance_to_cable": d,
+                     "source_ref": labels[i][1].get("source_ref")}
+                    for d, i in item["competitors"]
+                ],
+            }
             inferred_routes.append({
                 "string_id": label["string_id"], "status": "inferred",
                 "trace_evidence": [

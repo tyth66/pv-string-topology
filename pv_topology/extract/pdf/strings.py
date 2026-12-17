@@ -25,6 +25,7 @@ from pv_topology.extract.glyph.runs import (fragmented_runs, glyph_runs, glyph_t
                             record_stroked_glyph, stroked_glyph_runs, write_atlas)
 from pv_topology.extract.pdf.raster_outlines import raster_outline_paths
 from pv_topology.extract.pdf.raster_wiring import prepare_raster_wiring
+from pv_topology.extract.pdf.polarity import annotate_polarity
 from pv_topology.extract.pdf.split_shapes import rectangle_outlines
 from pv_topology.extract.pdf.text_outlines import text_outline_paths
 
@@ -350,6 +351,8 @@ def prepare_region(page, source, region, x_offset, atlas, glyph_tolerance, multi
             if "ambiguous_crossings" in routes[r]:
                 routes[r]["ambiguous_crossings"] = [item for item in routes[r]["ambiguous_crossings"]
                                                     if item["module_id"] != module_id]
+
+    annotate_polarity(routes, page["paths"], page=number, region_id=region_id, bounds=bounds)
 
     width_trials = []
     owners = Counter(mid for route in routes for mid in route["ordered_module_ids"])
@@ -680,6 +683,11 @@ def add_raster_manifest_rows(region, glyph_map, labels, routes, issues):
         })
 
 
+def _label_group(label):
+    sid = label["parsed_id"]
+    return label.get("group_id") or (sid.split("-", 1)[0] if "-" in sid else None)
+
+
 def build_manifest(prepared, glyph_map):
     issues, linked, modules, source_regions = [], [], [], []
     labels, routes = [], []
@@ -715,11 +723,13 @@ def build_manifest(prepared, glyph_map):
     nearby_groups = defaultdict(set)
     for route, label in linked:
         if label is not None and names[label["parsed_id"]] == 1:
-            nearby_groups[route["source_ref"]["page"], tuple(route["source_color"])].add(
-                label["parsed_id"].split("-")[0])
+            group = _label_group(label)
+            if group is not None:
+                nearby_groups[route["source_ref"]["page"], tuple(route["source_color"])].add(group)
 
     def color_corroborates(route, group):
-        return nearby_groups[route["source_ref"]["page"], tuple(route["source_color"])] == {group}
+        return (group is not None
+                and nearby_groups[route["source_ref"]["page"], tuple(route["source_color"])] == {group})
 
     for path, reading in linked:
         page, seqnos = path["source_ref"]["page"], path["source_ref"]["seqnos"]
@@ -731,7 +741,7 @@ def build_manifest(prepared, glyph_map):
         else:
             raw, ref = reading["label_text"], reading["source_ref"]
             sid = reading["parsed_id"]
-            group = reading.get("group_id") or (sid.split("-")[0] if "-" in sid else None)
+            group = _label_group(reading)
             if names[sid] > 1:
                 location = reading["dash_seqno"] if "dash_seqno" in reading else wire
                 sid = f"{sid}@P{page}-{location}"

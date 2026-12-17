@@ -185,10 +185,13 @@ def expand_group_decisions(corrections, load_issues):
         selected = [issue for issue in members if issue.get("status") != "unresolved"]
         if not selected:
             raise ValueError(f"Every issue in group {group!r} is already unresolved.")
+        candidates = {key: value for key, value in item.items()
+                      if isinstance(key, str) and key.startswith("candidate_")}
         for issue in selected:
             expanded.append({"type": "unresolved", "issue_id": issue["issue_id"],
                              "reason": item.get("reason") or "",
-                             "checked_refs": item.get("checked_refs") or []})
+                             "checked_refs": item.get("checked_refs") or [],
+                             **candidates})
     return expanded
 
 

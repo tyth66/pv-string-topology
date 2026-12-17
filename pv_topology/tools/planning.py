@@ -7,6 +7,7 @@ from pathlib import Path
 from pv_topology.contracts import ARTIFACT_PATHS as ROLES
 from pv_topology.extract.region_extraction import source_ref
 from pv_topology.topology.corrections import update_changes
+from pv_topology.workflow.glyph_evidence import validate_glyph_chars
 from pv_topology.workflow.units import access_spec_error, plan_regions
 from pv_topology.workspace import TaskStore
 from pv_topology.workspace.io import read_json
@@ -25,6 +26,7 @@ class ExtractionPlan:
     pending: list[str]
     duplicates: list[str]
     changes: list[dict]
+    cache_root: Path | None = None
 
 
 PDF_PARAMETER_KEYS = ("module", "cable", "label")
@@ -116,7 +118,14 @@ def _prepare_plan(store, task_id, config, region_ids):
     task = store.read_task(task_id)
     settings_path = directory / "settings.json"
     previous = read_json(settings_path) if settings_path.exists() else {}
-    config = {**previous, **deepcopy(config or {})}
+    requested = config or {}
+    config = {**previous, **deepcopy(requested)}
+    if "glyph_chars" in requested:
+        if not isinstance(config["glyph_chars"], dict):
+            raise ValueError("config.glyph_chars must be an object keyed by region_id.")
+        prior = previous.get("glyph_chars")
+        if config["glyph_chars"] and isinstance(prior, dict):
+            config["glyph_chars"] = {**deepcopy(prior), **config["glyph_chars"]}
     parameters = _validate_parameter_groups(config.get("parameters"))
     if config.get("parameters"):
         prior = previous.get("parameters")
@@ -134,6 +143,10 @@ def _prepare_plan(store, task_id, config, region_ids):
                              read_json(issues_path)["issues"] if issues_path.exists() else [],
                              lambda item, issue: _validate_evidence(ledger, item, issue))
     regions, pending, duplicates = plan_regions(ledger, config)
+    if "glyph_chars" in requested:
+        validate_glyph_chars({"glyph_chars": requested["glyph_chars"]}, regions=regions)
+    elif "glyph_chars" in config:
+        validate_glyph_chars({"glyph_chars": config["glyph_chars"]})
     if mode == "manual_pdf":
         regions = [region for region in regions if region["role"] == "access"]
     if region_ids is not None:
@@ -149,4 +162,5 @@ def _prepare_plan(store, task_id, config, region_ids):
     if reviews:
         config["reviewed_outlines"] = {**previous.get("reviewed_outlines", {}),
                                        **_review_outlines(directory, regions, reviews)}
-    return ExtractionPlan(task_id, task, config, mode, ledger, regions, pending, duplicates, changes)
+    return ExtractionPlan(task_id, task, config, mode, ledger, regions, pending, duplicates, changes,
+                          cache_root=directory)

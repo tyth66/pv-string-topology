@@ -73,8 +73,6 @@ from pv_topology.workflow.issues import issue_counts, issue_groups_summary, open
 from pv_topology.workflow.overlap import overlap_review_from_ledger
 
 DEFAULT_ACCESS_SPEC = {"row_tolerance_pt": 4, "column_tolerance_pt": 4}
-NATIVE_ACCESS_TITLES = ("逆变器接入表格", "直流配置表", "光伏发电侧电气连接图", "直流侧系统图", "组串接入表")
-NATIVE_ACCESS_TOLERANCES = ((1.0, 3.0), (2.0, 4.0), (4.0, 8.0), (6.0, 8.0))
 
 
 class _BudgetExceeded(Exception):
@@ -860,7 +858,7 @@ class AutoRunner:
     def _try_native_access(self, task_id: str, unit: dict, bounds: list[float]) -> tuple[dict, list[dict]] | None:
         """Prefer deterministic native table parsing for vector PDF access regions."""
         from pv_topology.extract.sources import load_pdf_page
-        from pv_topology.extract.access.pdf_tables import clip_to_bounds, parse_access_page
+        from pv_topology.extract.access.pdf_tables import native_access_search
         source_id = unit["source_ref"].get("source_id", "main")
         task = pipeline.read_artifact(task_id, "task")
         drawing = task["sources"][source_id]["drawing"]
@@ -869,29 +867,10 @@ class AutoRunner:
             page = load_pdf_page(drawing, number, detailed=True)
         except (OSError, ValueError, IndexError):
             return None
-        page = clip_to_bounds(page, bounds)
-        data_x_bounds = [bounds[0], bounds[2]]
-        best = None
-        best_rows = None
-        best_score = None
-        for title in NATIVE_ACCESS_TITLES:
-            for row_tolerance, column_tolerance in NATIVE_ACCESS_TOLERANCES:
-                try:
-                    parsed = parse_access_page(page, data_x_bounds, row_tolerance, column_tolerance, None, title)
-                except (ValueError, KeyError, TypeError):
-                    continue
-                rows = parsed.get("rows") or []
-                if not rows:
-                    continue
-                conflict = _native_access_conflict(rows)
-                conflicts = 0 if conflict is None else conflict["compound_strings"]
-                score = (conflict is None, -conflicts, -len(parsed.get("unresolved") or []), len(rows))
-                if best_score is None or score > best_score:
-                    best = {"title": title, "row_tolerance_pt": row_tolerance,
-                            "column_tolerance_pt": column_tolerance, "data_x_bounds_pt": data_x_bounds}
-                    best_rows = rows
-                    best_score = score
-        return (best, best_rows) if best is not None and best_rows is not None else None
+        found = native_access_search(page, bounds)
+        if found["access"] is None:
+            return None
+        return found["access"], found["rows"]
 
     # ---- issue handling -------------------------------------------------------------
 

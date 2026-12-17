@@ -1,15 +1,14 @@
 import json
 from pathlib import Path
-import sys
 import tempfile
 import unittest
 
-from mcp import ClientSession, StdioServerParameters
+from mcp import ClientSession
 from mcp.client.stdio import stdio_client
 
 from pv_topology.interfaces.mcp_server import ISSUES_PAGE_BUDGET, STRINGS_PAGE_BUDGET
+from _mcp_stdio import stdio_server_parameters
 
-SERVER_MODULE = "pv_topology.interfaces.mcp_server"
 TASK_ID = "0" * 31 + "1"
 
 
@@ -94,8 +93,7 @@ class IssuesPagingTests(unittest.IsolatedAsyncioTestCase):
             result = Path(work) / "runs" / TASK_ID / "result"
             result.mkdir(parents=True)
             (result / "issues.json").write_text(json.dumps(original), encoding="utf-8")
-            server = StdioServerParameters(command=sys.executable, cwd=work,
-                                           args=["-B", "-m", SERVER_MODULE])
+            server = stdio_server_parameters(work)
             async with stdio_client(server) as streams, ClientSession(*streams) as session:
                 await session.initialize()
 
@@ -150,8 +148,7 @@ class IssuesPagingTests(unittest.IsolatedAsyncioTestCase):
             result = Path(work) / "runs" / TASK_ID / "result"
             result.mkdir(parents=True)
             (result / "issues.json").write_text(json.dumps(original), encoding="utf-8")
-            server = StdioServerParameters(command=sys.executable, cwd=work,
-                                           args=["-B", "-m", SERVER_MODULE])
+            server = stdio_server_parameters(work)
             async with stdio_client(server) as streams, ClientSession(*streams) as session:
                 await session.initialize()
 
@@ -193,8 +190,7 @@ class IssuesPagingTests(unittest.IsolatedAsyncioTestCase):
             result = Path(work) / "runs" / TASK_ID / "result"
             result.mkdir(parents=True)
             (result / "topology.json").write_text(json.dumps(topology), encoding="utf-8")
-            server = StdioServerParameters(command=sys.executable, cwd=work,
-                                           args=["-B", "-m", SERVER_MODULE])
+            server = stdio_server_parameters(work)
             async with stdio_client(server) as streams, ClientSession(*streams) as session:
                 await session.initialize()
 

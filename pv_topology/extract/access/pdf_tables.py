@@ -10,6 +10,8 @@ import re
 # of blaming the configured header text.
 RASTER_ACCESS_FRACTION = 0.25
 ACCESS_ROW_DESCRIPTION_FIELDS = ("seq", "location", "inverter_capacity_kw")
+NATIVE_ACCESS_TITLES = ("逆变器接入表格", "直流配置表", "光伏发电侧电气连接图", "直流侧系统图", "组串接入表")
+NATIVE_ACCESS_TOLERANCES = ((1.0, 3.0), (2.0, 4.0), (4.0, 8.0), (6.0, 8.0))
 
 
 def raster_region_fraction(page, bounds):
@@ -404,6 +406,52 @@ def parse_access_page(page, data_x_bounds, row_tolerance, column_tolerance, inve
                                       "source_ref": page_ref})
     return {"page": page["page"], "source_ref": page_ref, "inverters": inverters, "mppt_inventory": mppt_inventory,
             "rows": rows, "unresolved": issues}
+
+
+def native_access_search(page, bounds, *, include_mppt_gap_candidates=False):
+    """Search the shared PDF access-table titles and tolerances inside one page crop."""
+    from pv_topology.extract.access import native_access_conflict
+
+    clipped = clip_to_bounds(page, bounds)
+    data_x_bounds = [bounds[0], bounds[2]]
+    best = None
+    best_gap = None
+    title_found = False
+    for title in NATIVE_ACCESS_TITLES:
+        matched = any(word["text"] == title for word in clipped["words"])
+        title_found = title_found or matched
+        for row_tolerance, column_tolerance in NATIVE_ACCESS_TOLERANCES:
+            try:
+                parsed = parse_access_page(
+                    clipped, data_x_bounds, row_tolerance, column_tolerance, None, title)
+            except (ValueError, KeyError, TypeError):
+                continue
+            rows = parsed.get("rows") or []
+            unresolved = parsed.get("unresolved") or []
+            access = {"title": title, "row_tolerance_pt": row_tolerance,
+                      "column_tolerance_pt": column_tolerance, "data_x_bounds_pt": data_x_bounds}
+            if rows:
+                conflict = native_access_conflict(rows)
+                conflicts = 0 if conflict is None else conflict["compound_strings"]
+                score = (conflict is None, -conflicts, -len(unresolved), len(rows))
+                if best is None or score > best["score"]:
+                    best = {"score": score, "access": access, "parsed": parsed, "rows": rows}
+            elif include_mppt_gap_candidates and matched:
+                gaps = sum("candidate_cells_outside_configured_bounds" in issue for issue in unresolved)
+                if gaps:
+                    score = (gaps, -(len(unresolved) - gaps), -len(unresolved))
+                    if best_gap is None or score > best_gap["score"]:
+                        best_gap = {"score": score, "access": access, "parsed": parsed, "rows": rows}
+    chosen = best or best_gap
+    return {
+        "access": chosen["access"] if chosen else None,
+        "parsed": chosen["parsed"] if chosen else None,
+        "rows": chosen["rows"] if chosen else [],
+        "title_found": title_found,
+        "word_count": len(clipped["words"]),
+        "titles_searched": len(NATIVE_ACCESS_TITLES),
+        "tolerances_searched": len(NATIVE_ACCESS_TOLERANCES),
+    }
 
 
 def attach_pdf_access(manifest, access):

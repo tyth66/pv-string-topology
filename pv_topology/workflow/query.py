@@ -175,6 +175,8 @@ def string_records(topology):
             "region_id": string.get("region_id"),
             "route_id": string.get("route_id"),
             "label_text": string.get("label_text"),
+            **({"evidence_status": string["evidence_status"]}
+               if "evidence_status" in string else {}),
             "module_count": string.get("module_count"),
             "declared_module_count": string.get("declared_module_count"),
             "edge_count": len(string.get("edges") or []),

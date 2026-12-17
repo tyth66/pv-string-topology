@@ -30,6 +30,36 @@ def path(seq, kind, items):
             "items": items, "bbox_pt": [min(xs), min(ys), max(xs), max(ys)]}
 
 
+def wiring_region(entries, page=10):
+    region_id = f"P{page}R1"
+    routes, labels = [], []
+    for index, entry in enumerate(entries, 1):
+        y = index * 10
+        routes.append({
+            "source_ref": {"page": page, "region_id": region_id, "seqnos": [index]},
+            "source_color": list(entry["color"]),
+            "source_polyline_pt": [[1, y], [20, y]],
+            "source_polyline_xy": [[1, y], [20, y]],
+            "ordered_module_ids": [f"M{index}-1", f"M{index}-2"],
+        })
+        label = {
+            "native": True, "parsed_id": entry["sid"],
+            "label_text": entry.get("text", entry["sid"]),
+            "source_ref": {"page": page, "region_id": region_id,
+                           "seqnos": [index + 10], "bbox": [5, y - 2, 8, y + 2]},
+        }
+        if "group_id" in entry:
+            label["group_id"] = entry["group_id"]
+        labels.append(label)
+    return {
+        "page": page, "region_id": region_id, "roof": "fixture",
+        "bounds_pt": [0, 0, 100, 200], "unrotated_to_display": [1, 0, 0, 1, 0, 0],
+        "offset_x_pt": 0, "page_height_pt": 200, "source_module_count": 0,
+        "modules": [], "routes": routes, "labels": labels, "unresolved": [],
+        "calibration": {"label": {"match_distance_pt": 5, "match_margin_pt": 4}},
+    }
+
+
 def recover(paths, encoding, **options):
     data = {"source": {"file": "test.pdf"}, "pages": [{"page": 4, "paths": paths}],
             "coordinate_frame": "pdf_display_pt"}
@@ -675,6 +705,68 @@ class PdfLineworkTests(unittest.TestCase):
         self.assertTrue(all(label["group_id"] is None and label["label_text"] == "101-1"
                             for label in misread["labels"]))
         self.assertTrue(any(issue.get("label_text") == "101-1" for issue in misread["unresolved"]))
+
+    def test_repeated_local_label_does_not_invent_group_from_neighbour_id(self):
+        red = [1, 0, 0]
+        region = wiring_region([
+            {"sid": "S18", "color": red},
+            {"sid": "K7", "text": "K7 original", "color": red},
+            {"sid": "K7", "text": "K7 original", "color": red},
+        ])
+        manifest = build_manifest({"source": {"file": "fixture.pdf"}, "regions": [region]}, {})
+        self.assertEqual([label["label_text"] for label in manifest["labels"]],
+                         ["S18", "K7 original", "K7 original"])
+        self.assertTrue(all(label["group_id"] is None for label in manifest["labels"]))
+        self.assertEqual([route["source_color"] for route in manifest["routes"]], [red, red, red])
+        self.assertEqual([route["ordered_module_ids"] for route in manifest["routes"]],
+                         [["M1-1", "M1-2"], ["M2-1", "M2-2"], ["M3-1", "M3-2"]])
+        self.assertEqual([route["source_polyline_xy"] for route in manifest["routes"]],
+                         [[[1, 10], [20, 10]], [[1, 20], [20, 20]], [[1, 30], [20, 30]]])
+        self.assertEqual(len(manifest["unresolved"]), 2)
+        for issue, label in zip(manifest["unresolved"], manifest["labels"][1:]):
+            self.assertEqual(issue["label_text"], "K7 original")
+            self.assertEqual(issue["candidate_group_ids"], [])
+            self.assertEqual(issue["string_id"], label["string_id"])
+            self.assertEqual(issue["source_ref"], label["source_ref"])
+            self.assertEqual(label["source_ref"]["region_id"], "P10R1")
+            self.assertEqual(issue["description"],
+                             "String label K7 original repeats on separate cable paths.")
+
+    def test_repeated_labels_keep_real_group_candidates_and_conflicts(self):
+        red, green, blue = [1, 0, 0], [0, 1, 0], [0, 0, 1]
+        region = wiring_region([
+            {"sid": "G1-01", "color": red},
+            {"sid": "LOCAL9", "color": red, "group_id": "INV-A"},
+            {"sid": "S18", "color": red},
+            {"sid": "K7", "color": red},
+            {"sid": "K7", "color": red},
+            {"sid": "G1-02", "color": red},
+            {"sid": "G1-02", "color": red},
+            {"sid": "H1-01", "color": green},
+            {"sid": "H1-02", "color": green},
+            {"sid": "H1-02", "color": green},
+            {"sid": "LOCAL8", "color": blue, "group_id": "INV-B"},
+            {"sid": "LOCAL8", "color": blue, "group_id": "INV-B"},
+        ])
+        manifest = build_manifest({"source": {"file": "fixture.pdf"}, "regions": [region]}, {})
+        labels = {label["string_id"]: label for label in manifest["labels"]}
+        issues = {issue["string_id"]: issue for issue in manifest["unresolved"]}
+        groups = {
+            "K7": (sorted(sid for sid in labels if sid.startswith("K7@")), None, ["G1", "INV-A"]),
+            "G1-02": (sorted(sid for sid in labels if sid.startswith("G1-02@")), None, ["G1", "INV-A"]),
+            "H1-02": (sorted(sid for sid in labels if sid.startswith("H1-02@")), "H1", ["H1"]),
+            "LOCAL8": (sorted(sid for sid in labels if sid.startswith("LOCAL8@")), "INV-B", []),
+        }
+        for name, (string_ids, expected_group, candidates) in groups.items():
+            self.assertEqual(len(string_ids), 2, name)
+            for sid in string_ids:
+                self.assertEqual(labels[sid]["group_id"], expected_group)
+                self.assertEqual(issues[sid]["candidate_group_ids"], candidates)
+        self.assertIsNone(labels["S18"]["group_id"])
+        self.assertEqual(labels["LOCAL9"]["group_id"], "INV-A")
+        candidates = {group for issue in manifest["unresolved"]
+                      for group in issue["candidate_group_ids"]}
+        self.assertEqual(candidates, {"G1", "INV-A", "H1"})
 
     def test_segmented_module_outline_requires_closed_sides_of_same_color(self):
         strokes = []

@@ -7,6 +7,7 @@ from typing import NamedTuple
 
 from pv_topology.extract.region_extraction import extract_region, source_ref
 from pv_topology.extract.sources import source_info
+from pv_topology.workflow.glyph_evidence import GlyphBindingError
 from pv_topology.workflow.units import _safe_region_id
 
 from .planning import ExtractionPlan
@@ -22,10 +23,25 @@ class RegionObservations(NamedTuple):
     references: dict
 
 
-def measure_regions(plan: ExtractionPlan) -> RegionObservations:
+def task_cache_roots(task_directory):
+    directory = Path(task_directory)
+    roots = [directory]
+    trials = directory / "trials"
+    if trials.is_dir():
+        roots.extend(sorted(
+            (path for path in trials.iterdir() if (path / "regions").is_dir()),
+            key=lambda path: path.stat().st_mtime_ns,
+            reverse=True,
+        ))
+    return roots
+
+
+def measure_regions(plan: ExtractionPlan, *, use_cache=False) -> RegionObservations:
     """Measure a Python plan in temporary storage and return full in-memory observations."""
+    roots = task_cache_roots(plan.cache_root) if use_cache and plan.cache_root is not None else ()
     with TemporaryDirectory() as work:
-        return run_regions(Path(work), plan.task, plan.ledger, plan.regions, plan.config)
+        return run_regions(Path(work), plan.task, plan.ledger, plan.regions, plan.config,
+                           cache_roots=roots, use_cache=use_cache)
 
 
 def source_errors(task):
@@ -51,9 +67,11 @@ def measured_region(region, drawing, config, signals):
     return {**region, "visual_hash": signals[unit_id].get("visual_hash"), "mode": mode}
 
 
-def run_regions(directory, task, ledger, regions, config, *, cache_root=None):
+def run_regions(directory, task, ledger, regions, config, *,
+                cache_root=None, cache_roots=None, use_cache=True):
     problems = []
     document_cache = {}
+    cache_roots = tuple(cache_roots or ())
     signals = {unit["unit_id"]: unit["signals"] for unit in ledger["units"]}
     errors = source_errors(task)
     for name, message in errors.items():
@@ -70,7 +88,10 @@ def run_regions(directory, task, ledger, regions, config, *, cache_root=None):
             if name in errors:
                 raise ValueError(errors[name])
             extracted = extract_region(directory, drawing, region, config, info["sha256"],
-                                       document_cache=document_cache, cache_root=cache_root)
+                                       document_cache=document_cache, cache_root=cache_root,
+                                       cache_roots=cache_roots, use_cache=use_cache)
+        except GlyphBindingError:
+            raise
         except (OSError, ValueError, KeyError, TypeError, re.error) as error:
             extracted = {"status": "failed", "error": str(error)}
         records.append((region, extracted))
@@ -84,6 +105,8 @@ def collect_regions(records, problems):
         references[region_id] = source_ref(extracted.get("region", region))
         result = {"unit_id": unit_id, "role": region["role"], "status": extracted["status"],
                   "reused": extracted.get("reused", False), "error": extracted.get("error")}
+        if extracted.get("glyph_review"):
+            result["glyph_review"] = extracted["glyph_review"]
         if (region["role"] == "access" and (table := extracted.get("table"))
                 and table.get("table_bounds_review")):
             result["table_bounds_review"] = table["table_bounds_review"]

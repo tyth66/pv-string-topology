@@ -190,13 +190,16 @@ def render_unit(store: TaskStore, task_id: str, unit_id: str, bbox=None, scale=2
         rect = pymupdf.Rect(bbox) & page.rect if bbox is not None else page.rect
         if rect.is_empty:
             raise ValueError("Crop does not intersect the page.")
-        for shape in shapes:
-            if "points" in shape:
-                page.draw_polyline([pymupdf.Point(point) * page.derotation_matrix for point in shape["points"]],
-                                   color=(.9, .1, .05), width=1)
-            else:
-                page.draw_rect(pymupdf.Rect(shape["bbox"]) * page.derotation_matrix,
-                               color=(0, .4, 1), width=.6)
+        if shapes:
+            shape = page.new_shape()
+            for item in shapes:
+                if "points" in item:
+                    shape.draw_polyline([pymupdf.Point(point) * page.derotation_matrix for point in item["points"]])
+                    shape.finish(color=(.9, .1, .05), width=1, closePath=False)
+                else:
+                    shape.draw_rect(pymupdf.Rect(item["bbox"]) * page.derotation_matrix)
+                    shape.finish(color=(0, .4, 1), width=.6)
+            shape.commit(overlay=True)
         pixmap = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=rect, colorspace=pymupdf.csRGB)
     reference = source_ref({**meta, "bounds": list(rect)})
     return {"unit_id": unit_id, "data": pixmap.tobytes("png"),

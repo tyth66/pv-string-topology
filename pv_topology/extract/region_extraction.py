@@ -5,6 +5,7 @@ import json
 from argparse import Namespace
 from collections import defaultdict
 from pathlib import Path
+from shutil import copytree
 from tempfile import TemporaryDirectory
 
 import pv_topology.extract.calibration as calibration
@@ -14,6 +15,9 @@ from pv_topology.extract.pdf.strings import build_manifest as build_pdf_manifest
 from pv_topology.extract.pdf.strings import prepare as prepare_pdf
 from pv_topology.topology.compile import read_json, write_json
 from pv_topology.extract.access.region import read_region_access
+from pv_topology.workflow.glyph_evidence import (
+    GlyphBindingError, region_glyph_review, resolve_glyph_map,
+)
 
 
 def fingerprint(value):
@@ -65,16 +69,17 @@ def _cad_manifest(drawing, region, options):
 
 def _trial(drawing, region, options, config, output):
     if drawing.suffix.lower() != ".pdf":
-        return _cad_manifest(drawing, region, options)
+        return _cad_manifest(drawing, region, options), None
     settings = {**options, "page": region["page"], "region_id": region["region_id"],
                 "bounds_pt": region["bounds"], "labels": region.get("labels", [])}
     prepare_pdf(drawing, {**config["calibration"], "regions": [settings]}, output, quiet=True)
     prepared = read_json(output / "prepared.json")
-    manifest = build_pdf_manifest(prepared, config["glyph_map"])
+    glyph_map = resolve_glyph_map(prepared, region["region_id"], config)
+    manifest = build_pdf_manifest(prepared, glyph_map)
     evidence = prepared["regions"][0]
     manifest["source"]["candidates"] = {key: evidence[key] for key in (
         "crosshatched_component_candidates", "boundary_label_candidates", "width_trials") if evidence.get(key)}
-    return manifest
+    return manifest, region_glyph_review(prepared, region["region_id"], glyph_map)
 
 
 def _box(points):
@@ -116,7 +121,18 @@ def locate_objects(manifest, region):
             pad = max(right - left, top - bottom) * .1 or 1
             reference["bbox"] = [left - pad, bottom - pad, right + pad, top + pad]
         route["source_ref"] = reference
-        identity = [reference, points, route.get("ordered_module_ids") or route.get("member_ids"), route.get("row_runs")]
+        identity_points = points
+        identity_ordered = route.get("ordered_module_ids") or route.get("member_ids")
+        direction_evidence = route.get("direction_evidence")
+        if (route.get("direction_basis") == "verified_polarity"
+                and isinstance(direction_evidence, dict)
+                and direction_evidence.get("source_direction") == "negative_to_positive"
+                and reference.get("coordinate_frame") == "pdf_display_pt"):
+            if points:
+                identity_points = list(reversed(points))
+            if identity_ordered:
+                identity_ordered = list(reversed(identity_ordered))
+        identity = [reference, identity_points, identity_ordered, route.get("row_runs")]
         route.setdefault("route_id", f"{region['region_id']}-{fingerprint(identity)[:16]}")
         routes[route["string_id"]].append(route)
     by_path = {fingerprint({key: route["source_ref"].get(key) for key in ("seqnos", "path_items")}): route
@@ -137,7 +153,7 @@ def locate_objects(manifest, region):
 def _select(drawing, region, settings, directory):
     options = settings["options"]
     choices = [options] if options else calibration.candidates(drawing, region)
-    trials, best, winner, tied = [], None, None, False
+    trials, best, winner, tied, glyph_errors = [], None, None, False, []
     with TemporaryDirectory(dir=directory) as work:
         for index, candidate in enumerate(choices):
             default = "cad_segmented" if "module_size" in candidate else "cad_polyline"
@@ -146,9 +162,13 @@ def _select(drawing, region, settings, directory):
             trial = {"parameters": candidate}
             trials.append(trial)
             try:
-                manifest = _trial(drawing, region, candidate, settings, output)
+                manifest, glyph_review = _trial(drawing, region, candidate, settings, output)
                 if not manifest["inventory"]["modules"] and not manifest["labels"]:
                     raise ValueError("No component or string evidence in the selected region.")
+            except GlyphBindingError as error:
+                glyph_errors.append(error)
+                trial["error"] = str(error)
+                continue
             except (ValueError, KeyError, TypeError) as error:
                 trial["error"] = str(error)
                 continue
@@ -165,18 +185,20 @@ def _select(drawing, region, settings, directory):
                 sorted((entry["string_id"], str(entry.get("expected_count"))) for entry in manifest["labels"]),
             ])
             if best is None or score < best:
-                best, winner, tied = score, (manifest, trial, signature, output), False
+                best, winner, tied = score, (manifest, trial, signature, output, glyph_review), False
             elif score == best and signature != winner[2]:
                 tied = True
         write_json(directory / "calibration.json", {"trials": trials, "ambiguous": tied,
                                                      "selected": winner[1] if winner else None})
         if winner is None:
+            if glyph_errors:
+                raise GlyphBindingError("; ".join(dict.fromkeys(str(error) for error in glyph_errors)))
             if not trials:
                 return {"status": "needs_correction", "error": "No calibrated candidate. Check region and parameters.",
                         "candidates": []}
             return {"status": "failed", "error": "; ".join(dict.fromkeys(item["error"] for item in trials)),
                     "candidates": trials}
-        manifest, trial, _, output = winner
+        manifest, trial, _, output, glyph_review = winner
         if output.is_dir():
             for artifact in output.iterdir():
                 artifact.replace(directory / artifact.name)
@@ -191,15 +213,19 @@ def _select(drawing, region, settings, directory):
                 return {"status": "needs_correction",
                         "error": "String labels found but no traced cable path. Check the selected cable layer "
                                  "and label parameters.",
-                        "manifest": manifest, "parameters": trial["parameters"], "candidates": trials}
+                        "manifest": manifest, "parameters": trial["parameters"], "candidates": trials,
+                        "glyph_review": glyph_review}
             if not options:
                 return {"status": "needs_correction", "error": "Only outlines found. Check cable and label parameters.",
-                        "manifest": manifest, "parameters": trial["parameters"], "candidates": trials}
+                        "manifest": manifest, "parameters": trial["parameters"], "candidates": trials,
+                        "glyph_review": glyph_review}
         marked = manifest["source"].get("candidates", {}).get("crosshatched_component_candidates")
         if not options and marked:
             return {"status": "needs_correction", "error": "Review crosshatched outlines before counting modules.",
-                    "parameters": trial["parameters"], "outline_review": marked, "manifest": manifest}
-        return {"status": "done", "manifest": manifest, "parameters": trial["parameters"]}
+                    "parameters": trial["parameters"], "outline_review": marked, "manifest": manifest,
+                    "glyph_review": glyph_review}
+        return {"status": "done", "manifest": manifest, "parameters": trial["parameters"],
+                "glyph_review": glyph_review}
 
 
 def region_settings(drawing, region, config, digest):
@@ -214,29 +240,122 @@ def region_settings(drawing, region, config, digest):
             settings["calibration"] = {key: value for key, value in config.get("calibration", {}).items()
                                        if key not in ("access_table", "access_tables")}
             settings["glyph_map"] = config.get("glyph_map", {})
+            glyph_chars = config.get("glyph_chars")
+            if isinstance(glyph_chars, dict) and region["region_id"] in glyph_chars:
+                settings["glyph_chars"] = {region["region_id"]: glyph_chars[region["region_id"]]}
     geometry = {key: value for key, value in region.items() if key not in ("physical_id", "transform", "reason")}
-    cache_scope = ("access-table-source-v2"
-                   if region["role"] == "access" and "page" not in region
-                   else "regional-calibration-v6")
+    if region["role"] == "access" and "page" not in region:
+        cache_scope = "access-table-source-v2"
+    elif region["role"] == "wiring":
+        cache_scope = ("pdf-regional-calibration-v8" if drawing.suffix.lower() == ".pdf"
+                       else "cad-regional-calibration-v7")
+    else:
+        cache_scope = "regional-calibration-v6"
     key = fingerprint([digest, geometry, settings, cache_scope])
     return key, settings
 
 
-def extract_region(directory, drawing, region, config, digest, document_cache=None, *, cache_root=None):
+def _cached_region(root, relative, key, role):
+    directory = Path(root) / relative
+    path = directory / "extraction.json"
+    if not path.is_file():
+        return None, None
+    try:
+        record = read_json(path)
+    except (OSError, TypeError, ValueError):
+        return None, None
+    if (not isinstance(record, dict) or record.get("key") != key
+            or record.get("status") != "done"):
+        return None, None
+    if "region" in record and not isinstance(record["region"], dict):
+        return None, None
+    payload = record.get("table" if role == "access" else "manifest")
+    if not isinstance(payload, dict):
+        return None, None
+    if role == "access":
+        if not isinstance(payload.get("rows"), list):
+            return None, None
+    else:
+        inventory = payload.get("inventory")
+        if (not isinstance(record.get("parameters"), dict)
+                or not isinstance(inventory, dict)
+                or not isinstance(inventory.get("modules"), list)
+                or not isinstance(payload.get("routes"), list)
+                or not isinstance(payload.get("labels"), list)):
+            return None, None
+    return directory, record
+
+
+def _apply_registration(record, region):
+    result = dict(record)
+    cached_region = dict(record.get("region") or region)
+    for field in ("physical_id", "transform", "reason"):
+        cached_region.pop(field, None)
+        if field in region:
+            cached_region[field] = region[field]
+    result["region"] = cached_region
+    manifest = result.get("manifest")
+    if isinstance(manifest, dict):
+        source = manifest.get("source")
+        if not isinstance(source, dict):
+            source = {}
+            manifest["source"] = source
+        for field in ("physical_id", "transform"):
+            source.pop(field, None)
+            if field in region:
+                source[field] = region[field]
+    return result
+
+
+def _cached_glyph_review(hit_directory, drawing, region, config, record):
+    if region["role"] != "wiring" or "glyph_review" in record:
+        return record
+    if drawing.suffix.lower() != ".pdf":
+        return {**record, "glyph_review": None}
+    prepared_path = hit_directory / "prepared.json"
+    if not prepared_path.is_file():
+        return None
+    try:
+        prepared = read_json(prepared_path)
+    except (OSError, TypeError, ValueError):
+        return None
+    glyph_map = resolve_glyph_map(prepared, region["region_id"], config)
+    return {**record, "glyph_review": region_glyph_review(prepared, region["region_id"], glyph_map)}
+
+
+def extract_region(directory, drawing, region, config, digest, document_cache=None, *,
+                   cache_root=None, cache_roots=None, use_cache=True):
     key, settings = region_settings(drawing, region, config, digest)
     relative = Path("regions") / region["region_id"]
-    cache_path = (cache_root or directory) / relative / "extraction.json"
-    if cache_path.exists():
-        previous = read_json(cache_path)
-        if previous["key"] == key and previous["status"] == "done":
-            if "manifest" in previous:
-                source = previous["manifest"]["source"]
-                for field in ("physical_id", "transform"):
-                    source.pop(field, None)
-                    if field in region:
-                        source[field] = region[field]
-            return {**previous, "reused": True}
-    directory = directory / relative
+    target = Path(directory) / relative
+    if use_cache:
+        primary = Path(cache_root) if cache_root is not None else Path(directory)
+        hit_directory, previous = _cached_region(primary, relative, key, region["role"])
+        if previous is not None:
+            previous = _cached_glyph_review(hit_directory, drawing, region, config, previous)
+        from_fallback = False
+        if previous is None:
+            seen = {primary.resolve()}
+            for root in cache_roots or ():
+                root = Path(root)
+                resolved = root.resolve()
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                hit_directory, previous = _cached_region(root, relative, key, region["role"])
+                if previous is not None:
+                    previous = _cached_glyph_review(hit_directory, drawing, region, config, previous)
+                    if previous is not None:
+                        from_fallback = True
+                        break
+        if previous is not None:
+            record = _apply_registration(previous, region)
+            if from_fallback and hit_directory.resolve() != target.resolve():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                copytree(hit_directory, target, dirs_exist_ok=True)
+                write_json(target / "extraction.json", {**record, "reused": False})
+            return {**record, "reused": True}
+    directory = target
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "extraction.json"
     if region.get("bounds") is None and drawing.suffix.lower() == ".dxf":

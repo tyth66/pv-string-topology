@@ -9,7 +9,7 @@ from pv_topology.extract.access.region import apply_region_access
 from pv_topology.workspace import TaskStore
 
 from .planning import ExtractionPlan, prepare_plan
-from .regions import run_regions
+from .regions import run_regions, task_cache_roots
 from .station import compile_topology, match_access, merge_wiring
 from .validation import validate_station
 
@@ -47,15 +47,18 @@ def publish(store: TaskStore, plan: ExtractionPlan, artifacts: dict, staging: Pa
     return files[ARTIFACT_PATHS["result"]]
 
 
-def extract(store: TaskStore, task_id: str, config: dict | None = None, *, join=apply_region_access) -> dict:
+def extract(store: TaskStore, task_id: str, config: dict | None = None, *,
+            join=apply_region_access, use_cache=True) -> dict:
     """Measure every planned region and publish the station in a single call."""
     with store.lock(task_id):
         plan = prepare_plan(store, task_id, config)
         directory = store.task_directory(task_id)
         with TemporaryDirectory(dir=directory) as work:
             staging = Path(work)
+            roots = task_cache_roots(directory) if use_cache else ()
             observations = run_regions(staging, plan.task, plan.ledger, plan.regions, plan.config,
-                                       cache_root=directory)
+                                       cache_root=directory if use_cache else None,
+                                       cache_roots=roots[1:], use_cache=use_cache)
             merged = merge_wiring(plan, observations)
             connected = match_access(plan, merged, join=join)
             topology = compile_topology(connected["manifest"])

@@ -37,8 +37,8 @@ def classify_units(task_id, decisions):
     return tools.classify_units(task_store(), task_id, decisions)
 
 
-def extract(task_id, config=None):
-    return tools.extract(task_store(), task_id, config, join=apply_region_access)
+def extract(task_id, config=None, *, use_cache=True):
+    return tools.extract(task_store(), task_id, config, join=apply_region_access, use_cache=use_cache)
 
 
 def read_artifact(task_id, role):

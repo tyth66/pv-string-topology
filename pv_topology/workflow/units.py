@@ -358,20 +358,34 @@ def _transformed(matrix, point):
     return value[0], value[1]
 
 
-def _add_geometry(entity, segments, clip=None, matrix=None, inherited_layer=None):
+def _geometry_points(entity):
     kind = entity.dxftype()
-    if kind not in ("LINE", "LWPOLYLINE"):
+    if kind == "LINE":
+        return [entity.dxf.start, entity.dxf.end]
+    if kind == "LWPOLYLINE":
+        points = list(entity.vertices_in_wcs())
+        if entity.closed and points:
+            points.append(points[0])
+        return points
+    if kind == "CIRCLE":
+        points = list(entity.vertices(range(0, 360, 10)))
+        if points:
+            points.append(points[0])
+        return points
+    return None
+
+
+def _add_geometry(entity, segments, clip=None, matrix=None, inherited_layer=None):
+    points = _geometry_points(entity)
+    if not points:
         return False
     layer = entity.dxf.layer
     if layer == "0" and inherited_layer:
         layer = inherited_layer
-    transform = (lambda point: _transformed(matrix, point)) if matrix else (lambda point: tuple(point)[:2])
-    if kind == "LINE":
-        points = [transform(entity.dxf.start), transform(entity.dxf.end)]
+    if matrix:
+        points = [_transformed(matrix, point) for point in points]
     else:
-        points = [transform(point) for point in entity.vertices_in_wcs()]
-        if entity.closed and points:
-            points.append(points[0])
+        points = [tuple(point)[:2] for point in points]
     if len(points) < 2 or (clip is not None and not _intersects(points, clip)):
         return False
     segments.setdefault((layer, clip), []).extend(
@@ -382,18 +396,14 @@ def _add_geometry(entity, segments, clip=None, matrix=None, inherited_layer=None
 def _block_geometry_bounds(block):
     points = []
     for entity in block:
-        kind = entity.dxftype()
-        if kind == "LINE":
-            points.extend((entity.dxf.start, entity.dxf.end))
-        elif kind == "LWPOLYLINE":
-            points.extend(entity.vertices_in_wcs())
+        points.extend(_geometry_points(entity) or ())
     if not points:
         return None
     return (min(point.x for point in points), min(point.y for point in points),
             max(point.x for point in points), max(point.y for point in points))
 
 
-def _insert_intersects_viewport(insert, clip, matrix, block_bounds):
+def _insert_intersects_bounds(insert, clip, matrix, block_bounds):
     name = insert.dxf.name
     if name not in block_bounds:
         block = insert.block()
@@ -407,7 +417,8 @@ def _insert_intersects_viewport(insert, clip, matrix, block_bounds):
     points = []
     for x, y in corners:
         world = block_matrix.transform((x, y, 0))
-        points.append(_transformed(matrix, (world[0], world[1])))
+        point = (world[0], world[1])
+        points.append(_transformed(matrix, point) if matrix is not None else point)
     return _intersects(points, clip)
 
 
@@ -438,13 +449,18 @@ def render_layout(drawing, layout_name, bounds=None, module_layer=None, overlay=
             texts.append((point.x, point.y, entity.plain_text().strip()))
         else:
             _add_geometry(entity, segments)
-    if not segments:
-        for block_ref in block_refs:
-            for child in block_ref.virtual_entities():
-                _add_geometry(child, segments, inherited_layer=block_ref.dxf.layer)
+    block_bounds = {}
+    if bounds is None:
+        visible_blocks = [] if segments else block_refs
+    else:
+        visible_blocks = [block_ref for block_ref in block_refs
+                          if _insert_intersects_bounds(block_ref, bounds, None, block_bounds)]
+    blocks_expanded = len(visible_blocks)
+    for block_ref in visible_blocks:
+        for child in block_ref.virtual_entities():
+            _add_geometry(child, segments, inherited_layer=block_ref.dxf.layer)
     viewports = _printable_viewports(layout)
     modelspace = list(document.modelspace())
-    block_bounds = {}
     for viewport in viewports:
         clip = _viewport_rect(viewport)
         matrix = viewport.get_transformation_matrix()
@@ -454,7 +470,7 @@ def render_layout(drawing, layout_name, bounds=None, module_layer=None, overlay=
             if kind == "INSERT":
                 point = _transformed(matrix, entity.dxf.insert)
                 if (_intersects([point], clip)
-                        or _insert_intersects_viewport(entity, clip, matrix, block_bounds)):
+                        or _insert_intersects_bounds(entity, clip, matrix, block_bounds)):
                     inserts.append(point)
                     model_blocks.append(entity)
             elif kind in ("TEXT", "MTEXT"):
@@ -463,6 +479,7 @@ def render_layout(drawing, layout_name, bounds=None, module_layer=None, overlay=
                     texts.append((point[0], point[1], entity.plain_text().strip()))
             else:
                 _add_geometry(entity, segments, clip, matrix)
+        blocks_expanded += len(model_blocks)
         for block_ref in model_blocks:
             for child in block_ref.virtual_entities():
                 _add_geometry(child, segments, clip, matrix, block_ref.dxf.layer)
@@ -506,13 +523,18 @@ def render_layout(drawing, layout_name, bounds=None, module_layer=None, overlay=
             collection.set_clip_path(rectangle)
     font = _cjk_font()
     font_size = min(8, max(3, 180 / max(x1 - x0, y1 - y0)))
-    for x, y, text in _visible_texts(texts, bounds)[:200]:
+    visible_texts = _visible_texts(texts, bounds)
+    rendered_texts = 0
+    for x, y, text in visible_texts:
         safe_text = text.encode("utf-8", "ignore").decode("utf-8").strip()
         if not safe_text:
             continue
         axes.text(x, y, safe_text[:40], fontsize=font_size, color="black", fontproperties=font, clip_on=True)
-    for x, y in _visible_points(inserts, bounds)[:500]:
-        axes.plot([x], [y], marker=".", markersize=1, color="#c0392b")
+        rendered_texts += 1
+    visible_inserts = _visible_points(inserts, bounds)
+    if visible_inserts:
+        axes.plot([x for x, _ in visible_inserts], [y for _, y in visible_inserts],
+                  linestyle="none", marker=".", markersize=1, color="#c0392b")
     for shape, color in overlay_shapes:
         if (max(point[0] for point in shape) < x0 or min(point[0] for point in shape) > x1
                 or max(point[1] for point in shape) < y0 or min(point[1] for point in shape) > y1):
@@ -523,7 +545,10 @@ def render_layout(drawing, layout_name, bounds=None, module_layer=None, overlay=
     plt.close(figure)
     return buffer.getvalue(), {"layout": layout_name, "bounds": list(bounds),
                                "layers": len({layer for layer, _ in segments}),
-                               "viewports": len(viewports), "overlays": len(overlay_shapes)}
+                               "viewports": len(viewports), "overlays": len(overlay_shapes),
+                               "texts_visible": len(visible_texts), "texts_rendered": rendered_texts,
+                               "texts_omitted": len(visible_texts) - rendered_texts,
+                               "blocks_expanded": blocks_expanded}
 
 
 def classify_units(directory, decisions):

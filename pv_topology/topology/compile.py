@@ -96,6 +96,22 @@ def expand_grid(manifest):
 _ELECTRICAL_STATUS = ("confirmed", "inferred", "unresolved")
 _ASSIGNMENT_STATUS = {"confirmed": "confirmed", "inferred": "inferred",
                       "unknown": "unresolved", "unresolved": "unresolved"}
+_ACCESS_CELL_BASES = ("access_table", "access_row_inferred")
+_SOURCE_REGION_FIELDS = (
+    "source_id", "unit_id", "region_id", "role", "page", "layout", "physical_id",
+    "coordinate_frame", "offset_x_pt", "page_height_pt", "unrotated_to_display",
+    "transform", "bounds", "bounds_pt", "bbox", "crop_xy",
+)
+_SOURCE_LOCATOR_FIELDS = (
+    "source_id", "unit_id", "region_id", "page", "layout", "coordinate_frame",
+    "layer", "entity_handles", "seqnos", "bbox",
+)
+
+
+def _locator(reference, fields):
+    if not isinstance(reference, dict):
+        return {}
+    return {key: reference[key] for key in fields if reference.get(key) is not None}
 
 
 def _region_id(*refs):
@@ -180,6 +196,49 @@ def _connections(strings, labels, routes, groups):
     return inverters, mppts, connections
 
 
+def _attach_access_sources(strings, labels, connections, access_rows):
+    rows = defaultdict(list)
+    for row in access_rows:
+        if row.get("row_id"):
+            rows[row["row_id"]].append(row)
+    owners = defaultdict(set)
+    label_rows = {}
+    for sid, label in labels.items():
+        row_ids = {claim.get("row_id")
+                   for claim in (label.get("electrical_assignment") or {}).get("claims") or []
+                   if claim.get("row_id")}
+        for row_id in row_ids:
+            owners[row_id].add(sid)
+        if len(row_ids) == 1:
+            label_rows[sid] = next(iter(row_ids))
+    strings_by_id = {item["string_id"]: item for item in strings}
+    for connection in connections:
+        sid = connection["string_id"]
+        row_id = label_rows.get(sid)
+        matches = rows.get(row_id) or []
+        if len(matches) != 1 or owners[row_id] != {sid}:
+            continue
+        row, string, label = matches[0], strings_by_id[sid], labels[sid]
+        corrected = row.get("corrected") or {}
+        for field in ("mppt", "terminal"):
+            if (field in corrected or connection.get(field) is None
+                    or connection.get(field) != row.get(field)
+                    or connection.get(f"{field}_status") not in ("confirmed", "inferred")
+                    or connection.get(f"{field}_basis") not in _ACCESS_CELL_BASES):
+                continue
+            locator = _locator(row.get(f"{field}_source_ref"), _SOURCE_LOCATOR_FIELDS)
+            if locator:
+                connection[f"{field}_source_ref"] = locator
+        raw_count_ref = row.get("count_source_ref")
+        locator = _locator(raw_count_ref, _SOURCE_LOCATOR_FIELDS)
+        count = string.get("declared_module_count")
+        if (count is not None and count == row.get("count") and "count" not in corrected
+                and locator and any(claim.get("count") == count
+                                    and claim.get("source_ref") == raw_count_ref
+                                    for claim in label.get("count_claims") or [])):
+            connection["count_source_ref"] = locator
+
+
 def _string_claims(route, prefix, modules):
     ordered = _ordered_ids(route, prefix)
     listed = route.get("member_ids")
@@ -250,8 +309,63 @@ def _confirmed_path(ordered, members, shared, modules):
     return confirmed_members, confirmed_ordered, edges
 
 
-def _string_record(sid, label, route, ordered, members, absent, conflict_ids, edges):
-    return {
+def _text_evidence(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _reference_evidence(value):
+    return isinstance(value, dict) and bool(value)
+
+
+def _label_evidence(label):
+    text = label.get("label_text")
+    evidence = label.get("evidence") or label.get("basis")
+    if not (_text_evidence(text) and _text_evidence(evidence)
+            and _reference_evidence(label.get("source_ref"))):
+        return "unresolved"
+    status = label.get("status")
+    if status == "inferred":
+        return "inferred"
+    if status in (None, "confirmed"):
+        return "inferred" if label.get("match_evidence") else "confirmed"
+    return "unresolved"
+
+
+def _route_evidence(route):
+    trace = route.get("trace_evidence")
+    refs = route.get("source_refs")
+    evidenced = ((isinstance(trace, list) and any(_text_evidence(item) for item in trace))
+                 or _reference_evidence(route.get("source_ref"))
+                 or (isinstance(refs, list) and any(_reference_evidence(ref) for ref in refs)))
+    if not evidenced:
+        return "unresolved"
+    return {"traced": "confirmed", "inferred": "inferred",
+            "membership_only": "confirmed"}.get(route.get("status"), "unresolved")
+
+
+def _path_evidence(route, ordered, members, absent, isolated, confirmed_ordered, edges):
+    grade = _route_evidence(route)
+    if grade == "unresolved" or absent or isolated or not members:
+        return {"membership": "unresolved", "order": "unresolved", "edges": "unresolved"}
+    listed = route.get("member_ids")
+    if listed is not None:
+        membership_valid = (isinstance(listed, list) and bool(listed)
+                            and len(set(listed)) == len(listed) and set(listed) == set(members))
+    else:
+        membership_valid = (isinstance(ordered, list) and bool(ordered)
+                            and set(ordered) == set(members))
+    membership = grade if membership_valid else "unresolved"
+    order_grade = grade if route.get("status") in ("traced", "inferred") else "unresolved"
+    order = (order_grade if confirmed_ordered is not None
+             and len(set(confirmed_ordered)) == len(confirmed_ordered)
+             and set(confirmed_ordered) == set(members) else "unresolved")
+    expected_edges = [[a, b] for a, b in zip(confirmed_ordered or [], (confirmed_ordered or [])[1:])]
+    edge = order if order != "unresolved" and edges == expected_edges else "unresolved"
+    return {"membership": membership, "order": order, "edges": edge}
+
+
+def _string_record(sid, label, route, ordered, members, absent, conflict_ids, edges, path_evidence):
+    record = {
         "string_id": sid, "group_id": label.get("group_id"), "status": route.get("status"),
         "direction_basis": route.get("direction_basis"), "direction_evidence": route.get("direction_evidence"),
         "declared_module_count": label.get("expected_count", label.get("declared_module_count")),
@@ -263,7 +377,11 @@ def _string_record(sid, label, route, ordered, members, absent, conflict_ids, ed
         "source_refs": _source_refs(label, route),
         "region_id": _region_id(route.get("source_ref"), label.get("source_ref")),
         "route_id": route.get("route_id", sid),
+        "evidence_status": {"label": _label_evidence(label), **path_evidence},
     }
+    if label.get("match_evidence"):
+        record["label_match_evidence"] = label["match_evidence"]
+    return record
 
 
 def compile_manifest(manifest):
@@ -305,8 +423,10 @@ def compile_manifest(manifest):
             conflicts.append({"type": "inconsistent_route_members", "string_id": sid,
                               "route_id": route.get("route_id", sid), "source_ref": route.get("source_ref"),
                               "description": "The listed members and ordered trace disagree."})
+        path_evidence = _path_evidence(route, ordered, members, absent, isolated,
+                                       confirmed_ordered, edges)
         strings.append(_string_record(sid, label, route, confirmed_ordered, confirmed_members, absent,
-                                      isolated, edges))
+                                      isolated, edges, path_evidence))
 
     for mid in sorted(shared):
         conflicts.append({"type": "duplicate_module_ownership", "reason": "duplicate_module_ownership",
@@ -322,6 +442,13 @@ def compile_manifest(manifest):
             module.update(string_id=sid, group_id=labels[sid].get("group_id"), series_index=series.get(mid))
 
     inverters, mppts, connections = _connections(strings, labels, routes, groups)
+    _attach_access_sources(strings, labels, connections, manifest.get("access_rows") or [])
+    connection_by_id = {connection["string_id"]: connection for connection in connections}
+    for string in strings:
+        connection = connection_by_id[string["string_id"]]
+        for field, name in (("inverter_id", "inverter"), ("mppt", "mppt"), ("terminal", "terminal")):
+            status = connection.get(f"{name}_status")
+            string["evidence_status"][field] = status if status in _ELECTRICAL_STATUS else "unresolved"
     assigned = [module for module in modules.values() if module["string_id"]]
     polarity = Counter(polarity_state(string) for string in strings if string["ordered_module_ids"])
     unknown = [string for string in strings
@@ -332,8 +459,13 @@ def compile_manifest(manifest):
         "scope": sorted({string["region_id"] for string in unknown if string.get("region_id")}),
         "hint": _POLARITY_HINTS["cad" if cad else "other"],
     } if unknown else None
-    source_out = {key: value for key, value in (manifest.get("source") or {}).items()
+    source = manifest.get("source") or {}
+    source_out = {key: value for key, value in source.items()
                   if key not in ("sha256", "original_source", "regions")}
+    regions = [locator for region in source.get("regions") or []
+               if (locator := _locator(region, _SOURCE_REGION_FIELDS))]
+    if regions:
+        source_out["regions"] = regions
     if "mppt_inventory" in source_out:
         source_out["mppt_inventory_scope"] = "all_access_table_mppts_including_unconnected"
     topology = {

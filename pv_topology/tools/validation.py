@@ -7,6 +7,7 @@ from pv_topology.contracts import ARTIFACT_PATHS as ROLES
 from pv_topology.extract.discovery import cad_rectangles
 from pv_topology.topology.checks import collect_issues
 from pv_topology.topology.corrections import review_issues
+from pv_topology.workflow.glyph_evidence import glyph_review_summary
 from pv_topology.workflow.units import _drawing_document, pending_review, scan_without_outlines
 
 from .planning import ExtractionPlan
@@ -229,16 +230,24 @@ def validate_station(plan: ExtractionPlan, assembly: dict, topology: dict) -> di
     else:
         status = "completed_with_unresolved" if issues["unresolved"] else "completed"
     relations = topology["electrical_topology"]["string_connections"]
+    reviews = {region_id: record["glyph_review"] for region_id, record in results.items()
+               if record.get("glyph_review")}
+    public_results = {region_id: {key: value for key, value in record.items() if key != "glyph_review"}
+                      for region_id, record in results.items()}
     result = {"status": status, "task_id": task_id, "mode": mode, "source": task["source"],
               "units": [uid for uid, record in units.items() if record["status"] == "done"],
               "pending_units": pending, "duplicates": duplicates, "merge": merge,
               "coverage": {"total": len(ledger["units"]), "classified": len(ledger["units"]) - len(pending)},
-              "unit_results": units, "region_results": results, "topology_summary": topology["summary"],
+              "unit_results": units, "region_results": public_results,
+              "topology_summary": topology["summary"],
               "module_check": _module_check(topology, config, checks, not pending and not problems),
               "relations": {name: dict(Counter(row[f"{name}_status"] for row in relations))
                             for name in ("inverter", "mppt", "terminal")},
               "label_candidates": sum(len(items) for items in candidates.values()),
               "open_issues": issues["open"], "unresolved_issues": issues["unresolved"], "artifacts": ROLES}
+    review = glyph_review_summary(reviews)
+    if review:
+        result["glyph_review"] = review
     if pending:
         result["pending_review"] = pending_review(ledger, pending)
     return {"manifest": manifest, "topology": topology, "issues": issues, "labels": candidates, "result": result}
