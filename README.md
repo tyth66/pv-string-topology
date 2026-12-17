@@ -55,13 +55,17 @@ cwd = "/path/to/repo"
 
 接口使用 `PV_API_TOKENS` 配置的 Bearer token 鉴权。任务和结果只允许所属用户访问。当前权限边界仅按任务 `owner` 隔离，`projects` 和 `project_permissions` 只记录元数据。
 
+创建及读取 2.0 任务时发送请求头 `Accept: application/json;version=2.0`。创建时确定交付格式，省略版本沿用旧版。2.0 对旧任务请求新版结果返回 `409`，不支持的版本返回 `406`。字段见[统一数据契约与字段规范](docs/光伏电气拓扑统一数据契约与字段规范.md)。
+
+2.0 分页按组串 UID 排序，预览标记 `preview: true`。正式下载是一个以 `manifest.json`、`topology.json`、`evidence.json`、`issues.json`、`report.json` 为键的 JSON 对象。发布完成后清理工作区与预览，保留首次预览记录、原图对象和正式版本。已提交的产物读取失败返回 `502`。
+
 | 接口 | 用途 |
 |---|---|
 | `POST /jobs` | 以 multipart 提交 `project`、`source`、可重复的 `references` 和可选外部预期 `expected`，返回 `202`、任务标识和 `Location` |
 | `GET /jobs/{job_id}` | 查询任务状态、进度、预览可见性与版本字段、正式发布索引 |
 | `POST /jobs/{job_id}/cancel` | 取消尚无发布索引的任务，后续旧 attempt 写入被拒绝 |
 | `GET /jobs/{job_id}/results?page=1&page_size=50` | 分页读取已发布版本的组串、连接和原图证据 |
-| `GET /jobs/{job_id}/download` | 下载已发布版本的完整 Delivery JSON |
+| `GET /jobs/{job_id}/download` | 下载已发布版本的 2.0 文件包或旧版 Delivery JSON |
 | `GET /jobs/{job_id}/preview?page=1&page_size=50` | 读取当前可用预览。省略分页参数时返回完整单页预览 |
 | `GET /jobs/{job_id}/preview/download` | 下载当前预览索引对应的完整预览 JSON |
 
@@ -69,7 +73,7 @@ cwd = "/path/to/repo"
 
 `GET /jobs/{job_id}` 返回 `preview_available`、`preview_first_available_at`、`preview_first_version` 和 `preview_version`。阶段预览与正式发布使用独立索引和摘要校验。`extract` 或 `commit_candidate` 成功保存工作区后生成独立预览版本，只有当前未取消、未被替代的 attempt 可以提交指针。首次预览记录 `preview_first_available_at` 和 `preview_first_version`，后续刷新、失效和重生成不改写这两个字段，旧服务缺失的首版本字段不回填。
 
-有效分类变化会使当前工作结果和预览失效。历史版本对象及首次字段保留，`/preview` 与 `/preview/download` 返回 `409`。预览不可用或失效为 `409`，对象缺失为 `404`，存储读取故障为 `502`，分页参数错误为 `400` 或 `422`。预览响应标记 `provisional: true`，包含暂定工作状态、覆盖、缺口、问题、结果和分页记录，不能替代正式交付。
+有效分类变化会使当前工作结果和预览失效。旧版历史版本对象及首次字段保留，`/preview` 与 `/preview/download` 返回 `409`。预览不可用或失效为 `409`，对象缺失为 `404`，存储读取故障为 `502`，分页参数错误为 `400` 或 `422`。旧版预览响应标记 `provisional: true`，包含暂定工作状态、覆盖、缺口、问题、结果和分页记录，不能替代正式交付。
 
 `/results` 与 `/download` 只读取通过交付校验并发布的版本。未发布、`incomplete`、`failed` 或 `cancelled` 返回 `409`。只有 `completed` 或 `completed_with_unresolved` 提供正式结果。
 
@@ -112,7 +116,7 @@ Worker 用 Redis 锁保护当前 attempt，并在 MySQL 认领任务。恢复时
 
 ## 专业工具
 
-专业模式提供 5 个整册工具和 12 个专业工具，两个 MCP 模式与 Python 入口共用同一套区域提取、接入匹配、编译和校验逻辑。
+专业模式提供 5 个整册工具和 15 个专业工具，两个 MCP 模式与 Python 入口共用同一套区域提取、接入匹配、编译和校验逻辑。
 
 | 目的 | MCP 工具 | Python 函数 |
 |---|---|---|
@@ -121,7 +125,8 @@ Worker 用 Redis 锁保护当前 attempt，并在 MySQL 认领任务。恢复时
 | 读取试验评分、组件、路线、表行和图集 | `read_trial`、`trial_glyphs` | 同名 |
 | 合并区域，匹配接入表 | `merge_regions`、`match_access` | `merge_regions`、`match_candidate` |
 | 编译串联边，核查覆盖、数量和冲突 | `compile_topology`、`validate_topology` | `compile_candidate`、`validate_candidate` |
-| 读取候选，提交经复核的整站拓扑 | `read_candidate`、`commit_candidate` | 同名 |
+| 读取候选，比较候选差异 | `read_candidate`、`list_candidates`、`diff_candidates` | `read_candidate`、`candidate_versions.list_candidates`、`candidate_versions.diff_candidates` |
+| 记录择优依据，提交经复核的整站拓扑 | `select_candidate`、`commit_candidate` | `candidate_versions.select_candidate`、`commit_candidate` |
 
 ```python
 from pv_topology import tools
@@ -142,6 +147,110 @@ def build_candidate(store: tools.TaskStore, task_id: str, config: dict):
     tools.compile_candidate(store, task_id, candidate)
     return tools.validate_candidate(store, task_id, candidate)
 ```
+
+### 结构化修订与候选择优
+
+`extract`、`plan_regions`、`trial_regions` 和 `merge_regions` 接受 `config.revisions`。修订可用字段为 `revision_id`、`action`、`target`、`change`、`replaces`、`base`、`base_digest`、`depends_on`、`basis` 和 `source_ref`。`action` 取 `propose`、`supersede` 或 `revoke`；`propose` 需要 `target`、`change` 和非空 `basis`（`unresolved` 可用 `change.reason`），`supersede` 另需 `replaces`，`revoke` 不携带 `change` 且至少提供 `replaces`。`target.kind` 取 `module`、`label`、`route`、`access_row`、`electrical`、`continuation`、`unresolved` 或 `artifact`。`source_ref` 如提供，必须取自已查看的非叠加 `view_unit` 返回值，顶层与 `change.source_ref` 不一致时拒绝；确认电气连接等需要原图佐证的修订必须提供。
+
+```python
+from pv_topology import tools
+from pv_topology.tools import candidate_versions
+
+# base_config 为已完成区域规划与试验、且不含 revisions 和 revision_history 的基础配置，selections 为 region_id 到 trial_id 的映射。
+revision = {
+    "revision_id": "rev-electrical-1",
+    "action": "propose",
+    "target": {"kind": "electrical", "region_id": "R1", "route_id": "R1-a"},
+    "change": {
+        "type": "electrical",
+        "region_id": "R1",
+        "route_id": "R1-a",
+        "inverter_id": "INV-A",
+        "mppt": "MPPT1",
+        "terminal": "PV1",
+        "basis": "原图设备标注可见",
+        "source_ref": source_ref,
+    },
+    "basis": "原图设备标注可见",
+    "source_ref": source_ref,
+}
+result = tools.extract(store, task_id, {**base_config, "revisions": [revision]})
+```
+
+通用目标 `artifact` 通过 `role` 和 `path` 定位业务字段。`role` 支持 `discovery`、`units`、`settings`、`region`、`manifest`、`labels`、`corrections`、`topology`、`issues`、`result`。区域观测以区域 ID 作为路径首项。路径逐级使用字段名、从零开始的数组下标或唯一匹配的对象选择器。组串优先使用稳定的 `string_uid`。目标值和原图依据写入修订记录，实际修改通过同次请求中的参数、字形、范围或修正项生效。以下示例让程序核对上面电气修订生成的 MPPT。
+
+```python
+topology = tools.read_artifact(store, task_id, "topology")
+uid = next(row["string_uid"] for row in topology["strings"]
+           if row["region_id"] == "R1" and row["route_id"] == "R1-a")
+proposal = {
+    "revision_id": "check-mppt",
+    "action": "propose",
+    "target": {"kind": "artifact", "role": "topology",
+               "path": ["electrical_topology", "string_connections", {"string_uid": uid}, "mppt"]},
+    "change": {"value": "MPPT1"},
+    "depends_on": [{"revision_id": revision["revision_id"]}],
+    "basis": "逐串核对接入表的 MPPT 标注",
+    "source_ref": source_ref,
+}
+result = tools.extract(store, task_id, {**base_config, "revisions": [revision, proposal]})
+```
+
+`base_digest` 绑定修改前的值。`depends_on` 可引用修订 ID 或业务地址。程序在本轮重建后核对提议值及依赖，缺失或不一致时返回 `invalidations`，移除失效判断产生的修正，再生成受影响的结果。撤销通用提议会解除该判断，独立提交的上游输入需要单独修订。
+
+`request_delivery` 遇到失效项会返回 `revision_invalidations` 并阻止发布。主智能体的工具回复自动附带最多两处可定位的原图，其余位置按 `source_ref` 调用 `view_unit`。重新判断后用新的 `revision_id` 提交 `supersede` 或 `revoke`，以 `replaces` 指向旧记录。
+
+候选构建、比较和择优使用同一套修订与校验接口。`list_candidates` 返回 `candidates`、`valid_candidate_ids`、`selection` 和 `frozen`。`diff_candidates` 按稳定 `string_uid`、`module_id` 和 `issue_id` 比较，返回 `changed`、`equal`、`summary`、`strings`、`connections`、`modules`、`issues`、`inputs`、`validation` 和 `invalidations`。`select_candidate` 记录基于已查看非叠加原图 `source_ref` 的择优依据，不删除候选。`commit_candidate` 核验原图和已选试验证据后，不使用增量缓存重建站级合并、接入匹配、编译和校验并比对已校验候选，拒绝待分类、失败或仍有修订失效的候选。存在多个有效候选时，先记录选择，或同时向 `commit_candidate` 传入 `rationale` 与 `evidence_refs`；否则交付校验会以 `candidate_selection` 阻止发布。
+
+```python
+def build_candidate(revision):
+    merged = tools.merge_regions(
+        store, task_id, selections, {**base_config, "revisions": [revision]}
+    )
+    candidate_id = merged["candidate_id"]
+    tools.match_candidate(store, task_id, candidate_id)
+    tools.compile_candidate(store, task_id, candidate_id)
+    tools.validate_candidate(store, task_id, candidate_id)
+    return candidate_id
+
+revision_b = {
+    **revision,
+    "revision_id": "rev-electrical-2",
+    "change": {**revision["change"], "mppt": "MPPT2", "terminal": "PV2"},
+}
+candidate_a = build_candidate(revision)
+candidate_b = build_candidate(revision_b)
+listed = candidate_versions.list_candidates(store, task_id)
+diff = candidate_versions.diff_candidates(store, task_id, candidate_a, candidate_b)
+candidate_versions.select_candidate(
+    store, task_id, candidate_a,
+    rationale="原图设备标注与候选 A 一致",
+    evidence_refs=[source_ref],
+)
+tools.commit_candidate(store, task_id, candidate_a)
+```
+
+本地运行时在交付接受后、服务 Worker 在发布后调用 `freeze_candidate_selection`。冻结时删除淘汰候选的系统生成目录和独占试验，并按获选候选的缓存选择裁剪 `.artifacts`，保留共享产物、试验和证据；冻结后拒绝继续修改工作区。`commit_candidate` 与 `inspect_delivery` 的增量边界见下节。
+
+### 中间产物依赖与增量重算
+
+日常交互通过 `extract` 和候选构建入口使用任务内 `pv_topology.workspace.artifacts.ArtifactCache`。`merge_wiring`、`match_access`、`compile_topology` 和 `validate_station` 保持原签名，新增仅关键字参数 `cache: ArtifactCache | None = None`；未传时直接执行原计算。直接提取与候选构建在同一任务内共享 `.artifacts` 节点。`merge_wiring` 为每条路线写入不依赖业务标签的稳定 `string_uid`。`compile_topology` 按 `string_uid` 使用 `station.string.<hash>` 节点编译单串，`validate_station` 按同一身份使用 `validation.string.<hash>` 节点校验单串；站级编译与校验节点在命中时复用，输入变化时重组站级并复用未受影响的串节点。
+
+`ArtifactCache(task_dir, *, enabled=True, staging=None)` 的 `compute(name, dependencies, build, *, version=1)` 以节点名、显式版本和按名记录的直接输入实际内容指纹判断复用，并校验任务身份、输入和产物摘要。缓存文件按内容寻址保存为 `.artifacts/<name>.<cache_key[:40]>.json`，多个历史版本可以并存，交替切换候选时可复用旧版本。`selection()` 返回本次实例使用的节点及引用的子节点，`prune(*selections)` 只保留选定节点及其依赖闭包并删除其他缓存文件。
+
+`dependencies` 须包含上游实际内容，`build` 产物限 JSON 类型，自定义对象由调用方编解码。依赖值内部的字典顺序参与指纹，产物 JSON 往返保持原顺序；命中结果不重排字典，避免改变下游 `issue_id`。`enabled=False` 时直接调用 `build`，不做缓存 I/O。传入 `staging` 时从 `task_dir/.artifacts` 读取；命中节点直接复用，不复制、不写盘，只有新建或失效重算的节点写入 `staging/.artifacts`；未传时就地更新任务内 `.artifacts`。发布时 `.artifacts` 按 `staging` 中新建或重建的节点文件逐个替换或新增，命中和未触碰节点保留原文件。
+
+复用与失效按实际内容传播：相同输入重跑复用已命中节点；只改一个区域参数时仅重算该区域及受影响下游；只改接入表时复用接线合并，只登记未决处置时复用编译。计算逻辑变化时须提升显式 `version`；`version` 变化、直接依赖内容变化、任务身份不符、输入或产物摘要不匹配、节点文件缺失或损坏时，节点失效并重建。缓存只位于任务目录，不跨任务复用。
+
+区域与试验仍使用现有 `regions/`、`trials/` 目录，区域缓存按源文件与原图摘要、区域几何、测量参数和版本域复用，同一任务内可复用任务目录或既有试验的区域缓存，不跨任务复用。PDF 接线区域的预处理产物保存在区域目录；胜出的 `prepared.json` 与字形图集随区域结果保留，候选预处理另存为可重建的 `prepared-cache-*.json`。复用前校验含 `pdf-preprocess-v1` 的输入键、`prepared.json` 与 PNG 字形图集摘要，无有效产物时重新预处理。
+
+候选阶段把合并、接入匹配、编译和校验的缓存选择记录在 `candidates/<candidate_id>/inputs.json` 的 `cache` 中，多个候选版本可以共享或并存。存在多个有效候选时，`select_candidate` 记录理由和已查看的非叠加原图 `source_ref`，`freeze_candidate_selection` 幂等冻结获选候选，删除淘汰候选的系统生成目录和独占试验，并按获选候选的缓存选择裁剪 `.artifacts`，保留获选版本依赖的共享产物、试验和证据。
+
+`commit_candidate` 核验原图和已选试验证据后，不使用增量缓存重建站级合并、接入匹配、编译和校验，并比对已校验候选，不重新测量区域。`extract(..., use_cache=False)` 直接执行提取全流程。`inspect_delivery` 默认 `use_verified_cache=True`，不读取 `.artifacts` 或磁盘区域缓存。首次验收从原图独立测量全部区域；验收通过后写入进程内可信区域记录，同进程重复验收只复用完整区域依赖指纹未变的记录，仍每次执行合并、接入匹配、编译和整站校验，并与保存的 `result`、`topology`、`issues`、`manifest`、`labels` 逐项比对。进程重启、规则版本或依赖变化、记录缺失或损坏时回退冷测。`inspect_delivery(..., use_verified_cache=False)` 绕过可信区域复用，从原图全量冷测对照。
+
+服务恢复的工作区快照不保存 `.artifacts` 和任务/试验 `regions/<region_id>/prepared-cache-*.json`；胜出的 `prepared.json`、字形图集及区域/试验证据保留。恢复后 `.artifacts` 为空并按当前输入冷算，缺少的 `prepared-cache-*.json` 按需重建。
+
+组串级增量重算、结构化修订和自主交付的八条业务决策与六阶段验收目标见[组串级增量重算与自主交付决策](docs/自主智能体架构与交付边界.md)。当前实现覆盖稳定 `string_uid`、串级编译与校验缓存、结构化修订与失效反馈、多版本候选缓存与冻结，以及带冷测回退的可信区域复用。
 
 ### 坐标契约
 
@@ -199,7 +308,7 @@ def build_candidate(store: tools.TaskStore, task_id: str, config: dict):
 
 `electrical` 支持同区域批量 `rows`。顶层只允许 `type`、`rows`、`region_id`、`basis`、`status`、`source_ref`、`inverter_id`，不得同时带 `route_id` 或 `remove`。每行只允许 `route_id`、`inverter_id`、`mppt`、`terminal`，`route_id` 非空且不重复，至少给一个设备字段，不得带 `remove`。每批共享 `region_id`、`basis`、`status`、`source_ref`、`inverter_id`（如提供），批量内不能混用状态，不同状态须分批提交。`status` 取 `confirmed`、`inferred` 或 `unresolved`，默认 `confirmed`，`confirmed` 必须有实看非叠加 `source_ref`。
 
-`route` 修正使用 `ordered_module_ids` 或 `member_ids` 之一。有序修正可显式设 `status=inferred`，省略时若已有 `inferred` 路线且顺序相同或整串反向则保留 `inferred`，否则为 `traced`。`member_ids` 只能产生 `membership_only`，不生成顺序和边。`direction_basis` 取 `canonical`、`inferred_polarity` 或 `verified_polarity`，省略时退回 `canonical`，`verified_polarity` 需要原图 `source_ref` 和依据。幅面文字与线路冲突时保留实际走线，不移动组件去满足数量。新增原属其他路线的组件、或提交顺序违背原生唯一穿越顺序时返回 `drawing_route_conflict`，详情含原路线与修订路线、原顺序与提交顺序及定位。已保存的冲突在终验全量复算时报 `replay_error`。
+`route` 修正使用 `ordered_module_ids` 或 `member_ids` 之一。有序修正可显式设 `status=inferred`，省略时若已有 `inferred` 路线且顺序相同或整串反向则保留 `inferred`，否则为 `traced`。`member_ids` 只能产生 `membership_only`，不生成顺序和边。`direction_basis` 取 `canonical`、`inferred_polarity` 或 `verified_polarity`，省略时退回 `canonical`，`verified_polarity` 需要原图 `source_ref` 和依据。幅面文字与线路冲突时保留实际走线，不移动组件去满足数量。新增原属其他路线的组件、或提交顺序违背原生唯一穿越顺序时返回 `drawing_route_conflict`，详情含原路线与修订路线、原顺序与提交顺序及定位。已保存的冲突在交付复算时报 `replay_error`。
 
 CAD `render_layout` 传入 `bounds` 时，按块几何经 INSERT 变换后的包围盒与裁区相交决定展开哪些块，锚点不在裁区内也可能展开。整图不传 `bounds` 且已有直接几何时，顶层块只保留锚点，不展开块几何，没有直接几何才展开顶层块。视口按变换后的锚点或块几何与 clip 相交决定展开，返回 `blocks_expanded`。
 
@@ -223,7 +332,7 @@ PDF `access.source_ref` 可覆盖或位于区域 `bounds` 内，供整块行共�
 
 旧版工作结果缺少 `evidence_status`，或重放规则与当前代码不一致时，`inspect_delivery` 报 `replay_mismatch`。需要重新调用 `extract` 或 `commit_candidate` 生成当前规则的工作版本并再次申请交付。
 
-`inspect_delivery` 忽略区域缓存，从原图重新测量全部区域，执行合并、接入匹配、编译和整站校验，并与保存的 `result`、`topology`、`issues`、`manifest`、`labels` 逐项比对。重算异常报 `replay_error`，原图变化报 `source_changed`。任务内区域测量缓存只用于交互阶段复用，当前没有按任意产物依赖图驱动的全链路增量重算。
+`inspect_delivery` 不读取 `.artifacts` 或磁盘区域缓存。默认 `use_verified_cache=True` 时，首次验收从原图独立测量全部区域；验收通过后写入进程内可信区域记录，同进程重复验收只复用完整区域依赖指纹未变的记录，仍每次执行合并、接入匹配、编译和整站校验，并与保存的 `result`、`topology`、`issues`、`manifest`、`labels` 逐项比对。进程重启、规则版本或依赖变化、记录缺失或损坏时回退冷测。`use_verified_cache=False` 从原图全量冷测对照。重算异常报 `replay_error`，原图变化报 `source_changed`。日常交互的增量重算和缓存边界见上文“中间产物依赖与增量重算”。
 
 `topology.source` 不输出 `sha256` 和 `original_source`。`source.regions` 保留有值的 `source_id`、`unit_id`、`region_id`、`role`、`page`、`layout`、`physical_id`、`coordinate_frame`、`offset_x_pt`、`page_height_pt`、`unrotated_to_display`、`transform`、`bounds`、`bounds_pt`、`bbox`、`crop_xy`。
 
@@ -284,7 +393,7 @@ PDF `access.source_ref` 可覆盖或位于区域 `bounds` 内，供整块行共�
 .venv/bin/python -B -m pytest -q -p no:cacheprovider
 ```
 
-CI 在只安装依赖、不安装项目包的条件下运行测试。Python 3.10 使用 `mcp` 额外依赖，Python 3.13 使用 `service` 额外依赖。`tests/test_service_evaluation.py` 覆盖评测清单、真值冻结、预览版本竞态、服务端计时、动作摘要、费用口径和 ASGI 生命周期；预算、续行、历史压缩、模型失败归因、子图复用、字形字符、接入校准、CAD 渲染、路线冲突、批量电气修正、PDF 极性和逐串证据状态也有专项测试。
+CI 在只安装依赖、不安装项目包的条件下运行测试。Python 3.10 使用 `mcp` 额外依赖，Python 3.13 使用 `service` 额外依赖。`tests/test_service_evaluation.py` 覆盖评测清单、真值冻结、预览版本竞态、服务端计时、动作摘要、费用口径和 ASGI 生命周期；预算、续行、历史压缩、模型失败归因、子图复用、字形字符、接入校准、CAD 渲染、路线冲突、批量电气修正、PDF 极性和逐串证据状态也有专项测试。中间产物多版本缓存、staging 命中不写盘、未触碰节点保留、字典顺序与 `issue_id` 稳定、稳定 `string_uid`、串级编译与校验节点、结构化修订与失效反馈、增量重算、候选比较、择优与冻结裁剪、交付可信区域复用及冷测回退，以及工作区快照排除 `.artifacts` 与 `prepared-cache-*.json` 并保留胜出 `prepared.json`，由 `tests/test_workspace_artifacts.py`、`tests/test_artifact_dependencies.py`、`tests/test_artifact_flow.py`、`tests/test_string_incremental.py`、`tests/test_structured_revisions.py`、`tests/test_candidate_versions.py`、`tests/test_incremental_delivery.py`、`tests/test_region_dependency_cache.py` 和 `tests/test_preview_storage.py` 覆盖。
 
 已实测的边界：
 
@@ -296,5 +405,4 @@ CI 在只安装依赖、不安装项目包的条件下运行测试。Python 3.10
 
 - **独立样本已核对，尚无第三方模型在整套真实验收图册上的端到端通过率。**后续真实验收报告由独立流程生成，本仓库不固化站点数量或验收答案。
 - 真实生产规模图册的并发吞吐、超时和故障注入压力，以及 `compose.yaml` 的 `backend` profile 多容器全栈联调。
-- 任意产物依赖图驱动的全链路增量重算。当前只有任务内区域测量缓存和终验全量复算。
 - Langfuse 和外部 OpenTelemetry 导出链路，以及项目共享授权接口。
