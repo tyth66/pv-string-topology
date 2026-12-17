@@ -1,0 +1,135 @@
+"""Referential checks for the public projection before the publication pointer changes."""
+
+from collections import Counter
+
+from .devices import LEVELS
+
+
+def validate_references(bodies):
+    topology = bodies["topology"]
+    evidence = bodies["evidence"]
+    relations = topology["relations"]
+    station = topology["station"]
+    issues = bodies["issues"]["issues"]
+    objects = [station, *issues]
+    for name in ("modules", "strings", "inverters", "mppts", "terminals", "coordinate_frames", "coordinate_transforms"):
+        objects.extend(topology[name])
+    for rows in (*relations.values(), evidence["sources"], evidence["units"], evidence["evidence"]):
+        objects.extend(rows)
+    ids = {obj["uid"] for obj in objects}
+    if len(ids) != len(objects) or not all(ids):
+        raise ValueError("Missing or repeated object UID")
+
+    def require(condition, message):
+        if not condition:
+            raise ValueError(message)
+
+    sources = {s["uid"] for s in evidence["sources"]}
+    require(sum(s["role"] == "main" for s in evidence["sources"]) == 1, "Missing main drawing")
+    frames = {f["uid"] for f in topology["coordinate_frames"]}
+    units = {u["uid"]: u for u in evidence["units"]}
+    for unit in units.values():
+        require(unit["source_uid"] in sources and unit["frame_uid"] in frames, "Unknown source or frame")
+        seen = set()
+        while unit:
+            require(unit["uid"] not in seen, "Duplicate view cycle")
+            seen.add(unit["uid"])
+            parent = unit["duplicate_of"]
+            require(parent is None or parent in units, "Missing primary view")
+            unit = units.get(parent)
+    for ev in evidence["evidence"]:
+        require(
+            ev["unit_uid"] in units and units[ev["unit_uid"]]["frame_uid"] == ev["coordinate_frame_uid"],
+            "Evidence does not point to its original frame",
+        )
+    evidence_ids = {row["uid"] for row in evidence["evidence"]}
+
+    def check_evidence(obj):
+        refs = obj["evidence_uids"]
+        require(refs and set(refs) <= evidence_ids and len(refs) == len(set(refs)), "Missing drawing evidence")
+
+    for obj in objects:
+        if "evidence_uids" in obj and obj is not station:
+            check_evidence(obj)
+    for transform in topology["coordinate_transforms"]:
+        check_evidence(transform["assessment"])
+        require({transform["source_frame_uid"], transform["target_frame_uid"]} <= frames, "Unknown frame")
+    for claim in bodies["report"]["claims"]:
+        require(
+            claim["target_uid"] in ids and type(claim["value"]) is int and claim["value"] >= 0, "Invalid count claim"
+        )
+        if claim["source"] != "external":
+            check_evidence(claim)
+    for issue in issues:
+        require({issue["target_uid"], *issue["related_uids"], *issue["candidate_uids"]} <= ids, "Unknown issue target")
+    gaps = {(i["target_uid"], i["field"]) for i in issues}
+    for name in ("strings", "modules", "inverters"):
+        codes = {obj["code"] for obj in topology[name]}
+        require(len(codes) == len(topology[name]) and all(codes), f"Repeated or missing {name} code")
+    strings = {s["uid"] for s in topology["strings"]}
+    for field in ("series", "string_connections"):
+        require(Counter(r["string_uid"] for r in relations[field]) == Counter(strings), f"Incomplete {field}")
+    modules = {m["uid"] for m in topology["modules"]}
+    assigned = set()
+    for series in relations["series"]:
+        members = series["module_uids"]
+        require(
+            members == sorted(set(members)) and set(members) <= modules and not assigned.intersection(members),
+            "Invalid series membership",
+        )
+        assigned.update(members)
+        order = series["ordered_module_uids"]
+        segments = series["confirmed_segments"]
+        if series["order"]["status"] == "confirmed":
+            require(
+                series["membership"]["status"] == "confirmed" and order and sorted(order) == members and not segments,
+                "Invalid confirmed order",
+            )
+        else:
+            flat = [m for segment in segments for m in segment]
+            require(
+                order is None
+                and len(flat) == len(set(flat))
+                and set(flat) <= set(members)
+                and all(len(segment) > 1 for segment in segments),
+                "Invalid series segments",
+            )
+        for name in ("membership", "order"):
+            check_evidence(series[name])
+            if series[name]["status"] != "confirmed":
+                require((series["uid"], name) in gaps, "Unexplained series gap")
+
+    require(all((mid, "membership") in gaps for mid in modules - assigned), "Missing module membership issue")
+    device_ids = {level: {d["uid"] for d in topology[level + "s"]} for level in LEVELS}
+
+    def check_target(row, field, level):
+        target = row[field]
+        check_evidence(target)
+        chosen = target["target_uid"]
+        if target["status"] == "confirmed":
+            require(chosen in device_ids[level] and not target["candidates"], "Invalid confirmed target")
+        else:
+            require(
+                chosen is None and set(target["candidates"]) <= device_ids[level] and (row["uid"], field) in gaps,
+                "Invalid unresolved target",
+            )
+        return chosen
+
+    parents = {}
+    for name, child, parent in (("terminal_mppts", "terminal", "mppt"), ("mppt_inverters", "mppt", "inverter")):
+        require(
+            Counter(r["source_uid"] for r in relations[name]) == Counter(device_ids[child]), "Incomplete device tree"
+        )
+        for row in relations[name]:
+            parents[row["source_uid"]] = check_target(row, "target", parent)
+    occupied = set()
+    for row in relations["string_connections"]:
+        inverter, mppt, terminal = [check_target(row, field, field) for field in LEVELS]
+        if terminal:
+            require(terminal not in occupied, "Terminal assigned twice")
+            occupied.add(terminal)
+            if parents[terminal]:
+                require(not mppt or parents[terminal] == mppt, "Inconsistent terminal parent")
+                mppt = parents[terminal]
+        if mppt and parents[mppt]:
+            require(not inverter or parents[mppt] == inverter, "Inconsistent MPPT parent")
