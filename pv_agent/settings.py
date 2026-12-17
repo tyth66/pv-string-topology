@@ -1,5 +1,8 @@
-from pydantic import Field, SecretStr
+from pathlib import Path
+
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from typing_extensions import Self
 
 
 class AgentSettings(BaseSettings):
@@ -27,7 +30,16 @@ class AgentSettings(BaseSettings):
     sandbox_image: str = "python:3.12-slim"
     sandbox_protocol: str = "http"
     sandbox_timeout: int = Field(default=60, ge=1, le=600)
+    task_timeout_seconds: float = Field(default=3600.0, ge=0, allow_inf_nan=False)
+    job_started_at: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    experience_dir: Path | None = None
     langfuse_public_key: str | None = None
     langfuse_secret_key: SecretStr | None = None
     langfuse_host: str | None = None
     otel_enabled: bool = True
+
+    @model_validator(mode="after")
+    def _resolve_legacy_model_retries(self) -> Self:
+        if "model_retries" not in self.model_fields_set and "vlm_max_retries" in self.model_fields_set:
+            self.model_retries = self.vlm_max_retries
+        return self

@@ -24,6 +24,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import StructuredTool
+from langchain_litellm import ChatLiteLLM
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.mongodb import MongoDBSaver
 from pydantic import BaseModel, Field
@@ -138,6 +139,7 @@ class FakeRuntimeGateway:
         self.root = Path(root)
         self.task = "a" * 32
         self.units = {"P1"}
+        self.booklet: dict[str, Any] = {}
         self.delivery = None
         self.gaps: list[dict[str, Any]] = []
         self.progress = progress
@@ -296,7 +298,8 @@ def test_model_parameters_reuse_pv_vlm_and_hide_secret() -> None:
     assert parameters["custom_llm_provider"] == "openai"
     assert parameters["max_tokens"] == 2048
     assert parameters["request_timeout"] == 45.0
-    assert parameters["max_retries"] == 2
+    assert parameters["max_retries"] == 1
+    assert parameters["model_kwargs"] == {"num_retries": 0}
     assert "runtime-vlm-secret" not in repr(build_model(settings))
 
 
@@ -621,3 +624,312 @@ def test_checkpoint_revision_and_inconsistent_recovery_require_reconciliation(
     assert "重新对账" in prompt
     assert "workspace_revision_mismatch" in prompt
     assert "missing_delivery_artifacts" in prompt
+
+
+def test_offline_chatlitellm_request_keeps_latest_image_batch(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "book.pdf").write_bytes(b"source")
+    settings = _settings(
+        vlm_model="offline-image-review",
+        vlm_base_url="http://127.0.0.1:9/v1",
+        model_retries=0,
+        vlm_max_tokens=512,
+    )
+    image_bytes = {
+        key: b"\x89PNG\r\n\x1a\n" + key.encode("ascii") * 64
+        for key in ("a", "b", "c")
+    }
+    image_b64 = {key: base64.b64encode(value).decode("ascii") for key, value in image_bytes.items()}
+    image_digests = {key: hashlib.sha256(value).hexdigest() for key, value in image_bytes.items()}
+
+    def image_tool(key: str) -> StructuredTool:
+        async def get_image() -> list[dict[str, Any]]:
+            return [
+                {"type": "text", "text": f"IMAGE_{key.upper()}_CAPTION"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/png;base64,{image_b64[key]}"},
+                },
+            ]
+
+        return StructuredTool.from_function(
+            coroutine=get_image,
+            name=f"get_image_{key}",
+            description="return a labeled offline synthetic image",
+            args_schema=ImageInput,
+        )
+
+    async def query_text() -> str:
+        return "QUERY_TEXT_MARKER"
+
+    text_tool = StructuredTool.from_function(
+        coroutine=query_text,
+        name="query_text",
+        description="return a bounded text observation",
+        args_schema=PersistInput,
+    )
+
+    def tool_reply(index: int, calls: list[tuple[str, str]]) -> dict[str, Any]:
+        return {
+            "id": f"reply-{index}",
+            "model": settings.vlm_model,
+            "choices": [{
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": name, "arguments": "{}"},
+                        }
+                        for call_id, name in calls
+                    ],
+                },
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+        }
+
+    replies = [
+        tool_reply(0, [("img-a", "get_image_a"), ("img-b", "get_image_b")]),
+        tool_reply(1, [("query-1", "query_text")]),
+        tool_reply(2, [("img-c", "get_image_c")]),
+        {
+            "id": "reply-3",
+            "model": settings.vlm_model,
+            "choices": [{
+                "index": 0,
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "IMAGE_BATCH_DONE"},
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+        },
+    ]
+    captured: list[list[dict[str, Any]]] = []
+
+    async def fake_completion(self: Any, run_manager: Any = None, **kwargs: Any) -> dict[str, Any]:
+        captured.append(kwargs["messages"])
+        return replies[len(captured) - 1]
+
+    monkeypatch.setattr(ChatLiteLLM, "acompletion_with_retry", fake_completion)
+    model = build_model(settings)
+    gateway = FakeRuntimeGateway(tmp_path, None, settings, None, lambda status, data: None)
+    gateway.lead_tools = [
+        image_tool("a"),
+        image_tool("b"),
+        image_tool("c"),
+        text_tool,
+    ]
+    checkpointer = InMemorySaver()
+    agent = runtime.build_booklet_agent(
+        tmp_path,
+        gateway,
+        settings,
+        checkpointer,
+        model=model,
+        skill_files={},
+    )
+    config = {"recursion_limit": 40, "configurable": {"thread_id": "offline-image-batch"}}
+    result = asyncio.run(agent.ainvoke(
+        {"messages": [HumanMessage(content="TRACE_SOURCE_REQUEST")], "files": {}},
+        config,
+    ))
+
+    assert "IMAGE_BATCH_DONE" in _text(result["messages"][-1])
+    assert len(captured) == 4
+    before_new_batch = json.dumps(captured[2], ensure_ascii=False)
+    after_new_batch = json.dumps(captured[3], ensure_ascii=False)
+    assert image_b64["a"] in before_new_batch
+    assert image_b64["b"] in before_new_batch
+    assert image_b64["a"] not in after_new_batch
+    assert image_b64["b"] not in after_new_batch
+    assert image_b64["c"] in after_new_batch
+    assert "IMAGE_A_CAPTION" in after_new_batch
+    assert image_digests["a"] not in after_new_batch
+    assert image_digests["b"] not in after_new_batch
+    assert "image/png" in after_new_batch
+    assert "按前文原工具调用及参数重新获取" in after_new_batch
+
+    def image_url_count(messages: list[dict[str, Any]]) -> int:
+        return sum(
+            block.get("type") == "image_url"
+            for message in messages
+            if isinstance(message.get("content"), list)
+            for block in message["content"]
+            if isinstance(block, dict)
+        )
+
+    assert image_url_count(captured[2]) == 2
+    assert image_url_count(captured[3]) == 1
+
+    latest_messages = captured[3]
+    tools_by_id = {
+        message["tool_call_id"]: message
+        for message in latest_messages
+        if message.get("role") == "tool" and "tool_call_id" in message
+    }
+    assert set(tools_by_id) >= {"img-a", "img-b", "img-c", "query-1"}
+    assert "QUERY_TEXT_MARKER" in json.dumps(tools_by_id["query-1"], ensure_ascii=False)
+    old_a = json.dumps(tools_by_id["img-a"], ensure_ascii=False)
+    assert "IMAGE_A_CAPTION" in old_a
+    assert image_b64["a"] not in old_a
+    assert image_digests["a"] not in old_a
+    assert "/blobs/" not in old_a
+    assert tools_by_id["img-a"]["content"][-1]["type"] == "text"
+    current_blocks = tools_by_id["img-c"]["content"]
+    image_blocks = [block for block in current_blocks if block.get("type") == "image_url"]
+    assert image_blocks == [{
+        "type": "image_url",
+        "image_url": {"url": f"data:image/png;base64,{image_b64['c']}"},
+    }]
+    assistant_call_ids = {
+        call["id"]
+        for message in latest_messages
+        if message.get("role") == "assistant"
+        for call in message.get("tool_calls", [])
+    }
+    assert {"img-a", "img-b"} <= assistant_call_ids
+
+    snapshot = asyncio.run(agent.aget_state(config))
+    state_repr = repr(snapshot.values)
+    assert all(value not in state_repr for value in image_b64.values())
+    assert all(digest in state_repr for digest in image_digests.values())
+    for key, value in image_bytes.items():
+        assert (tmp_path / "blobs" / image_digests[key]).read_bytes() == value
+
+
+def test_scoped_agents_isolate_blob_scope_and_keep_own_rendering(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "book.pdf").write_bytes(b"source")
+    settings = _settings()
+    skill_files, _warnings = runtime.load_skill_files(settings)
+    main_backend = runtime._backend(tmp_path, settings)
+    main_overlay = b"\x89PNG\r\n\x1a\nMAIN_OVERLAY_MARKER"
+    main_prediction = b"MAIN_PREDICTION_MARKER"
+    main_overlay_digest = hashlib.sha256(main_overlay).hexdigest()
+    main_prediction_digest = hashlib.sha256(main_prediction).hexdigest()
+    main_backend.upload_files([
+        ("/blobs/" + main_overlay_digest, main_overlay),
+        ("/blobs/" + main_prediction_digest, main_prediction),
+    ])
+
+    own_image = b"\x89PNG\r\n\x1a\nOWN_AGENT_IMAGE_MARKER"
+    own_digest = hashlib.sha256(own_image).hexdigest()
+    own_b64 = base64.b64encode(own_image).decode("ascii")
+
+    async def get_own_image() -> list[dict[str, Any]]:
+        return [{
+            "type": "image_url",
+            "image_url": {"url": f"data:image/png;base64,{own_b64}"},
+        }]
+
+    async def noop_text() -> str:
+        return "OWN_TEXT_MARKER"
+
+    own_image_tool = StructuredTool.from_function(
+        coroutine=get_own_image,
+        name="get_own_image",
+        description="return an image owned by the subagent",
+        args_schema=ImageInput,
+    )
+    noop_tool = StructuredTool.from_function(
+        coroutine=noop_text,
+        name="noop_text",
+        description="return a text observation",
+        args_schema=PersistInput,
+    )
+
+    class ScopedGateway(FakeRuntimeGateway):
+        def available(self, role: str, scope: Any = None) -> list[Any]:
+            if role in {"analyst", "reviewer"}:
+                return [own_image_tool, noop_tool]
+            return super().available(role, scope)
+
+        @contextmanager
+        def review_session(self):
+            yield
+
+    gateway = ScopedGateway(tmp_path, None, settings, None, lambda status, data: None)
+    scopes: list[Path] = []
+    original_temporary_directory = runtime.TemporaryDirectory
+
+    def tracked_temporary_directory(*args: Any, **kwargs: Any) -> Any:
+        directory = original_temporary_directory(*args, **kwargs)
+        scopes.append(Path(directory.name))
+        return directory
+
+    monkeypatch.setattr(runtime, "TemporaryDirectory", tracked_temporary_directory)
+
+    def model_for_probe() -> RecordingModel:
+        return RecordingModel(responses=[
+            AIMessage(content="", tool_calls=[
+                {"name": "ls", "args": {"path": "/blobs"}, "id": "ls-1", "type": "tool_call"},
+                {"name": "glob", "args": {"pattern": "*", "path": "/blobs"}, "id": "glob-1", "type": "tool_call"},
+                {
+                    "name": "read_file",
+                    "args": {"file_path": "/blobs/" + main_prediction_digest},
+                    "id": "read-pred",
+                    "type": "tool_call",
+                },
+                {
+                    "name": "read_file",
+                    "args": {"file_path": "/blobs/" + main_overlay_digest},
+                    "id": "read-overlay",
+                    "type": "tool_call",
+                },
+                {
+                    "name": "read_file",
+                    "args": {"file_path": "/skills/pv-booklet/SKILL.md"},
+                    "id": "read-skill",
+                    "type": "tool_call",
+                },
+                {"name": "get_own_image", "args": {}, "id": "own-img", "type": "tool_call"},
+            ]),
+            _tool_call("noop_text", {}, "noop-1"),
+            "ISOLATION_DONE",
+        ])
+
+    for role in ("analyst", "reviewer"):
+        model = model_for_probe()
+        if role == "analyst":
+            tool = runtime._delegation_tool(gateway, settings, model, main_backend, skill_files, [])
+            response = asyncio.run(tool.ainvoke({
+                "description": "probe blob isolation",
+                "subagent_type": "analyst",
+                "unit_ids": ["P1"],
+            }))
+        else:
+            tool = runtime._independent_review_tool(gateway, settings, model, main_backend, skill_files, [])
+            response = asyncio.run(tool.ainvoke({"unit_ids": ["P1"]}))
+        assert "ISOLATION_DONE" in response
+        assert len(model.calls) == 3
+        tools_by_id = {
+            message.tool_call_id: message
+            for message in model.calls[1]["messages"]
+            if isinstance(message, ToolMessage)
+        }
+        assert main_prediction_digest not in _text(tools_by_id["ls-1"])
+        assert main_overlay_digest not in _text(tools_by_id["ls-1"])
+        assert main_prediction_digest not in _text(tools_by_id["glob-1"])
+        assert main_overlay_digest not in _text(tools_by_id["glob-1"])
+        assert "MAIN_PREDICTION_MARKER" not in _text(tools_by_id["read-pred"])
+        assert "not found" in _text(tools_by_id["read-pred"]).lower()
+        assert "MAIN_OVERLAY_MARKER" not in _text(tools_by_id["read-overlay"])
+        assert "pv-booklet" in _text(tools_by_id["read-skill"])
+        assert own_b64 in _media(model.calls[1]["messages"])
+        assert own_b64 in _media(model.calls[2]["messages"])
+        assert not (tmp_path / "blobs" / own_digest).exists()
+        if role == "analyst":
+            assert scopes == []
+        else:
+            assert scopes and not scopes[-1].exists()
+
+    assert all(not path.exists() for path in scopes)
+    assert (tmp_path / "blobs" / main_prediction_digest).read_bytes() == main_prediction
+    assert (tmp_path / "blobs" / main_overlay_digest).read_bytes() == main_overlay

@@ -1,12 +1,15 @@
 """Bind MCP calls to one booklet and expose only the tools allowed for each role."""
 
 import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 import json
 from pathlib import Path
 import re
 import sys
 from time import monotonic
+import uuid
 
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport
@@ -19,6 +22,8 @@ from opentelemetry import trace
 from pv_topology import tools
 from pv_topology.workspace.io import read_json, write_json_atomic
 
+from . import coverage
+from .budget import workspace_revisions
 from .delivery import inspect_delivery
 from .sandbox import analyze
 
@@ -39,16 +44,70 @@ WRITE_TOOLS = frozenset({
     "extract",
     "commit_candidate",
 })
+DELIVERY_RULES_VERSION = 2
+STRING_COUNT_TOOL = "record_string_count"
+STRING_COUNT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Whole-booklet string count established from the drawing itself, not extracted candidates.",
+        },
+        "unit_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Booklet unit whose original view supports the count.",
+        },
+        "source_ref": {
+            "type": "object",
+            "description": "Exact non-overlay source_ref returned by view_unit for unit_id.",
+            "properties": {
+                "source_id": {"type": "string"},
+                "unit_id": {"type": "string"},
+                "region_id": {"type": "string"},
+                "page": {"type": "integer", "minimum": 1},
+                "layout": {"type": "string"},
+                "coordinate_frame": {"type": "string"},
+                "bbox": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+            },
+            "required": ["unit_id", "coordinate_frame", "bbox"],
+            "additionalProperties": False,
+        },
+        "basis": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Visible whole-booklet drawing evidence supporting this count.",
+        },
+        "difference_basis": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Required when count differs from the external or previously recorded expected count; explain the conflict and why the drawing count wins.",
+        },
+        "independent_review_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Observation id returned by independent_review. Required when changing the external or previously recorded expected count.",
+        },
+    },
+    "required": ["count", "unit_id", "source_ref", "basis"],
+    "additionalProperties": False,
+}
 ARTIFACTS = {"units", "discovery", "manifest", "topology", "issues", "labels", "result", "corrections",
              "glyphs", "skill"}
 ANALYSIS_ARTIFACTS = {"topology", "manifest", "issues"}
 CONFIG_TOOLS = {"plan_regions", "trial_regions", "merge_regions", "extract"}
+TEXT_SUMMARY_DETAIL = (
+    "Compact text summary; *_approx locators are rounded to 0.1. Use offset=record_offset, "
+    "limit=record_count and detail=true for exact MCP fields."
+)
 _SELECTION_TOOLS = frozenset({"extract", "commit_candidate"})
 _PROGRESS_DETAIL_KEYS = ("coverage", "open_issues", "topology_summary", "region_results")
 # ToolErrorMiddleware shows these exception types to the model as retryable tool errors.
 # Workspace persistence failures must instead abort the execution attempt.
 _MODEL_TOOL_ERRORS = (ValueError, TypeError, TimeoutError, ConnectionError, OSError)
 TRACER = trace.get_tracer(__name__)
+_REVIEW_SESSION = ContextVar("pv_independent_review_session", default=None)
 
 _TASK_ID = re.compile(r"[0-9a-f]{32}")
 _REGION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
@@ -60,8 +119,11 @@ class WorkspacePersistenceError(RuntimeError):
 
 
 def client_for(root: Path):
-    return Client(StdioTransport(sys.executable, ["-B", "-m", "pv_topology.interfaces.mcp_server", "--professional"],
-                                 cwd=str(Path(root).resolve()), keep_alive=False), timeout=600)
+    return Client(StdioTransport(
+        sys.executable, ["-B", "-m", "pv_topology.interfaces.mcp_server", "--professional"],
+        env={"PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+        cwd=str(Path(root).resolve()), keep_alive=False,
+    ), timeout=600)
 
 
 def _document(reply):
@@ -75,6 +137,39 @@ def _document(reply):
         except (json.JSONDecodeError, TypeError):
             return None
     return None
+
+
+def _view_key(unit_id, source_ref, full, overlay):
+    return (
+        unit_id,
+        json.dumps(source_ref, sort_keys=True, separators=(",", ":"), ensure_ascii=False),
+        bool(full),
+        bool(overlay),
+    )
+
+
+def _reply_view_records(args, reply):
+    full = args.get("bbox") is None
+    views = []
+    for item in getattr(reply, "content", None) or []:
+        if getattr(item, "type", None) != "text":
+            continue
+        try:
+            meta = json.loads(item.text)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if not isinstance(meta, dict) or not isinstance(meta.get("unit_id"), str):
+            continue
+        source_ref = meta.get("source_ref")
+        if not isinstance(source_ref, dict):
+            continue
+        views.append({
+            "unit_id": meta["unit_id"],
+            "source_ref": source_ref,
+            "full": full,
+            "overlay": bool(meta.get("overlay", args.get("overlay", False))),
+        })
+    return views
 
 
 def _reply_error(reply):
@@ -98,6 +193,57 @@ def _redacted(value, depth=0):
     return value
 
 
+def _compact_locator(value):
+    if isinstance(value, float):
+        rounded = round(value, 1)
+        return int(rounded) if rounded.is_integer() else rounded
+    if isinstance(value, list):
+        return [_compact_locator(item) for item in value]
+    return value
+
+
+def _text_summary_reply(data):
+    """Keep every word from one MCP text page as compact columns and list rows."""
+    if not isinstance(data, dict) or data.get("kind") != "text":
+        return data
+    records = data.get("records")
+    if not records:
+        return data
+    offset = data["offset"]
+    if all("line" in record and isinstance(record.get("bbox_pt"), list)
+           and len(record["bbox_pt"]) == 4 for record in records):
+        columns = ["text", "bbox_approx_pt", "line", "record_offset", "record_count"]
+        rows = []
+        start = 0
+        for stop in range(1, len(records) + 1):
+            if stop < len(records) and records[stop].get("line") == records[start].get("line"):
+                continue
+            line = records[start:stop]
+            boxes = [record["bbox_pt"] for record in line]
+            bbox = _compact_locator([
+                min(box[0] for box in boxes), min(box[1] for box in boxes),
+                max(box[2] for box in boxes), max(box[3] for box in boxes),
+            ])
+            rows.append([" ".join(record["text"] for record in line), bbox,
+                         line[0]["line"], offset + start, len(line)])
+            start = stop
+        projection = "text_lines"
+    else:
+        locators = (
+            ("type", "type"), ("handle", "handle"), ("layer", "layer"),
+            ("bbox_pt", "bbox_approx_pt"), ("line", "line"),
+            ("anchor", "anchor_approx"), ("direction", "direction_approx"),
+        )
+        fields = [(key, name) for key, name in locators if any(key in record for record in records)]
+        columns = ["text", *(name for _, name in fields), "record_offset", "record_count"]
+        rows = [[record["text"], *(_compact_locator(record.get(key)) for key, _ in fields),
+                 offset + index, 1]
+                for index, record in enumerate(records)]
+        projection = "text_entities"
+    return {**data, "projection": projection, "columns": columns, "records": rows,
+            "source_record_count": len(records), "detail": TEXT_SUMMARY_DETAIL}
+
+
 class Gateway:
     def __init__(self, root, client, settings, expected, progress):
         self.root = Path(root).resolve()
@@ -115,16 +261,9 @@ class Gateway:
         self.units = set()
         self.receipt = self.root / "selection.json"
         self.revision_path = self.root / "workspace_revision.json"
-        self.revision = self._initial_revision()
-
-    def _initial_revision(self):
-        if not self.revision_path.exists():
-            return 0
-        data = read_json(self.revision_path)
-        revision = data.get("revision") if isinstance(data, dict) else None
-        if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
-            raise ValueError("workspace_revision.json must contain a nonnegative integer revision")
-        return revision
+        self.revision, self.effective_revision = workspace_revisions(self.root)
+        self._view_keys = None
+        self._review_view_keys = {}
 
     def _progress(self, status, data):
         try:
@@ -132,29 +271,123 @@ class Gateway:
         except _MODEL_TOOL_ERRORS as exc:
             raise WorkspacePersistenceError("Workspace progress save failed") from exc
 
-    def _commit_workspace(self, *, status="running", detail=None):
+    def _commit_workspace(self, *, status="running", detail=None, effective_progress=True):
         revision = self.revision + 1
+        effective_revision = self.effective_revision + (1 if effective_progress else 0)
+        stored = {"revision": revision}
+        if effective_revision != revision:
+            stored["effective_revision"] = effective_revision
         try:
-            write_json_atomic(self.revision_path, {"revision": revision})
+            write_json_atomic(self.revision_path, stored)
         except _MODEL_TOOL_ERRORS as exc:
             raise WorkspacePersistenceError("Workspace revision save failed") from exc
         self.revision = revision
+        self.effective_revision = effective_revision
         payload = dict(detail or {})
         payload["workspace_revision"] = revision
         self._progress(status, payload)
 
-    def _record_tool_commit(self, name, args, data):
+    def _record_tool_commit(self, name, args, data, *, effective_progress=True):
+        detail = {}
         try:
             if name in _SELECTION_TOOLS and isinstance(data, dict):
-                write_json_atomic(self.receipt, {"tool": name, "candidate": args.get("candidate_id")})
+                receipt = {"tool": name, "candidate": args.get("candidate_id")}
+                digest = coverage.selection_digest(self.store, self.task)
+                if digest is not None:
+                    receipt["string_count_digest"] = digest
+                write_json_atomic(self.receipt, receipt)
+                detail["preview_task_id"] = self.task
             elif name == "classify_units" and isinstance(data, dict) and data.get("result_invalidated"):
                 self.receipt.unlink(missing_ok=True)
+                detail["preview_invalidated"] = True
         except _MODEL_TOOL_ERRORS as exc:
             raise WorkspacePersistenceError("Workspace receipt save failed") from exc
-        detail = {}
         if name in _SELECTION_TOOLS and isinstance(data, dict):
-            detail = {key: data[key] for key in _PROGRESS_DETAIL_KEYS if key in data}
-        self._commit_workspace(status="running", detail=detail)
+            detail.update({key: data[key] for key in _PROGRESS_DETAIL_KEYS if key in data})
+        self._commit_workspace(
+            status="running",
+            detail=detail,
+            effective_progress=effective_progress,
+        )
+
+    def _record_string_count(self, args):
+        try:
+            result = coverage.record_count(
+                self.store,
+                self.task,
+                count=args["count"],
+                unit_id=args["unit_id"],
+                source_ref=args["source_ref"],
+                basis=args["basis"],
+                difference_basis=args.get("difference_basis"),
+                external_expected=self.expected,
+                independent_review_id=args.get("independent_review_id"),
+            )
+        except OSError as exc:
+            raise WorkspacePersistenceError("String count record save failed") from exc
+        self._commit_workspace(status="running", detail={
+            "string_count": result["count"],
+            "string_count_revision": result["revision"],
+        })
+        return result
+
+    def _record_reviewer_views(self, views):
+        review_session = _REVIEW_SESSION.get()
+        if review_session is None or not views:
+            return False
+        keys = {
+            _view_key(view["unit_id"], view["source_ref"], view["full"], view["overlay"])
+            for view in views
+        }
+        session_keys = self._review_view_keys.setdefault(review_session, set())
+        new_evidence = not keys <= session_keys
+        evidence = [
+            {"role": "reviewer", **view, "review_session": review_session}
+            for view in views
+        ]
+        try:
+            coverage.record_reviewer_views(self.store, self.task, evidence)
+        except OSError as exc:
+            raise WorkspacePersistenceError("Independent review evidence save failed") from exc
+        session_keys.update(keys)
+        return new_evidence
+
+    @contextmanager
+    def review_session(self):
+        review_session = uuid.uuid4().hex
+        self._review_view_keys[review_session] = set()
+        token = _REVIEW_SESSION.set(review_session)
+        try:
+            yield review_session
+        finally:
+            _REVIEW_SESSION.reset(token)
+            self._review_view_keys.pop(review_session, None)
+
+    def _ledger_view_keys(self):
+        ledger = self.store.read_artifact(self.task, "units")
+        return {
+            _view_key(view["unit_id"], view["source_ref"], view["full"], view["overlay"])
+            for view in ledger.get("views") or []
+        }
+
+    async def record_independent_observation(self, unit_ids, count, basis):
+        review_session = _REVIEW_SESSION.get()
+        if review_session is None:
+            raise ValueError("Independent review observation requires an active reviewer session")
+        async with self.lock:
+            if self.delivery:
+                raise ValueError("Delivery version already frozen")
+            try:
+                return coverage.record_independent_observation(
+                    self.store,
+                    self.task,
+                    unit_ids=unit_ids,
+                    count=count,
+                    basis=basis,
+                    review_session=review_session,
+                )
+            except OSError as exc:
+                raise WorkspacePersistenceError("Independent review evidence save failed") from exc
 
     def _input_file(self, name, label):
         if not isinstance(name, str) or not name or "\x00" in name:
@@ -231,6 +464,7 @@ class Gateway:
             self.booklet = booklet
             self.task = task_id
             self.units = {entry["unit_id"] for entry in entries}
+            self._view_keys = None
             if created:
                 write_json_atomic(path, booklet)
             return self.booklet
@@ -310,9 +544,16 @@ class Gateway:
         allowed = ROLE_TOOLS.get(role)
         if allowed is None:
             raise ValueError("Unknown agent role")
-        if name not in allowed or "task_id" in args:
+        if name == STRING_COUNT_TOOL:
+            if role != "lead":
+                raise ValueError("Tool or task outside assigned scope")
+        elif name not in allowed:
+            raise ValueError("Tool or task outside assigned scope")
+        if "task_id" in args:
             raise ValueError("Tool or task outside assigned scope")
         units = self._scope(scope)
+        if name == STRING_COUNT_TOOL and args.get("unit_id") not in units:
+            raise ValueError("Count evidence unit is outside assigned scope")
         if name in ORIGINAL:
             requested = args.get("unit_id")
             requested = requested if isinstance(requested, list) else [requested]
@@ -320,6 +561,9 @@ class Gateway:
                 raise ValueError("Only assigned original views are available")
         if name == "read_artifact" and args.get("role", "topology") not in ARTIFACTS:
             raise ValueError("Artifact outside assigned scope")
+        if (name == "read_artifact" and args.get("role") == "glyphs" and units != self.units
+                and self._region_units().get(args.get("region_id")) not in units):
+            raise ValueError("Artifact region outside assigned scope")
         config = args.get("config") if name in CONFIG_TOOLS else None
         if config is not None and not isinstance(config, dict):
             raise ValueError("config must be an object")
@@ -362,30 +606,75 @@ class Gateway:
                 self.record(role, name, error="TypeError")
                 return {"error": "Tool arguments must be an object"}
             try:
-                units = self._authorize(role, name, args, scope)
-                params = {**args, "task_id": self.task}
-                Draft202012Validator(self.schemas[name].input_schema).validate(params)
+                detail = False
+                call_args = args
+                if name == "query_primitives" and "detail" in args:
+                    if not isinstance(args["detail"], bool):
+                        raise ValueError("detail must be a boolean")
+                    detail = args["detail"]
+                    call_args = {key: value for key, value in args.items() if key != "detail"}
+                units = self._authorize(role, name, call_args, scope)
+                if name == STRING_COUNT_TOOL:
+                    Draft202012Validator(STRING_COUNT_SCHEMA).validate(args)
+                else:
+                    params = {**call_args, "task_id": self.task}
+                    Draft202012Validator(self.schemas[name].input_schema).validate(params)
             except (ValueError, TypeError, KeyError, OSError, ValidationError) as exc:
                 self.record(role, name, error=type(exc).__name__)
                 return {"error": str(exc)[:1500]}
 
+            if name == STRING_COUNT_TOOL:
+                try:
+                    data = self._record_string_count(args)
+                except (ValueError, TypeError, KeyError) as exc:
+                    self.record(role, name, error=type(exc).__name__)
+                    return {"error": str(exc)[:1500]}
+                self.record(role, name, args=args, seconds=monotonic() - start)
+                return json.dumps(data, ensure_ascii=False)
+
             if name not in WRITE_TOOLS:
                 self._progress("running", {})
             try:
+                if name == "view_unit" and self._view_keys is None:
+                    self._view_keys = self._ledger_view_keys()
                 reply = await self.client.call_tool(name, params)
                 if getattr(reply, "is_error", False):
                     raise ToolError(_reply_error(reply))
                 data = _document(reply)
             except Exception as exc:
+                if name == "view_unit":
+                    self._view_keys = None
                 self.record(role, name, error=type(exc).__name__)
                 return {"error": str(exc)[:1500]}
 
+            new_view = False
+            reviewer_progress = False
+            if name == "view_unit":
+                returned = _reply_view_records(args, reply)
+                keys = {
+                    _view_key(view["unit_id"], view["source_ref"], view["full"], view["overlay"])
+                    for view in returned
+                }
+                new_view = not keys <= self._view_keys
+                self._view_keys.update(keys)
+                if role == "reviewer":
+                    reviewer_progress = self._record_reviewer_views(returned)
             if name == "plan_regions" and units != self.units:
                 data = self._filter_plan(data, units)
             if name in WRITE_TOOLS:
-                self._record_tool_commit(name, args, data)
+                if name == "view_unit":
+                    effective_progress = new_view or reviewer_progress
+                elif name == "classify_units":
+                    effective_progress = not (
+                        isinstance(data, dict) and data.get("result_invalidated") is False
+                    )
+                else:
+                    effective_progress = True
+                self._record_tool_commit(name, args, data, effective_progress=effective_progress)
             self.record(role, name, args=args, seconds=monotonic() - start)
             if data is not None:
+                if name == "query_primitives" and args.get("kind") == "text" and not detail:
+                    data = _text_summary_reply(data)
                 return json.dumps(data, ensure_ascii=False)
             blocks = []
             for item in getattr(reply, "content", None) or []:
@@ -405,6 +694,12 @@ class Gateway:
         # LangChain reserves config for its own RunnableConfig.
         if "config" in properties:
             properties["extraction_config"] = properties.pop("config")
+        if name == "query_primitives":
+            properties["detail"] = {
+                "type": "boolean",
+                "default": False,
+                "description": "Return exact MCP primitive records instead of the compact runtime text summary.",
+            }
         schema["properties"] = properties
         schema["required"] = [
             "extraction_config" if key == "config" else key
@@ -420,17 +715,47 @@ class Gateway:
         description = spec.description or name
         if "extraction_config" in properties:
             description = re.sub(r"\bconfig\b", "extraction_config", description)
+        if name == "query_primitives":
+            description += (
+                " For kind='text', this runtime returns a compact columns/records summary keeping all text"
+                " from the current MCP page; *_approx coordinate locators are rounded to 0.1. Follow"
+                " next_offset and fragment fields unchanged. Use offset=record_offset, limit=record_count"
+                " and detail=true for exact original fields."
+            )
         return StructuredTool.from_function(coroutine=call, name=name, description=description, args_schema=schema)
+
+    def _string_count_tool(self, scope):
+        async def call(**kwargs):
+            return await self.invoke("lead", STRING_COUNT_TOOL, kwargs, scope)
+
+        return StructuredTool.from_function(
+            coroutine=call,
+            name=STRING_COUNT_TOOL,
+            description=(
+                "Record or revise the whole-booklet expected string count from visible drawing evidence. "
+                "Do not derive count from extract, compile, or candidate totals. Reuse an exact non-overlay "
+                "view_unit source_ref and provide difference_basis whenever the count changes the external "
+                "expected or the previously recorded count. Changing an existing expected count also requires "
+                "independent_review_id from independent_review with a matching count and full non-overlay evidence."
+            ),
+            args_schema=deepcopy(STRING_COUNT_SCHEMA),
+        )
 
     def available(self, role, scope=None):
         if role not in ROLE_TOOLS:
             raise ValueError("Unknown agent role")
         units = self._scope(scope)
-        return [self._tool(role, name, units) for name in sorted(ROLE_TOOLS[role])]
+        available = [self._tool(role, name, units) for name in sorted(ROLE_TOOLS[role])]
+        if role == "lead":
+            available.append(self._string_count_tool(units))
+        return available
 
     async def run_python(self, code: str, data: dict, artifacts: list[str] | None = None) -> dict:
         """Execute Python in OpenSandbox. Read /tmp/input.json with data and optional topology/manifest/issues."""
         async with self.lock:
+            if self.delivery:
+                self.record("lead", "run_python", error="ValueError")
+                return {"error": "Delivery version already frozen"}
             if not isinstance(code, str) or not code.strip():
                 self.record("lead", "run_python", error="ValueError")
                 return {"error": "code must be non-empty text"}
@@ -471,22 +796,49 @@ class Gateway:
                 return {"accepted": self.delivery.version}
             if not isinstance(decision, str) or not decision.strip() or not self.receipt.exists():
                 return {"error": "Select a working station using extract or commit_candidate and explain the decision"}
+            try:
+                receipt = read_json(self.receipt)
+                if not isinstance(receipt, dict):
+                    raise ValueError("Selection receipt must be an object")
+                current_digest = coverage.selection_digest(self.store, self.task)
+            except (OSError, ValueError, TypeError) as exc:
+                self.gaps = [{"type": "selection", "detail": str(exc)[:500]}]
+                self.record("lead", "request_delivery", decision=decision, problems=1)
+                self._progress("correcting", {"gaps": self.gaps[:20]})
+                return {"count": 1, "problems": self.gaps[:20]}
+            if receipt.get("string_count_digest") != current_digest:
+                self.gaps = [{
+                    "type": "stale_selection",
+                    "detail": (
+                        "String count expectation changed after the working station was selected; "
+                        "run extract or commit_candidate again before requesting delivery."
+                    ),
+                }]
+                self.record("lead", "request_delivery", decision=decision, problems=1)
+                self._progress("correcting", {"gaps": self.gaps[:20]})
+                return {"count": 1, "problems": self.gaps[:20]}
             self._progress("validating", {})
-            provenance = {**read_json(self.receipt), "model": self.settings.vlm_model, "rules": 1}
+            provenance = {
+                **receipt,
+                "model": self.settings.vlm_model,
+                "rules": DELIVERY_RULES_VERSION,
+            }
+            delivery = None
             try:
                 review = await asyncio.to_thread(inspect_delivery, self.store, self.task, self.expected,
                                                  decision, provenance)
-                self.delivery = review.delivery
+                delivery = review.delivery
                 self.gaps = review.problems
             except Exception as exc:
                 self.gaps = [{"type": "validation_error", "detail": str(exc)[:1000]}]
             self.record("lead", "request_delivery", decision=decision, problems=len(self.gaps))
-            if self.delivery:
+            if delivery is not None:
                 try:
-                    write_json_atomic(self.root / "accepted.json", self.delivery.model_dump(mode="json"))
+                    write_json_atomic(self.root / "accepted.json", delivery.model_dump(mode="json"))
                 except _MODEL_TOOL_ERRORS as exc:
                     raise WorkspacePersistenceError("Accepted delivery save failed") from exc
                 self._commit_workspace(status="validating")
-                return {"accepted": self.delivery.version}
+                self.delivery = delivery
+                return {"accepted": delivery.version}
             self._progress("correcting", {"gaps": self.gaps[:20]})
             return {"count": len(self.gaps), "problems": self.gaps[:20]}

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Mapping
 from contextlib import nullcontext
 import json
 import logging
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 import threading
 from time import monotonic
 from typing import Any, Literal, TypedDict
@@ -13,21 +16,19 @@ from typing import Any, Literal, TypedDict
 from deepagents import create_deep_agent
 from deepagents.backends import CompositeBackend, FilesystemBackend, StateBackend
 from deepagents.backends.utils import create_file_data
-from deepagents.middleware.filesystem import FilesystemMiddleware, FilesystemPermission
+from deepagents.middleware.filesystem import FilesystemPermission
 from deepagents.middleware.subagents import SubAgent
 from langchain.agents.middleware import (
     AgentMiddleware,
-    ModelCallLimitMiddleware,
     ModelRetryMiddleware,
-    ToolCallLimitMiddleware,
+    ModelResponse,
     ToolErrorMiddleware,
     ToolRetryMiddleware,
+    hook_config,
 )
-from langchain.agents.middleware.model_call_limit import ModelCallLimitExceededError
-from langchain.agents.middleware.tool_call_limit import ToolCallLimitExceededError
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 from langgraph.errors import GraphRecursionError
 from opentelemetry import trace
@@ -35,9 +36,22 @@ from opentelemetry.trace import Status, StatusCode
 from pydantic import BaseModel, ConfigDict, Field
 from typing_extensions import NotRequired
 
-from .delivery import Delivery, Review
-from .gateway import Gateway, client_for
+from pv_topology import tools
+
+from . import coverage
+from .budget import TaskBudget, TaskBudgetExceeded, format_budget_note
+from .delivery import Delivery, Review, inspect_delivery, public_delivery_data
+from .gateway import DELIVERY_RULES_VERSION, Gateway, client_for
+from .history import _HistoryImageFilesystemMiddleware, _compact_image_message
 from .model import build_model
+from .model_errors import (
+    classify_model_error,
+    is_model_error,
+    is_retryable_model_error,
+    model_failure_message,
+    model_failure_problem,
+    model_failure_record,
+)
 from .settings import AgentSettings
 
 
@@ -73,23 +87,31 @@ LEAD_PROMPT = """你是整册光伏电气拓扑任务的主智能体，对全册
 
 工作规则：
 1. 先读取技能库中的 pv-booklet 技能，并查看专业工具返回的范围与证据。需要完整参数规范时调用 read_artifact(role="skill")。
-2. 用原图确认页面、图框和逐串接线；文字与图面冲突时保留两者及位置。成员顺序缺证时保留缺口，不能补造相邻边。
-3. 仅主智能体可以调用 classify_units、extract、commit_candidate、run_python 和 request_delivery。按需通过 task 创建只读调查或专项分析子智能体，每次必须显式指定本次授权的 unit_ids；子智能体不继承主稿、候选或历史。汇总后记录采纳或排除依据。
+2. 用原图确认页面、图框和逐串接线；文字与图面冲突时保留两者及位置。全册预期组串数由你依据设计说明、设备表和图面路径自主提出并修订，冲突以实际绘线为准；无外部或先前预期时，首个自主值用 record_string_count(count, unit_id, source_ref, basis) 直接记录，改动外部 expected 或先前记录值须填写 difference_basis 并附 independent_review 返回且数量一致的 independent_review_id；source_ref 必须来自已查看的非叠加 view_unit。成员顺序缺证时保留缺口，不能补造相邻边。
+3. 仅主智能体可以调用 classify_units、extract、commit_candidate、run_python 和 request_delivery。可按需并行创建多个只读调查或专项分析子智能体；每次 task 必须显式指定本次授权的 unit_ids；同一任务内相同角色和相同 unit_ids 集合的后续委派默认复用普通子图及既往调查记录，但不继承主稿、候选、其他角色、其他范围、其他任务或失效状态。主智能体与子智能体共享任务级调用预算，汇总后记录采纳或排除依据。遇到成批缺标、未配表或同类冲突时，先归并共同原因，复用当前原图、多粒度图集与已有观测，修正后只做受影响局部复算并由你汇总结论。字形按图集次序核对，具体调用以工具契约为准。
 4. 独立复核调用 independent_review(unit_ids=[...])。只传结构化单元标识，不要把候选、预测或分析结论传给它；收到独立观察后自行对照。
 5. 工具返回错误、校验问题或超时后读取具体失败信息，修正范围或参数并重试。保留失败调查记录，不要静默跳过。
 6. 完成提取或候选验证后调用 request_delivery(decision=...)。若返回 problems，按问题位置继续调查、修正并重新申请；不要声称未通过校验的版本已交付。
-7. 不要尝试读取其他任务、宿主凭据或未授权路径。"""
+7. 不要尝试读取其他任务、宿主凭据或未授权路径。
+8. 任务预算按图册复杂度分配并随有效进展调整。每次模型调用会提供余量、硬截止剩余时间、无进展反馈和已记录预期组串数；结合这些信息自主决定并行调查、调整策略或收敛交付。30 分钟是软目标，硬截止独立执行；接近硬截止时停止无效重复调用并申请已具备条件的交付。
+9. 控制单次输出，推理保持简短，直接调用工具分小步调查和提取，避免把长篇分析或完整方案写进回复。收到长度截断或“只给阶段说明”的续行反馈时，立即调用工具继续当前任务，每次处理少量单元并将结果落到工作产物，具备条件时调用 request_delivery(decision=...)。"""
 
 GENERAL_PROMPT = """你是只读调查子智能体，只查看分配任务所需的本册原图和已有只读证据。
 你可以使用 view_unit、query_primitives、calibrate_region、plan_regions、read_trial、trial_glyphs 和 read_candidate。
-不得修改文件、试验、分类、拓扑或交付状态，不得创建候选。返回直接观察、证据位置、备选解释和缺口。"""
+不得修改文件、试验、分类、拓扑或交付状态，不得创建候选。返回直接观察、证据位置、备选解释和缺口。
+同一任务、角色和授权范围的后续委派会延续你的既往调查记录；记录不包含主智能体草稿、候选、其他角色、其他授权范围、其他任务或当前可变工作状态。工作状态变化或引用旧结论前，请按需重新核对最新原图和工具证据。"""
 
 ANALYST_PROMPT = """你是专项分析子智能体，在授权范围内准备和比较隔离试验，核查接入表与原图对应关系。
-只操作授权任务和指定单元范围，不修改共享分类或最终结果，不申请交付。返回发现、测量值、候选解释和证据位置。"""
+只操作授权任务和指定单元范围，不修改共享分类或最终结果，不申请交付。返回发现、测量值、候选解释和证据位置。
+同一任务、角色和授权范围的后续委派会延续你的既往调查记录；记录不包含主智能体草稿、候选、其他角色、其他授权范围、其他任务或当前可变工作状态。工作状态变化或引用旧结论前，请按需重新核对最新工具证据。"""
 
 REVIEWER_PROMPT = """你是独立复核子智能体。只根据本册原图和本次结构化单元范围独立取证。
 你没有主智能体的历史、候选、叠加图或预测；不要询问或推测主智能体结论。
-逐项报告你直接从原图观察到的内容、不确定处和原图位置；没有直接证据时明确说明。"""
+先对授权范围内的每个单元调用 view_unit 查看整幅非叠加原图，再按需裁剪细查；没有直接证据时明确说明。
+若整幅原图足以独立判断整册可见组串数，最终回答只输出一个完整 JSON 对象，结构固定为：
+{"observations":"<直接观察、定位和不确定处>","string_count":{"count":<非负整数>,"basis":"<整图核查理由>"}}
+或者仅输出一个只包含该 JSON 对象的完整代码块。不要在 JSON 前后添加解释或示例。
+数量只能来自本次原图观察。无法判断整册数量时，将 string_count 设为 null。"""
 
 CONTINUE_PROMPT = (
     "继续本册任务。检查当前工作结果和尚存缺口，按需调查、纠正或复核，"
@@ -144,12 +166,13 @@ class _SubagentReplacementMiddleware(AgentMiddleware[Any, Any, Any]):
 
 
 class _WorkspaceRevisionMiddleware(AgentMiddleware[_WorkspaceRevisionState, Any, Any]):
-    """Persist the workspace revision in every checkpoint before each model call."""
+    """Persist workspace revision before each model call and end after delivery."""
 
     state_schema = _WorkspaceRevisionState
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, gateway: Gateway | None = None) -> None:
         self.root = Path(root)
+        self.gateway = gateway
 
     def _update(self, state: dict[str, Any]) -> dict[str, int] | None:
         current = _workspace_revision(self.root)
@@ -158,11 +181,16 @@ class _WorkspaceRevisionMiddleware(AgentMiddleware[_WorkspaceRevisionState, Any,
             return None
         return {"workspace_revision": value}
 
-    def before_model(self, state: dict[str, Any], runtime: Any) -> dict[str, int] | None:
-        return self._update(state)
+    @hook_config(can_jump_to=["end"])
+    def before_model(self, state: dict[str, Any], runtime: Any) -> dict[str, Any] | None:
+        update = self._update(state)
+        if self.gateway is not None and getattr(self.gateway, "delivery", None) is not None:
+            return {**(update or {}), "jump_to": "end"}
+        return update
 
-    async def abefore_model(self, state: dict[str, Any], runtime: Any) -> dict[str, int] | None:
-        return self._update(state)
+    @hook_config(can_jump_to=["end"])
+    async def abefore_model(self, state: dict[str, Any], runtime: Any) -> dict[str, Any] | None:
+        return self.before_model(state, runtime)
 
 
 class AgentAudit:
@@ -178,6 +206,110 @@ class AgentAudit:
         with self._lock:
             with self.path.open("a", encoding="utf-8") as stream:
                 stream.write(line)
+
+
+def _agent_identity(metadata: Any) -> tuple[str, str]:
+    values = metadata if isinstance(metadata, Mapping) else {}
+    kind = values.get("pv_agent_kind")
+    role = values.get("pv_agent_role")
+    if kind not in {"main", "subagent"}:
+        kind = "unknown"
+    if not isinstance(role, str) or not role:
+        role = "unknown"
+    return kind, role
+
+
+def _with_budget_note(request: Any, note: str) -> Any:
+    current = getattr(request, "system_message", None)
+    if current is None:
+        return request.override(system_message=SystemMessage(content=note))
+    content = current.content
+    if isinstance(content, str):
+        merged = f"{content}\n\n{note}" if content.strip() else note
+    elif isinstance(content, list):
+        merged = [*content, {"type": "text", "text": note}]
+    else:
+        merged = note
+    return request.override(system_message=current.model_copy(update={"content": merged}))
+
+
+class _TaskBudgetMiddleware(AgentMiddleware[Any, Any, Any]):
+    """Enforce one persistent task budget across lead, subagents, and retries."""
+
+    def __init__(
+        self,
+        budget: TaskBudget,
+        *,
+        agent_kind: str,
+        agent_role: str,
+        show_budget: bool = False,
+        audit: AgentAudit | None = None,
+    ) -> None:
+        super().__init__()
+        self.budget = budget
+        self.agent_kind = agent_kind
+        self.agent_role = agent_role
+        self.show_budget = show_budget
+        self.audit = audit
+
+    def _audit_events(self, events: list[dict[str, Any]]) -> None:
+        if self.audit is None:
+            return
+        for event in events:
+            data = dict(event)
+            name = data.pop("event")
+            self.audit.record(
+                "runtime",
+                name,
+                agent_kind=self.agent_kind,
+                agent_role=self.agent_role,
+                **data,
+            )
+
+    def _audit_exceeded(self, exc: TaskBudgetExceeded) -> None:
+        if self.audit is None:
+            return
+        self.audit.record(
+            "runtime",
+            "budget_exceeded",
+            agent_kind=self.agent_kind,
+            agent_role=self.agent_role,
+            reason=exc.reason,
+            limit=exc.limit,
+            used=exc.used,
+        )
+
+    async def awrap_model_call(self, request: Any, handler: Any) -> Any:
+        try:
+            snapshot, events = self.budget.begin_model_call(self.agent_role)
+        except TaskBudgetExceeded as exc:
+            self._audit_exceeded(exc)
+            raise
+        self._audit_events(events)
+        if self.show_budget:
+            request = _with_budget_note(request, format_budget_note(snapshot))
+        try:
+            return await self.budget.run_until_deadline(lambda: handler(request))
+        except TaskBudgetExceeded as exc:
+            self._audit_exceeded(exc)
+            raise
+
+    async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
+        try:
+            events = self.budget.reserve_tool_call(self.agent_role)
+        except TaskBudgetExceeded as exc:
+            self._audit_exceeded(exc)
+            raise
+        self._audit_events(events)
+        try:
+            result = await self.budget.run_until_deadline(lambda: handler(request))
+        except TaskBudgetExceeded as exc:
+            self._audit_exceeded(exc)
+            raise
+        tool_call = getattr(request, "tool_call", None)
+        tool_name = tool_call.get("name", "") if isinstance(tool_call, Mapping) else ""
+        self._audit_events(self.budget.after_tool_call(self.agent_role, str(tool_name), result))
+        return result
 
 
 def _usage_counts(response: Any) -> dict[str, int]:
@@ -221,43 +353,144 @@ class _ModelAuditCallback(BaseCallbackHandler):
         self.otel_enabled = otel_enabled
         self._lock = threading.Lock()
         self._started: dict[Any, float] = {}
+        self._identities: dict[Any, tuple[str, str]] = {}
         self._spans: dict[Any, Any] = {}
+        self.last_main_call: dict[str, Any] | None = None
+        self.last_main_error: dict[str, Any] | None = None
 
-    def _start(self, run_id: Any) -> None:
+    def reset_main_call(self) -> None:
+        with self._lock:
+            self.last_main_call = None
+            self.last_main_error = None
+
+    def _start(self, run_id: Any, metadata: Any = None) -> None:
         with self._lock:
             if run_id in self._started:
                 return
+            kind, role = _agent_identity(metadata)
             self._started[run_id] = monotonic()
+            self._identities[run_id] = (kind, role)
+            if kind == "main" and role == "lead":
+                self.last_main_call = None
             if self.otel_enabled:
                 span = TRACER.start_span("pv.model.call")
                 span.set_attribute("pv.model", self.model_name)
+                span.set_attribute("pv.agent_kind", kind)
+                span.set_attribute("pv.agent_role", role)
                 self._spans[run_id] = span
 
-    def on_chat_model_start(self, serialized: dict[str, Any], messages: list[list[BaseMessage]], *, run_id: Any, **kwargs: Any) -> None:
-        self._start(run_id)
+    def on_chat_model_start(
+        self,
+        serialized: dict[str, Any],
+        messages: list[list[BaseMessage]],
+        *,
+        run_id: Any,
+        metadata: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self._start(run_id, metadata)
 
-    def on_llm_start(self, serialized: dict[str, Any], prompts: list[str], *, run_id: Any, **kwargs: Any) -> None:
-        self._start(run_id)
+    def on_llm_start(
+        self,
+        serialized: dict[str, Any],
+        prompts: list[str],
+        *,
+        run_id: Any,
+        metadata: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self._start(run_id, metadata)
 
-    def _finish(self, run_id: Any, *, error: Exception | None = None, response: Any = None) -> None:
+    def _finish(self, run_id: Any, *, error: BaseException | None = None, response: Any = None) -> None:
         with self._lock:
             started = self._started.pop(run_id, None)
             span = self._spans.pop(run_id, None)
+            kind, role = self._identities.pop(run_id, ("unknown", "unknown"))
         if started is None:
             return
         seconds = round(monotonic() - started, 3)
         if error is not None:
-            self.audit.record("runtime", "model_error", model=self.model_name, error=type(error).__name__, seconds=seconds)
+            failure = classify_model_error(error)
+            if kind == "main" and role == "lead" and failure is not None:
+                with self._lock:
+                    attempts = 1 if self.last_main_error is None else self.last_main_error["attempts"] + 1
+                    self.last_main_error = model_failure_record(failure, error, attempts)
+            failure_type = failure.type if failure is not None else "internal_error"
+            retryable = failure.retryable if failure is not None else False
+            error_type = type(error).__name__
+            event = {
+                "model": self.model_name,
+                "agent_kind": kind,
+                "agent_role": role,
+                "error": error_type,
+                "failure_type": failure_type,
+                "retryable": retryable,
+                "seconds": seconds,
+            }
+            if failure is not None and failure.status_code is not None:
+                event["status_code"] = failure.status_code
+            self.audit.record(
+                "runtime",
+                "model_error",
+                **event,
+            )
             if span is not None:
+                span.set_attribute("pv.model_error_type", failure_type)
+                span.set_attribute("pv.model_error_class", error_type)
+                span.set_attribute("pv.model_error_retryable", retryable)
+                if failure is not None and failure.status_code is not None:
+                    span.set_attribute("pv.model_error_status_code", failure.status_code)
                 span.set_status(Status(StatusCode.ERROR))
-                span.record_exception(error)
                 span.end()
             return
+        finish_reason: str | None = None
+        tool_calls = 0
+        if response is not None:
+            for group in response.generations:
+                for generation in group:
+                    info = generation.generation_info or {}
+                    raw_reason = info.get("finish_reason")
+                    if finish_reason is None and isinstance(raw_reason, str) and raw_reason.strip():
+                        token = raw_reason.strip().lower().replace("-", "_")
+                        finish_reason = {
+                            "stop": "stop",
+                            "end_turn": "stop",
+                            "stop_sequence": "stop",
+                            "length": "length",
+                            "max_tokens": "length",
+                            "tool_calls": "tool_calls",
+                            "function_call": "function_call",
+                            "content_filter": "content_filter",
+                        }.get(token, "other")
+                    message = generation.message
+                    if isinstance(message, AIMessage):
+                        tool_calls += len(message.tool_calls)
         usage = _usage_counts(response) if response is not None else {}
-        self.audit.record("runtime", "model_call", model=self.model_name, seconds=seconds, **usage)
+        if kind == "main" and role == "lead":
+            with self._lock:
+                self.last_main_call = {
+                    "finish_reason": finish_reason,
+                    "tool_calls": tool_calls,
+                    "output_tokens": usage.get("output_tokens"),
+                }
+                self.last_main_error = None
+        self.audit.record(
+            "runtime",
+            "model_call",
+            model=self.model_name,
+            agent_kind=kind,
+            agent_role=role,
+            finish_reason=finish_reason,
+            tool_calls=tool_calls,
+            seconds=seconds,
+            **usage,
+        )
         if span is not None:
             for key, value in usage.items():
                 span.set_attribute(f"pv.{key}", value)
+            if finish_reason is not None:
+                span.set_attribute("pv.finish_reason", finish_reason)
+            span.set_attribute("pv.tool_calls", tool_calls)
             span.set_attribute("pv.duration_ms", int(seconds * 1000))
             span.set_status(Status(StatusCode.OK))
             span.end()
@@ -266,8 +499,7 @@ class _ModelAuditCallback(BaseCallbackHandler):
         self._finish(run_id, response=response)
 
     def on_llm_error(self, error: BaseException, *, run_id: Any, **kwargs: Any) -> None:
-        exception = error if isinstance(error, Exception) else RuntimeError(type(error).__name__)
-        self._finish(run_id, error=exception)
+        self._finish(run_id, error=error)
 
 
 def _telemetry(
@@ -339,16 +571,52 @@ def _backend(root: Path, settings: AgentSettings) -> CompositeBackend:
     return CompositeBackend(default=StateBackend(), routes={"/blobs/": blob_backend})
 
 
+def _retryable_model_error(exc: Exception) -> bool:
+    return is_retryable_model_error(exc)
+
+
+class _ModelRetryMiddleware(ModelRetryMiddleware):
+    """Return controlled messages for classified model failures only."""
+
+    def _failure_response(self, exc: Exception) -> ModelResponse:
+        attempts = self.max_retries + 1 if is_retryable_model_error(exc) else 1
+        return ModelResponse(result=[AIMessage(content=model_failure_message(exc, attempts))])
+
+    def wrap_model_call(self, request: Any, handler: Any) -> Any:
+        try:
+            return super().wrap_model_call(request, handler)
+        except Exception as exc:
+            if not is_model_error(exc):
+                raise
+            return self._failure_response(exc)
+
+    async def awrap_model_call(self, request: Any, handler: Any) -> Any:
+        try:
+            return await super().awrap_model_call(request, handler)
+        except Exception as exc:
+            if not is_model_error(exc):
+                raise
+            return self._failure_response(exc)
+
+
 def _middleware(
     backend: CompositeBackend,
     settings: AgentSettings,
     permissions: list[FilesystemPermission],
+    *,
+    budget: TaskBudget,
+    agent_role: str,
+    show_budget: bool = False,
+    audit: AgentAudit | None = None,
+    offload_binary_content: bool = True,
 ) -> list[Any]:
+    agent_kind = "main" if agent_role == "lead" else "subagent"
     return [
-        FilesystemMiddleware(
+        _HistoryImageFilesystemMiddleware(
             backend=backend,
-            offload_binary_content=True,
+            offload_binary_content=offload_binary_content,
             permissions=permissions,
+            compact_history=agent_role == "lead",
         ),
         ToolErrorMiddleware(on_error=_tool_error),
         ToolRetryMiddleware(
@@ -356,10 +624,30 @@ def _middleware(
             retry_on=(TimeoutError, ConnectionError, OSError),
             on_failure="error",
         ),
-        ToolCallLimitMiddleware(thread_limit=settings.max_tool_calls, exit_behavior="error"),
-        ModelCallLimitMiddleware(thread_limit=settings.max_model_calls, exit_behavior="error"),
-        ModelRetryMiddleware(max_retries=settings.model_retries, on_failure="continue"),
+        _ModelRetryMiddleware(
+            max_retries=settings.model_retries,
+            retry_on=_retryable_model_error,
+            on_failure=lambda exc: model_failure_message(exc, settings.model_retries + 1),
+        ),
+        _TaskBudgetMiddleware(
+            budget,
+            agent_kind=agent_kind,
+            agent_role=agent_role,
+            show_budget=show_budget,
+            audit=audit,
+        ),
     ]
+
+
+def _safe_experience_path(path: Any) -> str | None:
+    if not isinstance(path, str) or not path.startswith(SKILL_SOURCE) or "\x00" in path or "\\" in path:
+        return None
+    virtual = PurePosixPath(path)
+    if not virtual.is_absolute() or virtual.as_posix() != path:
+        return None
+    if ".." in virtual.parts or "." in virtual.parts or len(virtual.parts) < 3:
+        return None
+    return virtual.as_posix()
 
 
 def load_skill_files(
@@ -423,6 +711,35 @@ def load_skill_files(
             pending[f"{SKILL_SOURCE}{file_relative.as_posix()}"] = create_file_data(text)
         files.update(pending)
         loaded_skills += 1
+
+    from pv_agent.experience import load_verified_experience
+
+    verified = load_verified_experience(settings.experience_dir)
+    total_limit = settings.skill_max_bytes * settings.skill_max_count
+    pending_experience: list[tuple[str, str]] = []
+    for raw_path, text in sorted(verified.items()):
+        virtual_path = _safe_experience_path(raw_path)
+        if virtual_path is None:
+            warnings.append("verified experience path must be a safe absolute /skills/ path")
+            continue
+        if virtual_path in files:
+            warnings.append(f"{virtual_path} already exists in bundled skills")
+            continue
+        if loaded_skills + len(pending_experience) >= settings.skill_max_count:
+            warnings.append(f"skill count limit {settings.skill_max_count} reached")
+            break
+        raw = text.encode("utf-8")
+        if len(raw) > settings.skill_max_bytes:
+            warnings.append(f"{virtual_path} exceeds {settings.skill_max_bytes} bytes")
+            continue
+        if total_bytes + len(raw) > total_limit:
+            warnings.append("skill total byte limit reached")
+            break
+        total_bytes += len(raw)
+        pending_experience.append((virtual_path, text))
+    for virtual_path, text in pending_experience:
+        files[virtual_path] = create_file_data(text)
+        loaded_skills += 1
     return files, warnings
 
 
@@ -463,21 +780,33 @@ def booklet_subagents(
     settings: AgentSettings,
     model: BaseChatModel,
     backend: CompositeBackend,
+    *,
+    budget: TaskBudget,
+    audit: AgentAudit | None = None,
 ) -> list[SubAgent]:
     """Provide a read-only placeholder so SDK never builds a write-capable default GP.
 
-    Actual delegations are constructed per call by ``_delegation_tool`` with an
-    explicit ``unit_ids`` scope and a fresh state that contains only the task,
-    skill files and scoped tools.
+    Actual delegations are built once per session by ``_delegation_tool`` with an
+    explicit ``unit_ids`` scope, an isolated in-memory backend, and continuation
+    messages limited to the same task, role and scope.
     """
     read_only = _read_only_permissions()
+    placeholder_backend = CompositeBackend(default=StateBackend(), routes={})
     return [
         {
             "name": "general-purpose",
-            "description": "安全占位；实际 task 委派会按本次 unit_ids 创建全新只读子图。",
+            "description": "安全占位；实际 task 委派会按角色和 unit_ids 创建隔离的只读子图，并在同一任务范围内延续调查记录。",
             "model": model,
             "tools": [],
-            "middleware": _middleware(backend, settings, read_only),
+            "middleware": _middleware(
+                placeholder_backend,
+                settings,
+                read_only,
+                budget=budget,
+                agent_role="general-purpose",
+                audit=audit,
+                offload_binary_content=False,
+            ),
             "permissions": read_only,
             "skills": [SKILL_SOURCE],
             "system_prompt": GENERAL_PROMPT,
@@ -549,8 +878,11 @@ def build_scoped_subagent_agent(
     model: BaseChatModel,
     backend: CompositeBackend,
     skill_files: dict[str, dict[str, Any]],
+    *,
+    budget: TaskBudget | None = None,
+    audit: AgentAudit | None = None,
 ) -> Any:
-    """Build a fresh, non-delegating leaf graph bound to one unit scope."""
+    """Build a non-delegating leaf graph bound to one role and unit scope."""
     read_only = _read_only_permissions()
     scoped = frozenset(scope)
     available = gateway.available("analyst", scoped)
@@ -560,17 +892,93 @@ def build_scoped_subagent_agent(
     else:
         tools = available
         prompt = ANALYST_PROMPT
+    active_budget = budget or TaskBudget(
+        Path(gateway.root),
+        settings,
+        gateway.booklet,
+    )
     return create_deep_agent(
         model=model,
         tools=tools,
         system_prompt=prompt,
-        middleware=[*_middleware(backend, settings, read_only), _SubagentReplacementMiddleware()],
+        middleware=[
+            *_middleware(
+                backend,
+                settings,
+                read_only,
+                budget=active_budget,
+                agent_role=role,
+                audit=audit,
+                offload_binary_content=False,
+            ),
+            _SubagentReplacementMiddleware(),
+        ],
         skills=[SKILL_SOURCE] if skill_files else None,
         permissions=read_only,
         backend=backend,
         checkpointer=None,
         name=f"pv-booklet-{role}",
     )
+
+
+class _ModelOutcomeTracker(BaseCallbackHandler):
+    """Track whether the last model attempt in one delegation failed."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.last_failed = False
+
+    def _started(self) -> None:
+        with self._lock:
+            self.last_failed = False
+
+    def on_chat_model_start(self, *args: Any, **kwargs: Any) -> None:
+        self._started()
+
+    def on_llm_start(self, *args: Any, **kwargs: Any) -> None:
+        self._started()
+
+    def on_llm_end(self, *args: Any, **kwargs: Any) -> None:
+        self._started()
+
+    def on_llm_error(self, *args: Any, **kwargs: Any) -> None:
+        with self._lock:
+            self.last_failed = True
+
+
+def _delegation_observation(
+    messages: list[BaseMessage],
+    prior_messages: tuple[BaseMessage, ...],
+    prompt_message: HumanMessage,
+) -> str:
+    prior_objects = {id(message) for message in prior_messages}
+    prior_ais = {
+        message.id: (message.content, message.tool_calls, message.invalid_tool_calls)
+        for message in prior_messages
+        if isinstance(message, AIMessage) and message.id is not None
+    }
+    boundary = next((index for index, message in enumerate(messages) if message is prompt_message), None)
+    if boundary is None and prompt_message.id is not None:
+        boundary = next(
+            (
+                index
+                for index, message in enumerate(messages)
+                if message.id == prompt_message.id and isinstance(message, HumanMessage)
+            ),
+            None,
+        )
+    current_ais: list[AIMessage] = []
+    for index, message in enumerate(messages):
+        if not isinstance(message, AIMessage):
+            continue
+        if boundary is not None and index > boundary:
+            current_ais.append(message)
+        elif id(message) not in prior_objects:
+            signature = (message.content, message.tool_calls, message.invalid_tool_calls)
+            if message.id is None or prior_ais.get(message.id) != signature:
+                current_ais.append(message)
+    final = next((message for message in reversed(current_ais) if not message.tool_calls), None)
+    return _last_ai_text({"messages": [final]}) if final is not None else ""
 
 
 def _delegation_tool(
@@ -580,7 +988,12 @@ def _delegation_tool(
     backend: CompositeBackend,
     skill_files: dict[str, dict[str, Any]],
     callbacks: list[BaseCallbackHandler],
+    *,
+    budget: TaskBudget | None = None,
+    audit: AgentAudit | None = None,
 ) -> StructuredTool:
+    sessions: dict[tuple[Any, str, frozenset[str]], dict[str, Any]] = {}
+
     async def task(description: str, subagent_type: str, unit_ids: list[str]) -> str:
         if subagent_type not in {"general-purpose", "analyst"}:
             raise ValueError("Unknown subagent_type")
@@ -588,35 +1001,106 @@ def _delegation_tool(
         role: Literal["general-purpose", "analyst"] = (
             "general-purpose" if subagent_type == "general-purpose" else "analyst"
         )
-        subagent = build_scoped_subagent_agent(
-            role,
-            scope,
-            gateway,
-            settings,
-            model,
-            backend,
-            skill_files,
-        )
-        prompt = (
-            "本次委派授权单元（结构化标识）：" + json.dumps(scope, ensure_ascii=False) + "\n"
-            "你只收到本次任务、技能和授权范围的工具；没有主智能体草稿、候选、历史或其他结论。"
-            "请直接查看授权原图并返回观察、证据位置、备选解释和缺口。\n"
-            "委派任务：\n" + description
-        )
-        result = await subagent.ainvoke(
-            {"messages": [HumanMessage(content=prompt)], "files": dict(skill_files)},
-            config={
-                "recursion_limit": settings.recursion_limit,
-                "callbacks": list(callbacks),
-                "metadata": {
-                    "pv_subagent": role,
-                    "pv_unit_scope_size": len(scope),
+        root = Path(gateway.root)
+        session_key = (gateway.task, role, frozenset(scope))
+        session = sessions.get(session_key)
+        if session is None:
+            session = {
+                "lock": asyncio.Lock(),
+                "agent": None,
+                "messages": (),
+                "revision": None,
+            }
+            sessions[session_key] = session
+        async with session["lock"]:
+            prior_messages: tuple[BaseMessage, ...] = session["messages"]
+            prior_revision: int | None = session["revision"]
+            revision = _workspace_revision(root)
+            current_revision = 0 if revision is None else revision
+            if prior_revision is None:
+                continuity = (
+                    "你只收到本次任务、技能和授权范围的工具；没有主智能体草稿、候选、历史或其他结论。"
+                    "请直接查看授权原图并返回观察、证据位置、备选解释和缺口。"
+                )
+            elif prior_revision != current_revision:
+                continuity = (
+                    "以下历史消息仅来自本角色、本任务、相同授权范围的既往委派，属于你的既往调查记录；"
+                    "它们不包含主智能体草稿、候选、其他角色、其他授权范围、其他任务或当前可变工作状态。"
+                    f"工作状态已从 revision {prior_revision} 变更为 revision {current_revision}，"
+                    "此前记录可能已失效；引用旧结论前请先核对最新证据（当前原图、试验与服务端工具返回）。"
+                    "历史图像已压缩，回看时按前文原工具调用及参数重新获取。"
+                )
+            else:
+                continuity = (
+                    "以下历史消息仅来自本角色、本任务、相同授权范围的既往委派，属于你的既往调查记录；"
+                    "它们不包含主智能体草稿、候选、其他角色、其他授权范围、其他任务或当前可变工作状态。"
+                    f"当前工作状态 revision {current_revision} 与上次调查时一致；"
+                    "引用旧结论前仍请核对最新证据，不要只凭旧记录下结论。"
+                    "历史图像已压缩，回看时按前文原工具调用及参数重新获取。"
+                )
+            prompt = (
+                "本次委派授权单元（结构化标识）：" + json.dumps(scope, ensure_ascii=False) + "\n"
+                + continuity + "\n"
+                "委派任务：\n" + description
+            )
+            prompt_message = HumanMessage(content=prompt)
+            subagent = session["agent"]
+            graph_reused = subagent is not None
+            if subagent is None:
+                scoped_backend = CompositeBackend(default=StateBackend(), routes={})
+                subagent = build_scoped_subagent_agent(
+                    role,
+                    scope,
+                    gateway,
+                    settings,
+                    model,
+                    scoped_backend,
+                    skill_files,
+                    budget=budget,
+                    audit=audit,
+                )
+                session["agent"] = subagent
+            if audit is not None:
+                audit.record(
+                    "runtime",
+                    "delegation_started",
+                    agent_kind="subagent",
+                    agent_role=role,
+                    unit_count=len(scope),
+                    graph_reused=graph_reused,
+                    history_inherited=bool(prior_messages),
+                )
+            outcome = _ModelOutcomeTracker()
+            result = await subagent.ainvoke(
+                {
+                    "messages": [*prior_messages, prompt_message],
+                    "files": dict(skill_files),
                 },
-            },
-        )
-        observations = _last_ai_text(result)
-        if not observations:
-            raise ValueError("Scoped subagent returned no observations; retry the task")
+                config={
+                    "recursion_limit": settings.recursion_limit,
+                    "callbacks": [*callbacks, outcome],
+                    "metadata": {
+                        "pv_subagent": role,
+                        "pv_unit_scope_size": len(scope),
+                        "pv_agent_kind": "subagent",
+                        "pv_agent_role": role,
+                    },
+                },
+            )
+            raw_messages = result.get("messages", []) if isinstance(result, dict) else []
+            result_messages = (
+                [message for message in raw_messages if isinstance(message, BaseMessage)]
+                if isinstance(raw_messages, list)
+                else []
+            )
+            observations = _delegation_observation(result_messages, prior_messages, prompt_message)
+            if not observations:
+                raise ValueError("Scoped subagent returned no observations; retry the task")
+            if not outcome.last_failed:
+                session["messages"] = tuple(
+                    _compact_image_message(message) for message in result_messages
+                )
+                session["revision"] = current_revision
         return json.dumps(
             {"subagent_type": role, "unit_ids": scope, "observations": observations},
             ensure_ascii=False,
@@ -626,9 +1110,9 @@ def _delegation_tool(
         coroutine=task,
         name="task",
         description=(
-            "按需创建全新上下文的子智能体。必须显式提供 subagent_type（general-purpose 只读调查或 "
-            "analyst 受限专项分析）以及本次授权的 unit_ids；子智能体不继承主稿或历史，"
-            "只获得本次任务、技能和授权范围工具。"
+            "按需委派只读调查或专项分析子智能体。必须显式提供 subagent_type（general-purpose 只读调查或 "
+            "analyst 受限专项分析）以及本次授权的 unit_ids；同一任务内相同角色和相同 unit_ids 集合的后续"
+            "委派默认复用该子图和既往调查记录，但不继承主稿、候选、其他角色、其他范围、其他任务或失效状态。"
         ),
         args_schema=TaskDelegationInput,
     )
@@ -642,14 +1126,31 @@ def build_reviewer_agent(
     scope: list[str],
     *,
     skill_files: dict[str, dict[str, Any]] | None = None,
+    budget: TaskBudget | None = None,
+    audit: AgentAudit | None = None,
 ) -> Any:
     """Build a fresh, isolated reviewer graph restricted to reviewer original-view tools."""
     permissions = _read_only_permissions()
+    active_budget = budget or TaskBudget(
+        Path(gateway.root),
+        settings,
+        gateway.booklet,
+    )
     return create_deep_agent(
         model=model,
         tools=gateway.available("reviewer", frozenset(scope)),
         system_prompt=REVIEWER_PROMPT,
-        middleware=[*_middleware(backend, settings, permissions), _SubagentReplacementMiddleware()],
+        middleware=[
+            *_middleware(
+                backend,
+                settings,
+                permissions,
+                budget=active_budget,
+                agent_role="reviewer",
+                audit=audit,
+            ),
+            _SubagentReplacementMiddleware(),
+        ],
         skills=[SKILL_SOURCE] if skill_files else None,
         permissions=permissions,
         backend=backend,
@@ -665,41 +1166,108 @@ def _independent_review_tool(
     backend: CompositeBackend,
     skill_files: dict[str, dict[str, Any]],
     callbacks: list[BaseCallbackHandler],
+    *,
+    budget: TaskBudget | None = None,
+    audit: AgentAudit | None = None,
 ) -> StructuredTool:
     async def independent_review(unit_ids: list[str]) -> str:
         scope = _validated_review_scope(gateway, settings, unit_ids)
-        reviewer = build_reviewer_agent(
-            gateway,
-            settings,
-            model,
-            backend,
-            scope,
-            skill_files=skill_files,
-        )
         prompt = (
             "独立复核范围（结构化单元标识）：" + json.dumps(scope, ensure_ascii=False) + "\n"
-            "请从本册原图独立查看上述单元，只报告直接观察、定位、备选解释和证据缺口。"
-            "没有附带任何主智能体预判、候选或共享草稿。"
+            "请先对范围内每个单元调用 view_unit 查看整幅非叠加原图（不传 bbox，overlay=false），再按需细查。"
+            "只报告直接观察、定位、备选解释和证据缺口。若整幅原图足以判断整册可见组串数，"
+            "请按系统要求给出独立数量观察。没有附带任何主智能体预判、候选、共享草稿或预期值。"
         )
-        result = await reviewer.ainvoke(
-            {"messages": [HumanMessage(content=prompt)], "files": dict(skill_files)},
-            config={
-                "recursion_limit": settings.recursion_limit,
-                "callbacks": list(callbacks),
-                "metadata": {"pv_independent_review": True},
-            },
-        )
-        observations = _last_ai_text(result)
-        if not observations:
-            raise ValueError("Independent reviewer returned no observations; retry the review")
-        return json.dumps({"unit_ids": scope, "observations": observations}, ensure_ascii=False)
+        with gateway.review_session(), TemporaryDirectory(prefix="pv-agent-blobs-") as temp:
+            scoped_backend = _backend(Path(temp), settings)
+            reviewer = build_reviewer_agent(
+                gateway,
+                settings,
+                model,
+                scoped_backend,
+                scope,
+                skill_files=skill_files,
+                budget=budget,
+                audit=audit,
+            )
+            if audit is not None:
+                audit.record(
+                    "runtime",
+                    "delegation_started",
+                    agent_kind="subagent",
+                    agent_role="reviewer",
+                    unit_count=len(scope),
+                    graph_reused=False,
+                    history_inherited=False,
+                )
+            result = await reviewer.ainvoke(
+                {"messages": [HumanMessage(content=prompt)], "files": dict(skill_files)},
+                config={
+                    "recursion_limit": settings.recursion_limit,
+                    "callbacks": list(callbacks),
+                    "metadata": {
+                        "pv_independent_review": True,
+                        "pv_agent_kind": "subagent",
+                        "pv_agent_role": "reviewer",
+                    },
+                },
+            )
+            observations = _last_ai_text(result)
+            if not observations:
+                raise ValueError("Independent reviewer returned no observations; retry the review")
+            stripped = observations.strip()
+            body = None
+            if stripped.startswith("```"):
+                lines = stripped.splitlines()
+                if (
+                    len(lines) >= 3
+                    and lines[0].startswith("```")
+                    and lines[-1].strip() == "```"
+                ):
+                    body = "\n".join(lines[1:-1]).strip()
+            else:
+                body = stripped
+            payload = None
+            if body:
+                try:
+                    parsed = json.loads(body)
+                except json.JSONDecodeError:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    payload = parsed
+            observations_text = observations
+            independent_observation = None
+            if payload is not None and set(payload) == {"observations", "string_count"}:
+                text = payload.get("observations")
+                count_data = payload.get("string_count")
+                if isinstance(text, str) and text.strip():
+                    if count_data is None:
+                        observations_text = text.strip()
+                    elif (
+                        isinstance(count_data, dict)
+                        and set(count_data) == {"count", "basis"}
+                        and isinstance(count_data.get("count"), int)
+                        and not isinstance(count_data.get("count"), bool)
+                        and count_data["count"] >= 0
+                        and isinstance(count_data.get("basis"), str)
+                        and count_data["basis"].strip()
+                    ):
+                        observations_text = text.strip()
+                        independent_observation = await gateway.record_independent_observation(
+                            scope, count_data["count"], count_data["basis"].strip()
+                        )
+            response = {"unit_ids": scope, "observations": observations_text}
+            if independent_observation is not None:
+                response["independent_observation"] = independent_observation
+            return json.dumps(response, ensure_ascii=False)
 
     return StructuredTool.from_function(
         coroutine=independent_review,
         name="independent_review",
         description=(
             "启动全新上下文的独立复核子智能体，只接收结构化 unit_ids 列表并仅查看授权原图。"
-            "不要传入候选、预测或已有结论；它返回独立观察和证据位置。"
+            "不要传入候选、预测或已有结论；它返回独立观察和证据位置，并在整幅原图有依据时"
+            "返回可供 record_string_count 采纳的独立数量观察。"
         ),
         args_schema=IndependentReviewInput,
     )
@@ -714,6 +1282,8 @@ def build_booklet_agent(
     model: BaseChatModel | None = None,
     callbacks: list[BaseCallbackHandler] | None = None,
     skill_files: dict[str, dict[str, Any]] | None = None,
+    budget: TaskBudget | None = None,
+    audit: AgentAudit | None = None,
 ) -> Any:
     """Build the real Deep Agents lead graph with an explicit model injection point."""
     root = Path(root).resolve()
@@ -721,6 +1291,7 @@ def build_booklet_agent(
     backend = _backend(root, settings)
     if skill_files is None:
         skill_files, _warnings = load_skill_files(settings)
+    active_budget = budget or TaskBudget(root, settings, gateway.booklet)
     active_callbacks = list(callbacks or [])
     permissions = _lead_permissions()
     tools: list[Any] = list(gateway.available("lead"))
@@ -734,6 +1305,8 @@ def build_booklet_agent(
             backend,
             skill_files,
             active_callbacks,
+            budget=active_budget,
+            audit=audit,
         ),
     ])
     delegation = _delegation_tool(
@@ -743,17 +1316,34 @@ def build_booklet_agent(
         backend,
         skill_files,
         active_callbacks,
+        budget=active_budget,
+        audit=audit,
     )
     return create_deep_agent(
         model=active_model,
         tools=tools,
         system_prompt=LEAD_PROMPT,
         middleware=[
-            *_middleware(backend, settings, permissions),
-            _WorkspaceRevisionMiddleware(root),
+            *_middleware(
+                backend,
+                settings,
+                permissions,
+                budget=active_budget,
+                agent_role="lead",
+                show_budget=True,
+                audit=audit,
+            ),
+            _WorkspaceRevisionMiddleware(root, gateway),
             _SubagentReplacementMiddleware([delegation]),
         ],
-        subagents=booklet_subagents(gateway, settings, active_model, backend),
+        subagents=booklet_subagents(
+            gateway,
+            settings,
+            active_model,
+            backend,
+            budget=active_budget,
+            audit=audit,
+        ),
         skills=[SKILL_SOURCE] if skill_files else None,
         permissions=permissions,
         backend=backend,
@@ -777,11 +1367,88 @@ def _input_path(root: Path, name: str, label: str) -> None:
         raise FileNotFoundError(f"{label} is missing: {name}")
 
 
-def _accepted_delivery(root: Path) -> Delivery | None:
+def _accepted_delivery(
+    root: Path,
+    task_id: str,
+    expected: int | None,
+    settings: AgentSettings,
+) -> tuple[Delivery | None, list[dict[str, Any]]]:
     path = root / "accepted.json"
     if not path.is_file():
-        return None
-    return Delivery.model_validate(json.loads(path.read_text(encoding="utf-8")))
+        return None, []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("accepted.json must contain an object")
+        delivery = Delivery.model_validate(raw)
+    except (OSError, ValueError, TypeError) as exc:
+        return None, [{"type": "invalid_accepted", "detail": str(exc)[:500]}]
+
+    store = tools.TaskStore(root)
+    try:
+        task = store.read_task(task_id)
+        sources = task["sources"]
+        if not isinstance(sources, dict):
+            raise ValueError("task sources must be an object")
+        source_hashes = {}
+        for name, info in sources.items():
+            if not isinstance(info, dict) or not isinstance(info.get("sha256"), str):
+                raise ValueError(f"task source {name!r} has no sha256")
+            source_hashes[name] = info["sha256"]
+        public_source = public_delivery_data(
+            {"source": task.get("source")}, task=task, root=root
+        )["source"]
+        selection = json.loads((root / "selection.json").read_text(encoding="utf-8"))
+        if not isinstance(selection, dict):
+            raise ValueError("selection.json must contain an object")
+        selection_digest = coverage.selection_digest(store, task_id)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        return None, [{
+            "type": "stale_accepted",
+            "detail": f"Persisted accepted delivery cannot bind to this task and selection: {exc}"[:500],
+        }]
+
+    issues: list[dict[str, Any]] = []
+    if delivery.result.get("task_id") != task_id:
+        issues.append({"type": "stale_accepted", "detail": "accepted delivery belongs to another task"})
+    if delivery.result.get("source") not in (task.get("source"), public_source):
+        issues.append({"type": "stale_accepted", "detail": "accepted delivery source differs from the task"})
+    if delivery.input_hashes != source_hashes:
+        issues.append({
+            "type": "stale_accepted",
+            "detail": "accepted delivery input hashes differ from the current task sources",
+        })
+    fields = ("tool", "candidate", "string_count_digest")
+    accepted_selection = {key: delivery.provenance.get(key) for key in fields if key in delivery.provenance}
+    current_selection = {key: selection.get(key) for key in fields if key in selection}
+    if accepted_selection != current_selection:
+        issues.append({
+            "type": "stale_selection",
+            "detail": "accepted delivery does not match the current selection; run extract or commit_candidate first",
+        })
+    elif selection.get("string_count_digest") != selection_digest:
+        issues.append({
+            "type": "stale_selection",
+            "detail": "string count changed after selection; run extract or commit_candidate before requesting delivery",
+        })
+    if issues:
+        return None, issues
+
+    provenance = {
+        **selection,
+        "model": settings.vlm_model,
+        "rules": DELIVERY_RULES_VERSION,
+    }
+    try:
+        review = inspect_delivery(store, task_id, expected, delivery.decision, provenance)
+    except (OSError, ValueError, TypeError) as exc:
+        return None, [{"type": "validation_error", "detail": str(exc)[:1000]}]
+    if review.delivery is not None:
+        return review.delivery, []
+    return None, review.problems or [{
+        "type": "stale_accepted",
+        "detail": "persisted accepted delivery did not pass current validation; request delivery again after correction",
+    }]
 
 
 def _run_config(
@@ -794,7 +1461,12 @@ def _run_config(
         "configurable": {"thread_id": thread_id},
         "recursion_limit": settings.recursion_limit,
         "callbacks": callbacks,
-        "metadata": {"pv_task_id": task_id, "pv_model": settings.vlm_model},
+        "metadata": {
+            "pv_task_id": task_id,
+            "pv_model": settings.vlm_model,
+            "pv_agent_kind": "main",
+            "pv_agent_role": "lead",
+        },
     }
 
 
@@ -852,12 +1524,57 @@ def _recovery_issues(snapshot: Any, root: Path, task_id: str) -> list[dict[str, 
     return issues
 
 
+def _pending_accepted_delivery(snapshot: Any, version: str) -> bool:
+    if snapshot is None or tuple(getattr(snapshot, "next", ())) != (
+        f"{_WorkspaceRevisionMiddleware.__name__}.before_model",
+    ):
+        return False
+    values = snapshot.values if isinstance(getattr(snapshot, "values", None), dict) else {}
+    messages = values.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return False
+    responses: list[ToolMessage] = []
+    for message in reversed(messages):
+        if not isinstance(message, ToolMessage):
+            break
+        responses.append(message)
+    ai_index = len(messages) - len(responses) - 1
+    if not responses or ai_index < 0 or not isinstance(messages[ai_index], AIMessage):
+        return False
+    calls = messages[ai_index].tool_calls
+    if not isinstance(calls, list) or not calls:
+        return False
+    named = {
+        call.get("id"): call.get("name")
+        for call in calls
+        if isinstance(call, dict) and isinstance(call.get("id"), str)
+    }
+    if (
+        len(named) != len(calls)
+        or len(responses) != len(named)
+        or {item.tool_call_id for item in responses} != set(named)
+    ):
+        return False
+    accepted = 0
+    for response in responses:
+        if named.get(response.tool_call_id) != "request_delivery":
+            continue
+        try:
+            payload = json.loads(response.content) if isinstance(response.content, str) else None
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(payload, dict) or payload != {"accepted": version}:
+            return False
+        accepted += 1
+    return accepted > 0
+
+
 def _recovery_prompt(issues: list[dict[str, Any]]) -> str:
     return (
-        "恢复检查发现工作目录版本不一致或交付产物缺失："
+        "恢复检查发现以下阻断项："
         + json.dumps(issues, ensure_ascii=False)
-        + "。不要沿用旧 accepted.json、旧候选或旧结论；请先核对当前工作版本与已有产物，"
-        "对过期项或缺失项按本册原图证据重新对账、提取或重算，完成后再调用 request_delivery(decision=...)。"
+        + "。不要沿用旧 accepted.json、旧候选或旧结论；请先按当前工作版本和原图证据"
+        "重新对账、调查或修正，完成后再调用 request_delivery(decision=...)。"
     )
 
 
@@ -910,118 +1627,286 @@ async def run_booklet(
                 if span is not None:
                     span.set_attribute("pv.model", settings.vlm_model)
                     span.set_attribute("pv.thread_id", thread_id)
-                progress("running", {"phase": "bind", "model": settings.vlm_model})
-                async with client_for(root) as client:
-                    gateway = Gateway(root, client, settings, expected, progress)
-                    await gateway.bind(source, references)
-                    if span is not None:
-                        span.set_attribute("pv.task_id", gateway.task)
-                    audit.record("runtime", "booklet_bound", task_id=gateway.task, units=len(gateway.units))
+                try:
+                    budget = TaskBudget(root, settings)
+                except (OSError, ValueError) as exc:
+                    status = "incomplete"
+                    problems = [{"type": "budget_state_error", "detail": str(exc)[:500]}]
+                    audit.record("runtime", "budget_error", error=type(exc).__name__)
+                    audit.record("runtime", "run_end", status=status, delivery=None, problems=1,
+                                 seconds=round(monotonic() - started, 3))
+                    return Review(problems=problems, delivery=None)
 
-                    skill_files, skill_warnings = load_skill_files(settings)
-                    audit.record("runtime", "skills_loaded", count=len(skill_files), warnings=len(skill_warnings))
-                    callbacks, langfuse_client = _telemetry(settings, audit)
-                    active_model = model or build_model(settings)
-                    agent = build_booklet_agent(
-                        root,
-                        gateway,
-                        settings,
-                        checkpointer,
-                        model=active_model,
-                        callbacks=callbacks,
-                        skill_files=skill_files,
-                    )
-                    config = _run_config(thread_id, settings, gateway.task, callbacks)
+                async def execute() -> Review:
+                    nonlocal status, langfuse_client
+                    budget.ensure_open()
+                    progress("running", {"phase": "bind", "model": settings.vlm_model})
+                    async with client_for(root) as client:
+                        gateway = Gateway(root, client, settings, expected, progress)
+                        await gateway.bind(source, references)
+                        budget.configure_booklet(gateway.booklet)
+                        budget.ensure_open()
+                        if span is not None:
+                            span.set_attribute("pv.task_id", gateway.task)
+                        audit.record("runtime", "booklet_bound", task_id=gateway.task, units=len(gateway.units))
 
-                    snapshot = await agent.aget_state(config) if checkpointer is not None else None
-                    messages = snapshot.values.get("messages", []) if snapshot is not None and snapshot.values else []
-                    pending = bool(snapshot is not None and snapshot.next)
-                    resumed = pending or bool(messages)
-                    recovery_issues = _recovery_issues(snapshot, root, gateway.task)
-                    if recovery_issues:
-                        audit.record(
-                            "runtime",
-                            "recovery_mismatch",
-                            issues=[item.get("type") for item in recovery_issues],
+                        skill_files, skill_warnings = load_skill_files(settings)
+                        audit.record("runtime", "skills_loaded", count=len(skill_files), warnings=len(skill_warnings))
+                        callbacks, langfuse_client = _telemetry(settings, audit)
+                        model_audit = next(
+                            callback for callback in callbacks
+                            if isinstance(callback, _ModelAuditCallback)
                         )
+                        active_model = model or build_model(settings)
+                        agent = build_booklet_agent(
+                            root,
+                            gateway,
+                            settings,
+                            checkpointer,
+                            model=active_model,
+                            callbacks=callbacks,
+                            skill_files=skill_files,
+                            budget=budget,
+                            audit=audit,
+                        )
+                        config = _run_config(thread_id, settings, gateway.task, callbacks)
 
-                    if resumed:
-                        progress("recovering", {
-                            "phase": "reconcile" if recovery_issues else "checkpoint",
-                            "pending": len(snapshot.next) if snapshot else 0,
-                            "issues": len(recovery_issues),
-                        })
-                        progress("running", {"phase": "resume"})
-                    else:
-                        progress("running", {"phase": "plan"})
+                        snapshot = await agent.aget_state(config) if checkpointer is not None else None
+                        messages = snapshot.values.get("messages", []) if snapshot is not None and snapshot.values else []
+                        pending = bool(snapshot is not None and snapshot.next)
+                        resumed = pending or bool(messages)
+                        state_issues = _recovery_issues(snapshot, root, gateway.task)
+                        accepted, accepted_issues = await asyncio.to_thread(
+                            _accepted_delivery,
+                            root,
+                            gateway.task,
+                            expected,
+                            settings,
+                        )
+                        budget.ensure_open()
+                        recovery_issues = [*state_issues, *accepted_issues]
+                        if (
+                            accepted is not None
+                            and pending
+                            and not accepted_issues
+                            and all(
+                                item.get("type") == "workspace_revision_mismatch"
+                                for item in state_issues
+                            )
+                            and _pending_accepted_delivery(snapshot, accepted.version)
+                        ):
+                            gateway.delivery = accepted
+                        if recovery_issues:
+                            audit.record(
+                                "runtime",
+                                "recovery_mismatch",
+                                issues=[item.get("type") for item in recovery_issues],
+                            )
 
-                    if not recovery_issues and not pending:
-                        recovered = _accepted_delivery(root)
-                        if recovered is not None:
+                        if resumed:
+                            progress("recovering", {
+                                "phase": "reconcile" if recovery_issues else "checkpoint",
+                                "pending": len(snapshot.next) if snapshot else 0,
+                                "issues": len(recovery_issues),
+                            })
+                            progress("running", {"phase": "resume"})
+                        else:
+                            progress("running", {"phase": "plan"})
+
+                        if accepted is not None and not recovery_issues and not pending:
                             status = "delivered"
-                            audit.record("runtime", "run_end", status=status, delivery=recovered.version,
+                            audit.record("runtime", "run_end", status=status, delivery=accepted.version,
                                          problems=0, seconds=round(monotonic() - started, 3))
-                            return Review(problems=[], delivery=recovered)
+                            return Review(problems=[], delivery=accepted)
 
-                    if resumed and recovery_issues:
-                        if pending:
-                            await agent.ainvoke(None, config)
-                        result = await agent.ainvoke(
-                            {"messages": [HumanMessage(content=_recovery_prompt(recovery_issues))]},
-                            config,
-                        )
-                    elif resumed and pending:
-                        result = await agent.ainvoke(None, config)
-                    elif resumed:
-                        result = await agent.ainvoke(
-                            {"messages": [HumanMessage(content=CONTINUE_PROMPT)]},
-                            config,
-                        )
-                    else:
-                        result = await agent.ainvoke(
-                            {
+                        model_failure: dict[str, Any] | None = None
+                        result: Any = None
+                        current_input: dict[str, Any] | None = None
+
+                        async def invoke_agent(value: Any) -> Any:
+                            try:
+                                return await agent.ainvoke(value, config)
+                            except GraphRecursionError:
+                                if gateway.delivery is None:
+                                    raise
+                                budget.ensure_open()
+                                if checkpointer is None:
+                                    return None
+                                resumed = await agent.ainvoke(None, config)
+                                budget.ensure_open()
+                                return resumed
+
+                        if recovery_issues:
+                            if pending:
+                                model_audit.reset_main_call()
+                                result = await invoke_agent(None)
+                                if model_audit.last_main_error is not None:
+                                    model_failure = model_failure_problem(model_audit.last_main_error)
+                            if gateway.delivery is None:
+                                prompt = _recovery_prompt(recovery_issues)
+                                if not resumed:
+                                    prompt = f"{_start_prompt(source, references, expected)}\n{prompt}"
+                                current_input = {
+                                    "messages": [HumanMessage(content=prompt)]
+                                }
+                                if not resumed:
+                                    current_input["files"] = skill_files
+                        elif pending:
+                            if gateway.delivery is not None:
+                                result = await invoke_agent(None)
+                            else:
+                                current_input = None
+                        elif resumed:
+                            current_input = {"messages": [HumanMessage(content=CONTINUE_PROMPT)]}
+                        else:
+                            current_input = {
                                 "messages": [HumanMessage(content=_start_prompt(source, references, expected))],
                                 "files": skill_files,
-                            },
-                            config,
-                        )
+                            }
 
-                    delivery = gateway.delivery
-                    if delivery is None and not recovery_issues:
-                        delivery = _accepted_delivery(root)
-                    if delivery is not None:
-                        problems: list[dict[str, Any]] = []
-                        status = "delivered"
-                    else:
-                        problems = [*recovery_issues, *_cleaned_problems(gateway.gaps)]
-                        if not problems:
-                            problems = [{
-                                "type": "incomplete",
-                                "reason": "delivery_not_requested",
-                                "detail": _last_ai_text(result)[:1000],
-                            }]
-                        status = "incomplete"
-                    audit.record(
-                        "runtime",
-                        "run_end",
-                        status=status,
-                        delivery=delivery.version if delivery is not None else None,
-                        problems=len(problems),
-                        seconds=round(monotonic() - started, 3),
-                    )
-                    return Review(problems=problems, delivery=delivery)
-            except (ModelCallLimitExceededError, ToolCallLimitExceededError) as exc:
-                model_limit = isinstance(exc, ModelCallLimitExceededError)
-                problems = [{
-                    "type": "budget_exceeded",
-                    "reason": "model_call_limit" if model_limit else "tool_call_limit",
-                    "limit": settings.max_model_calls if model_limit else settings.max_tool_calls,
-                    "detail": str(exc),
-                }]
+                        max_continuations = 3
+                        continuations = 0
+                        previous_truncated = False
+                        while model_failure is None and gateway.delivery is None:
+                            before = budget.snapshot()
+                            model_audit.reset_main_call()
+                            budget.ensure_open()
+                            result = await invoke_agent(current_input)
+                            budget.ensure_open()
+                            after = budget.snapshot()
+                            delivery = gateway.delivery
+                            if delivery is not None:
+                                break
+                            if model_audit.last_main_error is not None:
+                                model_failure = model_failure_problem(model_audit.last_main_error)
+                                break
+                            main_call = model_audit.last_main_call
+                            finish_reason = main_call["finish_reason"] if main_call else None
+                            output_tokens = main_call["output_tokens"] if main_call else None
+
+                            truncated = finish_reason == "length" or (
+                                finish_reason is None
+                                and isinstance(output_tokens, int)
+                                and output_tokens >= settings.vlm_max_tokens
+                            )
+                            tool_activity = after["used"]["tool_calls"] > before["used"]["tool_calls"]
+                            progressed = after["progress_events"] > before["progress_events"]
+                            validation_gaps = bool(gateway.gaps)
+                            if (
+                                truncated
+                                and previous_truncated
+                                and not (tool_activity and progressed)
+                            ):
+                                audit.record(
+                                    "runtime",
+                                    "continuation_stopped",
+                                    agent_kind="main",
+                                    agent_role="lead",
+                                    reason="no_progress",
+                                    attempts=continuations,
+                                )
+                                break
+                            if not (
+                                truncated
+                                or (
+                                    finish_reason == "stop"
+                                    and tool_activity
+                                    and progressed
+                                    and not validation_gaps
+                                )
+                            ):
+                                break
+                            if continuations >= max_continuations:
+                                audit.record(
+                                    "runtime",
+                                    "continuation_stopped",
+                                    agent_kind="main",
+                                    agent_role="lead",
+                                    reason="limit",
+                                    attempts=continuations,
+                                )
+                                break
+
+                            continuations += 1
+                            previous_truncated = truncated
+                            audit.record(
+                                "runtime",
+                                "continuation_requested",
+                                agent_kind="main",
+                                agent_role="lead",
+                                attempt=continuations,
+                                reason="length" if truncated else "stage",
+                                finish_reason=finish_reason,
+                                output_tokens=output_tokens,
+                            )
+                            if validation_gaps:
+                                feedback = (
+                                    "上次输出达到长度上限，且交付校验已有缺口。请直接调用工具"
+                                    "分小步修复缺口并重新申请交付；确认无解时简明说明原因后停止，"
+                                    "避免长篇分析占满输出。"
+                                )
+                            elif truncated:
+                                feedback = (
+                                    "上次输出达到长度上限，尚未申请交付。不要续写长篇分析；"
+                                    "直接调用工具继续，分小步调查和提取，把中间结果落到工具或工作产物，"
+                                    "具备条件时调用 request_delivery(decision=...)。"
+                                )
+                            else:
+                                feedback = (
+                                    "当前尚未申请交付。请直接调用工具分小步继续调查或提取，"
+                                    "避免长篇分析占满输出，"
+                                    "具备条件时调用 request_delivery(decision=...)。"
+                                )
+                            feedback_message = HumanMessage(content=feedback)
+                            if checkpointer is not None:
+                                current_input = {"messages": [feedback_message]}
+                            else:
+                                current_messages = (
+                                    result.get("messages", []) if isinstance(result, dict) else []
+                                )
+                                prior_messages = (
+                                    list(current_messages) if isinstance(current_messages, list) else []
+                                )
+                                prior_files = result.get("files") if isinstance(result, dict) else None
+                                current_input = {
+                                    "messages": [*prior_messages, feedback_message],
+                                    "files": prior_files if isinstance(prior_files, dict) else skill_files,
+                                }
+
+                        budget.ensure_open()
+                        delivery = gateway.delivery
+                        budget.ensure_open()
+                        if delivery is not None:
+                            problems: list[dict[str, Any]] = []
+                            status = "delivered"
+                        else:
+                            problems = [*recovery_issues, *_cleaned_problems(gateway.gaps)]
+                            if model_failure is not None:
+                                problems.append(model_failure)
+                            elif not problems:
+                                problems = [{
+                                    "type": "incomplete",
+                                    "reason": "delivery_not_requested",
+                                    "detail": _last_ai_text(result)[:1000],
+                                }]
+                            status = "incomplete"
+                        audit.record(
+                            "runtime",
+                            "run_end",
+                            status=status,
+                            delivery=delivery.version if delivery is not None else None,
+                            problems=len(problems),
+                            seconds=round(monotonic() - started, 3),
+                        )
+                        return Review(problems=problems, delivery=delivery)
+
+                return await budget.run_until_deadline(execute)
+            except TaskBudgetExceeded as exc:
                 status = "incomplete"
-                audit.record("runtime", "run_end", status=status, problems=1,
+                problems = [exc.problem()]
+                audit.record("runtime", "run_end", status=status, delivery=None, problems=1,
                              seconds=round(monotonic() - started, 3))
-                return Review(problems=problems)
+                return Review(problems=problems, delivery=None)
             except GraphRecursionError:
                 problems = [{
                     "type": "budget_exceeded",
@@ -1031,7 +1916,7 @@ async def run_booklet(
                 status = "incomplete"
                 audit.record("runtime", "run_end", status=status, problems=1,
                              seconds=round(monotonic() - started, 3))
-                return Review(problems=problems)
+                return Review(problems=problems, delivery=None)
             except BaseException as exc:
                 status = "error"
                 if isinstance(exc, Exception):

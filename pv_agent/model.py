@@ -52,7 +52,10 @@ def model_parameters(settings: AgentSettings) -> dict[str, Any]:
         "api_base": base_url,
         "max_tokens": settings.vlm_max_tokens,
         "request_timeout": settings.vlm_timeout,
-        "max_retries": settings.vlm_max_retries,
+        # ChatLiteLLM passes max_retries to stop_after_attempt, so 1 is a single
+        # attempt. LiteLLM/OpenAI retries stay off; ModelRetryMiddleware owns them.
+        "max_retries": 1,
+        "model_kwargs": {"num_retries": 0},
         "use_responses_api": False,
     }
     if settings.vlm_api_key is not None:

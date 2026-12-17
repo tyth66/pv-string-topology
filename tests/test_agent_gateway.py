@@ -56,6 +56,13 @@ def _settings(**kwargs):
     return AgentSettings(_env_file=None, **kwargs)
 
 
+async def _review_count(gateway, unit_ids, count, basis):
+    with gateway.review_session():
+        for unit_id in unit_ids:
+            await gateway.invoke("reviewer", "view_unit", {"unit_id": unit_id}, set(unit_ids))
+        return await gateway.record_independent_observation(unit_ids, count, basis)
+
+
 def test_fastmcp_gateway_config_role_isolation_and_audit(tmp_path):
     _wiring_pdf(tmp_path / "book.pdf", ("Q1-01(2)", "Q2-01(2)"))
 
@@ -74,7 +81,7 @@ def test_fastmcp_gateway_config_role_isolation_and_audit(tmp_path):
             lead = {tool.name: tool for tool in gateway.available("lead")}
             reviewer = {tool.name: tool for tool in gateway.available("reviewer", {"P1"})}
             analyst = {tool.name: tool for tool in gateway.available("analyst", {"P1"})}
-            assert len(lead) == 16
+            assert len(lead) == 17
             assert set(reviewer) == {"view_unit", "query_primitives", "calibrate_region"}
             assert set(analyst) == {
                 "view_unit", "query_primitives", "calibrate_region", "plan_regions", "trial_regions",
@@ -82,6 +89,13 @@ def test_fastmcp_gateway_config_role_isolation_and_audit(tmp_path):
                 "validate_topology", "read_candidate",
             }
             assert "read_artifact" not in analyst and "extract" not in reviewer
+            assert "record_string_count" in lead
+            assert "record_string_count" not in analyst and "record_string_count" not in reviewer
+            record_schema = lead["record_string_count"].args_schema
+            assert set(record_schema["required"]) == {"count", "unit_id", "source_ref", "basis"}
+            assert "difference_basis" in record_schema["properties"]
+            assert "independent_review_id" in record_schema["properties"]
+            assert record_schema["additionalProperties"] is False
 
             extract = lead["extract"]
             schema = extract.args_schema
@@ -95,11 +109,18 @@ def test_fastmcp_gateway_config_role_isolation_and_audit(tmp_path):
             assert [block["type"] for block in view] == ["text", "image_url"]
             assert view[1]["image_url"]["url"].startswith("data:image/png;base64,")
             view_meta = json.loads(view[0]["text"])
+            assert view_meta["source_ref"]["coordinate_frame"] == "pdf_display_pt"
             assert view_meta["source_ref"]["unit_id"] == "P1"
 
             primitives = await reviewer["query_primitives"].ainvoke({"unit_id": "P1", "kind": "text"})
             assert isinstance(primitives, str)
-            assert json.loads(primitives)["records"][0]["text"] == "Q1-01(2)"
+            summary = json.loads(primitives)
+            assert summary["projection"] == "text_lines"
+            assert summary["records"][0][0] == "Q1-01(2)"
+            exact = json.loads(await reviewer["query_primitives"].ainvoke({
+                "unit_id": "P1", "kind": "text", "detail": True,
+            }))
+            assert exact["records"][0]["text"] == "Q1-01(2)"
 
             denied_overlay = await reviewer["view_unit"].ainvoke({"unit_id": "P1", "overlay": True})
             denied_unit = await reviewer["view_unit"].ainvoke({"unit_id": "P2"})
@@ -143,6 +164,7 @@ def test_write_tools_persist_files_revision_and_selection_before_progress(tmp_pa
     config = _pdf_config((1,))
     revision_path = tmp_path / "workspace_revision.json"
     revision_path.write_text(json.dumps({"revision": 7}), encoding="utf-8")
+    captured = {}
 
     async def exercise():
         events = []
@@ -170,11 +192,14 @@ def test_write_tools_persist_files_revision_and_selection_before_progress(tmp_pa
                 if (task_dir / "candidates").is_dir() else 0,
                 "selection": json.loads(selection.read_text(encoding="utf-8")) if selection.is_file() else None,
                 "result": (task_dir / "result" / "result.json").is_file(),
+                "preview_task_id": data.get("preview_task_id"),
+                "preview_invalidated": data.get("preview_invalidated"),
             })
 
         gateway.progress = progress
         async with gateway.client:
             await gateway.bind("book.pdf", {})
+            captured["task_id"] = gateway.task
             await gateway.invoke("lead", "view_unit", {"unit_id": "P1"}, gateway.units)
             await gateway.invoke("lead", "view_unit", {"unit_id": "P2"}, gateway.units)
             classified = json.loads(await gateway.invoke("lead", "classify_units", {"units": {
@@ -212,9 +237,403 @@ def test_write_tools_persist_files_revision_and_selection_before_progress(tmp_pa
         assert events[4]["candidate_inputs"] == 1
         assert events[5]["selection"] == {"tool": "extract", "candidate": None}
         assert events[5]["result"] is True
+        assert events[5]["preview_task_id"] == captured["task_id"]
+        assert events[5]["preview_invalidated"] is None
         assert events[6]["selection"] is None
         assert events[6]["result"] is False
+        assert events[6]["preview_task_id"] is None
+        assert events[6]["preview_invalidated"] is True
+        assert events[2]["preview_invalidated"] is True
+        assert all(event["preview_task_id"] is None and event["preview_invalidated"] is None
+                   for event in (events[0], events[1], events[3], events[4]))
         assert json.loads(revision_path.read_text(encoding="utf-8")) == {"revision": 14}
+
+    asyncio.run(exercise())
+
+
+def test_record_string_count_uses_actual_view_ref_revisions_and_freezes_delivery(tmp_path):
+    _wiring_pdf(tmp_path / "book.pdf")
+    captured = {}
+
+    async def exercise():
+        gateway = Gateway(tmp_path, client_for(tmp_path), _settings(), 1, lambda status, data: None)
+        async with gateway.client:
+            await gateway.bind("book.pdf", {})
+            lead = {tool.name: tool for tool in gateway.available("lead")}
+            record = lead["record_string_count"]
+            view = await lead["view_unit"].ainvoke({"unit_id": "P1"})
+            assert [block["type"] for block in view] == ["text", "image_url"]
+            meta = json.loads(view[0]["text"])
+            source_ref = meta["source_ref"]
+            assert source_ref["unit_id"] == "P1"
+
+            missing_view = await gateway.invoke("lead", "record_string_count", {
+                "count": 1,
+                "unit_id": "P2",
+                "source_ref": {**source_ref, "unit_id": "P2", "page": 2},
+                "basis": "not actually viewed",
+            }, gateway.units)
+            forged_ref = await gateway.invoke("lead", "record_string_count", {
+                "count": 1,
+                "unit_id": "P1",
+                "source_ref": {**source_ref, "bbox": [0, 0, 1, 1]},
+                "basis": "modified bounds",
+            }, gateway.units)
+            denied_role = await gateway.invoke("analyst", "record_string_count", {
+                "count": 1,
+                "unit_id": "P1",
+                "source_ref": source_ref,
+                "basis": "not the lead agent",
+            }, {"P1"})
+            outside_scope = await gateway.invoke("lead", "record_string_count", {
+                "count": 1,
+                "unit_id": "P1",
+                "source_ref": source_ref,
+                "basis": "outside assigned unit scope",
+            }, {"P2"})
+            assert all("error" in item for item in (missing_view, forged_ref, denied_role, outside_scope))
+
+            record_path = tmp_path / "runs" / gateway.task / "string_count.json"
+            assert not record_path.exists()
+            first = json.loads(await record.ainvoke({
+                "count": 1,
+                "unit_id": "P1",
+                "source_ref": source_ref,
+                "basis": "Whole-page wiring view shows one continuous string path through two modules.",
+            }))
+            stored_first = json.loads(record_path.read_text(encoding="utf-8"))
+            assert first["revision"] == 1
+            assert stored_first["revisions"][0]["source_ref"] == source_ref
+            assert stored_first["digest"] == first["digest"]
+
+            missing_difference = await gateway.invoke("lead", "record_string_count", {
+                "count": 2,
+                "unit_id": "P1",
+                "source_ref": source_ref,
+                "basis": "unexplained change",
+            }, gateway.units)
+            assert "difference_basis" in missing_difference["error"]
+            missing_review = await gateway.invoke("lead", "record_string_count", {
+                "count": 2,
+                "unit_id": "P1",
+                "source_ref": source_ref,
+                "basis": "unreviewed change",
+                "difference_basis": "The earlier recorded count missed the second visible string.",
+            }, gateway.units)
+            assert "independent_review_id" in missing_review["error"]
+            assert json.loads(record_path.read_text(encoding="utf-8")) == stored_first
+
+            review_two = await _review_count(
+                gateway, ["P1"], 2, "Independent full-page review sees two visible string paths."
+            )
+            revised = json.loads(await record.ainvoke({
+                "count": 2,
+                "unit_id": "P1",
+                "source_ref": source_ref,
+                "basis": "Checked a second visible string path on the same original view.",
+                "difference_basis": "The earlier recorded count missed the second visible string; the drawing shows two.",
+                "independent_review_id": review_two["observation_id"],
+            }))
+            review_one = await _review_count(
+                gateway, ["P1"], 1, "Independent full-page review sees one continuous string path."
+            )
+            restored = json.loads(await record.ainvoke({
+                "count": 1,
+                "unit_id": "P1",
+                "source_ref": source_ref,
+                "basis": "Rechecked the sole visible module pair and both cable endpoints.",
+                "difference_basis": "The apparent second path is only a cable continuation, so the drawing shows one string.",
+                "independent_review_id": review_one["observation_id"],
+            }))
+            assert (revised["previous_count"], revised["count"], revised["revision"]) == (1, 2, 2)
+            assert (restored["previous_count"], restored["count"], restored["revision"]) == (2, 1, 3)
+            assert revised["independent_review"]["observation_id"] == review_two["observation_id"]
+            assert restored["independent_review"]["observation_id"] == review_one["observation_id"]
+
+            await gateway.invoke("lead", "classify_units", {"units": {
+                "P1": {"decision": "extract", "roles": ["wiring"], "reason": "visible wiring page"},
+            }}, gateway.units)
+            config = _pdf_config()
+            await lead["extract"].ainvoke({"extraction_config": config})
+            topology = json.loads(await gateway.invoke(
+                "lead", "read_artifact", {"role": "topology"}, gateway.units))
+            route_id = topology["strings"][0]["route_id"]
+            completed = json.loads(await lead["extract"].ainvoke({
+                "extraction_config": {**config, "corrections": [{
+                    "type": "electrical",
+                    "region_id": "P1-R1",
+                    "route_id": route_id,
+                    "inverter_id": "INV-A",
+                    "mppt": "MPPT1",
+                    "terminal": "PV1",
+                    "basis": "read the visible device labels",
+                    "source_ref": source_ref,
+                }]},
+            }))
+            assert completed["status"] == "completed"
+            delivery = await gateway.request_delivery("selected the verified station")
+            assert "accepted" in delivery
+            accepted = json.loads((tmp_path / "accepted.json").read_text(encoding="utf-8"))
+            assert accepted["provenance"]["effective_expected"] == 1
+            assert accepted["provenance"]["string_count"]["revisions"][-1]["count"] == 1
+            assert accepted["provenance"]["string_count"]["digest"] == restored["digest"]
+
+            frozen_record = record_path.read_bytes()
+            frozen_accepted = (tmp_path / "accepted.json").read_bytes()
+            frozen_revision = json.loads((tmp_path / "workspace_revision.json").read_text(encoding="utf-8"))
+            blocked_record = await gateway.invoke("lead", "record_string_count", {
+                "count": 2,
+                "unit_id": "P1",
+                "source_ref": source_ref,
+                "basis": "late change",
+                "difference_basis": "late conflict",
+            }, gateway.units)
+            blocked_classify = await gateway.invoke("lead", "classify_units", {"units": {
+                "P1": {"decision": "extract", "roles": ["wiring"], "reason": "late change"},
+            }}, gateway.units)
+            blocked_python = await gateway.run_python("print('late')", {})
+            assert "frozen" in blocked_record["error"]
+            assert "frozen" in blocked_classify["error"]
+            assert "frozen" in blocked_python["error"]
+            assert record_path.read_bytes() == frozen_record
+            assert (tmp_path / "accepted.json").read_bytes() == frozen_accepted
+            assert json.loads((tmp_path / "workspace_revision.json").read_text(encoding="utf-8")) == frozen_revision
+            captured["task"] = gateway.task
+
+        recovered = Gateway(tmp_path, client_for(tmp_path), _settings(), 1, lambda status, data: None)
+        async with recovered.client:
+            await recovered.bind("book.pdf", {})
+            assert recovered.task == captured["task"]
+            saved = json.loads((tmp_path / "runs" / recovered.task / "string_count.json").read_text(encoding="utf-8"))
+            assert saved["revisions"][-1]["count"] == 1
+
+    asyncio.run(exercise())
+
+
+def test_independent_review_count_uses_only_current_review_full_views(tmp_path):
+    _wiring_pdf(tmp_path / "book.pdf")
+
+    async def exercise():
+        gateway = Gateway(tmp_path, client_for(tmp_path), _settings(), 1, lambda status, data: None)
+        async with gateway.client:
+            await gateway.bind("book.pdf", {})
+            first = await _review_count(
+                gateway, ["P1"], 1, "First independent full-page review counts one string."
+            )
+            assert first["views"][0]["full"] is True
+            assert first["views"][0]["review_session"] == first["review_session"]
+
+            with pytest.raises(ValueError, match="active reviewer session"):
+                await gateway.record_independent_observation(
+                    ["P1"], 1, "No independent review session is active."
+                )
+
+            with gateway.review_session():
+                with pytest.raises(ValueError, match="full non-overlay view"):
+                    await gateway.record_independent_observation(
+                        ["P1"], 1, "This session did not view the original again."
+                    )
+
+            with gateway.review_session():
+                await gateway.invoke(
+                    "reviewer",
+                    "view_unit",
+                    {"unit_id": "P1", "bbox": [0, 0, 20, 20]},
+                    {"P1"},
+                )
+                with pytest.raises(ValueError, match="full non-overlay view"):
+                    await gateway.record_independent_observation(
+                        ["P1"], 1, "A cropped view is not full-page count evidence."
+                    )
+
+            second = await _review_count(
+                gateway, ["P1"], 1, "Second independent full-page review counts one string."
+            )
+            assert second["observation_id"] != first["observation_id"]
+            assert second["review_session"] != first["review_session"]
+            assert second["views"][0]["review_session"] == second["review_session"]
+
+    asyncio.run(exercise())
+
+
+def test_count_revision_invalidates_selection_until_reselected(tmp_path):
+    _wiring_pdf(tmp_path / "book.pdf")
+
+    async def exercise():
+        gateway = Gateway(tmp_path, client_for(tmp_path), _settings(), 1, lambda status, data: None)
+        async with gateway.client:
+            await gateway.bind("book.pdf", {})
+            lead = {tool.name: tool for tool in gateway.available("lead")}
+            view = await lead["view_unit"].ainvoke({"unit_id": "P1"})
+            source_ref = json.loads(view[0]["text"])["source_ref"]
+            await lead["record_string_count"].ainvoke({
+                "count": 1,
+                "unit_id": "P1",
+                "source_ref": source_ref,
+                "basis": "Whole-page wiring view shows one continuous string path.",
+            })
+            await lead["classify_units"].ainvoke({"units": {
+                "P1": {"decision": "extract", "roles": ["wiring"], "reason": "visible wiring page"},
+            }})
+            config = _pdf_config()
+            await lead["extract"].ainvoke({"extraction_config": config})
+            topology = json.loads(await lead["read_artifact"].ainvoke({"role": "topology"}))
+            route_id = topology["strings"][0]["route_id"]
+
+            review_two = await _review_count(
+                gateway, ["P1"], 2, "Independent full-page review counts two visible paths."
+            )
+            await lead["record_string_count"].ainvoke({
+                "count": 2,
+                "unit_id": "P1",
+                "source_ref": source_ref,
+                "basis": "Checked two visible string paths on the original page.",
+                "difference_basis": "The earlier count missed the second visible path.",
+                "independent_review_id": review_two["observation_id"],
+            })
+            stale = await gateway.request_delivery("selected before count revision")
+            assert stale["problems"][0]["type"] == "stale_selection"
+
+            review_one = await _review_count(
+                gateway, ["P1"], 1, "Fresh independent full-page review counts one visible path."
+            )
+            await lead["record_string_count"].ainvoke({
+                "count": 1,
+                "unit_id": "P1",
+                "source_ref": source_ref,
+                "basis": "Rechecked the page and confirmed one continuous string path.",
+                "difference_basis": "The apparent second path continues the same string and is not a second string.",
+                "independent_review_id": review_one["observation_id"],
+            })
+            still_stale = await gateway.request_delivery("old selection after restoring count")
+            assert still_stale["problems"][0]["type"] == "stale_selection"
+
+            completed = json.loads(await lead["extract"].ainvoke({
+                "extraction_config": {**config, "corrections": [{
+                    "type": "electrical",
+                    "region_id": "P1-R1",
+                    "route_id": route_id,
+                    "inverter_id": "INV-A",
+                    "mppt": "MPPT1",
+                    "terminal": "PV1",
+                    "basis": "read the visible device labels",
+                    "source_ref": source_ref,
+                }]},
+            }))
+            assert completed["status"] == "completed"
+            accepted = await gateway.request_delivery("reselected after count revision")
+            assert "accepted" in accepted
+
+    asyncio.run(exercise())
+
+
+def test_independent_review_count_requires_complete_structured_reply(tmp_path, monkeypatch):
+    runtime = pytest.importorskip("pv_agent.runtime")
+    AIMessage = pytest.importorskip("langchain_core.messages").AIMessage
+    _wiring_pdf(tmp_path / "book.pdf")
+
+    payload = {
+        "observations": "The full original page shows one visible string path.",
+        "string_count": {
+            "count": 1,
+            "basis": "The whole original page shows one continuous string path.",
+        },
+    }
+    exact_json = json.dumps(payload, ensure_ascii=False)
+    fenced_json = "```json\n" + json.dumps(payload, ensure_ascii=False, indent=2) + "\n```"
+    prose_json = "图纸说明示例：" + exact_json + "。这只是举例，不作为计数。"
+    prose_fenced = "复核记录如下：\n" + fenced_json + "\n以上仅引用说明，不作为结构化计数。"
+    invalid_count = json.dumps({
+        "observations": "示例文字",
+        "string_count": {"count": True, "basis": "不是合法计数"},
+    }, ensure_ascii=False)
+    replies = iter([
+        (prose_json, True),
+        (prose_fenced, True),
+        (invalid_count, True),
+        (exact_json, True),
+        (fenced_json, True),
+        (exact_json, False),
+    ])
+
+    class FakeReviewer:
+        def __init__(self, gateway, text, should_view):
+            self.gateway = gateway
+            self.text = text
+            self.should_view = should_view
+
+        async def ainvoke(self, state, config=None):
+            if self.should_view:
+                await self.gateway.invoke("reviewer", "view_unit", {"unit_id": "P1"}, {"P1"})
+            return {"messages": [AIMessage(content=self.text)]}
+
+    def fake_build_reviewer_agent(gateway, *args, **kwargs):
+        text, should_view = next(replies)
+        return FakeReviewer(gateway, text, should_view)
+
+    monkeypatch.setattr(runtime, "build_reviewer_agent", fake_build_reviewer_agent)
+
+    async def exercise():
+        gateway = Gateway(tmp_path, client_for(tmp_path), _settings(), 1, lambda status, data: None)
+        async with gateway.client:
+            await gateway.bind("book.pdf", {})
+            review = runtime._independent_review_tool(
+                gateway, gateway.settings, object(), object(), {}, []
+            )
+            for text in (prose_json, prose_fenced, invalid_count):
+                response = json.loads(await review.ainvoke({"unit_ids": ["P1"]}))
+                assert "independent_observation" not in response
+                assert response["observations"] == text
+
+            accepted = json.loads(await review.ainvoke({"unit_ids": ["P1"]}))
+            assert accepted["observations"] == payload["observations"]
+            assert accepted["independent_observation"]["count"] == 1
+
+            fenced = json.loads(await review.ainvoke({"unit_ids": ["P1"]}))
+            assert fenced["observations"] == payload["observations"]
+            assert fenced["independent_observation"]["count"] == 1
+            assert (
+                fenced["independent_observation"]["observation_id"]
+                != accepted["independent_observation"]["observation_id"]
+            )
+
+            evidence = json.loads(
+                (tmp_path / "runs" / gateway.task / "independent_review.json").read_text(encoding="utf-8")
+            )
+            assert len(evidence["observations"]) == 2
+
+            with pytest.raises(ValueError, match="full non-overlay view"):
+                await review.ainvoke({"unit_ids": ["P1"]})
+
+    asyncio.run(exercise())
+
+
+def test_record_string_count_accepts_multi_page_reference_evidence(tmp_path):
+    _wiring_pdf(tmp_path / "book.pdf", ("Q1-01(2)", "Q2-01(2)"))
+    _wiring_pdf(tmp_path / "reference.pdf", ("Q3-01(2)",))
+
+    async def exercise():
+        gateway = Gateway(tmp_path, client_for(tmp_path), _settings(), None, lambda status, data: None)
+        async with gateway.client:
+            await gateway.bind("book.pdf", {"reference": "reference.pdf"})
+            lead = {tool.name: tool for tool in gateway.available("lead")}
+            reference_id = next(unit_id for unit_id in gateway.units if unit_id.startswith("ref"))
+            views = {}
+            for unit_id in ("P1", reference_id, "P2"):
+                blocks = await lead["view_unit"].ainvoke({"unit_id": unit_id})
+                views[unit_id] = json.loads(blocks[0]["text"])["source_ref"]
+            assert views[reference_id]["source_id"] == "reference"
+            record = lead["record_string_count"]
+            for index, (unit_id, source_ref) in enumerate(views.items(), 1):
+                result = json.loads(await record.ainvoke({
+                    "count": 2,
+                    "unit_id": unit_id,
+                    "source_ref": source_ref,
+                    "basis": f"Visible whole-booklet path and reference check on {unit_id} show two strings.",
+                }))
+                assert result["revision"] == index
+            saved = json.loads((tmp_path / "runs" / gateway.task / "string_count.json").read_text(encoding="utf-8"))
+            assert [item["unit_id"] for item in saved["revisions"]] == ["P1", reference_id, "P2"]
 
     asyncio.run(exercise())
 

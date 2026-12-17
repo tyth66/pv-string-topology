@@ -1,16 +1,23 @@
 """Reproduce the working station and freeze exactly the evidence accepted for release."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from math import isfinite
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel
 
 from pv_topology import tools
-from pv_topology.contracts import issue_can_defer
+from pv_topology.contracts import (
+    ISSUE_CANDIDATE_FIELDS, issue_can_defer, validate_unresolved_candidates,
+)
 from pv_topology.extract.region_extraction import fingerprint
-from pv_topology.tools.evidence import _validate_evidence
+from pv_topology.tools.evidence import _reference_unit, _source_matches, _validate_evidence
 from pv_topology.tools.regions import source_errors
+from pv_topology.workflow.units import view_matches_unit
+
+from . import coverage as string_count_coverage
 
 
 class Delivery(BaseModel):
@@ -35,7 +42,9 @@ class Review:
 
 
 _RELATIONS = (("inverter", "inverter_id"), ("mppt", "mppt"), ("terminal", "terminal"))
-_CANDIDATE_FIELDS = ("candidate_mppts", "candidate_terminals", "candidate_inverter_ids", "candidate_counts")
+_LOCATOR_FIELDS = ("source_id", "unit_id", "region_id", "page", "layout", "coordinate_frame", "bbox")
+_ACCESS_ROW_REF_FIELDS = ("label_source_ref", "mppt_source_ref", "terminal_source_ref",
+                          "count_source_ref", "row_source_ref")
 
 
 def _issue_problem(issue, detail):
@@ -45,13 +54,27 @@ def _issue_problem(issue, detail):
     }
 
 
-def _check_candidates(issue, problems):
+def _check_candidates(issue, problems, decision=None):
     kind = issue.get("type")
-    present = [field for field in _CANDIDATE_FIELDS if field in issue]
+    present = [field for field in (*ISSUE_CANDIDATE_FIELDS.values(), "candidate_counts") if field in issue]
     for field in present:
         value = issue.get(field)
         if not isinstance(value, list) or not value or any(item in (None, "") for item in value):
             problems.append(_issue_problem(issue, f"{field} must keep supported candidate values"))
+    if decision is not None:
+        try:
+            submitted = validate_unresolved_candidates(kind, decision)
+        except ValueError as error:
+            problems.append(_issue_problem(issue, str(error)))
+        else:
+            if submitted:
+                field, values = submitted
+                if field not in issue:
+                    problems.append(_issue_problem(
+                        issue, f"unresolved issue is missing {field} from the submitted decision"))
+                elif issue.get(field) != values:
+                    problems.append(_issue_problem(
+                        issue, f"saved {field} does not match the submitted unresolved decision"))
     if kind == "access_table_conflict":
         if not present or not any(isinstance(issue.get(field), list) and issue[field] for field in present):
             problems.append(_issue_problem(issue, "access_table_conflict must preserve candidate values"))
@@ -104,9 +127,19 @@ def _check_corrections(plan, issues_doc, problems):
                     or (status == "confirmed" and not change.get("source_ref"))):
                 problems.append({**target, "detail": "invalid graded electrical correction"})
         elif kind == "route":
-            members = bool(change.get("ordered_module_ids")) != bool(change.get("member_ids"))
+            ordered, members = change.get("ordered_module_ids"), change.get("member_ids")
+            lists_valid = all(value is None or isinstance(value, list) for value in (ordered, members))
+            ordered = ordered if isinstance(ordered, list) else []
+            members = members if isinstance(members, list) else []
+            selected = ordered or members
+            one_list = bool(ordered) != bool(members)
+            status = change.get("status")
+            status_valid = ((bool(ordered) and status in (None, "traced", "inferred"))
+                            or (bool(members) and status in (None, "membership_only")))
             direction = change.get("direction_basis")
-            if (not members or not isinstance(basis, str) or not basis.strip()
+            if (not lists_valid or not one_list or not status_valid
+                    or not all(isinstance(module_id, str) and module_id for module_id in selected)
+                    or not isinstance(basis, str) or not basis.strip()
                     or (direction is not None and direction not in {"canonical", "inferred_polarity", "verified_polarity"})
                     or (direction == "verified_polarity" and not change.get("source_ref"))):
                 problems.append({**target, "detail": "invalid route correction"})
@@ -178,7 +211,7 @@ def _check_issues(plan, issues_doc, result, topology, problems):
             problems.append(_issue_problem(issue, f"invalid checked_refs: {error}"))
             continue
         before = len(problems)
-        _check_candidates(issue, problems)
+        _check_candidates(issue, problems, decision)
         if resolution_matches and len(problems) == before:
             resolved[issue_id] = issue
     return resolved
@@ -406,17 +439,222 @@ def _check_relation_issues(topology, issues_doc, problems):
                 matched = any(issue.get("type") == f"missing_{name}" and issue.get("string_id") == sid
                               for issue in owned)
                 if not matched:
-                    candidate = {"mppt": "candidate_mppts", "terminal": "candidate_terminals",
-                                 "inverter": "candidate_inverter_ids"}[name]
+                    candidate = ISSUE_CANDIDATE_FIELDS[f"missing_{name}"]
                     matched = any(issue.get(candidate) for issue in owned)
             if not matched:
                 problems.append({"type": "invalid_relation", "field": name, "string_id": sid,
                                  "detail": "unresolved field has no reviewed issue"})
 
 
+def _bbox(value):
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        return None
+    try:
+        box = [float(item) for item in value]
+    except (TypeError, ValueError):
+        return None
+    if not all(isfinite(item) for item in box) or box[0] >= box[2] or box[1] >= box[3]:
+        return None
+    return box
+
+
+def _locator(plan_region, reference=None):
+    source = {}
+    if isinstance(plan_region, dict):
+        source.update({key: plan_region.get(key) for key in _LOCATOR_FIELDS
+                       if key != "bbox" and plan_region.get(key) is not None})
+    if isinstance(reference, dict):
+        source.update({key: reference.get(key) for key in _LOCATOR_FIELDS
+                       if reference.get(key) is not None})
+    box = _bbox(source.get("bbox"))
+    if box is None:
+        source.pop("bbox", None)
+    else:
+        source["bbox"] = box
+    if source.get("coordinate_frame") is None:
+        source["coordinate_frame"] = "pdf_display_pt" if source.get("page") is not None else "drawing_xy"
+    return {key: source[key] for key in _LOCATOR_FIELDS if source.get(key) is not None}
+
+
+def _covers(outer, inner, tolerance=1e-6):
+    return (outer[0] <= inner[0] + tolerance and outer[1] <= inner[1] + tolerance
+            and outer[2] >= inner[2] - tolerance and outer[3] >= inner[3] - tolerance)
+
+
+def _clip_box(box, bounds):
+    clipped = [max(box[0], bounds[0]), max(box[1], bounds[1]),
+               min(box[2], bounds[2]), min(box[3], bounds[3])]
+    return clipped if clipped[0] < clipped[2] and clipped[1] < clipped[3] else None
+
+
+def _unit_box(ledger, unit_id):
+    if unit_id is None:
+        return None
+    unit = next((item for item in ledger.get("units") or []
+                 if isinstance(item, dict) and item.get("unit_id") == unit_id), None)
+    return _bbox(((unit or {}).get("signals") or {}).get("bounds"))
+
+
+def _decision_view_covers(ledger, target_ref, decision):
+    """Return whether a recorded view covers the target, or None when it cannot be located."""
+    target_box = _bbox(target_ref.get("bbox"))
+    unit_id = _reference_unit(ledger, target_ref)
+    if target_box is None or unit_id is None:
+        return None
+    unit_box = _unit_box(ledger, unit_id)
+    require_crop = unit_box is not None and not _covers(target_box, unit_box)
+    scope = {key: value for key, value in target_ref.items() if key != "bbox"}
+    references = decision.get("checked_refs") if isinstance(decision, dict) else None
+    if not isinstance(references, list):
+        return False
+    views = [view for view in ledger.get("views") or [] if isinstance(view, dict)]
+    for reference in references:
+        if not isinstance(reference, dict):
+            continue
+        box = _bbox(reference.get("bbox"))
+        if box is None or not _covers(box, target_box):
+            continue
+        for view in views:
+            if view.get("overlay") is not False:
+                continue
+            if not view_matches_unit(ledger, view, unit_id):
+                continue
+            if _source_matches(view, scope) and _source_matches(view, reference):
+                if require_crop:
+                    view_box = _bbox((view.get("source_ref") or {}).get("bbox"))
+                    effective = _clip_box(view_box, unit_box) if view_box is not None else None
+                    if (effective is None or not _covers(effective, target_box)
+                            or _covers(effective, unit_box)):
+                        continue
+                return True
+    return False
+
+
+def _access_row_for_issue(issue, rows):
+    row_id = issue.get("row_id")
+    if isinstance(row_id, str) and row_id:
+        return next((row for row in rows if row.get("row_id") == row_id), None)
+    string_id, group = issue.get("string_id"), issue.get("group_id")
+    if isinstance(string_id, str) and string_id:
+        matches = [row for row in rows if row.get("string_id") == string_id
+                   and (group is None or row.get("group_id") == group)]
+        if len(matches) == 1:
+            return matches[0]
+    return None
+
+
+def _access_row_reference(row, unit_box, fallback=None):
+    source = row.get("source_ref") if isinstance(row.get("source_ref"), dict) else None
+    source_box = _bbox((source or {}).get("bbox"))
+    if source_box is not None and (unit_box is None or not _covers(source_box, unit_box)):
+        return source
+    for field in _ACCESS_ROW_REF_FIELDS:
+        candidate = row.get(field)
+        box = _bbox((candidate or {}).get("bbox")) if isinstance(candidate, dict) else None
+        if box is not None and (unit_box is None or not _covers(box, unit_box)):
+            return candidate
+    return source or fallback
+
+
+def _append_evidence_problems(problems, records, glyph_reviews, row_counts, unmatched_counts):
+    groups = {}
+    for record in records:
+        groups.setdefault((record["cause"], record.get("region_id") or ""), []).append(record)
+    for (cause, _), rows in sorted(groups.items()):
+        rows.sort(key=lambda item: (str(item.get("issue_type")), str(item.get("issue_id"))))
+        region_id = rows[0].get("region_id")
+        issue_types = {}
+        for row in rows:
+            issue_types[row["issue_type"]] = issue_types.get(row["issue_type"], 0) + 1
+        if cause == "unmapped_glyphs":
+            evidence = dict(glyph_reviews.get(region_id) or {})
+            detail = ("Unresolved label matches in this region still have unread original glyphs. "
+                      "Decode the glyphs and re-extract, or inspect the cited original label boxes "
+                      "and record a covering non-overlay view plus a specific failure basis.")
+        else:
+            evidence = {"access_rows": row_counts.get(region_id, 0),
+                        "unmatched_rows": unmatched_counts.get(region_id, 0)}
+            detail = ("Access rows in this region remain unmatched. Reconcile the fresh access rows "
+                      "and labels, or inspect the cited original row locations and record covering "
+                      "non-overlay views plus specific failure bases.")
+        problems.append({
+            "type": "unresolved_evidence",
+            "cause": cause,
+            "region_id": region_id,
+            "count": len(rows),
+            "issue_types": issue_types,
+            "evidence": evidence,
+            "examples": [{"issue_id": row.get("issue_id"), "issue_type": row.get("issue_type"),
+                          "target_ref": row.get("target_ref")} for row in rows[:3]],
+            "detail": detail,
+        })
+
+
+def _check_unresolved_evidence(plan, verified, problems):
+    issues_doc = verified.get("issues")
+    issues = issues_doc.get("issues") if isinstance(issues_doc, dict) else None
+    unresolved = [issue for issue in issues or []
+                  if isinstance(issue, dict) and issue.get("status") == "unresolved"]
+    if not unresolved:
+        return
+    decisions = {item.get("issue_id"): item for item in plan.changes
+                 if isinstance(item, dict) and item.get("type") == "unresolved"}
+    regions = {region["region_id"]: region for region in plan.regions}
+    result = verified.get("result") if isinstance(verified.get("result"), dict) else {}
+    glyph_summary = result.get("glyph_review") if isinstance(result.get("glyph_review"), dict) else {}
+    glyph_reviews = glyph_summary.get("regions") if isinstance(glyph_summary.get("regions"), dict) else {}
+    rows = [row for row in (verified.get("manifest") or {}).get("access_rows") or []
+            if isinstance(row, dict) and not row.get("reserved") and not row.get("blank")]
+    row_counts, unmatched_counts = {}, {}
+    for row in rows:
+        region_id = row.get("region_id") or (row.get("source_ref") or {}).get("region_id")
+        row_counts[region_id] = row_counts.get(region_id, 0) + 1
+    for issue in unresolved:
+        if issue.get("type") != "access_row_unmatched":
+            continue
+        row = _access_row_for_issue(issue, rows)
+        if row is None:
+            continue
+        region_id = row.get("region_id") or (row.get("source_ref") or {}).get("region_id")
+        unmatched_counts[region_id] = unmatched_counts.get(region_id, 0) + 1
+
+    records = []
+    for issue in unresolved:
+        decision = decisions.get(issue.get("issue_id"))
+        if not isinstance(decision, dict):
+            continue
+        kind = issue.get("type")
+        issue_ref = issue.get("source_ref") if isinstance(issue.get("source_ref"), dict) else {}
+        region_id = issue.get("region_id") or issue_ref.get("region_id")
+        if kind == "pdf_label_route_match":
+            if region_id not in glyph_reviews:
+                continue
+            target_ref = _locator(regions.get(region_id), issue_ref)
+            if _decision_view_covers(plan.ledger, target_ref, decision) is False:
+                records.append({"cause": "unmapped_glyphs", "region_id": region_id,
+                                "issue_id": issue.get("issue_id"), "issue_type": kind,
+                                "target_ref": target_ref})
+        elif kind == "access_row_unmatched":
+            row = _access_row_for_issue(issue, rows)
+            if row is not None:
+                region_id = row.get("region_id") or (row.get("source_ref") or {}).get("region_id") or region_id
+            plan_region = regions.get(region_id)
+            base_ref = _locator(plan_region, (row or {}).get("source_ref") or issue_ref)
+            unit_box = _unit_box(plan.ledger, _reference_unit(plan.ledger, base_ref))
+            row_ref = (_access_row_reference(row, unit_box, base_ref) if row is not None else base_ref)
+            target_ref = _locator(plan_region, row_ref)
+            if _decision_view_covers(plan.ledger, target_ref, decision) is False:
+                records.append({"cause": "unmatched_access_rows", "region_id": region_id,
+                                "issue_id": issue.get("issue_id"), "issue_type": kind,
+                                "target_ref": target_ref})
+    _append_evidence_problems(problems, records, glyph_reviews, row_counts, unmatched_counts)
+
+
 def _normalized(role, document):
     value = dict(document)
     value.pop("schema_version", None)
+    if role == "result":
+        value.pop("glyph_review", None)
     if role == "result" and isinstance(value.get("region_results"), dict):
         value["region_results"] = {key: {**item, "reused": False} if isinstance(item, dict) else item
                                    for key, item in value["region_results"].items()}
@@ -431,6 +669,80 @@ def _inside_workspace(store, value):
         return True
     except (OSError, RuntimeError, ValueError):
         return False
+
+
+_PUBLIC_PATH_FIELDS = frozenset({"file", "drawing", "original_source"})
+_PUBLIC_REF_FIELDS = frozenset({"ref", "refs"})
+
+
+def _public_input_name(value: str, source_id: str, root: Path | None) -> str:
+    path = Path(value)
+    if not path.is_absolute():
+        return path.as_posix()
+    if root is None:
+        return source_id
+    resolved = path.resolve()
+    if not resolved.is_relative_to(root):
+        return source_id
+    return resolved.relative_to(root).as_posix()
+
+
+def _public_path(value: str, bindings: Mapping[str, str]) -> str:
+    if value in bindings:
+        return bindings[value]
+    if not Path(value).is_absolute():
+        return value
+    raise ValueError("Unbound absolute path in delivery source field")
+
+
+def public_delivery_data(
+    data: Mapping[str, Any],
+    *,
+    task: Mapping[str, Any] | None = None,
+    root: Path | str | None = None,
+) -> dict[str, Any]:
+    """Copy delivery data with known source locations bound to task inputs."""
+    root_path = Path(root).resolve() if root is not None else None
+    bindings: dict[str, str] = {}
+    sources = task.get("sources") if isinstance(task, Mapping) else None
+    if isinstance(sources, Mapping):
+        for source_id, info in sources.items():
+            if not isinstance(source_id, str) or not isinstance(info, Mapping):
+                continue
+            raw = info.get("source") or info.get("drawing")
+            if not isinstance(raw, str) or not raw:
+                continue
+            public_name = _public_input_name(raw, source_id, root_path)
+            for field in ("source", "drawing"):
+                value = info.get(field)
+                if isinstance(value, str) and value:
+                    bindings[value] = public_name
+
+    def walk(value: Any, context: str | None = None) -> Any:
+        if isinstance(value, Mapping):
+            result: dict[Any, Any] = {}
+            for key, item in value.items():
+                name = key if isinstance(key, str) else ""
+                if name == "source":
+                    if isinstance(item, str):
+                        result[key] = _public_path(item, bindings)
+                    else:
+                        result[key] = walk(item, "source")
+                elif name in _PUBLIC_REF_FIELDS or name.endswith(("_ref", "_refs")):
+                    result[key] = walk(item, "ref")
+                elif name in _PUBLIC_PATH_FIELDS and isinstance(item, str):
+                    if context is not None:
+                        result[key] = _public_path(item, bindings)
+                    else:
+                        result[key] = item
+                else:
+                    result[key] = walk(item, context)
+            return result
+        if isinstance(value, (list, tuple)):
+            return [walk(item, context) for item in value]
+        return value
+
+    return walk(data)
 
 
 def inspect_delivery(store: tools.TaskStore, task_id: str, expected: int | None, decision: str,
@@ -524,9 +836,20 @@ def inspect_delivery(store: tools.TaskStore, task_id: str, expected: int | None,
         if coverage != expected_coverage:
             problems.append({"type": "scope", "coverage": coverage, "expected_coverage": expected_coverage})
 
+        string_count_record = None
+        effective_expected = expected
+        try:
+            string_count_record = string_count_coverage.load_record(store, task_id)
+            if string_count_record is not None:
+                effective_expected = string_count_coverage.validate_record(
+                    plan.ledger, string_count_record, expected, store=store, task_id=task_id
+                )
+        except (ValueError, TypeError, KeyError, OSError) as error:
+            problems.append({"type": "string_count_record", "detail": str(error)[:500]})
+
         _check_corrections(plan, issues_doc, problems)
         _check_issues(plan, issues_doc, result, topology, problems)
-        _check_strings(topology, expected, result, problems)
+        _check_strings(topology, effective_expected, result, problems)
         _check_relation_issues(topology, issues_doc, problems)
 
         status = result.get("status")
@@ -542,7 +865,7 @@ def inspect_delivery(store: tools.TaskStore, task_id: str, expected: int | None,
 
         # Recompute from the originals without the mutable region cache.
         try:
-            observations = tools.measure_regions(plan)
+            observations = tools.measure_regions(plan, use_cache=False)
             merged = tools.match_access(plan, tools.merge_wiring(plan, observations))
             verified = tools.validate_station(plan, merged, tools.compile_topology(merged["manifest"]))
         except Exception as error:
@@ -558,14 +881,31 @@ def inspect_delivery(store: tools.TaskStore, task_id: str, expected: int | None,
             problems.append({"type": "source_changed", "source_id": "main", "detail": str(error)[:500]})
         if problems:
             return Review(problems)
+        _check_unresolved_evidence(plan, verified, problems)
+        if problems:
+            return Review(problems)
 
-        data = dict(
-            saved,
-            status=status,
-            decision=decision,
-            provenance=provenance,
-            input_hashes={key: source["sha256"] for key, source in plan.task["sources"].items()},
-            scope=plan.ledger,
-            settings=plan.config,
+        delivery_provenance = {**provenance, "effective_expected": effective_expected}
+        delivery_provenance.pop("string_count", None)
+        if string_count_record is not None:
+            delivery_provenance["string_count"] = string_count_record
+        public_data = public_delivery_data(
+            {
+                "status": status,
+                "input_hashes": {
+                    key: source["sha256"] for key, source in plan.task["sources"].items()
+                },
+                "scope": plan.ledger,
+                "settings": plan.config,
+                "corrections": saved["corrections"],
+                "result": saved["result"],
+                "topology": saved["topology"],
+                "manifest": saved["manifest"],
+                "issues": saved["issues"],
+                "decision": decision,
+                "provenance": delivery_provenance,
+            },
+            task=plan.task,
+            root=store.root,
         )
-        return Review([], Delivery(version=fingerprint(data), **data))
+        return Review([], Delivery(version=fingerprint(public_data), **public_data))
