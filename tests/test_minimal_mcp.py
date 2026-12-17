@@ -1,12 +1,11 @@
 import json
 from pathlib import Path
 import random
-import sys
 import tempfile
 import unittest
 
 import pymupdf
-from mcp import ClientSession, StdioServerParameters
+from mcp import ClientSession
 from mcp.client.stdio import stdio_client
 
 from pv_topology.topology.merge import merge_manifests
@@ -31,6 +30,7 @@ from pv_topology.interfaces.mcp_server import (
     _string_detail,
 )
 from pv_topology.extract.access.region import apply_region_access
+from _mcp_stdio import stdio_server_parameters
 from test_minimal_pipeline import unlabeled_pdf
 
 
@@ -587,8 +587,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
     async def test_five_tools_and_targeted_correction(self):
         with tempfile.TemporaryDirectory() as work:
             unlabeled_pdf(Path(work) / "wire.pdf")
-            server = StdioServerParameters(command=sys.executable, cwd=work,
-                                           args=["-B", "-m", "pv_topology.interfaces.mcp_server"])
+            server = stdio_server_parameters(work)
             async with stdio_client(server) as streams, ClientSession(*streams) as session:
                 await session.initialize()
                 self.assertEqual({tool.name for tool in (await session.list_tools()).tools},
@@ -703,8 +702,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
                 "unresolved": [],
             }
             (result / "topology.json").write_text(json.dumps(topology, ensure_ascii=False, indent=2))
-            server = StdioServerParameters(command=sys.executable, cwd=work,
-                                           args=["-B", "-m", "pv_topology.interfaces.mcp_server"])
+            server = stdio_server_parameters(work)
             async with stdio_client(server) as streams, ClientSession(*streams) as session:
                 await session.initialize()
 
@@ -834,8 +832,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
             }
             (directory / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2))
             (directory / "topology.json").write_text(json.dumps(topology, ensure_ascii=False, indent=2))
-            server = StdioServerParameters(command=sys.executable, cwd=work,
-                                           args=["-B", "-m", "pv_topology.interfaces.mcp_server"])
+            server = stdio_server_parameters(work)
             async with stdio_client(server) as streams, ClientSession(*streams) as session:
                 await session.initialize()
 
@@ -929,8 +926,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
     async def test_issue_groups_and_group_deferral(self):
         with tempfile.TemporaryDirectory() as work:
             unlabeled_pdf(Path(work) / "wire.pdf")
-            server = StdioServerParameters(command=sys.executable, cwd=work,
-                                           args=["-B", "-m", "pv_topology.interfaces.mcp_server"])
+            server = stdio_server_parameters(work)
             async with stdio_client(server) as streams, ClientSession(*streams) as session:
                 await session.initialize()
 
@@ -999,8 +995,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
     async def test_view_unit_batch_orders_multi_page_images_and_keeps_single(self):
         with tempfile.TemporaryDirectory() as work:
             pages_pdf(Path(work) / "wire.pdf", 8)
-            server = StdioServerParameters(command=sys.executable, cwd=work,
-                                           args=["-B", "-m", "pv_topology.interfaces.mcp_server"])
+            server = stdio_server_parameters(work)
             async with stdio_client(server) as streams, ClientSession(*streams) as session:
                 await session.initialize()
 
@@ -1051,8 +1046,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
     async def test_view_unit_accepts_quoted_id_and_null_scale(self):
         with tempfile.TemporaryDirectory() as work:
             pages_pdf(Path(work) / "wire.pdf", 15)
-            server = StdioServerParameters(command=sys.executable, cwd=work,
-                                           args=["-B", "-m", "pv_topology.interfaces.mcp_server"])
+            server = stdio_server_parameters(work)
             async with stdio_client(server) as streams, ClientSession(*streams) as session:
                 await session.initialize()
 
@@ -1102,8 +1096,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
     async def test_discover_is_compact_and_artifact_selects_full_unit_or_page(self):
         with tempfile.TemporaryDirectory() as work:
             pages_pdf(Path(work) / "wire.pdf", 3)
-            server = StdioServerParameters(command=sys.executable, cwd=work,
-                                           args=["-B", "-m", "pv_topology.interfaces.mcp_server"])
+            server = stdio_server_parameters(work)
             async with stdio_client(server) as streams, ClientSession(*streams) as session:
                 await session.initialize()
 
@@ -1174,8 +1167,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(_json_size({
                 "unit_id": "L1", "source_ref": refs[0], "record": large,
             }), DISCOVERY_RECORD_BUDGET)
-            server = StdioServerParameters(command=sys.executable, cwd=work,
-                                           args=["-B", "-m", "pv_topology.interfaces.mcp_server"])
+            server = stdio_server_parameters(work)
             async with stdio_client(server) as streams, ClientSession(*streams) as session:
                 await session.initialize()
                 self.assertEqual({tool.name for tool in (await session.list_tools()).tools},
@@ -1253,8 +1245,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
     async def test_unviewed_page_stays_pending(self):
         with tempfile.TemporaryDirectory() as work:
             pages_pdf(Path(work) / "wire.pdf", 3)
-            server = StdioServerParameters(command=sys.executable, cwd=work,
-                                           args=["-B", "-m", "pv_topology.interfaces.mcp_server"])
+            server = stdio_server_parameters(work)
             async with stdio_client(server) as streams, ClientSession(*streams) as session:
                 await session.initialize()
 
@@ -1275,8 +1266,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
     async def test_large_batch_reports_actual_scale_and_records_only_returned_images(self):
         with tempfile.TemporaryDirectory() as work:
             noisy_pages_pdf(Path(work) / "wire.pdf")
-            server = StdioServerParameters(command=sys.executable, cwd=work,
-                                           args=["-B", "-m", "pv_topology.interfaces.mcp_server"])
+            server = stdio_server_parameters(work)
             async with stdio_client(server) as streams, ClientSession(*streams) as session:
                 await session.initialize()
 
@@ -1307,8 +1297,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
     async def test_large_single_and_crop_use_delivery_budget_before_recording(self):
         with tempfile.TemporaryDirectory() as work:
             noisy_pages_pdf(Path(work) / "wire.pdf")
-            server = StdioServerParameters(command=sys.executable, cwd=work,
-                                           args=["-B", "-m", "pv_topology.interfaces.mcp_server"])
+            server = stdio_server_parameters(work)
             async with stdio_client(server) as streams, ClientSession(*streams) as session:
                 await session.initialize()
 
@@ -1340,8 +1329,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
     async def test_skill_role_returns_project_skill_body(self):
         with tempfile.TemporaryDirectory() as work:
             unlabeled_pdf(Path(work) / "wire.pdf")
-            server = StdioServerParameters(command=sys.executable, cwd=work,
-                                           args=["-B", "-m", "pv_topology.interfaces.mcp_server"])
+            server = stdio_server_parameters(work)
             async with stdio_client(server) as streams, ClientSession(*streams) as session:
                 await session.initialize()
                 self.assertEqual({tool.name for tool in (await session.list_tools()).tools},
@@ -1368,8 +1356,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
     async def test_glyph_sheets_are_region_scoped_and_return_png(self):
         with tempfile.TemporaryDirectory() as work:
             glyph_pdf(Path(work) / "wire.pdf")
-            server = StdioServerParameters(command=sys.executable, cwd=work,
-                                           args=["-B", "-m", "pv_topology.interfaces.mcp_server"])
+            server = stdio_server_parameters(work)
             async with stdio_client(server) as streams, ClientSession(*streams) as session:
                 await session.initialize()
 

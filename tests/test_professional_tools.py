@@ -3,15 +3,15 @@
 import asyncio
 import json
 from pathlib import Path
-import sys
 
-from mcp import ClientSession, StdioServerParameters
+from mcp import ClientSession
 from mcp.client.stdio import stdio_client
 import pytest
 
 from pv_topology import tools
 from pv_topology.tools.inspection import record_page
 from pv_topology.workflow.query import compact_string_source
+from _mcp_stdio import stdio_server_parameters
 from test_minimal_pipeline import (
     access_config, access_table_pdf, cad_config, two_page_pdf, wiring_config, wiring_dxf, wiring_pdf,
 )
@@ -213,8 +213,7 @@ def test_professional_mcp_stdio(tmp_path):
     wiring_pdf(tmp_path / "array.pdf")
 
     async def exercise():
-        server = StdioServerParameters(command=sys.executable, cwd=str(tmp_path),
-                                       args=["-B", "-m", "pv_topology.interfaces.mcp_server", "--professional"])
+        server = stdio_server_parameters(tmp_path, "--professional")
         async with stdio_client(server) as streams, ClientSession(*streams) as session:
             await session.initialize()
             names = {tool.name for tool in (await session.list_tools()).tools}

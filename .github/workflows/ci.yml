@@ -37,11 +37,6 @@ jobs:
           cache-dependency-glob: uv.lock
       - name: Install dependencies
         run: uv sync --extra ${{ matrix.extra }} --frozen --no-install-project --python ${{ matrix.python-version }}
-      - name: Expose source checkout to Python subprocesses
-        shell: bash
-        run: |
-          site_packages="$(.venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
-          printf '%s\n' "$GITHUB_WORKSPACE" > "$site_packages/pv-string-topology-source.pth"
       - name: Check MCP entry point from source
         run: .venv/bin/python -B -c "import asyncio; from pv_topology.interfaces.mcp_server import mcp; assert {'discover', 'extract', 'read_artifact'} <= {tool.name for tool in asyncio.run(mcp.list_tools())}"
       - name: Check service entry point from source
