@@ -2,6 +2,7 @@
 
 import json
 from collections import Counter
+from copy import deepcopy
 from math import isfinite
 
 from shapely.geometry import LineString, Polygon
@@ -20,6 +21,7 @@ ACCESS_ROW_INTERNAL = {"original", "corrected", "basis", "correction_status",
 SOURCE_LOCATOR_FIELDS = ("source_id", "unit_id", "region_id", "page", "layout",
                          "coordinate_frame", "bbox", "seqnos")
 SOURCE_SCOPE_FIELDS = ("source_id", "unit_id", "region_id", "page", "layout")
+_MODULE_UPDATE_FIELDS = ("polygon", "bbox", "center", "original_code")
 
 
 def _access_row_cells(row):
@@ -96,6 +98,132 @@ def _expand_electrical_batches(changes):
     return expanded
 
 
+def normalize_changes(changes):
+    """Expand electrical batches using the same contract as update_changes."""
+    return _expand_electrical_batches(changes)
+
+
+def stored_change_key(change):
+    """Return the stored identity of one normalized correction entry."""
+    key = correction_key(change)
+    if change.get("type") == "electrical":
+        field = next((name for name in ("inverter_id", "mppt", "terminal") if name in change), None)
+        if field is None:
+            raise ValueError("An electrical correction needs at least one device field.")
+        return (*key, field)
+    return key
+
+
+def _finite_values(values, target):
+    try:
+        numbers = [float(value) for value in values]
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{target} must contain finite numbers.") from error
+    if not all(isfinite(value) for value in numbers):
+        raise ValueError(f"{target} must contain finite numbers.")
+    return numbers
+
+
+def _validate_module_updates(change):
+    updates = change.get("module_updates")
+    if updates is None:
+        return
+    if not isinstance(updates, list) or not updates:
+        raise ValueError("module_updates must be a non-empty list.")
+    seen = set()
+    for index, update in enumerate(updates):
+        target = f"module_updates[{index}]"
+        if not isinstance(update, dict):
+            raise ValueError(f"{target} must be an object.")
+        extra = sorted(set(update) - {"module_id", *_MODULE_UPDATE_FIELDS})
+        if extra:
+            raise ValueError(f"{target} has unsupported fields: {extra}.")
+        module_id = update.get("module_id")
+        if not isinstance(module_id, str) or not module_id:
+            raise ValueError(f"{target} requires a non-empty module_id.")
+        if module_id in seen:
+            raise ValueError(f"{target} duplicates module_id {module_id!r}.")
+        seen.add(module_id)
+        if not any(field in update for field in _MODULE_UPDATE_FIELDS):
+            raise ValueError(f"{target} needs polygon, bbox or center.")
+        if "original_code" in update and not (
+            isinstance(update["original_code"], str) and update["original_code"].strip() and change.get("source_ref")
+        ):
+            raise ValueError(f"{target}.original_code needs the original text and source_ref.")
+        if "polygon" in update:
+            points = update["polygon"]
+            if not isinstance(points, list) or len(points) < 3:
+                raise ValueError(f"{target}.polygon needs at least three points.")
+            for point_index, point in enumerate(points):
+                if not isinstance(point, (list, tuple)) or len(point) < 2:
+                    raise ValueError(f"{target}.polygon[{point_index}] must be [x, y].")
+                _finite_values(point[:2], f"{target}.polygon[{point_index}]")
+        if "bbox" in update:
+            box = update["bbox"]
+            if not isinstance(box, list) or len(box) != 4:
+                raise ValueError(f"{target}.bbox must be [xmin, ymin, xmax, ymax].")
+            values = _finite_values(box, f"{target}.bbox")
+            if values[0] >= values[2] or values[1] >= values[3]:
+                raise ValueError(f"{target}.bbox must have xmin<xmax and ymin<ymax.")
+        if "center" in update:
+            point = update["center"]
+            if not isinstance(point, (list, tuple)) or len(point) < 2:
+                raise ValueError(f"{target}.center must be [x, y].")
+            _finite_values(point[:2], f"{target}.center")
+        if "polygon" in update and "bbox" in update:
+            points = [(float(point[0]), float(point[1])) for point in update["polygon"]]
+            xs = [point[0] for point in points]
+            ys = [point[1] for point in points]
+            box = _finite_values(update["bbox"], f"{target}.bbox")
+            bounds = [min(xs), min(ys), max(xs), max(ys)]
+            tolerance = max([abs(value) for value in (*box, *bounds)] + [1.0]) * 1e-9
+            if any(abs(actual - expected) > tolerance for actual, expected in zip(bounds, box)):
+                raise ValueError(f"{target}.bbox must match polygon bounds when both are provided.")
+
+
+def _polygon_center(points):
+    return [sum(point[0] for point in points) / len(points),
+            sum(point[1] for point in points) / len(points)]
+
+
+def apply_module_update(module, update):
+    """Apply one validated geometry update while keeping polygon, bbox and center coherent."""
+    if "original_code" in update:
+        module["original_code"] = update["original_code"]
+        if not any(key in update for key in ("polygon", "bbox", "center")):
+            return
+    polygon = update.get("polygon")
+    bbox = update.get("bbox")
+    center = update.get("center")
+    if polygon is not None:
+        points = [[float(point[0]), float(point[1])] for point in polygon]
+    elif bbox is not None:
+        left, bottom, right, top = (float(value) for value in bbox)
+        points = [[left, bottom], [left, top], [right, top], [right, bottom]]
+    else:
+        current = module.get("polygon")
+        if isinstance(current, list) and current:
+            points = [[float(point[0]), float(point[1])] for point in current]
+        elif isinstance(module.get("bbox"), list) and len(module["bbox"]) == 4:
+            left, bottom, right, top = (float(value) for value in module["bbox"])
+            points = [[left, bottom], [left, top], [right, top], [right, bottom]]
+        else:
+            points = None
+    if points is not None:
+        if center is not None:
+            current_center = _polygon_center(points)
+            delta_x = float(center[0]) - current_center[0]
+            delta_y = float(center[1]) - current_center[1]
+            points = [[point[0] + delta_x, point[1] + delta_y] for point in points]
+        xs = [point[0] for point in points]
+        ys = [point[1] for point in points]
+        module["polygon"] = points
+        module["bbox"] = [min(xs), min(ys), max(xs), max(ys)]
+        module["center"] = _polygon_center(points)
+    elif center is not None:
+        module["center"] = [float(center[0]), float(center[1])]
+
+
 def update_changes(previous, changes, issues, evidence=None):
     changes = _expand_electrical_batches(changes)
     stored = {}
@@ -142,8 +270,9 @@ def update_changes(previous, changes, issues, evidence=None):
                 raise ValueError("An inferred label correction needs a non-empty basis.")
         elif kind == "route":
             if not item.get("basis"):
-                raise ValueError("A route correction requires basis and one ordered or unordered member list.")
+                raise ValueError("A route correction requires basis and member list or module_updates.")
             _route_correction_status(item)
+            _validate_module_updates(item)
             basis = item.get("direction_basis")
             if basis is not None and basis not in ("canonical", "inferred_polarity", "verified_polarity"):
                 raise ValueError(f"Unknown direction_basis {basis!r}.")
@@ -182,6 +311,14 @@ def update_changes(previous, changes, issues, evidence=None):
                 stored[(*key, field)] = {name: value for name, value in item.items()
                                         if name not in fields or name == field}
             continue
+        elif kind == "continuation":
+            required = ("from_route_id", "to_route_id", "from_module_id", "to_module_id", "marker")
+            if (any(not isinstance(item.get(field), str) or not item[field].strip() for field in required)
+                    or item["from_route_id"] == item["to_route_id"]
+                    or not isinstance(item.get("basis"), str) or not item["basis"].strip()):
+                raise ValueError("A continuation correction needs two routes, endpoint modules, marker and basis.")
+            if evidence:
+                evidence(item, None)
         stored[key] = item
     return list(stored.values())
 
@@ -236,17 +373,36 @@ def _route_lists(change):
     ordered, members = change.get("ordered_module_ids"), change.get("member_ids")
     if any(value is not None and not isinstance(value, list) for value in (ordered, members)):
         raise ValueError("Route member fields must be lists.")
-    ordered, members = ordered or [], members or []
-    if bool(ordered) == bool(members):
+    if ordered is not None and members is not None:
         raise ValueError("A route correction requires one ordered or unordered member list.")
-    if not all(isinstance(module_id, str) and module_id for module_id in (ordered or members)):
+    selected = ordered if ordered is not None else members
+    if selected is None:
+        if change.get("module_updates"):
+            return [], []
+        raise ValueError("A route correction requires one ordered or unordered member list or module_updates.")
+    if not selected:
+        raise ValueError("A route correction requires one non-empty ordered or unordered member list.")
+    if not all(isinstance(module_id, str) and module_id for module_id in selected):
         raise ValueError("Route member lists must contain non-empty module ids.")
-    return ordered, members
+    if "confirmed_segments" in change:
+        segments = change["confirmed_segments"]
+        if ordered or not isinstance(segments, list) or not all(
+            isinstance(segment, list) and len(segment) >= 2 for segment in segments
+        ):
+            raise ValueError("Confirmed segments require unordered members and at least two modules per segment.")
+        flat = [mid for segment in segments for mid in segment]
+        if len(flat) != len(set(flat)) or not set(flat) <= set(selected):
+            raise ValueError("Confirmed segments must be disjoint paths within the members.")
+    return (list(selected), []) if ordered is not None else ([], list(selected))
 
 
 def _route_correction_status(change, route=None):
     """Resolve an explicit or legacy route correction without silent upgrades."""
-    ordered, _ = _route_lists(change)
+    ordered, members = _route_lists(change)
+    if not ordered and not members:
+        if change.get("status") is not None:
+            raise ValueError("A module geometry route correction may not set status.")
+        return "module_geometry"
     status = change.get("status")
     if not ordered:
         if status not in (None, "membership_only"):
@@ -393,6 +549,8 @@ def _order_conflict_detail(route, route_ref, modules, observed, submitted):
 
 def _route_geometry_conflict(manifest, route, change):
     ordered, member_ids = _route_lists(change)
+    if not ordered and not member_ids:
+        return None
     members = ordered or member_ids
     original = _route_members(route)
     if original is None:
@@ -520,23 +678,65 @@ def _label(manifest, route, change):
     manifest["unresolved"] = remaining
 
 
+def _apply_module_updates(manifest, change):
+    """Apply geometry overrides and return undo records plus any stale problem."""
+    updates = change.get("module_updates") or []
+    modules = {module.get("module_id"): module
+               for module in (manifest.get("inventory") or {}).get("modules", [])
+               if isinstance(module, dict) and module.get("module_id")}
+    for update in updates:
+        if update["module_id"] not in modules:
+            return [], _stale(change)
+    backups = []
+    for update in updates:
+        module = modules[update["module_id"]]
+        for field in _MODULE_UPDATE_FIELDS:
+            backups.append((module, field, field in module, deepcopy(module.get(field))))
+        apply_module_update(module, update)
+    return backups, None
+
+
+def _restore_module_updates(backups):
+    for module, field, existed, value in reversed(backups):
+        if existed:
+            module[field] = value
+        else:
+            module.pop(field, None)
+
+
 def apply_geometry(manifests, changes):
     routes = {(manifest["source"]["region_id"], route["route_id"]): (manifest, route)
               for manifest in manifests for route in manifest["routes"]}
     resolved = {}
-    for index, change in enumerate(changes):
-        if change["type"] != "route":
-            continue
-        target = routes.get((change["region_id"], change["route_id"]))
-        if target is None:
-            continue
-        manifest, route = target
-        resolved[index] = _route_correction_status(change, route)
-        conflict = _route_geometry_conflict(manifest, route, change)
-        if conflict:
-            raise ValueError(conflict)
+    skipped = {}
+    module_backups = []
+    try:
+        for index, change in enumerate(changes):
+            if change["type"] != "route":
+                continue
+            target = routes.get((change["region_id"], change["route_id"]))
+            if target is None:
+                continue
+            manifest, route = target
+            if change.get("module_updates"):
+                _validate_module_updates(change)
+                backups, problem = _apply_module_updates(manifest, change)
+                module_backups.extend(backups)
+                if problem:
+                    skipped[index] = problem
+                    continue
+            resolved[index] = _route_correction_status(change, route)
+            conflict = _route_geometry_conflict(manifest, route, change)
+            if conflict:
+                raise ValueError(conflict)
+    except Exception:
+        _restore_module_updates(module_backups)
+        raise
     problems = []
     for index, change in enumerate(changes):
+        if index in skipped:
+            problems.append(skipped[index])
+            continue
         if change["type"] not in ("label", "route"):
             continue
         target = routes.get((change["region_id"], change["route_id"]))
@@ -548,12 +748,15 @@ def apply_geometry(manifests, changes):
             _label(manifest, route, change)
             continue
         ordered, members = _route_lists(change)
+        if not ordered and not members:
+            continue
         selected = ordered or members
         known = {module["module_id"] for module in manifest["inventory"]["modules"]}
         if set(selected) - known:
             problems.append(_stale(change))
             continue
         route.pop("row_runs", None)
+        route.pop("confirmed_segments", None)
         route.pop("member_ids", None)
         route.pop("ordered_module_ids", None)
         route.pop("direction_evidence", None)
@@ -566,6 +769,8 @@ def apply_geometry(manifests, changes):
                 route["direction_evidence"] = {"basis": change["basis"]}
         else:
             route.update(member_ids=members, status="membership_only")
+            if change.get("confirmed_segments"):
+                route["confirmed_segments"] = change["confirmed_segments"]
         route["trace_evidence"] = [change["basis"]]
         for label in manifest["labels"]:
             if label.get("route_id") == route["route_id"] and label.get("count_claims"):

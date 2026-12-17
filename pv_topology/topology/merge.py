@@ -4,6 +4,15 @@ from collections import Counter, defaultdict
 from copy import deepcopy
 
 from pv_topology.topology.ids import rename_issue_ids
+from pv_topology.topology.string_identity import ensure_string_uid
+
+
+def assign_string_uids(manifests):
+    """Assign stable route identities before revisions or route merging."""
+    for manifest in manifests:
+        region_id = (manifest.get("source") or {}).get("region_id", "")
+        for route in manifest.get("routes") or []:
+            ensure_string_uid(route, region_id=region_id)
 
 
 def _geometry(module, transform):
@@ -71,6 +80,9 @@ def _modules(manifests, output):
             for key in keys:
                 locations[key] = previous
         for route in manifest["routes"]:
+            if route.get("confirmed_segments"):
+                route["confirmed_segments"] = [[renamed[mid] for mid in segment]
+                                               for segment in route["confirmed_segments"]]
             for field in ("ordered_module_ids", "member_ids"):
                 if route.get(field):
                     route[field] = [renamed.get(member, member if len(manifests) == 1 else f"{region_id}:missing:{member}")
@@ -121,7 +133,12 @@ def _join(records, decisions, issues, summary):
                            "correction": item, "source_refs": [route.get("source_ref"), other.get("source_ref")]})
             continue
         route["ordered_module_ids"] = left + right
-        route.setdefault("continuations", []).append(item)
+        record = dict(item)
+        for key, value in (("from_string_uid", route.get("string_uid")),
+                           ("to_string_uid", other.get("string_uid"))):
+            if value:
+                record[key] = value
+        route.setdefault("continuations", []).append(record)
         _refs(route, other)
         _refs(label, other_label)
         if item.get("count") is not None:
@@ -263,6 +280,7 @@ def _deduplicate(records, issues, summary):
 
 def merge_manifests(manifests, continuations=()):
     manifests = deepcopy(manifests)
+    assign_string_uids(manifests)
     frames = {manifest["source"].get("coordinate_frame") for manifest in manifests}
     frames.discard(None)
     if len(frames) > 1:

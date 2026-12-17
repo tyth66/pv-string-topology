@@ -1,9 +1,12 @@
 """Compile one extraction manifest into PV topology; keep ownership conflicts and path gaps."""
 
+from copy import deepcopy
+import hashlib
 import json
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from pv_topology.topology.string_identity import derive_string_uid
 from pv_topology.workspace import write_json_atomic
 
 
@@ -43,7 +46,8 @@ def _inventory_modules(inventory):
         return modules
     for entry in inventory.get("modules", []):
         polygon = _polygon(entry)
-        modules[entry["module_id"]] = {"row": entry.get("row"), "column": entry.get("column"),
+        modules[entry["module_id"]] = {**{k: entry[k] for k in ("module_uid", "original_code") if k in entry},
+                                       "row": entry.get("row"), "column": entry.get("column"),
                                        "polygon": polygon, "source_ref": entry.get("source_ref"),
                                        "source_refs": entry.get("source_refs", [])}
     return modules
@@ -78,6 +82,53 @@ _POLARITY_HINTS = {
     "other": ("Strings have an ordered path but no verified DC polarity and stay unknown. Confirm from the original "
               "only when it marks a positive/negative pair."),
 }
+
+
+def _string_node_name(uid):
+    digest = hashlib.sha256(uid.encode("utf-8")).hexdigest()[:32]
+    return f"station.string.{digest}"
+
+
+def _string_node_dependencies(label, route, ordered, members, absent, shared, modules, prefix, uid):
+    referenced = set(ordered or []) | set(members) | set(absent)
+    referenced.update(route.get("member_ids") or [])
+    referenced.update(route.get("ordered_module_ids") or [])
+    return {
+        "string_uid": uid,
+        "label": deepcopy(label),
+        "route": deepcopy(route),
+        "prefix": prefix,
+        "modules": {mid: deepcopy(module) for mid, module in modules.items() if mid in referenced},
+        "shared": [mid for mid in sorted(shared) if mid in referenced],
+    }
+
+
+def _compile_string_payload(sid, label, route, ordered, members, absent, shared, modules, uid):
+    isolated = list(dict.fromkeys(mid for mid in [*(ordered or []), *(route.get("member_ids") or [])]
+                                  if mid in shared))
+    confirmed_members, confirmed_ordered, edges = _confirmed_path(ordered, members, shared, modules)
+    conflicts = _string_conflicts(sid, ordered, absent, route, label)
+    if ordered and set(ordered).intersection(modules) != set(members):
+        conflicts.append({"type": "inconsistent_route_members", "string_id": sid,
+                          "route_id": route.get("route_id", sid), "source_ref": route.get("source_ref"),
+                          "description": "The listed members and ordered trace disagree."})
+    path_evidence = _path_evidence(route, ordered, members, absent, isolated,
+                                   confirmed_ordered, edges)
+    record = _string_record(sid, label, route, confirmed_ordered, confirmed_members, absent,
+                            isolated, edges, path_evidence, string_uid=uid)
+    return {"string": record, "conflicts": conflicts,
+            "series": [[mid, index] for index, mid in enumerate(confirmed_ordered or [], 1)]}
+
+
+def _build_string_node(dependencies):
+    label = deepcopy(dependencies["label"])
+    route = deepcopy(dependencies["route"])
+    modules = deepcopy(dependencies["modules"])
+    ordered, members, absent = _string_claims(route, dependencies["prefix"], modules)
+    return _compile_string_payload(
+        label["string_id"], label, route, ordered, members, absent,
+        set(dependencies["shared"]), modules, dependencies["string_uid"],
+    )
 
 
 def expand_grid(manifest):
@@ -162,7 +213,7 @@ def _assignment_relation(label, route, field):
     return (None if status == "unresolved" else value), status, basis
 
 
-def _connections(strings, labels, routes, groups):
+def _connections(strings, labels, routes, groups, *, local_terminals=False):
     inverters, mppts, connections = [], [], []
     terminal_users = defaultdict(list)
     for string in strings:
@@ -176,7 +227,8 @@ def _connections(strings, labels, routes, groups):
             inverters.append(inverter)
         if inverter and mppt and {"inverter_id": inverter, "mppt": mppt} not in mppts:
             mppts.append({"inverter_id": inverter, "mppt": mppt})
-        connection = {"string_id": sid, "inverter_id": inverter, "mppt": mppt, "terminal": terminal,
+        connection = {"string_id": sid, "string_uid": string.get("string_uid"),
+                      "inverter_id": inverter, "mppt": mppt, "terminal": terminal,
                       "inverter_status": inverter_status, "inverter_basis": inverter_basis,
                       "mppt_status": mppt_status, "mppt_basis": mppt_basis,
                       "terminal_status": terminal_status, "terminal_basis": terminal_basis,
@@ -187,7 +239,8 @@ def _connections(strings, labels, routes, groups):
             connection["access_row_correction_ids"] = list(label["access_row_correction_ids"])
         connections.append(connection)
         if inverter_status == "confirmed" and terminal is not None:
-            terminal_users[inverter, terminal].append(connections[-1])
+            parent = mppt if local_terminals and mppt_status == "confirmed" else None
+            terminal_users[inverter, parent, terminal].append(connections[-1])
     for users in terminal_users.values():
         if len(users) > 1:
             for connection in users:
@@ -364,7 +417,8 @@ def _path_evidence(route, ordered, members, absent, isolated, confirmed_ordered,
     return {"membership": membership, "order": order, "edges": edge}
 
 
-def _string_record(sid, label, route, ordered, members, absent, conflict_ids, edges, path_evidence):
+def _string_record(sid, label, route, ordered, members, absent, conflict_ids, edges, path_evidence,
+                   *, string_uid=None):
     record = {
         "string_id": sid, "group_id": label.get("group_id"), "status": route.get("status"),
         "direction_basis": route.get("direction_basis"), "direction_evidence": route.get("direction_evidence"),
@@ -377,14 +431,21 @@ def _string_record(sid, label, route, ordered, members, absent, conflict_ids, ed
         "source_refs": _source_refs(label, route),
         "region_id": _region_id(route.get("source_ref"), label.get("source_ref")),
         "route_id": route.get("route_id", sid),
+        "string_uid": string_uid,
         "evidence_status": {"label": _label_evidence(label), **path_evidence},
     }
+    if label.get("original_string_id"):
+        record["original_code"] = label["original_string_id"]
+    if route.get("confirmed_segments"):
+        record["confirmed_segments"] = route["confirmed_segments"]
+    if route.get("trace_evidence") and route.get("status") != "traced":
+        record["order_basis"] = "。".join(map(str, route["trace_evidence"]))
     if label.get("match_evidence"):
         record["label_match_evidence"] = label["match_evidence"]
     return record
 
 
-def compile_manifest(manifest):
+def compile_manifest(manifest, *, cache=None):
     """Turn modules, labels and routes into ordered strings and the four-level graph."""
     inventory = manifest.get("inventory") or {}
     modules = _inventory_modules(inventory)
@@ -413,20 +474,27 @@ def compile_manifest(manifest):
 
     series, strings, conflicts = {}, [], []
     for sid, (label, route, ordered, members, absent) in extracted.items():
-        isolated = list(dict.fromkeys(mid for mid in [*(ordered or []), *(route.get("member_ids") or [])]
-                                      if mid in shared))
-        confirmed_members, confirmed_ordered, edges = _confirmed_path(ordered, members, shared, modules)
-        for index, mid in enumerate(confirmed_ordered or [], 1):
-            series.setdefault(mid, index)
-        conflicts.extend(_string_conflicts(sid, ordered, absent, route, label))
-        if ordered and set(ordered).intersection(modules) != set(members):
-            conflicts.append({"type": "inconsistent_route_members", "string_id": sid,
-                              "route_id": route.get("route_id", sid), "source_ref": route.get("source_ref"),
-                              "description": "The listed members and ordered trace disagree."})
-        path_evidence = _path_evidence(route, ordered, members, absent, isolated,
-                                       confirmed_ordered, edges)
-        strings.append(_string_record(sid, label, route, confirmed_ordered, confirmed_members, absent,
-                                      isolated, edges, path_evidence))
+        region_id = _region_id(route.get("source_ref"), label.get("source_ref")) or (
+            (manifest.get("source") or {}).get("region_id", ""))
+        uid = (derive_string_uid(route, region_id=region_id) if route else
+               derive_string_uid(label, region_id=region_id, fallback_key=sid))
+        if cache is None:
+            payload = _compile_string_payload(
+                sid, label, route, ordered, members, absent, shared, modules, uid,
+            )
+        else:
+            dependencies = _string_node_dependencies(
+                label, route, ordered, members, absent, shared, modules, prefix, uid,
+            )
+            payload = cache.compute(
+                _string_node_name(uid), dependencies,
+                lambda dependencies=dependencies: _build_string_node(dependencies), version=1,
+            )
+        payload = deepcopy(payload)
+        for mid, position in payload["series"]:
+            series.setdefault(mid, position)
+        conflicts.extend(payload["conflicts"])
+        strings.append(payload["string"])
 
     for mid in sorted(shared):
         conflicts.append({"type": "duplicate_module_ownership", "reason": "duplicate_module_ownership",
@@ -441,7 +509,8 @@ def compile_manifest(manifest):
             sid = next(iter(ids))
             module.update(string_id=sid, group_id=labels[sid].get("group_id"), series_index=series.get(mid))
 
-    inverters, mppts, connections = _connections(strings, labels, routes, groups)
+    unified = (manifest.get("source") or {}).get("delivery_schema") == "2.0"
+    inverters, mppts, connections = _connections(strings, labels, routes, groups, local_terminals=unified)
     _attach_access_sources(strings, labels, connections, manifest.get("access_rows") or [])
     connection_by_id = {connection["string_id"]: connection for connection in connections}
     for string in strings:
@@ -450,9 +519,9 @@ def compile_manifest(manifest):
             status = connection.get(f"{name}_status")
             string["evidence_status"][field] = status if status in _ELECTRICAL_STATUS else "unresolved"
     assigned = [module for module in modules.values() if module["string_id"]]
-    polarity = Counter(polarity_state(string) for string in strings if string["ordered_module_ids"])
+    polarity = Counter(polarity_state(string) for string in strings if not unified and string["ordered_module_ids"])
     unknown = [string for string in strings
-               if string["ordered_module_ids"] and polarity_state(string) == "unknown"]
+               if not unified and string["ordered_module_ids"] and polarity_state(string) == "unknown"]
     cad = any("source_line_handle" in route for route in routes.values())
     polarity_review = {
         "missing": len(unknown),
@@ -489,6 +558,12 @@ def compile_manifest(manifest):
                                 "string_connections": connections},
         "unresolved": [*(manifest.get("unresolved") or []), *conflicts],
     }
+    if unified:
+        topology["summary"].pop("polarity")
+        topology["summary"].pop("polarity_review")
+        for string in strings:
+            string.pop("direction_basis")
+            string.pop("direction_evidence")
     corrections = _access_row_corrections(manifest)
     if corrections:
         topology["access_row_corrections"] = corrections
