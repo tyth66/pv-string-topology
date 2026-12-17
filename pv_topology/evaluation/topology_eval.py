@@ -38,7 +38,13 @@ Conventions:
 - Strings are matched one-to-one greedily by mapped member overlap (largest
   overlap first, then smallest size difference); only overlapping pairs match.
 - member_* scores compare the mapped predicted member set with the truth set;
-  exact means the two sets are equal.
+  exact means the two sets are equal after missing, unknown or unmapped member
+  refs are dropped. `full_truth.strings` keeps that overlap-matched count and
+  recall, and adds strict_matched/precision/recall/f1 using all predicted and
+  truth strings as denominators. A strict string match requires non-empty clean
+  raw member lists on both sides (no unknown, unmapped, duplicate, missing or
+  extra refs, and no duplicated truth module declarations) with identical
+  mapped member sets.
 - Edges are compared as undirected sets, so a reversed string is equivalent.
   Edge precision/recall/F1 are micro-averaged over matched string pairs;
   edges whose endpoints failed module matching are dropped.
@@ -46,15 +52,37 @@ Conventions:
   present: predicted None is missing, unequal is incorrect, equal is correct.
 - A predicted string is unresolved when it has no connection row or its
   inverter_id, mppt and terminal are all None.
+- `prediction_status` counts each predicted field's evidence state without
+  truth input: inverter_id uses inverter_status, mppt uses mppt_status and
+  terminal uses terminal_status; absent or unrecognized states count as
+  unresolved. Its edge count includes each predicted string's valid undirected
+  edges against its own module table, deduplicated per string.
+- `full_truth` scores every annotated truth field and valid truth edge. Truth
+  strings without a predicted pair stay in the denominator as missing. An
+  absent truth field counts as truth_missing; an explicit null counts as
+  truth_unresolved and stays outside the field denominator. A predicted field
+  is correct only when its state is confirmed or inferred and the value
+  matches; unresolved (even with a non-null value) and missing predictions are
+  never correct. The full edge precision denominator includes every predicted
+  string's valid local undirected edges (unmatched or extra strings included),
+  while edge correctness still requires truth module mapping; legacy
+  matched-pair edge metrics keep their original behavior.
 """
 
 import argparse
+from collections import Counter
 import json
 import math
 import sys
 from pathlib import Path
 
 FIELDS = ("inverter_id", "mppt", "terminal")
+STATUS_FIELDS = {
+    "inverter_id": "inverter_status",
+    "mppt": "mppt_status",
+    "terminal": "terminal_status",
+}
+STATES = ("confirmed", "inferred", "unresolved")
 
 
 def _ratio(numerator, denominator):
@@ -178,6 +206,27 @@ def _pair_strings(predicted_members, truth_members):
     return pairs
 
 
+def prediction_status(topology):
+    """Count predicted field states without consulting any truth input."""
+    strings = topology.get("strings") or []
+    module_ids = set(topology.get("modules") or {})
+    connections = {}
+    electrical = topology.get("electrical_topology") or {}
+    for connection in electrical.get("string_connections") or []:
+        connections[connection["string_id"]] = connection
+    fields = {name: {state: 0 for state in STATES} for name in FIELDS}
+    for string in strings:
+        connection = connections.get(string["string_id"], {})
+        for name in FIELDS:
+            state = connection.get(STATUS_FIELDS[name])
+            fields[name][state if state in STATES else "unresolved"] += 1
+    return {
+        "strings": len(strings),
+        "edges": sum(len(_edge_set(string, module_ids)) for string in strings),
+        "fields": fields,
+    }
+
+
 def evaluate_topology(predicted, truth, *, module_map=None, module_tolerance=5.0):
     """Score predicted topology against the independent benchmark; see the module docstring."""
     predicted_modules = predicted.get("modules") or {}
@@ -186,24 +235,40 @@ def evaluate_topology(predicted, truth, *, module_map=None, module_tolerance=5.0
     truth_centers = _centers(truth_modules)
     mapping = _match_modules(predicted_centers, truth_centers, module_map, module_tolerance)
     truth_ids = set(truth_modules)
+    duplicate_id_set = set(duplicate_ids)
 
     predicted_strings = predicted.get("strings") or []
-    predicted_members, predicted_edges = [], []
+    predicted_members, predicted_edges, predicted_local_edges, predicted_clean = [], [], [], []
+    predicted_module_ids = set(predicted_modules)
     unknown_predicted = unmapped_predicted = 0
     for string in predicted_strings:
         members, unknown, unmapped = _mapped_members(string["member_ids"], predicted_modules, mapping)
         predicted_members.append(members)
         predicted_edges.append(_edge_set(string, truth_ids, mapping))
+        predicted_local_edges.append(_edge_set(string, predicted_module_ids))
+        predicted_clean.append(
+            bool(string["member_ids"])
+            and unknown == 0
+            and unmapped == 0
+            and len(members) == len(string["member_ids"])
+            and not (members & duplicate_id_set)
+        )
         unknown_predicted += unknown
         unmapped_predicted += unmapped
 
     truth_strings = truth.get("strings") or []
-    truth_members, truth_edges = [], []
+    truth_members, truth_edges, truth_clean = [], [], []
     unknown_truth = 0
     for string in truth_strings:
         members, unknown = _truth_members(string, truth_modules)
         truth_members.append(members)
         truth_edges.append(_edge_set(string, truth_ids))
+        truth_clean.append(
+            bool(string["module_ids"])
+            and unknown == 0
+            and len(members) == len(string["module_ids"])
+            and not (members & duplicate_id_set)
+        )
         unknown_truth += unknown
 
     pairs = _pair_strings(predicted_members, truth_members)
@@ -211,6 +276,15 @@ def evaluate_topology(predicted, truth, *, module_map=None, module_tolerance=5.0
     matched_truth = {truth_index for _, truth_index in pairs}
     exact = sum(1 for predicted_index, truth_index in pairs
                 if predicted_members[predicted_index] == truth_members[truth_index])
+    clean_predicted_sets = Counter(
+        frozenset(members) for members, clean in zip(predicted_members, predicted_clean) if clean
+    )
+    clean_truth_sets = Counter(
+        frozenset(members) for members, clean in zip(truth_members, truth_clean) if clean
+    )
+    strict_matched = sum((clean_predicted_sets & clean_truth_sets).values())
+    strict_precision = _ratio(strict_matched, len(predicted_strings))
+    strict_recall = _ratio(strict_matched, len(truth_strings))
     edge_correct = sum(len(predicted_edges[predicted_index] & truth_edges[truth_index])
                        for predicted_index, truth_index in pairs)
     edge_predicted = sum(len(predicted_edges[predicted_index]) for predicted_index, _ in pairs)
@@ -239,6 +313,54 @@ def evaluate_topology(predicted, truth, *, module_map=None, module_tolerance=5.0
         counts["evaluated"] = counts["correct"] + counts["incorrect"] + counts["missing"]
         counts["accuracy"] = _ratio(counts["correct"], counts["evaluated"])
 
+    predicted_by_truth = {truth_index: predicted_index for predicted_index, truth_index in pairs}
+    full_fields = {
+        name: {
+            "annotated": 0,
+            "truth_missing": 0,
+            "truth_unresolved": 0,
+            "confirmed": 0,
+            "inferred": 0,
+            "unresolved": 0,
+            "missing": 0,
+            "correct": 0,
+            "incorrect": 0,
+        }
+        for name in FIELDS
+    }
+    for truth_index, truth_string in enumerate(truth_strings):
+        predicted_index = predicted_by_truth.get(truth_index)
+        connection = None
+        if predicted_index is not None:
+            connection = connections.get(predicted_strings[predicted_index]["string_id"])
+        for name in FIELDS:
+            counts = full_fields[name]
+            if name not in truth_string:
+                counts["truth_missing"] += 1
+                continue
+            expected = truth_string[name]
+            if expected is None:
+                counts["truth_unresolved"] += 1
+                continue
+            counts["annotated"] += 1
+            if connection is None:
+                counts["missing"] += 1
+                continue
+            status = connection.get(STATUS_FIELDS[name])
+            value = connection.get(name)
+            if status in ("confirmed", "inferred") and value is not None:
+                counts[status] += 1
+                if value == expected:
+                    counts["correct"] += 1
+                else:
+                    counts["incorrect"] += 1
+            elif status in ("confirmed", "inferred"):
+                counts["missing"] += 1
+            else:
+                counts["unresolved"] += 1
+    for counts in full_fields.values():
+        counts["accuracy"] = _ratio(counts["correct"], counts["annotated"])
+
     unresolved = sum(1 for string in predicted_strings
                      if all(connections.get(string["string_id"], {}).get(name) is None for name in FIELDS))
 
@@ -248,6 +370,10 @@ def evaluate_topology(predicted, truth, *, module_map=None, module_tolerance=5.0
     string_recall = _ratio(exact, len(truth_strings))
     edge_precision = _ratio(edge_correct, edge_predicted)
     edge_recall = _ratio(edge_correct, edge_truth)
+    full_edge_truth = sum(len(edges) for edges in truth_edges)
+    full_edge_predicted = sum(len(edges) for edges in predicted_local_edges)
+    full_edge_precision = _ratio(edge_correct, full_edge_predicted)
+    full_edge_recall = _ratio(edge_correct, full_edge_truth)
     return {
         "modules": {
             "predicted": len(predicted_modules),
@@ -289,6 +415,28 @@ def evaluate_topology(predicted, truth, *, module_map=None, module_tolerance=5.0
             "predicted_strings": len(predicted_strings),
             "unresolved_strings": unresolved,
             "unresolved_ratio": _ratio(unresolved, len(predicted_strings)),
+        },
+        "prediction_status": prediction_status(predicted),
+        "full_truth": {
+            "strings": {
+                "truth": len(truth_strings),
+                "matched": len(pairs),
+                "missing": len(truth_strings) - len(pairs),
+                "recall": _ratio(len(pairs), len(truth_strings)),
+                "strict_matched": strict_matched,
+                "strict_precision": strict_precision,
+                "strict_recall": strict_recall,
+                "strict_f1": _f1(strict_precision, strict_recall),
+            },
+            "edges": {
+                "truth": full_edge_truth,
+                "predicted": full_edge_predicted,
+                "correct": edge_correct,
+                "precision": full_edge_precision,
+                "recall": full_edge_recall,
+                "f1": _f1(full_edge_precision, full_edge_recall),
+            },
+            "fields": full_fields,
         },
         "parameters": {
             "module_tolerance": module_tolerance,

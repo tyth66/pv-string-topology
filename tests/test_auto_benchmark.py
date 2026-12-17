@@ -52,12 +52,16 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(metrics["modules"]["recall"], 1.0)
         self.assertEqual(metrics["strings"]["member_exact"], 1)
         self.assertEqual(metrics["strings"]["edge_f1"], 1.0)
+        self.assertEqual(metrics["full_truth"]["strings"]["strict_matched"], 1)
+        self.assertEqual(metrics["full_truth"]["strings"]["strict_f1"], 1.0)
         aggregate = summary["metrics"]
         self.assertEqual(aggregate["booklets"], 1)
         self.assertEqual(aggregate["modules"]["recall"], 1.0)
         self.assertEqual(aggregate["modules"]["matched"], 2)
         self.assertEqual(aggregate["strings"]["member_exact"], 1)
         self.assertEqual(aggregate["strings"]["edge_f1"], 1.0)
+        self.assertEqual(aggregate["full_truth"]["strings"]["strict_matched"], 1)
+        self.assertEqual(aggregate["full_truth"]["strings"]["strict_f1"], 1.0)
 
     def test_missing_source_is_recorded_as_failed_booklet(self):
         triage = {"units": []}

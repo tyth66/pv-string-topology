@@ -13,6 +13,12 @@ from pv_topology.automation.runner import AutoRunner
 from pv_topology.evaluation.topology_eval import evaluate_topology
 
 FIELDS = ("inverter_id", "mppt", "terminal")
+STATES = ("confirmed", "inferred", "unresolved")
+FULL_FIELD_COUNTS = (
+    "annotated", "truth_missing", "truth_unresolved",
+    "confirmed", "inferred", "unresolved", "missing",
+    "correct", "incorrect",
+)
 
 
 def _ratio(numerator: float, denominator: float) -> float:
@@ -23,7 +29,7 @@ def _f1(precision: float, recall: float) -> float:
     return round(2 * precision * recall / (precision + recall), 6) if precision + recall else 0.0
 
 
-def _aggregate_metrics(results: list[dict]) -> dict | None:
+def aggregate_metrics(results: list[dict]) -> dict | None:
     scored = [item["metrics"] for item in results if isinstance(item.get("metrics"), dict)]
     if not scored:
         return None
@@ -32,6 +38,22 @@ def _aggregate_metrics(results: list[dict]) -> dict | None:
                "edge_correct": 0, "edge_predicted": 0, "edge_truth": 0}
     fields = {name: {"correct": 0, "incorrect": 0, "missing": 0} for name in FIELDS}
     unresolved = predicted_strings = 0
+    prediction = None
+    full_truth = None
+    full_truth_inputs = strict_inputs = 0
+    strict_matched = strict_predicted = 0
+    if any(isinstance(metrics.get("prediction_status"), dict) for metrics in scored):
+        prediction = {
+            "strings": 0,
+            "edges": 0,
+            "fields": {name: {state: 0 for state in STATES} for name in FIELDS},
+        }
+    if any(isinstance(metrics.get("full_truth"), dict) for metrics in scored):
+        full_truth = {
+            "strings": {"truth": 0, "matched": 0, "missing": 0},
+            "edges": {"truth": 0, "predicted": 0, "correct": 0},
+            "fields": {name: {key: 0 for key in FULL_FIELD_COUNTS} for name in FIELDS},
+        }
     for metrics in scored:
         for key in modules:
             modules[key] += metrics["modules"].get(key, 0)
@@ -42,6 +64,31 @@ def _aggregate_metrics(results: list[dict]) -> dict | None:
                 fields[name][key] += metrics["fields"][name].get(key, 0)
         unresolved += metrics.get("electrical", {}).get("unresolved_strings", 0)
         predicted_strings += metrics.get("electrical", {}).get("predicted_strings", 0)
+        if prediction is not None and isinstance(metrics.get("prediction_status"), dict):
+            item = metrics["prediction_status"]
+            prediction["strings"] += item.get("strings", 0)
+            prediction["edges"] += item.get("edges", 0)
+            for name in FIELDS:
+                source = (item.get("fields") or {}).get(name) or {}
+                for state in STATES:
+                    prediction["fields"][name][state] += source.get(state, 0)
+        if full_truth is not None and isinstance(metrics.get("full_truth"), dict):
+            full_truth_inputs += 1
+            item = metrics["full_truth"]
+            strings_item = item.get("strings") or {}
+            for key in full_truth["strings"]:
+                full_truth["strings"][key] += strings_item.get(key, 0)
+            if "strict_matched" in strings_item:
+                strict_inputs += 1
+                strict_matched += strings_item["strict_matched"]
+                strict_predicted += metrics["strings"].get("predicted", 0)
+            edges_item = item.get("edges") or {}
+            for key in full_truth["edges"]:
+                full_truth["edges"][key] += edges_item.get(key, 0)
+            for name in FIELDS:
+                source = (item.get("fields") or {}).get(name) or {}
+                for key in FULL_FIELD_COUNTS:
+                    full_truth["fields"][name][key] += source.get(key, 0)
     modules["precision"] = _ratio(modules["matched"], modules["predicted"])
     modules["recall"] = _ratio(modules["matched"], modules["truth"])
     modules["f1"] = _f1(modules["precision"], modules["recall"])
@@ -54,9 +101,29 @@ def _aggregate_metrics(results: list[dict]) -> dict | None:
     for counts in fields.values():
         counts["evaluated"] = counts["correct"] + counts["incorrect"] + counts["missing"]
         counts["accuracy"] = _ratio(counts["correct"], counts["evaluated"])
-    return {"booklets": len(scored), "modules": modules, "strings": strings, "fields": fields,
-            "electrical": {"predicted_strings": predicted_strings, "unresolved_strings": unresolved,
-                           "unresolved_ratio": _ratio(unresolved, predicted_strings)}}
+    result = {"booklets": len(scored), "modules": modules, "strings": strings, "fields": fields,
+              "electrical": {"predicted_strings": predicted_strings, "unresolved_strings": unresolved,
+                             "unresolved_ratio": _ratio(unresolved, predicted_strings)}}
+    if prediction is not None:
+        result["prediction_status"] = prediction
+    if full_truth is not None:
+        full_strings = full_truth["strings"]
+        full_strings["recall"] = _ratio(full_strings["matched"], full_strings["truth"])
+        if strict_inputs == full_truth_inputs:
+            full_strings["strict_matched"] = strict_matched
+            full_strings["strict_precision"] = _ratio(strict_matched, strict_predicted)
+            full_strings["strict_recall"] = _ratio(strict_matched, full_strings["truth"])
+            full_strings["strict_f1"] = _f1(
+                full_strings["strict_precision"], full_strings["strict_recall"]
+            )
+        full_edges = full_truth["edges"]
+        full_edges["precision"] = _ratio(full_edges["correct"], full_edges["predicted"])
+        full_edges["recall"] = _ratio(full_edges["correct"], full_edges["truth"])
+        full_edges["f1"] = _f1(full_edges["precision"], full_edges["recall"])
+        for counts in full_truth["fields"].values():
+            counts["accuracy"] = _ratio(counts["correct"], counts["annotated"])
+        result["full_truth"] = full_truth
+    return result
 
 
 def _resolve(base: Path, value: str) -> Path:
@@ -123,7 +190,7 @@ def run_benchmark(entries: list[dict], vlm: Any, *, manifest_dir: str | Path = "
         "vlm_calls": sum(item.get("vlm_calls") or 0 for item in results),
         "results": results,
     }
-    metrics = _aggregate_metrics(results)
+    metrics = aggregate_metrics(results)
     if metrics is not None:
         summary["metrics"] = metrics
     return summary
