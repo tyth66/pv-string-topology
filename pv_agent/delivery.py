@@ -14,10 +14,16 @@ from pv_topology.contracts import (
 )
 from pv_topology.extract.region_extraction import fingerprint
 from pv_topology.tools.evidence import _reference_unit, _source_matches, _validate_evidence
-from pv_topology.tools.regions import source_errors
+from pv_topology.tools.planning import reconcile_revisions, revision_state
+from pv_topology.tools.regions import region_dependency, source_errors
+from pv_topology.topology.corrections import _validate_module_updates
+from pv_topology.topology.revisions import (
+    apply_revisions, semantic_state,
+)
 from pv_topology.workflow.units import view_matches_unit
 
 from . import coverage as string_count_coverage
+from .verified_delivery import VerifiedRegionCache
 
 
 class Delivery(BaseModel):
@@ -45,6 +51,8 @@ _RELATIONS = (("inverter", "inverter_id"), ("mppt", "mppt"), ("terminal", "termi
 _LOCATOR_FIELDS = ("source_id", "unit_id", "region_id", "page", "layout", "coordinate_frame", "bbox")
 _ACCESS_ROW_REF_FIELDS = ("label_source_ref", "mppt_source_ref", "terminal_source_ref",
                           "count_source_ref", "row_source_ref")
+DELIVERY_RULES_VERSION = 3
+_VERIFIED_REGIONS = VerifiedRegionCache()
 
 
 def _issue_problem(issue, detail):
@@ -94,10 +102,207 @@ def _check_candidates(issue, problems, decision=None):
             problems.append(_issue_problem(issue, "duplicate_view_conflict must preserve candidates and sources"))
 
 
-def _check_corrections(plan, issues_doc, problems):
-    issue_by_id = {item.get("issue_id"): item for item in
-                   (issues_doc.get("issues") if isinstance(issues_doc, dict) else []) or []
-                   if isinstance(item, dict)}
+def _correction_problem(plan, change, issue_by_id, *, strict=False):
+    kind = change.get("type")
+    if kind == "unresolved":
+        issue = issue_by_id.get(change.get("issue_id"))
+        if issue is None or strict:
+            try:
+                _validate_evidence(plan.ledger, change, issue or {})
+            except (TypeError, KeyError, ValueError) as error:
+                return f"invalid checked_refs: {error}"
+            if strict and (not isinstance(change.get("reason"), str)
+                           or not change["reason"].strip()):
+                return "unresolved correction needs a non-empty reason"
+        return None
+    try:
+        _validate_evidence(plan.ledger, change, None)
+    except (TypeError, KeyError, ValueError) as error:
+        return f"invalid source_ref: {error}"
+    if kind in ("label", "continuation") and change.get("source_ref") is not None:
+        reference = change.get("source_ref")
+        if not isinstance(reference, dict):
+            return "invalid source_ref: source_ref must be an object"
+        try:
+            _validate_evidence(plan.ledger, {"type": "electrical", "source_ref": reference}, None)
+        except (TypeError, KeyError, ValueError) as error:
+            return f"invalid source_ref: {error}"
+    basis = change.get("basis")
+    if kind == "electrical":
+        fields = [name for name in ("inverter_id", "mppt", "terminal") if name in change]
+        status = change.get("status", "confirmed")
+        if (not fields or "inverter" in change or not isinstance(basis, str) or not basis.strip()
+                or status not in {"confirmed", "inferred", "unresolved"}
+                or (status == "confirmed" and not change.get("source_ref"))):
+            return "invalid graded electrical correction"
+    elif kind == "route":
+        ordered, members = change.get("ordered_module_ids"), change.get("member_ids")
+        updates = change.get("module_updates")
+        lists_valid = all(value is None or isinstance(value, list) for value in (ordered, members))
+        ordered = ordered if isinstance(ordered, list) else []
+        members = members if isinstance(members, list) else []
+        selected = ordered or members
+        one_list = bool(ordered) != bool(members)
+        status = change.get("status")
+        status_valid = ((bool(ordered) and status in (None, "traced", "inferred"))
+                        or (bool(members) and status in (None, "membership_only")))
+        geometry_only = not selected and updates is not None
+        if updates is not None:
+            if not isinstance(updates, list) or not updates or (geometry_only and status is not None):
+                return "invalid route correction"
+            try:
+                _validate_module_updates(change)
+            except (KeyError, TypeError, ValueError):
+                return "invalid route correction"
+        if not geometry_only and (not lists_valid or not one_list or not status_valid):
+            return "invalid route correction"
+        direction = change.get("direction_basis")
+        if (not all(isinstance(module_id, str) and module_id for module_id in selected)
+                or not isinstance(basis, str) or not basis.strip()
+                or (direction is not None and direction not in {"canonical", "inferred_polarity", "verified_polarity"})
+                or (direction == "verified_polarity" and not change.get("source_ref"))):
+            return "invalid route correction"
+    elif kind == "access_row":
+        if (not isinstance(basis, str) or not basis.strip()
+                or not set(("string_id", "count", "inverter_id", "mppt", "terminal")) & set(change)
+                or change.get("status") not in (None, "confirmed", "inferred")):
+            return "invalid access_row correction"
+    elif kind == "label":
+        bbox = change.get("bbox")
+        bbox_valid = (isinstance(bbox, list) and len(bbox) == 4
+                      and all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in bbox)
+                      and bbox[0] < bbox[2] and bbox[1] < bbox[3])
+        if (not change.get("string_id") or not bbox_valid
+                or change.get("status") not in (None, "inferred")
+                or (change.get("status") == "inferred" and not str(change.get("basis") or "").strip())):
+            return "invalid label correction"
+    elif kind == "continuation":
+        if (not isinstance(change.get("from_route_id"), str) or not change["from_route_id"]
+                or not isinstance(change.get("to_route_id"), str) or not change["to_route_id"]
+                or change["from_route_id"] == change["to_route_id"]
+                or not isinstance(change.get("from_module_id"), str) or not change["from_module_id"]
+                or not isinstance(change.get("to_module_id"), str) or not change["to_module_id"]
+                or not isinstance(change.get("marker"), str) or not change["marker"].strip()
+                or not isinstance(basis, str) or not basis.strip()):
+            return "invalid continuation correction"
+    elif strict:
+        return f"unknown correction type {kind!r}"
+    return None
+
+
+def _revision_evidence_problems(plan, history, issue_by_id, problems):
+    for index, record in enumerate(history):
+        if not isinstance(record, dict):
+            continue
+        revision_id = record.get("revision_id")
+        location = f"revision_history[{index}]"
+
+        def add(detail):
+            problem = {"type": "invalid_revision", "location": location, "detail": detail}
+            if isinstance(revision_id, str) and revision_id:
+                problem["revision_id"] = revision_id
+            problems.append(problem)
+
+        action = record.get("action")
+        change = record.get("change")
+        if action in ("propose", "supersede"):
+            if isinstance(change, dict) and not (
+                    isinstance(record.get("target"), dict) and record["target"].get("kind") == "artifact"):
+                detail = _correction_problem(plan, change, issue_by_id, strict=True)
+                if detail:
+                    add(f"invalid revision change: {detail}")
+            change_basis = change.get("basis") if isinstance(change, dict) else None
+            change_reason = change.get("reason") if isinstance(change, dict) else None
+            if not any(isinstance(value, str) and value.strip()
+                       for value in (record.get("basis"), change_basis, change_reason)):
+                add("revision requires a non-empty basis")
+        reference = record.get("source_ref")
+        if reference is not None:
+            if not isinstance(reference, dict):
+                add("source_ref must be an object")
+            else:
+                try:
+                    _validate_evidence(plan.ledger, {"type": "electrical", "source_ref": reference}, None)
+                except (TypeError, KeyError, ValueError) as error:
+                    add(f"invalid source_ref: {error}")
+        applied = record.get("applied_changes")
+        if isinstance(applied, list):
+            for applied_index, item in enumerate(applied):
+                if not isinstance(item, dict):
+                    continue
+                detail = _correction_problem(plan, item, issue_by_id, strict=True)
+                if detail:
+                    add(f"invalid applied_changes[{applied_index}]: {detail}")
+
+
+def _check_revision_history(plan, issues_doc, history, plan_revisions, saved_changes, artifacts, problems):
+    issues = issues_doc.get("issues") if isinstance(issues_doc, dict) else []
+    issue_by_id = {item.get("issue_id"): item for item in issues or [] if isinstance(item, dict)}
+    if history is not None and not isinstance(history, list):
+        problems.append({"type": "invalid_revision_history", "location": "revision_history",
+                         "detail": "revision_history must be a list"})
+        return
+    if plan_revisions is not None and not isinstance(plan_revisions, list):
+        problems.append({"type": "invalid_revision_history", "location": "plan.revisions",
+                         "detail": "plan.revisions must be a list"})
+        return
+    history_records = history or []
+    plan_records = plan_revisions or []
+    if plan_records and history is None:
+        problems.append({"type": "invalid_revision_history", "location": "revision_history",
+                         "detail": "saved settings must preserve revision_history for applied revisions"})
+        return
+    if not history_records and not plan_records:
+        return
+    if saved_changes is not None and not isinstance(saved_changes, list):
+        problems.append({"type": "invalid_correction", "detail": "saved corrections must be a list"})
+        return
+    if plan_records != history_records:
+        problems.append({"type": "revision_history_mismatch",
+                         "detail": "Plan revisions do not match persisted revision history."})
+    _revision_evidence_problems(plan, history_records, issue_by_id, problems)
+    base_changes = saved_changes if isinstance(saved_changes, list) else list(getattr(plan, "changes", []) or [])
+    try:
+        if isinstance(artifacts, dict):
+            state = revision_state(plan.cache_root, history_records, plan.ledger, plan.config, artifacts)
+        else:
+            state = semantic_state(getattr(plan, "manifest", None), getattr(plan, "topology", None), None)
+        replay = apply_revisions(history_records, base_changes, [], issues or [], state=state)
+    except (TypeError, KeyError, ValueError, AttributeError) as error:
+        problems.append({"type": "invalid_revision_history",
+                         "detail": f"revision history replay failed: {error}"[:500]})
+        return
+    invalidations = list(replay.get("invalidations") or [])
+    invalidated_records = [
+        record.get("invalidated") or {
+            "revision_id": record.get("revision_id"), "reason": "invalidated",
+            "requires_reanalysis": True, "target": record.get("target"),
+        }
+        for record in history_records
+        if isinstance(record, dict) and record.get("status") == "invalidated"
+    ]
+    for item in invalidated_records:
+        if item not in invalidations:
+            invalidations.append(item)
+    if invalidations:
+        problems.append({"type": "revision_invalidations", "source": "history_replay",
+                         "count": len(invalidations), "invalidations": invalidations[:10],
+                         "detail": "Persisted revision history has invalidated revisions; "
+                                   "re-analyze or supersede them before delivery."})
+    replayed = replay.get("changes")
+    if replayed != base_changes:
+        problems.append({"type": "revision_replay_mismatch",
+                         "detail": "Replaying revision history does not reproduce saved corrections."})
+    plan_changes = getattr(plan, "changes", None)
+    if isinstance(plan_changes, list) and replayed != plan_changes:
+        problems.append({"type": "revision_replay_mismatch",
+                         "detail": "Replaying revision history does not reproduce effective plan changes."})
+
+
+def _check_corrections(plan, issues_doc, problems, *, revision_history=None,
+                       saved_changes=None, artifacts=None):
+    issues = issues_doc.get("issues") if isinstance(issues_doc, dict) else []
+    issue_by_id = {item.get("issue_id"): item for item in issues or [] if isinstance(item, dict)}
     for index, change in enumerate(plan.changes):
         if not isinstance(change, dict):
             problems.append({"type": "invalid_correction", "index": index})
@@ -105,55 +310,26 @@ def _check_corrections(plan, issues_doc, problems):
         kind = change.get("type")
         target = {"type": "invalid_correction", "index": index, "correction_type": kind,
                   "issue_id": change.get("issue_id"), "route_id": change.get("route_id")}
-        if kind == "unresolved":
-            issue = issue_by_id.get(change.get("issue_id"))
-            if issue is None:
-                try:
-                    _validate_evidence(plan.ledger, change, {})
-                except (TypeError, KeyError, ValueError) as error:
-                    problems.append({**target, "detail": f"invalid checked_refs: {error}"})
-            continue
-        try:
-            _validate_evidence(plan.ledger, change, None)
-        except (TypeError, KeyError, ValueError) as error:
-            problems.append({**target, "detail": f"invalid source_ref: {error}"})
-            continue
-        basis = change.get("basis")
-        if kind == "electrical":
-            fields = [name for name in ("inverter_id", "mppt", "terminal") if name in change]
-            status = change.get("status", "confirmed")
-            if (not fields or "inverter" in change or not isinstance(basis, str) or not basis.strip()
-                    or status not in {"confirmed", "inferred", "unresolved"}
-                    or (status == "confirmed" and not change.get("source_ref"))):
-                problems.append({**target, "detail": "invalid graded electrical correction"})
-        elif kind == "route":
-            ordered, members = change.get("ordered_module_ids"), change.get("member_ids")
-            lists_valid = all(value is None or isinstance(value, list) for value in (ordered, members))
-            ordered = ordered if isinstance(ordered, list) else []
-            members = members if isinstance(members, list) else []
-            selected = ordered or members
-            one_list = bool(ordered) != bool(members)
-            status = change.get("status")
-            status_valid = ((bool(ordered) and status in (None, "traced", "inferred"))
-                            or (bool(members) and status in (None, "membership_only")))
-            direction = change.get("direction_basis")
-            if (not lists_valid or not one_list or not status_valid
-                    or not all(isinstance(module_id, str) and module_id for module_id in selected)
-                    or not isinstance(basis, str) or not basis.strip()
-                    or (direction is not None and direction not in {"canonical", "inferred_polarity", "verified_polarity"})
-                    or (direction == "verified_polarity" and not change.get("source_ref"))):
-                problems.append({**target, "detail": "invalid route correction"})
-        elif kind == "access_row":
-            if (not isinstance(basis, str) or not basis.strip()
-                    or not set(("string_id", "count", "inverter_id", "mppt", "terminal")) & set(change)
-                    or change.get("status") not in (None, "confirmed", "inferred")):
-                problems.append({**target, "detail": "invalid access_row correction"})
-        elif kind == "label":
-            bbox = change.get("bbox")
-            if (not change.get("string_id") or not isinstance(bbox, list) or len(bbox) != 4
-                    or bbox[0] >= bbox[2] or bbox[1] >= bbox[3] or change.get("status") not in (None, "inferred")
-                    or (change.get("status") == "inferred" and not str(change.get("basis") or "").strip())):
-                problems.append({**target, "detail": "invalid label correction"})
+        detail = _correction_problem(plan, change, issue_by_id)
+        if detail:
+            problems.append({**target, "detail": detail})
+    invalidations = getattr(plan, "invalidations", None)
+    if invalidations:
+        values = invalidations if isinstance(invalidations, list) else [invalidations]
+        problems.append({"type": "revision_invalidations", "count": len(values),
+                         "invalidations": values[:10],
+                         "detail": "Resolved revision invalidations are required before delivery."})
+    history = revision_history
+    if history is None and saved_changes is None and artifacts is None:
+        config = getattr(plan, "config", None)
+        if isinstance(config, dict):
+            history = config.get("revision_history")
+        if history is None:
+            history = getattr(plan, "revision_history", None)
+    _check_revision_history(
+        plan, issues_doc, history, getattr(plan, "revisions", None),
+        saved_changes, artifacts, problems,
+    )
 
 
 def _check_issues(plan, issues_doc, result, topology, problems):
@@ -217,7 +393,7 @@ def _check_issues(plan, issues_doc, result, topology, problems):
     return resolved
 
 
-def _check_strings(topology, expected, result, problems):
+def _check_strings(topology, expected, result, problems, *, reviewed=()):
     if not isinstance(topology, dict):
         problems.append({"type": "invalid_topology", "detail": "topology must be an object"})
         return
@@ -238,10 +414,13 @@ def _check_strings(topology, expected, result, problems):
     string_ids = [item.get("string_id") for item in strings]
     unique_ids = {sid for sid in string_ids if isinstance(sid, str) and sid}
     if (not strings or len(unique_ids) != len(strings) or len(string_ids) != len(strings)
-            or (expected is not None and len(unique_ids) != expected)):
+            or (expected is not None and len(unique_ids) != expected and not any(
+                i["type"] == "declared_total_mismatch" and i.get("field") == "string_count"
+                and i.get("expected") == expected and i.get("observed") == len(unique_ids) for i in reviewed))):
         problems.append({"type": "string_coverage", "expected": expected, "unique": len(unique_ids),
                          "rows": len(strings)})
 
+    table_only = {i.get("string_id") for i in reviewed if i["type"] == "missing_route"}
     assigned, route_ids, paths = set(), {}, {}
     for string in strings:
         sid = string.get("string_id")
@@ -253,6 +432,9 @@ def _check_strings(topology, expected, result, problems):
         reason = None
         if not isinstance(sid, str) or not sid:
             reason = "missing_string_id"
+        elif (sid in table_only and string.get("label_evidence") == "access_row" and source_refs
+              and members == [] and not ordered and edges == [] and status is None):
+            continue
         elif not isinstance(members, list) or not members or not isinstance(source_refs, list) or not source_refs:
             reason = "missing_route_evidence"
         elif not isinstance(edges, list) or any(not isinstance(edge, list) or len(edge) != 2 for edge in edges):
@@ -310,6 +492,9 @@ def _check_strings(topology, expected, result, problems):
             problems.append({"type": "invalid_label_evidence", "string_id": sid})
 
     missing_modules = set(modules) - assigned
+    for issue in reviewed:
+        if issue["type"] == "module_membership_unresolved":
+            missing_modules.difference_update(issue["module_ids"])
     if missing_modules:
         problems.append({"type": "unassigned_modules", "count": len(missing_modules),
                          "examples": sorted(missing_modules)[:10]})
@@ -412,14 +597,12 @@ def _check_relation_issues(topology, issues_doc, problems):
         prefix, field = kind.split("_", 1)
         sid = issue.get("string_id")
         row = by_string.get(sid)
-        expected_status, expected_value = (("unresolved", None) if prefix == "missing"
-                                           else ("inferred", "present"))
-        if not row or row.get(field + "_status") != expected_status:
+        if not row or row.get(field + "_status") != "unresolved":
             problems.append({"type": "invalid_relation", "field": field, "string_id": sid,
                              "issue_id": issue.get("issue_id")})
             continue
         value = row.get(field if field != "inverter" else "inverter_id")
-        if (expected_value is None and value is not None) or (expected_value == "present" and value in (None, "")):
+        if value is not None or (prefix == "inferred" and row.get(field + "_candidate") in (None, "")):
             problems.append({"type": "invalid_relation", "field": field, "string_id": sid,
                              "issue_id": issue.get("issue_id")})
 
@@ -436,7 +619,8 @@ def _check_relation_issues(topology, issues_doc, problems):
                 matched = any(issue.get("type") == "terminal_conflict" and sid in (issue.get("string_ids") or [])
                               for issue in owned)
             else:
-                matched = any(issue.get("type") == f"missing_{name}" and issue.get("string_id") == sid
+                matched = any(issue.get("type") in (f"missing_{name}", f"inferred_{name}")
+                              and issue.get("string_id") == sid
                               for issue in owned)
                 if not matched:
                     candidate = ISSUE_CANDIDATE_FIELDS[f"missing_{name}"]
@@ -661,6 +845,74 @@ def _normalized(role, document):
     return value
 
 
+def _remember_measured_regions(plan, dependencies, reused_records, collected_records):
+    regions = {region["region_id"]: region for region in plan.regions}
+    for region_id, record in collected_records.items():
+        if region_id in reused_records:
+            continue
+        dependency = dependencies.get(region_id)
+        region = regions.get(region_id)
+        if dependency is None or region is None:
+            continue
+        try:
+            current = region_dependency(plan, region, rules_version=DELIVERY_RULES_VERSION)
+        except (OSError, KeyError, TypeError, ValueError):
+            continue
+        if current == dependency:
+            _VERIFIED_REGIONS.put(dependency, record)
+
+
+def verify_candidate_binding(store, task_id, artifacts=None, provenance=None):
+    """Verify candidate selection/freeze state and its published artifacts."""
+    from pv_topology.tools.candidate_versions import list_candidates, require_candidate_selection
+
+    provenance = provenance if isinstance(provenance, Mapping) else {}
+    provenance_id = provenance.get("candidate")
+    if provenance_id is None:
+        provenance_id = provenance.get("candidate_id")
+    if provenance_id is not None:
+        if not isinstance(provenance_id, str) or not provenance_id.strip():
+            raise ValueError("Candidate id in provenance must be a non-empty string.")
+        selection = require_candidate_selection(store, task_id, provenance_id, require_published=True)
+        return provenance_id, selection
+
+    listing = list_candidates(store, task_id)
+    selection = listing.get("selection")
+    frozen = listing.get("frozen")
+    selected_id = selection.get("candidate_id") if isinstance(selection, dict) else None
+    if selected_id is None and isinstance(frozen, dict):
+        selected_id = frozen.get("candidate_id")
+    if selected_id is not None:
+        verified = require_candidate_selection(store, task_id, selected_id, require_published=True)
+        return selected_id, verified
+
+    valid_ids = listing.get("valid_candidate_ids")
+    if not isinstance(valid_ids, list):
+        valid_ids = [item.get("candidate_id") for item in listing.get("candidates") or []
+                     if isinstance(item, dict) and item.get("valid") and item.get("candidate_id")]
+    if len(valid_ids) > 1:
+        raise ValueError("Multiple valid candidates require an evidence-backed selection.")
+    if len(valid_ids) == 1 and provenance.get("tool") == "commit_candidate":
+        require_candidate_selection(store, task_id, valid_ids[0], require_published=True)
+        return valid_ids[0], None
+    return None, None
+
+
+def _check_candidate_selection(store, task_id, provenance, problems):
+    candidate = None
+    if isinstance(provenance, Mapping):
+        candidate = provenance.get("candidate")
+        if candidate is None:
+            candidate = provenance.get("candidate_id")
+    candidate = candidate if isinstance(candidate, str) else None
+    try:
+        return verify_candidate_binding(store, task_id, provenance=provenance)
+    except (ImportError, OSError, ValueError, TypeError, KeyError) as error:
+        problems.append({"type": "candidate_selection", "candidate": candidate,
+                         "detail": str(error)[:500]})
+    return candidate, None
+
+
 def _inside_workspace(store, value):
     if not isinstance(value, str) or not value:
         return False
@@ -746,7 +998,7 @@ def public_delivery_data(
 
 
 def inspect_delivery(store: tools.TaskStore, task_id: str, expected: int | None, decision: str,
-                     provenance: dict) -> Review:
+                     provenance: dict, *, use_verified_cache: bool = True) -> Review:
     """Check both extract and commit_candidate without changing their working artifacts."""
     with store.lock(task_id):
         try:
@@ -847,10 +1099,33 @@ def inspect_delivery(store: tools.TaskStore, task_id: str, expected: int | None,
         except (ValueError, TypeError, KeyError, OSError) as error:
             problems.append({"type": "string_count_record", "detail": str(error)[:500]})
 
-        _check_corrections(plan, issues_doc, problems)
+        saved_settings = {}
+        settings_path = store.task_directory(task_id) / "settings.json"
+        if settings_path.is_file():
+            try:
+                saved_settings = store.read_json(settings_path)
+            except (OSError, ValueError, TypeError) as error:
+                problems.append({"type": "invalid_settings", "detail": str(error)[:300]})
+        revision_history = None
+        if isinstance(saved_settings, dict) and "revision_history" in saved_settings:
+            revision_history = saved_settings["revision_history"]
+        saved_changes = (saved["corrections"].get("corrections")
+                         if isinstance(saved["corrections"], dict) else None)
+        _check_corrections(
+            plan, issues_doc, problems,
+            revision_history=revision_history, saved_changes=saved_changes, artifacts=saved,
+        )
         _check_issues(plan, issues_doc, result, topology, problems)
-        _check_strings(topology, effective_expected, result, problems)
+        reviewed = []
+        if plan.config.get("delivery_schema") == "2.0":
+            reviewed = [i for i in issues_doc["issues"] if i.get("status") == "unresolved"
+                        and i.get("checked_refs") and i.get("resolution")]
+        _check_strings(topology, effective_expected, result, problems, reviewed=reviewed)
         _check_relation_issues(topology, issues_doc, problems)
+
+        _, candidate_selection = _check_candidate_selection(
+            store, task_id, provenance, problems
+        )
 
         status = result.get("status")
         unresolved_count = issues_doc.get("unresolved") if isinstance(issues_doc, dict) else 0
@@ -863,11 +1138,41 @@ def inspect_delivery(store: tools.TaskStore, task_id: str, expected: int | None,
         if problems:
             return Review(problems)
 
-        # Recompute from the originals without the mutable region cache.
+        dependencies = {}
+        reused_records = {}
+        if use_verified_cache:
+            try:
+                dependencies = {
+                    region["region_id"]: region_dependency(
+                        plan, region, rules_version=DELIVERY_RULES_VERSION
+                    )
+                    for region in plan.regions
+                }
+            except OSError as error:
+                problems.append({"type": "source_changed", "source_id": "main", "detail": str(error)[:500]})
+                return Review(problems)
+            except Exception as error:
+                problems.append({"type": "replay_error", "detail": str(error)[:500]})
+                return Review(problems)
+            for region_id, dependency in dependencies.items():
+                record = _VERIFIED_REGIONS.get(dependency)
+                if record is not None:
+                    reused_records[region_id] = record
+
+        collected_records = {}
         try:
-            observations = tools.measure_regions(plan, use_cache=False)
+            observations = tools.measure_regions(
+                plan,
+                use_cache=False,
+                reuse_records=reused_records if use_verified_cache else None,
+                collected_records=collected_records if use_verified_cache or plan.revisions else None,
+            )
             merged = tools.match_access(plan, tools.merge_wiring(plan, observations))
             verified = tools.validate_station(plan, merged, tools.compile_topology(merged["manifest"]))
+            reconcile_revisions(plan, verified, collected_records)
+            if plan.invalidations:
+                return Review([{"type": "revision_invalidations", "source": "verified_replay",
+                                "count": len(plan.invalidations), "invalidations": plan.invalidations[:10]}])
         except Exception as error:
             problems.append({"type": "replay_error", "detail": str(error)[:500]})
             return Review(problems)
@@ -884,11 +1189,16 @@ def inspect_delivery(store: tools.TaskStore, task_id: str, expected: int | None,
         _check_unresolved_evidence(plan, verified, problems)
         if problems:
             return Review(problems)
+        if use_verified_cache:
+            _remember_measured_regions(plan, dependencies, reused_records, collected_records)
 
         delivery_provenance = {**provenance, "effective_expected": effective_expected}
         delivery_provenance.pop("string_count", None)
+        delivery_provenance.pop("candidate_selection", None)
         if string_count_record is not None:
             delivery_provenance["string_count"] = string_count_record
+        if candidate_selection is not None:
+            delivery_provenance["candidate_selection"] = candidate_selection
         public_data = public_delivery_data(
             {
                 "status": status,
@@ -908,4 +1218,16 @@ def inspect_delivery(store: tools.TaskStore, task_id: str, expected: int | None,
             task=plan.task,
             root=store.root,
         )
+        if plan.config.get("delivery_schema") == "2.0":
+            from pv_topology.contracts.bundle import project_snapshot
+            from pv_topology.contracts.drawing import Drawing
+            from pv_topology.contracts.integrity import validate_references
+
+            try:
+                drawing = Drawing(task_id, None, public_data["scope"], public_data["manifest"])
+                bodies = project_snapshot(task_id, public_data, {"expected": plan.config.get("external_expected")},
+                                          drawing, False)
+                validate_references(bodies)
+            except ValueError as error:
+                return Review([{"type": "invalid_delivery_contract", "detail": str(error)}])
         return Review([], Delivery(version=fingerprint(public_data), **public_data))

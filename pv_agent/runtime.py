@@ -37,6 +37,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from typing_extensions import NotRequired
 
 from pv_topology import tools
+from pv_topology.tools.candidate_versions import freeze_candidate_selection
 
 from . import coverage
 from .budget import TaskBudget, TaskBudgetExceeded, format_budget_note
@@ -68,6 +69,8 @@ GENERAL_READ_TOOLS = frozenset({
     "read_trial",
     "trial_glyphs",
     "read_candidate",
+    "list_candidates",
+    "diff_candidates",
 })
 DELIVERY_ARTIFACTS = (
     "task.json",
@@ -88,21 +91,22 @@ LEAD_PROMPT = """你是整册光伏电气拓扑任务的主智能体，对全册
 工作规则：
 1. 先读取技能库中的 pv-booklet 技能，并查看专业工具返回的范围与证据。需要完整参数规范时调用 read_artifact(role="skill")。
 2. 用原图确认页面、图框和逐串接线；文字与图面冲突时保留两者及位置。全册预期组串数由你依据设计说明、设备表和图面路径自主提出并修订，冲突以实际绘线为准；无外部或先前预期时，首个自主值用 record_string_count(count, unit_id, source_ref, basis) 直接记录，改动外部 expected 或先前记录值须填写 difference_basis 并附 independent_review 返回且数量一致的 independent_review_id；source_ref 必须来自已查看的非叠加 view_unit。成员顺序缺证时保留缺口，不能补造相邻边。
-3. 仅主智能体可以调用 classify_units、extract、commit_candidate、run_python 和 request_delivery。可按需并行创建多个只读调查或专项分析子智能体；每次 task 必须显式指定本次授权的 unit_ids；同一任务内相同角色和相同 unit_ids 集合的后续委派默认复用普通子图及既往调查记录，但不继承主稿、候选、其他角色、其他范围、其他任务或失效状态。主智能体与子智能体共享任务级调用预算，汇总后记录采纳或排除依据。遇到成批缺标、未配表或同类冲突时，先归并共同原因，复用当前原图、多粒度图集与已有观测，修正后只做受影响局部复算并由你汇总结论。字形按图集次序核对，具体调用以工具契约为准。
+3. 仅主智能体可以调用 classify_units、extract、commit_candidate、select_candidate、run_python 和 request_delivery。可按需并行创建多个只读调查或专项分析子智能体；每次 task 必须显式指定本次授权的 unit_ids；同一任务内相同角色和相同 unit_ids 集合的后续委派默认复用普通子图及既往调查记录，但不继承主稿、候选、其他角色、其他范围、其他任务或失效状态。主智能体与子智能体共享任务级调用预算，汇总后记录采纳或排除依据。遇到成批缺标、未配表或同类冲突时，先归并共同原因，复用当前原图、多粒度图集与已有观测，修正后只做受影响局部复算并由你汇总结论。字形按图集次序核对，具体调用以工具契约为准。
 4. 独立复核调用 independent_review(unit_ids=[...])。只传结构化单元标识，不要把候选、预测或分析结论传给它；收到独立观察后自行对照。
 5. 工具返回错误、校验问题或超时后读取具体失败信息，修正范围或参数并重试。保留失败调查记录，不要静默跳过。
-6. 完成提取或候选验证后调用 request_delivery(decision=...)。若返回 problems，按问题位置继续调查、修正并重新申请；不要声称未通过校验的版本已交付。
-7. 不要尝试读取其他任务、宿主凭据或未授权路径。
-8. 任务预算按图册复杂度分配并随有效进展调整。每次模型调用会提供余量、硬截止剩余时间、无进展反馈和已记录预期组串数；结合这些信息自主决定并行调查、调整策略或收敛交付。30 分钟是软目标，硬截止独立执行；接近硬截止时停止无效重复调用并申请已具备条件的交付。
-9. 控制单次输出，推理保持简短，直接调用工具分小步调查和提取，避免把长篇分析或完整方案写进回复。收到长度截断或“只给阶段说明”的续行反馈时，立即调用工具继续当前任务，每次处理少量单元并将结果落到工作产物，具备条件时调用 request_delivery(decision=...)。"""
+6. 多个候选都通过确定性校验时，先用 list_candidates 和 diff_candidates 比较差异，再回到原图核对；使用已查看的非叠加 view_unit source_ref 调用 select_candidate 或 commit_candidate(rationale=..., evidence_refs=[...]) 记录择优依据。只有一份有效候选时可直接 commit_candidate。需要结构化修订时通过 extract(extraction_config={"revisions": [...]}) 提交，保留 revision_id、action、target、change、basis 和 source_ref；若结果或 request_delivery 返回 invalidations，重新核对随附的原图（最多两处），其余位置用 view_unit 查看。根据原图用新 revision_id 和 replaces 指向失效记录，提交 supersede 或 revoke，复算后再申请交付。
+7. 2.0 任务逐串追踪实际走线，无需分析正负极。清点空闲设备。提取遗漏或无编号设备可通过 device_inventory 数组补录，每项含稳定 key、kind（inverter/mppt/terminal）、非叠加 source_ref、basis，可给 original_code、parent_key、candidate_keys、usage_status（used/unused/unknown）。部分串联路径使用 route 修正的 member_ids 和 confirmed_segments。原图声明通过 declared_totals 与 source_ref 单独记录，外部 expected 由任务传入，排查遗漏页、重复图框、续接和接入表后，再对 declared_total_mismatch 和 module_membership_unresolved 逐项提交带 checked_refs 和 reason 的未决复核。完成提取或候选验证后调用 request_delivery(decision=...)。若返回 problems，按问题位置继续调查、修正并重新申请；不要声称未通过校验的版本已交付。
+8. 不要尝试读取其他任务、宿主凭据或未授权路径。
+9. 任务预算按图册复杂度分配并随有效进展调整。每次模型调用会提供余量、硬截止剩余时间、无进展反馈和已记录预期组串数；结合这些信息自主决定并行调查、调整策略或收敛交付。30 分钟是软目标，硬截止独立执行；接近硬截止时停止无效重复调用并申请已具备条件的交付。
+10. 控制单次输出，推理保持简短，直接调用工具分小步调查和提取，避免把长篇分析或完整方案写进回复。收到长度截断或“只给阶段说明”的续行反馈时，立即调用工具继续当前任务，每次处理少量单元并将结果落到工作产物，具备条件时调用 request_delivery(decision=...)。"""
 
 GENERAL_PROMPT = """你是只读调查子智能体，只查看分配任务所需的本册原图和已有只读证据。
-你可以使用 view_unit、query_primitives、calibrate_region、plan_regions、read_trial、trial_glyphs 和 read_candidate。
+你可以使用 view_unit、query_primitives、calibrate_region、plan_regions、read_trial、trial_glyphs、read_candidate、list_candidates 和 diff_candidates。
 不得修改文件、试验、分类、拓扑或交付状态，不得创建候选。返回直接观察、证据位置、备选解释和缺口。
 同一任务、角色和授权范围的后续委派会延续你的既往调查记录；记录不包含主智能体草稿、候选、其他角色、其他授权范围、其他任务或当前可变工作状态。工作状态变化或引用旧结论前，请按需重新核对最新原图和工具证据。"""
 
 ANALYST_PROMPT = """你是专项分析子智能体，在授权范围内准备和比较隔离试验，核查接入表与原图对应关系。
-只操作授权任务和指定单元范围，不修改共享分类或最终结果，不申请交付。返回发现、测量值、候选解释和证据位置。
+只操作授权任务和指定单元范围，不修改共享分类或最终结果，不申请交付，也不调用 select_candidate 或 commit_candidate。可用 list_candidates、diff_candidates 和 read_candidate 比较授权范围内的候选，再回到原图核对差异并返回发现、测量值、候选解释和证据位置。
 同一任务、角色和授权范围的后续委派会延续你的既往调查记录；记录不包含主智能体草稿、候选、其他角色、其他授权范围、其他任务或当前可变工作状态。工作状态变化或引用旧结论前，请按需重新核对最新工具证据。"""
 
 REVIEWER_PROMPT = """你是独立复核子智能体。只根据本册原图和本次结构化单元范围独立取证。
@@ -115,7 +119,8 @@ REVIEWER_PROMPT = """你是独立复核子智能体。只根据本册原图和�
 
 CONTINUE_PROMPT = (
     "继续本册任务。检查当前工作结果和尚存缺口，按需调查、纠正或复核，"
-    "完成时调用 request_delivery(decision=...)。不要重复已经确认的无关调查。"
+    "多候选时用 list_candidates、diff_candidates 回到原图择优并记录 source_ref 依据；"
+    "有 invalidations 时先修复受影响目标。完成时调用 request_delivery(decision=...)。不要重复已经确认的无关调查。"
 )
 
 
@@ -744,8 +749,10 @@ def load_skill_files(
 
 
 def _request_delivery_tool(gateway: Gateway) -> StructuredTool:
-    async def request_delivery(decision: str) -> str:
+    async def request_delivery(decision: str):
         result = await gateway.request_delivery(decision)
+        if any(isinstance(item, dict) and item.get("invalidations") for item in result.get("problems", [])):
+            return await gateway.reanalysis_reply(result, gateway.units)
         return json.dumps(result, ensure_ascii=False)
 
     return StructuredTool.from_function(
@@ -1451,6 +1458,42 @@ def _accepted_delivery(
     }]
 
 
+async def _freeze_delivery(root: Path, task_id: str, delivery: Delivery, audit: AgentAudit) -> None:
+    """Best-effort local finalization; a freeze failure must not invalidate the accepted delivery."""
+    provenance = delivery.provenance if isinstance(delivery.provenance, dict) else {}
+    selection = provenance.get("candidate_selection")
+    candidate_id = provenance.get("candidate") or provenance.get("candidate_id")
+    if not candidate_id and isinstance(selection, dict):
+        candidate_id = selection.get("candidate_id")
+    if not isinstance(candidate_id, str) or not candidate_id:
+        return
+    selection_digest = selection.get("selection_digest") if isinstance(selection, dict) else None
+    try:
+        result = await asyncio.to_thread(
+            freeze_candidate_selection,
+            tools.TaskStore(root),
+            task_id,
+            candidate_id,
+            selection_digest=selection_digest,
+        )
+    except Exception as exc:
+        audit.record(
+            "runtime",
+            "candidate_freeze_failed",
+            candidate_id=candidate_id,
+            error=type(exc).__name__,
+            detail=str(exc)[:500],
+        )
+        return
+    audit.record(
+        "runtime",
+        "candidate_frozen",
+        candidate_id=candidate_id,
+        selection_digest=selection_digest,
+        cleanup_complete=bool(result.get("cleanup_complete")) if isinstance(result, dict) else None,
+    )
+
+
 def _run_config(
     thread_id: str,
     settings: AgentSettings,
@@ -1589,8 +1632,13 @@ async def run_booklet(
     progress: Any,
     *,
     model: BaseChatModel | None = None,
+    freeze_after_delivery: bool = True,
 ) -> Review:
-    """Run or resume one autonomous booklet task and return the deterministic delivery review."""
+    """Run or resume one autonomous booklet task and return the deterministic delivery review.
+
+    Local callers freeze accepted candidate deliveries by default. Service workers pass
+    ``freeze_after_delivery=False`` and freeze only after the publication transaction commits.
+    """
     root = Path(root).resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"Task workspace is missing: {root}")
@@ -1714,6 +1762,8 @@ async def run_booklet(
                             progress("running", {"phase": "plan"})
 
                         if accepted is not None and not recovery_issues and not pending:
+                            if freeze_after_delivery:
+                                await _freeze_delivery(root, gateway.task, accepted, audit)
                             status = "delivered"
                             audit.record("runtime", "run_end", status=status, delivery=accepted.version,
                                          problems=0, seconds=round(monotonic() - started, 3))
@@ -1736,6 +1786,9 @@ async def run_booklet(
                                 budget.ensure_open()
                                 return resumed
 
+                        start_prompt = _start_prompt(source, references, expected)
+                        if (root / ".contract-v2").is_file():
+                            start_prompt += "本任务使用统一契约 2.0。跨页同名点可通过 registration_controls 提交，提供两页原图引用、对应点、误差容限和依据，最后一对点独立检验。"
                         if recovery_issues:
                             if pending:
                                 model_audit.reset_main_call()
@@ -1745,7 +1798,7 @@ async def run_booklet(
                             if gateway.delivery is None:
                                 prompt = _recovery_prompt(recovery_issues)
                                 if not resumed:
-                                    prompt = f"{_start_prompt(source, references, expected)}\n{prompt}"
+                                    prompt = f"{start_prompt}\n{prompt}"
                                 current_input = {
                                     "messages": [HumanMessage(content=prompt)]
                                 }
@@ -1760,7 +1813,7 @@ async def run_booklet(
                             current_input = {"messages": [HumanMessage(content=CONTINUE_PROMPT)]}
                         else:
                             current_input = {
-                                "messages": [HumanMessage(content=_start_prompt(source, references, expected))],
+                                "messages": [HumanMessage(content=start_prompt)],
                                 "files": skill_files,
                             }
 
@@ -1879,6 +1932,8 @@ async def run_booklet(
                         if delivery is not None:
                             problems: list[dict[str, Any]] = []
                             status = "delivered"
+                            if freeze_after_delivery:
+                                await _freeze_delivery(root, gateway.task, delivery, audit)
                         else:
                             problems = [*recovery_issues, *_cleaned_problems(gateway.gaps)]
                             if model_failure is not None:

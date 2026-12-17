@@ -20,18 +20,20 @@ from langchain_core.tools import StructuredTool
 from opentelemetry import trace
 
 from pv_topology import tools
+from pv_topology.tools.evidence import _reference_unit
 from pv_topology.workspace.io import read_json, write_json_atomic
 
 from . import coverage
 from .budget import workspace_revisions
-from .delivery import inspect_delivery
+from .delivery import DELIVERY_RULES_VERSION, Delivery, inspect_delivery
 from .sandbox import analyze
 
 
 ORIGINAL = {"view_unit", "query_primitives", "calibrate_region"}
 ANALYSIS = ORIGINAL | {"plan_regions", "trial_regions", "read_trial", "trial_glyphs",
-                       "merge_regions", "match_access", "compile_topology", "validate_topology", "read_candidate"}
-LEAD = ANALYSIS | {"classify_units", "extract", "commit_candidate", "read_artifact"}
+                       "merge_regions", "match_access", "compile_topology", "validate_topology", "read_candidate",
+                       "list_candidates", "diff_candidates"}
+LEAD = ANALYSIS | {"classify_units", "extract", "commit_candidate", "select_candidate", "read_artifact"}
 ROLE_TOOLS = {"lead": LEAD, "analyst": ANALYSIS, "reviewer": ORIGINAL}
 WRITE_TOOLS = frozenset({
     "view_unit",
@@ -43,8 +45,8 @@ WRITE_TOOLS = frozenset({
     "validate_topology",
     "extract",
     "commit_candidate",
+    "select_candidate",
 })
-DELIVERY_RULES_VERSION = 2
 STRING_COUNT_TOOL = "record_string_count"
 STRING_COUNT_SCHEMA = {
     "type": "object",
@@ -102,6 +104,7 @@ TEXT_SUMMARY_DETAIL = (
     "limit=record_count and detail=true for exact MCP fields."
 )
 _SELECTION_TOOLS = frozenset({"extract", "commit_candidate"})
+_FROZEN_WRITE_TOOLS = WRITE_TOOLS | {STRING_COUNT_TOOL}
 _PROGRESS_DETAIL_KEYS = ("coverage", "open_issues", "topology_summary", "region_results")
 # ToolErrorMiddleware shows these exception types to the model as retryable tool errors.
 # Workspace persistence failures must instead abort the execution attempt.
@@ -375,8 +378,8 @@ class Gateway:
         if review_session is None:
             raise ValueError("Independent review observation requires an active reviewer session")
         async with self.lock:
-            if self.delivery:
-                raise ValueError("Delivery version already frozen")
+            if self._task_frozen():
+                raise ValueError("Task is frozen; modifications are not allowed")
             try:
                 return coverage.record_independent_observation(
                     self.store,
@@ -487,6 +490,14 @@ class Gateway:
             raise ValueError("Assigned scope contains an unknown unit")
         return units
 
+    def _task_frozen(self):
+        if self.delivery is not None:
+            return True
+        if self.task is None:
+            return False
+        path = self.store.task_directory(self.task) / "candidates" / "frozen.json"
+        return path.is_file() and not path.is_symlink()
+
     def _plan(self, config=None):
         return tools.plan_regions(self.store, self.task, config)
 
@@ -536,9 +547,14 @@ class Gateway:
             mapping = self._region_units(args.get("config"))
             if any(mapping.get(region_id) not in units for region_id in selections):
                 raise ValueError("Candidate region outside assigned scope")
-        elif name in {"match_access", "compile_topology", "validate_topology", "read_candidate"}:
+        elif name in {"match_access", "compile_topology", "validate_topology", "read_candidate",
+                      "select_candidate"}:
             if not self._candidate_units(args.get("candidate_id")) <= units:
                 raise ValueError("Candidate outside assigned scope")
+        elif name == "diff_candidates":
+            for key in ("candidate_a", "candidate_b"):
+                if not self._candidate_units(args.get(key)) <= units:
+                    raise ValueError("Candidate outside assigned scope")
 
     def _authorize(self, role, name, args, scope):
         allowed = ROLE_TOOLS.get(role)
@@ -569,9 +585,9 @@ class Gateway:
             raise ValueError("config must be an object")
         if isinstance(config, dict) and (config.get("mode") == "manual_pdf" or "manifest" in config):
             raise ValueError("Use measured regions and evidence-backed corrections")
-        if self.delivery:
-            raise ValueError("Delivery version already frozen")
-        if name in ANALYSIS and units != self.units:
+        if name in _FROZEN_WRITE_TOOLS and self._task_frozen():
+            raise ValueError("Task is frozen; modifications are not allowed")
+        if (name in ANALYSIS or name == "select_candidate") and units != self.units:
             self._authorize_analysis(name, args, units)
         return units
 
@@ -595,6 +611,49 @@ class Gateway:
                         allowed_regions.add(region["region_id"])
             filtered["duplicates"] = [item for item in data["duplicates"]
                                        if item in units or item in allowed_regions]
+        return filtered
+
+    def _filter_candidates(self, data, units):
+        if not isinstance(data, dict):
+            return data
+        allowed = set()
+        candidates = []
+        for entry in data.get("candidates") or []:
+            if not isinstance(entry, dict):
+                continue
+            candidate_id = entry.get("candidate_id")
+            try:
+                if not isinstance(candidate_id, str) or not self._candidate_units(candidate_id) <= units:
+                    continue
+            except (OSError, ValueError, TypeError, KeyError):
+                continue
+            allowed.add(candidate_id)
+            candidates.append(entry)
+        filtered = {
+            **data,
+            "candidates": candidates,
+            "valid_candidate_ids": [
+                candidate_id for candidate_id in data.get("valid_candidate_ids") or []
+                if candidate_id in allowed
+            ],
+        }
+        selection = data.get("selection")
+        competition = selection.get("competition") if isinstance(selection, dict) else None
+        evidence_refs = selection.get("evidence_refs") if isinstance(selection, dict) else None
+        evidence_in_scope = isinstance(evidence_refs, list) and all(
+            isinstance(item, dict)
+            and (item.get("source_ref") if isinstance(item.get("source_ref"), dict) else item).get("unit_id") in units
+            for item in evidence_refs
+        )
+        if (isinstance(selection, dict) and selection.get("candidate_id") in allowed
+                and isinstance(competition, list)
+                and all(isinstance(item, dict) and item.get("candidate_id") in allowed
+                        for item in competition)
+                and evidence_in_scope):
+            filtered["selection"] = selection
+        else:
+            filtered["selection"] = None
+        filtered["frozen"] = None
         return filtered
 
     async def invoke(self, role, name, args, scope):
@@ -661,6 +720,8 @@ class Gateway:
                     reviewer_progress = self._record_reviewer_views(returned)
             if name == "plan_regions" and units != self.units:
                 data = self._filter_plan(data, units)
+            if name == "list_candidates" and units != self.units:
+                data = self._filter_candidates(data, units)
             if name in WRITE_TOOLS:
                 if name == "view_unit":
                     effective_progress = new_view or reviewer_progress
@@ -686,6 +747,39 @@ class Gateway:
                     blocks.append({"type": "text", "text": item.text})
             return blocks
 
+    async def reanalysis_reply(self, result, scope):
+        """Attach original views to the lead's tool response after the write lock is released."""
+        payload = json.loads(result) if isinstance(result, str) else result
+        if not isinstance(payload, dict):
+            return result
+        pending = list(payload.get("invalidations") or [])
+        for problem in payload.get("problems") or []:
+            if isinstance(problem, dict):
+                pending.extend(problem.get("invalidations") or [])
+        if not pending:
+            return result
+        ledger = self.store.read_artifact(self.task, "units")
+        blocks = [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]
+        seen = set()
+        for item in pending:
+            ref = item.get("source_ref") if isinstance(item, dict) else None
+            if not isinstance(ref, dict):
+                continue
+            unit = _reference_unit(ledger, ref)
+            bbox = ref.get("bbox")
+            key = (unit, json.dumps(bbox))
+            if not unit or key in seen:
+                continue
+            seen.add(key)
+            view = await self.invoke("lead", "view_unit", {"unit_id": unit, "bbox": bbox}, scope)
+            if isinstance(view, list):
+                blocks.extend(view)
+            else:
+                blocks.append({"type": "text", "text": json.dumps(view, ensure_ascii=False)})
+            if len(seen) == 2:
+                break
+        return blocks
+
     def _tool(self, role, name, scope):
         spec = self.schemas[name]
         schema = deepcopy(spec.input_schema)
@@ -710,7 +804,10 @@ class Gateway:
         async def call(**kwargs):
             if "extraction_config" in kwargs:
                 kwargs["config"] = kwargs.pop("extraction_config")
-            return await self.invoke(role, name, kwargs, scope)
+            result = await self.invoke(role, name, kwargs, scope)
+            if role == "lead" and name in {"extract", "validate_topology", "commit_candidate"}:
+                return await self.reanalysis_reply(result, scope)
+            return result
 
         description = spec.description or name
         if "extraction_config" in properties:
@@ -753,9 +850,9 @@ class Gateway:
     async def run_python(self, code: str, data: dict, artifacts: list[str] | None = None) -> dict:
         """Execute Python in OpenSandbox. Read /tmp/input.json with data and optional topology/manifest/issues."""
         async with self.lock:
-            if self.delivery:
+            if self._task_frozen():
                 self.record("lead", "run_python", error="ValueError")
-                return {"error": "Delivery version already frozen"}
+                return {"error": "Task is frozen; modifications are not allowed"}
             if not isinstance(code, str) or not code.strip():
                 self.record("lead", "run_python", error="ValueError")
                 return {"error": "code must be non-empty text"}
@@ -794,6 +891,13 @@ class Gateway:
         async with self.lock:
             if self.delivery:
                 return {"accepted": self.delivery.version}
+            if self._task_frozen():
+                try:
+                    accepted = Delivery.model_validate(read_json(self.root / "accepted.json"))
+                except (OSError, ValueError, TypeError):
+                    return {"error": "Task is frozen; accepted delivery is unavailable"}
+                self.delivery = accepted
+                return {"accepted": accepted.version}
             if not isinstance(decision, str) or not decision.strip() or not self.receipt.exists():
                 return {"error": "Select a working station using extract or commit_candidate and explain the decision"}
             try:
@@ -813,6 +917,25 @@ class Gateway:
                         "String count expectation changed after the working station was selected; "
                         "run extract or commit_candidate again before requesting delivery."
                     ),
+                }]
+                self.record("lead", "request_delivery", decision=decision, problems=1)
+                self._progress("correcting", {"gaps": self.gaps[:20]})
+                return {"count": 1, "problems": self.gaps[:20]}
+            try:
+                plan = await asyncio.to_thread(tools.prepare_plan, self.store, self.task)
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                self.gaps = [{"type": "stale_version", "detail": str(exc)[:500]}]
+                self.record("lead", "request_delivery", decision=decision, problems=1)
+                self._progress("correcting", {"gaps": self.gaps[:20]})
+                return {"count": 1, "problems": self.gaps[:20]}
+            invalidations = getattr(plan, "invalidations", None)
+            if invalidations:
+                values = invalidations if isinstance(invalidations, list) else [invalidations]
+                self.gaps = [{
+                    "type": "revision_invalidations",
+                    "count": len(values),
+                    "invalidations": values[:10],
+                    "detail": "Resolved revision invalidations are required before delivery.",
                 }]
                 self.record("lead", "request_delivery", decision=decision, problems=1)
                 self._progress("correcting", {"gaps": self.gaps[:20]})

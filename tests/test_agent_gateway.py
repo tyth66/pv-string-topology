@@ -81,14 +81,15 @@ def test_fastmcp_gateway_config_role_isolation_and_audit(tmp_path):
             lead = {tool.name: tool for tool in gateway.available("lead")}
             reviewer = {tool.name: tool for tool in gateway.available("reviewer", {"P1"})}
             analyst = {tool.name: tool for tool in gateway.available("analyst", {"P1"})}
-            assert len(lead) == 17
+            assert len(lead) == 20
             assert set(reviewer) == {"view_unit", "query_primitives", "calibrate_region"}
             assert set(analyst) == {
                 "view_unit", "query_primitives", "calibrate_region", "plan_regions", "trial_regions",
                 "read_trial", "trial_glyphs", "merge_regions", "match_access", "compile_topology",
-                "validate_topology", "read_candidate",
+                "validate_topology", "read_candidate", "list_candidates", "diff_candidates",
             }
             assert "read_artifact" not in analyst and "extract" not in reviewer
+            assert "select_candidate" in lead and "select_candidate" not in analyst
             assert "record_string_count" in lead
             assert "record_string_count" not in analyst and "record_string_count" not in reviewer
             record_schema = lead["record_string_count"].args_schema
