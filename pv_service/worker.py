@@ -6,6 +6,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import inspect
 import json
 import os
@@ -17,6 +18,7 @@ from typing import Any, Callable, Mapping
 from uuid import uuid4
 
 from celery import Celery
+from pydantic_settings import BaseSettings, SettingsConfigDict
 from redis import Redis
 
 
@@ -33,6 +35,7 @@ TERMINAL_STATUSES = frozenset({
 _JOB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}")
 _MAIN_SOURCE = re.compile(r"main\.[A-Za-z0-9][A-Za-z0-9._-]*")
 _REFERENCE_SOURCE = re.compile(r"ref([1-9][0-9]*)\.[A-Za-z0-9][A-Za-z0-9._-]*")
+_COMPACT_PROGRESS_KEYS = ("coverage", "open_issues", "topology_summary")
 _URL_CREDENTIALS = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s@]+@")
 _NAMED_SECRET = re.compile(r"(?i)((?:password|passwd|secret|token|api[_-]?key)\s*[=:]\s*)[^\s,;]+")
 
@@ -94,13 +97,22 @@ def _env_float(name: str, default: float, *, minimum: float = 0.01) -> float:
     return max(minimum, value)
 
 
+class _CelerySettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="PV_", env_file=".env", extra="ignore")
+
+    redis_url: str = "redis://127.0.0.1:6379/0"
+    celery_queue: str = "pv.extract"
+
+
 def _redis_url() -> str:
-    return os.environ.get("PV_REDIS_URL") or "redis://127.0.0.1:6379/0"
+    return _CelerySettings().redis_url
 
 
 def _build_celery() -> Celery:
-    queue = os.environ.get("PV_CELERY_QUEUE") or "pv.extract"
-    app = Celery("pv_service", broker=_redis_url(), backend=_redis_url())
+    settings = _CelerySettings()
+    queue = settings.celery_queue or "pv.extract"
+    redis_url = settings.redis_url
+    app = Celery("pv_service", broker=redis_url, backend=redis_url)
     app.conf.update(
         task_default_queue=queue,
         task_routes={TASK_NAME: {"queue": queue}},
@@ -115,6 +127,7 @@ def _build_celery() -> Celery:
         worker_prefetch_multiplier=1,
         broker_connection_retry_on_startup=True,
         result_expires=86400,
+        worker_redirect_stdouts=False,
     )
     return app
 
@@ -322,6 +335,50 @@ def _cache_progress(client: Any, job_id: str, attempt: str, status: str, data: d
         pass
 
 
+def _job_created_epoch(job: Mapping[str, Any]) -> float:
+    value = job.get("created_at")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    if isinstance(value, datetime):
+        created = value
+    elif isinstance(value, str) and value.strip():
+        text = value.strip()
+        if text.endswith("Z"):
+            text = f"{text[:-1]}+00:00"
+        try:
+            created = datetime.fromisoformat(text)
+        except ValueError:
+            created = None
+    else:
+        created = None
+    if created is None:
+        return time.time()
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=timezone.utc)
+    return created.astimezone(timezone.utc).timestamp()
+
+
+def _task_timeout_seconds(settings: Any) -> float:
+    value = getattr(settings, "task_timeout_seconds", 3600)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return 3600.0
+    return float(value)
+
+
+def _compact_progress(progress: Any, preview: Any) -> dict[str, Any]:
+    if (
+        not isinstance(progress, Mapping)
+        or not isinstance(preview, Mapping)
+        or preview.get("available") is not True
+    ):
+        return {}
+    return {
+        key: deepcopy(progress[key])
+        for key in _COMPACT_PROGRESS_KEYS
+        if key in progress
+    }
+
+
 class _ProgressPublisher:
     def __init__(
         self,
@@ -333,6 +390,8 @@ class _ProgressPublisher:
         job_id: str,
         attempt: str,
         root: Path,
+        preview: Mapping[str, Any] | None = None,
+        progress: Mapping[str, Any] | None = None,
     ) -> None:
         self.repository = repository
         self.storage = storage
@@ -341,6 +400,8 @@ class _ProgressPublisher:
         self.job_id = job_id
         self.attempt = attempt
         self.root = root
+        self._preview = deepcopy(dict(preview)) if isinstance(preview, Mapping) else None
+        self._compact_progress = _compact_progress(progress, self._preview)
         self.last_status: str | None = None
         self._last_saved_status: str | None = None
         self._last_saved_data: dict[str, Any] | None = None
@@ -356,29 +417,178 @@ class _ProgressPublisher:
             return True
         return time.monotonic() - self._last_saved_at >= self._save_interval
 
+    def _emit_progress(
+        self,
+        status: str,
+        payload: Mapping[str, Any],
+        *,
+        preview: Mapping[str, Any] | None = None,
+        compact: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        data = dict(payload)
+        state = self._preview if preview is None else preview
+        if isinstance(state, Mapping) and state.get("available") is True:
+            retained = self._compact_progress if compact is None else compact
+            for key in _COMPACT_PROGRESS_KEYS:
+                if key not in data and key in retained:
+                    data[key] = deepcopy(retained[key])
+        if state is not None:
+            data["preview"] = deepcopy(dict(state))
+        self.lease.ensure_owned()
+        if not self.repository.progress(self.job_id, self.attempt, status, data):
+            raise AttemptLost("The current attempt was cancelled or superseded")
+        self.last_status = status
+        _cache_progress(self.redis_client, self.job_id, self.attempt, status, data)
+        return data
+
+    def _remember_compact(self, payload: Mapping[str, Any]) -> None:
+        if not isinstance(self._preview, Mapping) or self._preview.get("available") is not True:
+            return
+        for key in _COMPACT_PROGRESS_KEYS:
+            if key in payload:
+                self._compact_progress[key] = deepcopy(payload[key])
+
+    def _record_saved(self, status: str, payload: Mapping[str, Any]) -> None:
+        self._last_saved_status = status
+        self._last_saved_data = deepcopy(dict(payload))
+        self._last_saved_at = time.monotonic()
+
+    def _save_work(
+        self,
+        *,
+        preview_task_id: str | None = None,
+        preview_revision: int | None = None,
+    ) -> Any:
+        keyword: dict[str, Any] = {}
+        if preview_task_id is not None:
+            keyword["preview_task_id"] = preview_task_id
+            if preview_revision is not None:
+                keyword["preview_revision"] = preview_revision
+        return self.storage.save_work(self.job_id, self.root, **keyword)
+
+    def _invalidate_preview(self) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        previous = self._preview or {}
+        state: dict[str, Any] = {
+            "available": False,
+            "invalidated_at": now,
+            "attempt": self.attempt,
+        }
+        first = previous.get("first_available_at")
+        if isinstance(first, str) and first:
+            state["first_available_at"] = first
+        first_version = previous.get("first_version")
+        if isinstance(first_version, str) and first_version:
+            state["first_version"] = first_version
+        self._preview = state
+        self._compact_progress = {}
+
     def mark(self, status: str, data: Mapping[str, Any] | None = None, *, save: bool) -> None:
         if status not in WORKING_STATUSES:
             raise ValueError(f"Worker cannot publish status {status!r}")
         payload = dict(data or {})
-        self.lease.ensure_owned()
-        if not self.repository.progress(self.job_id, self.attempt, status, payload):
-            raise AttemptLost("The current attempt was cancelled or superseded")
-        self.last_status = status
-        _cache_progress(self.redis_client, self.job_id, self.attempt, status, payload)
+        self._emit_progress(status, payload)
+        self._remember_compact(payload)
         if save:
             self.lease.ensure_owned()
-            self.storage.save_work(self.job_id, self.root)
+            self._save_work()
             self.lease.ensure_owned()
-            self._last_saved_status = status
-            self._last_saved_data = deepcopy(payload)
-            self._last_saved_at = time.monotonic()
+            self._record_saved(status, payload)
 
     def __call__(self, status: str, data: dict[str, Any]) -> None:
+        if status not in WORKING_STATUSES:
+            raise ValueError(f"Worker cannot publish status {status!r}")
         payload = dict(data or {})
-        self.mark(status, payload, save=self._should_save(status, payload))
+        preview_task_id = payload.pop("preview_task_id", None)
+        invalidated = payload.pop("preview_invalidated", False) is True
+        if preview_task_id is not None and not isinstance(preview_task_id, str):
+            raise ValueError("preview_task_id must be a string")
+
+        if invalidated:
+            save_work = self._should_save(status, payload)
+            self._invalidate_preview()
+            cleaned_payload = {
+                key: value
+                for key, value in payload.items()
+                if key not in _COMPACT_PROGRESS_KEYS
+            }
+            self._emit_progress(status, cleaned_payload)
+            if save_work:
+                self.lease.ensure_owned()
+                self._save_work()
+                self.lease.ensure_owned()
+                self._record_saved(status, payload)
+            return
+
+        if preview_task_id is None:
+            self.mark(status, payload, save=self._should_save(status, payload))
+            return
+
+        # Guard cancellation and stale attempts without publishing details of an unsaved version.
+        guard_payload = {
+            key: value
+            for key, value in payload.items()
+            if key not in _COMPACT_PROGRESS_KEYS
+        }
+        self._emit_progress(status, guard_payload)
+        revision = payload.get("workspace_revision")
+        if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+            revision = None
+        self.lease.ensure_owned()
+        index = self._save_work(preview_task_id=preview_task_id, preview_revision=revision)
+        self.lease.ensure_owned()
+        if not isinstance(index, Mapping) or not index:
+            raise RuntimeError("Storage returned an invalid preview index")
+        now = datetime.now(timezone.utc).isoformat()
+        previous = self._preview or {}
+        first = previous.get("first_available_at")
+        has_first = isinstance(first, str) and bool(first)
+        first_version = previous.get("first_version")
+        has_first_version = isinstance(first_version, str) and bool(first_version)
+        if not has_first:
+            first = now
+        index_version = index.get("version")
+        if not has_first_version:
+            had_prior_preview = (
+                has_first
+                or previous.get("available") is True
+                or (
+                    isinstance(previous.get("version"), str)
+                    and bool(previous.get("version"))
+                )
+            )
+            if not had_prior_preview and isinstance(index_version, str) and index_version:
+                first_version = index_version
+            else:
+                first_version = None
+        preview_state = {
+            "available": True,
+            "first_available_at": first,
+            "available_at": now,
+            "attempt": self.attempt,
+            "task_id": preview_task_id,
+            "version": index_version,
+            "index": dict(index),
+        }
+        if isinstance(first_version, str) and first_version:
+            preview_state["first_version"] = first_version
+        compact = _compact_progress(payload, preview_state)
+        # Commit the version pointer in SQL only while this attempt is still current.
+        self._emit_progress(status, payload, preview=preview_state, compact=compact)
+        self._preview = preview_state
+        self._compact_progress = compact
+        self._record_saved(status, payload)
 
     def persist(self, data: Mapping[str, Any] | None = None) -> None:
         self.mark(self.last_status or "running", data, save=True)
+
+    def finish_data(self, data: Mapping[str, Any]) -> dict[str, Any]:
+        payload = dict(data)
+        if self._preview is not None:
+            payload["preview"] = deepcopy(self._preview)
+            for key, value in _compact_progress(self._compact_progress, self._preview).items():
+                payload.setdefault(key, value)
+        return payload
 
 
 def _run_runtime(runtime: Callable[..., Any], *args: Any) -> Any:
@@ -406,6 +616,18 @@ def _job_summary(repository: Any, job_id: str) -> dict[str, Any]:
         return {"job_id": job_id, "status": "unknown"}
 
 
+def _stored_progress(repository: Any, job_id: str) -> dict[str, Any]:
+    current = repository.get(job_id)
+    progress = current.get("progress") if isinstance(current, Mapping) else None
+    preview = progress.get("preview") if isinstance(progress, Mapping) else None
+    if isinstance(preview, Mapping):
+        return {
+            "preview": deepcopy(dict(preview)),
+            **_compact_progress(progress, preview),
+        }
+    return {}
+
+
 def _finish_failed(
     *,
     repository: Any,
@@ -417,7 +639,8 @@ def _finish_failed(
 ) -> dict[str, Any]:
     """Close the current attempt as failed without overwriting a newer decision."""
     try:
-        accepted = repository.finish(job_id, attempt, "failed", {"error": safe_error}, index=None)
+        data = {"error": safe_error, **_stored_progress(repository, job_id)}
+        accepted = repository.finish(job_id, attempt, "failed", data, index=None)
     except Exception as exc:
         error = JobExecutionError(_safe_error(exc, settings))
         if can_retry:
@@ -426,6 +649,52 @@ def _finish_failed(
     if not accepted:
         return _job_summary(repository, job_id)
     return {"job_id": job_id, "status": "failed", "error": safe_error}
+
+
+def _runtime_settings(settings: Any, job_started_at: float) -> Any:
+    from .settings import ServiceSettings
+
+    if isinstance(settings, ServiceSettings):
+        return settings.model_copy(update={"job_started_at": job_started_at})
+    return settings
+
+
+def _timeout_problem(started_at: float, timeout_seconds: float, deadline: float) -> dict[str, Any]:
+    return {
+        "type": "task_timeout",
+        "reason": "deadline_exceeded",
+        "timeout_seconds": timeout_seconds,
+        "started_at": datetime.fromtimestamp(started_at, tz=timezone.utc).isoformat(),
+        "deadline_at": datetime.fromtimestamp(deadline, tz=timezone.utc).isoformat(),
+        "detail": "Task exceeded its configured deadline; partial preview and working results were preserved.",
+    }
+
+
+def _with_timeout_problem(problems: list[Any], timeout: dict[str, Any]) -> list[Any]:
+    if any(isinstance(item, Mapping) and item.get("type") == "task_timeout" for item in problems):
+        return list(problems)
+    return [*problems, timeout]
+
+
+def _finish_incomplete(
+    publisher: _ProgressPublisher,
+    problems: list[Any],
+    *,
+    save: bool,
+) -> dict[str, Any]:
+    if save:
+        publisher.persist({"problems": problems, "problem_count": len(problems)})
+    publisher.lease.ensure_owned()
+    accepted = publisher.repository.finish(
+        publisher.job_id,
+        publisher.attempt,
+        "incomplete",
+        publisher.finish_data({"problems": problems}),
+        index=None,
+    )
+    if not accepted:
+        return _job_summary(publisher.repository, publisher.job_id)
+    return {"job_id": publisher.job_id, "status": "incomplete", "problem_count": len(problems)}
 
 
 def _run_claimed(
@@ -444,6 +713,8 @@ def _run_claimed(
     inputs = job.get("inputs")
     source, references = _booklet_sources(inputs)
     root = _job_root(settings, job_id)
+    progress = job.get("progress") if isinstance(job.get("progress"), Mapping) else {}
+    preview = progress.get("preview") if isinstance(progress.get("preview"), Mapping) else None
     publisher = _ProgressPublisher(
         repository=repository,
         storage=storage,
@@ -452,45 +723,57 @@ def _run_claimed(
         job_id=job_id,
         attempt=attempt,
         root=root,
+        preview=preview,
+        progress=progress,
     )
+    started_at = _job_created_epoch(job)
+    timeout_seconds = _task_timeout_seconds(settings)
+    deadline = started_at + timeout_seconds
+
+    def expired() -> bool:
+        return time.time() >= deadline
+
+    def timeout() -> dict[str, Any]:
+        return _timeout_problem(started_at, timeout_seconds, deadline)
 
     publisher.mark("recovering", {"resumed": bool(job.get("progress"))}, save=False)
+    if expired():
+        return _finish_incomplete(publisher, [timeout()], save=False)
     try:
         storage.restore(job_id, inputs, root)
     except ValueError as exc:
         raise PermanentJobError(_safe_error(exc, settings)) from None
+    if expired():
+        return _finish_incomplete(publisher, [timeout()], save=True)
     publisher.mark("running", {}, save=False)
 
     checkpointer = storage.checkpointer()
-    review = _run_runtime(
-        runtime,
-        root,
-        source,
-        references,
-        settings,
-        job.get("expected"),
-        job_id,
-        checkpointer,
-        publisher,
-    )
+    try:
+        review = _run_runtime(
+            runtime,
+            root,
+            source,
+            references,
+            _runtime_settings(settings, started_at),
+            job.get("expected"),
+            job_id,
+            checkpointer,
+            publisher,
+        )
+    except TimeoutError:
+        if expired():
+            return _finish_incomplete(publisher, [timeout()], save=True)
+        raise
+    if expired():
+        review_problems = list(getattr(review, "problems", None) or []) if review is not None else []
+        return _finish_incomplete(publisher, _with_timeout_problem(review_problems, timeout()), save=True)
     if review is None:
         raise PermanentJobError("The runtime returned no review")
     problems = list(getattr(review, "problems", None) or [])
     delivery = getattr(review, "delivery", None)
 
     if delivery is None:
-        publisher.persist({"problems": problems, "problem_count": len(problems)})
-        lease.ensure_owned()
-        accepted = repository.finish(
-            job_id,
-            attempt,
-            "incomplete",
-            {"problems": problems},
-            index=None,
-        )
-        if not accepted:
-            return _job_summary(repository, job_id)
-        return {"job_id": job_id, "status": "incomplete", "problem_count": len(problems)}
+        return _finish_incomplete(publisher, problems, save=True)
 
     status = getattr(delivery, "status", None)
     version = getattr(delivery, "version", None)
@@ -498,20 +781,26 @@ def _run_claimed(
         raise PermanentJobError("The runtime returned an invalid delivery version")
 
     publisher.mark("validating", {"problem_count": len(problems)}, save=True)
+    if expired():
+        return _finish_incomplete(publisher, _with_timeout_problem(problems, timeout()), save=False)
     lease.ensure_owned()
     index = storage.publish(job_id, delivery)
     if not isinstance(index, Mapping):
         raise RuntimeError("Storage returned an invalid publication index")
+    if expired():
+        return _finish_incomplete(publisher, _with_timeout_problem(problems, timeout()), save=False)
     lease.ensure_owned()
     accepted = repository.finish(
         job_id,
         attempt,
         status,
-        {
-            "version": version,
-            "decision": getattr(delivery, "decision", None),
-            "problems": problems,
-        },
+        publisher.finish_data(
+            {
+                "version": version,
+                "decision": getattr(delivery, "decision", None),
+                "problems": problems,
+            }
+        ),
         index=index,
     )
     if not accepted:

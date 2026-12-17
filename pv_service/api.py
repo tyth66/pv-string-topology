@@ -161,6 +161,43 @@ def _published_index(job: Mapping[str, Any]) -> dict[str, Any]:
     return dict(index)
 
 
+def _preview_info(
+    job: Mapping[str, Any],
+) -> tuple[bool, str | None, str | None, dict[str, Any] | None]:
+    progress = job.get("progress")
+    preview = progress.get("preview") if isinstance(progress, Mapping) else None
+    if not isinstance(preview, Mapping):
+        return False, None, None, None
+    available = preview.get("available") is True
+    first = preview.get("first_available_at")
+    first_available_at = first if isinstance(first, str) and first else None
+    first_version = preview.get("first_version")
+    preview_first_version = first_version if isinstance(first_version, str) and first_version else None
+    index = preview.get("index") if available and isinstance(preview.get("index"), Mapping) else None
+    return available, first_available_at, preview_first_version, dict(index) if index else None
+
+
+def _job_view(job: Mapping[str, Any]) -> dict[str, Any]:
+    response = dict(job)
+    available, first_available_at, first_version, index = _preview_info(job)
+    response["preview_available"] = available
+    response["preview_first_available_at"] = first_available_at
+    response["preview_first_version"] = first_version
+    response["preview_version"] = index.get("version") if index is not None else None
+    return response
+
+
+def _preview_index(job: Mapping[str, Any]) -> dict[str, Any]:
+    available, _first, _first_version, index = _preview_info(job)
+    if not available or index is None:
+        current = job.get("status", "unknown")
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"message": "Preview is not available", "status": current},
+        )
+    return dict(index)
+
+
 def _file_suffix(upload: UploadFile, label: str) -> str:
     suffix = Path(upload.filename or "").suffix.lower()
     if suffix not in ALLOWED_SUFFIXES:
@@ -213,6 +250,13 @@ def _result_unavailable() -> HTTPException:
     return HTTPException(
         status_code=status.HTTP_502_BAD_GATEWAY,
         detail="Published result is unavailable",
+    )
+
+
+def _preview_unavailable() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        detail="Preview is unavailable",
     )
 
 
@@ -334,13 +378,13 @@ def create_app(
             raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Job could not be read")
         return JSONResponse(
             status_code=status.HTTP_202_ACCEPTED,
-            content=jsonable_encoder(job),
+            content=jsonable_encoder(_job_view(job)),
             headers={"Location": f"/jobs/{job_id}"},
         )
 
     @app.get("/jobs/{job_id}")
     def get_job(job_id: str, request: Request, owner: str = Depends(_current_user)) -> dict[str, Any]:
-        return _owned_job(request, owner, job_id)
+        return _job_view(_owned_job(request, owner, job_id))
 
     @app.post("/jobs/{job_id}/cancel")
     def cancel_job(job_id: str, request: Request, owner: str = Depends(_current_user)) -> dict[str, Any]:
@@ -348,7 +392,7 @@ def create_app(
         repo = services.repository_instance()
         job = _owned_job(request, owner, job_id)
         if job.get("status") == "cancelled":
-            return job
+            return _job_view(job)
         if job.get("status") in TERMINAL_STATUSES:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -359,7 +403,7 @@ def create_app(
         if current is None or current.get("owner") != owner:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
         if changed or current.get("status") == "cancelled":
-            return current
+            return _job_view(current)
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={"message": "Job could not be cancelled", "status": current.get("status")},
@@ -392,6 +436,59 @@ def create_app(
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid result request") from exc
         except Exception as exc:
             raise _result_unavailable() from exc
+
+    @app.get("/jobs/{job_id}/preview")
+    def get_preview(
+        job_id: str,
+        request: Request,
+        page: int | None = Query(default=None, ge=1),
+        page_size: int | None = Query(default=None, ge=1),
+        owner: str = Depends(_current_user),
+    ) -> Any:
+        job = _owned_job(request, owner, job_id)
+        services = _services(request)
+        settings = services._require_settings()
+        if page_size is not None and page_size > settings.max_page_size:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"page_size must be between 1 and {settings.max_page_size}",
+            )
+        index = _preview_index(job)
+        try:
+            return services.storage_instance().preview(
+                job_id, index, page=page, page_size=page_size
+            )
+        except HTTPException:
+            raise
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Preview is missing") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid preview request") from exc
+        except Exception as exc:
+            raise _preview_unavailable() from exc
+
+    @app.get("/jobs/{job_id}/preview/download")
+    def download_preview(
+        job_id: str, request: Request, owner: str = Depends(_current_user)
+    ) -> Response:
+        job = _owned_job(request, owner, job_id)
+        index = _preview_index(job)
+        try:
+            data = _services(request).storage_instance().download_preview(job_id, index)
+        except HTTPException:
+            raise
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Preview is missing") from exc
+        except Exception as exc:
+            raise _preview_unavailable() from exc
+        if not isinstance(data, (bytes, bytearray)):
+            raise _preview_unavailable()
+        media_type, disposition = _download_metadata(job_id, index)
+        return Response(
+            content=bytes(data),
+            media_type=media_type,
+            headers={"Content-Disposition": disposition},
+        )
 
     @app.get("/jobs/{job_id}/download")
     def download_result(job_id: str, request: Request, owner: str = Depends(_current_user)) -> Response:

@@ -649,6 +649,7 @@ def test_publish_real_pv_topology_integer_unresolved_counts(
             separators=(",", ":"),
             allow_nan=False,
         ).encode("utf-8")
+        assert str(drawing.parent) not in expected_delivery.decode("utf-8")
         index = storage.publish(job_id, delivery)
         assert index["string_count"] == 3
         assert index["version"] == delivery.version
@@ -789,4 +790,3 @@ def test_official_mongodb_checkpointer_persists_and_resumes(services: dict[str, 
     finally:
         storage.close()
         reopened.close()
-

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -13,11 +14,13 @@ import subprocess
 from types import SimpleNamespace
 
 import pytest
+from pydantic import SecretStr
 
 pytest.importorskip("celery")
 pytest.importorskip("redis")
 
 from pv_service import worker
+from pv_service.settings import ServiceSettings
 
 
 @dataclass
@@ -86,6 +89,7 @@ class FakeRepository:
         self.current_attempt = attempt
         self.claim_attempts.append(attempt)
         self.job["status"] = "running"
+        self.job["attempt"] = attempt
         return deepcopy(self.job)
 
     def get(self, job_id, owner=None):
@@ -94,6 +98,7 @@ class FakeRepository:
     def cancel(self, job_id, owner):
         if self.job is not None and self.job.get("owner") == owner:
             self.job["status"] = "cancelled"
+            self.job["attempt"] = None
 
     def progress(self, job_id, attempt, status, data):
         self.progress_attempts.append((attempt, status, deepcopy(data)))
@@ -104,7 +109,7 @@ class FakeRepository:
         ):
             return False
         self.job["status"] = status
-        self.job.setdefault("progress", []).append({"status": status, "data": deepcopy(data)})
+        self.job["progress"] = deepcopy(data)
         self.progress_calls.append((attempt, status, deepcopy(data)))
         return True
 
@@ -117,6 +122,7 @@ class FakeRepository:
         ):
             return False
         self.job["status"] = status
+        self.job["progress"] = deepcopy(data)
         self.job["index"] = deepcopy(index)
         self.finish_calls.append((attempt, status, deepcopy(data), deepcopy(index)))
         self.events.append("finish")
@@ -131,12 +137,14 @@ class FakeStorage:
         events: list[str] | None = None,
         *,
         restore_error: Exception | None = None,
+        on_restore=None,
         on_publish=None,
     ) -> None:
         self.redis = redis_client
         self.repository = repository
         self.events = events if events is not None else []
         self.restore_error = restore_error
+        self.on_restore = on_restore
         self.on_publish = on_publish
         self.restore_calls: list[tuple[str, dict, Path]] = []
         self.save_calls: list[dict] = []
@@ -147,22 +155,49 @@ class FakeStorage:
     def restore(self, job_id, inputs, root):
         self.events.append("restore")
         self.restore_calls.append((job_id, deepcopy(inputs), root))
+        if self.on_restore is not None:
+            self.on_restore(job_id, root)
         if self.restore_error is not None:
             raise self.restore_error
 
-    def save_work(self, job_id, root):
+    def save_work(self, job_id, root, *, preview_task_id=None, preview_revision=None):
         self.events.append("save")
         lock_value = self.redis.values.get(worker.lock_key(job_id))
         attempt = getattr(self.repository, "current_attempt", None)
         if attempt is None:
             current = self.repository.get(job_id)
             attempt = current.get("attempt") if current else None
-        self.save_calls.append({
+        call = {
             "job_id": job_id,
             "root": root,
             "lock_value": lock_value,
             "attempt": attempt,
-        })
+        }
+        if preview_task_id is not None:
+            call["preview_task_id"] = preview_task_id
+            call["preview_revision"] = preview_revision
+        self.save_calls.append(call)
+        if preview_task_id is None:
+            return None
+        version = f"preview-{preview_revision if preview_revision is not None else 0}"
+        return {
+            "schema_version": 1,
+            "job_id": job_id,
+            "task_id": preview_task_id,
+            "version": version,
+            "workspace_version": version,
+            "workspace_revision": preview_revision,
+            "preview_sha256": "a" * 64,
+            "result_object": f"jobs/{job_id}/previews/{version}/{'a' * 64}.json",
+            "result_size": 1024,
+            "content_type": "application/json",
+            "filename": f"{job_id}-preview.json",
+            "string_count": 1,
+            "module_count": 2,
+            "connection_count": 1,
+            "chunk_count": 1,
+            "provisional": True,
+        }
 
     def checkpointer(self):
         self.events.append("checkpointer")
@@ -188,7 +223,7 @@ def make_job(job_id="job-123", *, expected=200):
         "status": "queued",
         "inputs": {"main.pdf": "sha-main", "ref1.dxf": "sha-ref1"},
         "expected": expected,
-        "progress": [],
+        "progress": {},
         "index": None,
     }
 
@@ -201,6 +236,23 @@ def make_dependencies(settings, redis_client, repository, storage, runtime):
         runtime=runtime,
         redis_factory=lambda _: redis_client,
     )
+
+
+def _service_settings(tmp_path, **overrides):
+    values = {
+        "database_url": f"sqlite:///{tmp_path / 'worker.db'}",
+        "redis_url": "redis://fake:6379/0",
+        "mongodb_uri": "mongodb://localhost:27017",
+        "minio_endpoint": "localhost:9000",
+        "minio_access_key": "test-access",
+        "minio_secret_key": SecretStr("test-minio-secret"),
+        "minio_secure": False,
+        "minio_bucket": "pv-results",
+        "work_root": tmp_path / "work",
+        "api_tokens": {"alice": "alice-token"},
+    }
+    values.update(overrides)
+    return ServiceSettings(_env_file=None, **values)
 
 
 def test_sources_and_fixed_root_follow_server_naming(tmp_path):
@@ -276,6 +328,7 @@ def test_successful_delivery_publishes_validated_version_under_lock(tmp_path):
         "thread_id": job_id,
         "checkpointer": storage.checkpoint,
     }
+    assert seen["settings"] is settings
     assert root.is_dir()
     assert repository.job["status"] == "completed"
     assert repository.job["index"] == {"version": "version-7", "objects": ["topology.json"]}
@@ -329,6 +382,48 @@ def test_incomplete_review_saves_work_without_publishing(tmp_path):
     assert storage.closed == 1
 
 
+@pytest.mark.parametrize("outcome", ["incomplete", "timeout", "completed"])
+def test_terminal_progress_preserves_compact_fields_for_valid_preview(tmp_path, monkeypatch, outcome):
+    job_id = f"job-terminal-compact-{outcome}"
+    task_id = "6" * 32
+    settings = _service_settings(tmp_path, task_timeout_seconds=120.0)
+    job = make_job(job_id)
+    job["created_at"] = 1000.0
+    redis_client = FakeRedis()
+    repository = FakeRepository(job)
+    storage = FakeStorage(redis_client, repository)
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(worker.time, "time", lambda: clock["now"])
+    compact = {
+        "coverage": {"total": 4, "classified": 4},
+        "open_issues": [{"issue_id": "I1", "status": "open"}],
+        "topology_summary": {"module_count": 3, "string_count": 2},
+    }
+    delivery = SimpleNamespace(version="version-terminal", status="completed", decision="done")
+
+    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+        progress("running", {"workspace_revision": 1, "preview_task_id": task_id, **compact})
+        if outcome == "timeout":
+            clock["now"] = 1120.0
+            return SimpleNamespace(problems=[], delivery=delivery)
+        if outcome == "incomplete":
+            return SimpleNamespace(problems=[{"type": "incomplete"}], delivery=None)
+        return SimpleNamespace(problems=[], delivery=delivery)
+
+    result = worker.execute_job(
+        job_id,
+        dependencies=make_dependencies(settings, redis_client, repository, storage, runtime),
+    )
+
+    assert result["status"] == ("completed" if outcome == "completed" else "incomplete")
+    final = repository.job["progress"]
+    assert final["preview"]["available"] is True
+    assert {key: final[key] for key in compact} == compact
+    assert repository.finish_calls[-1][2] == final
+    if outcome == "timeout":
+        assert any(item.get("type") == "task_timeout" for item in final["problems"])
+
+
 def test_progress_saves_on_meaningful_data_not_repeated_empty_updates(tmp_path):
     job_id = "job-progress-throttle"
     settings = Settings(work_root=tmp_path / "work")
@@ -352,6 +447,179 @@ def test_progress_saves_on_meaningful_data_not_repeated_empty_updates(tmp_path):
 
     assert observed == [0, 1]
     assert len(storage.save_calls) == 2
+
+
+def test_progress_keeps_compact_details_for_valid_preview_until_invalidation(tmp_path):
+    job_id = "job-progress-preview"
+    task_id = "9" * 32
+    settings = Settings(work_root=tmp_path / "work")
+    redis_client = FakeRedis()
+    repository = FakeRepository(make_job(job_id))
+    storage = FakeStorage(redis_client, repository)
+    observed: list[dict] = []
+    compact = {
+        "coverage": {"total": 4, "classified": 3},
+        "open_issues": [{"issue_id": "I1", "status": "open"}],
+        "topology_summary": {"module_count": 3, "string_count": 2},
+    }
+
+    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+        progress(
+            "running",
+            {
+                "workspace_revision": 1,
+                "preview_task_id": task_id,
+                **deepcopy(compact),
+                "region_results": {"P1-R1": {"status": "done"}},
+            },
+        )
+        observed.append(deepcopy(repository.job["progress"]))
+        progress("running", {})
+        observed.append(deepcopy(repository.job["progress"]))
+        progress("correcting", {"gaps": [{"type": "coverage"}]})
+        observed.append(deepcopy(repository.job["progress"]))
+        progress("running", {"workspace_revision": 2, "preview_invalidated": True})
+        observed.append(deepcopy(repository.job["progress"]))
+        return SimpleNamespace(problems=[], delivery=None)
+
+    worker.execute_job(
+        job_id,
+        dependencies=make_dependencies(settings, redis_client, repository, storage, runtime),
+    )
+
+    captured, empty_update, correcting, invalidated = observed
+    assert captured["preview"]["available"] is True
+    first_available_at = captured["preview"]["first_available_at"]
+    first_version = captured["preview"]["first_version"]
+    assert first_version == "preview-1"
+    assert {key: empty_update[key] for key in compact} == compact
+    assert "region_results" not in empty_update
+    assert {key: correcting[key] for key in compact} == compact
+    assert correcting["gaps"] == [{"type": "coverage"}]
+    assert invalidated["preview"]["available"] is False
+    assert invalidated["preview"]["first_available_at"] == first_available_at
+    assert invalidated["preview"]["first_version"] == first_version
+    assert not any(key in invalidated for key in compact)
+
+
+def test_new_preview_version_rebuilds_compact_progress_without_old_fields(tmp_path):
+    job_id = "job-progress-new-version"
+    task_id = "7" * 32
+    settings = Settings(work_root=tmp_path / "work")
+    redis_client = FakeRedis()
+    repository = FakeRepository(make_job(job_id))
+    storage = FakeStorage(redis_client, repository)
+    observed: list[dict] = []
+
+    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+        progress(
+            "running",
+            {
+                "workspace_revision": 1,
+                "preview_task_id": task_id,
+                "coverage": {"total": 4, "classified": 3},
+                "open_issues": [{"issue_id": "I1"}],
+                "topology_summary": {"module_count": 3},
+            },
+        )
+        progress("running", {})
+        observed.append(deepcopy(repository.job["progress"]))
+        progress(
+            "running",
+            {
+                "workspace_revision": 2,
+                "preview_task_id": task_id,
+                "coverage": {"total": 5, "classified": 5},
+            },
+        )
+        observed.append(deepcopy(repository.job["progress"]))
+        return SimpleNamespace(problems=[], delivery=None)
+
+    worker.execute_job(
+        job_id,
+        dependencies=make_dependencies(settings, redis_client, repository, storage, runtime),
+    )
+
+    empty_update, new_version = observed
+    assert empty_update["coverage"] == {"total": 4, "classified": 3}
+    assert empty_update["open_issues"] == [{"issue_id": "I1"}]
+    assert empty_update["topology_summary"] == {"module_count": 3}
+    assert new_version["preview"]["version"] == "preview-2"
+    assert new_version["preview"]["first_version"] == "preview-1"
+    assert new_version["coverage"] == {"total": 5, "classified": 5}
+    assert "open_issues" not in new_version
+    assert "topology_summary" not in new_version
+
+
+def test_progress_retains_valid_preview_details_on_retry_not_invalidated_state(tmp_path):
+    job_id = "job-progress-retry"
+    task_id = "8" * 32
+    settings = Settings(work_root=tmp_path / "work")
+    redis_client = FakeRedis()
+    repository = FakeRepository(make_job(job_id))
+    storage = FakeStorage(redis_client, repository)
+    compact = {
+        "coverage": {"total": 4, "classified": 3},
+        "open_issues": [{"issue_id": "I1"}],
+        "topology_summary": {"module_count": 3},
+    }
+
+    async def capture_then_fail(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+        progress("running", {"workspace_revision": 1, "preview_task_id": task_id, **compact})
+        raise RuntimeError("transient failure")
+
+    with pytest.raises(worker.RetryableJobError):
+        worker.execute_job(
+            job_id,
+            can_retry=True,
+            dependencies=make_dependencies(settings, redis_client, repository, storage, capture_then_fail),
+        )
+    first_preview = deepcopy(repository.job["progress"]["preview"])
+    assert first_preview["first_version"] == "preview-1"
+
+    observed: dict = {}
+    delivery = SimpleNamespace(version="version-retry", status="completed", decision="done")
+
+    async def resume(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+        progress("running", {})
+        observed.update(deepcopy(repository.job["progress"]))
+        return SimpleNamespace(problems=[], delivery=delivery)
+
+    result = worker.execute_job(
+        job_id,
+        can_retry=False,
+        dependencies=make_dependencies(settings, redis_client, repository, storage, resume),
+    )
+
+    assert result["status"] == "completed"
+    assert {key: observed[key] for key in compact} == compact
+    assert observed["preview"]["available"] is True
+    assert observed["preview"]["first_version"] == first_preview["first_version"]
+    assert observed["preview"]["first_available_at"] == first_preview["first_available_at"]
+    assert repository.job["progress"]["preview"] == observed["preview"]
+
+    invalid_job = make_job("job-progress-invalid-preview")
+    invalid_job["progress"] = {
+        **compact,
+        "preview": {"available": False, "attempt": "older-attempt"},
+    }
+    invalid_repo = FakeRepository(invalid_job)
+    invalid_redis = FakeRedis()
+    invalid_storage = FakeStorage(invalid_redis, invalid_repo)
+    invalid_observed: dict = {}
+
+    async def update_invalid(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+        progress("running", {})
+        invalid_observed.update(deepcopy(invalid_repo.job["progress"]))
+        return SimpleNamespace(problems=[], delivery=None)
+
+    worker.execute_job(
+        "job-progress-invalid-preview",
+        dependencies=make_dependencies(settings, invalid_redis, invalid_repo, invalid_storage, update_invalid),
+    )
+
+    assert invalid_observed["preview"]["available"] is False
+    assert not any(key in invalid_observed for key in compact)
 
 
 def test_progress_forces_workspace_save_for_workspace_revision(tmp_path, monkeypatch):
@@ -610,6 +878,64 @@ def test_final_attempt_records_sanitized_failure(tmp_path):
     assert not storage.publish_calls
 
 
+def test_final_failure_preserves_compact_only_for_available_preview(tmp_path):
+    job_id = "job-final-failure-preview"
+    task_id = "5" * 32
+    settings = Settings(work_root=tmp_path / "work")
+    redis_client = FakeRedis()
+    repository = FakeRepository(make_job(job_id))
+    storage = FakeStorage(redis_client, repository)
+    compact = {
+        "coverage": {"total": 2, "classified": 2},
+        "open_issues": [{"issue_id": "I2"}],
+        "topology_summary": {"module_count": 2},
+    }
+
+    async def fail_with_valid_preview(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+        progress("running", {"workspace_revision": 1, "preview_task_id": task_id, **compact})
+        raise RuntimeError("final failure")
+
+    result = worker.execute_job(
+        job_id,
+        can_retry=False,
+        dependencies=make_dependencies(settings, redis_client, repository, storage, fail_with_valid_preview),
+    )
+    assert result["status"] == "failed"
+    valid_final = repository.job["progress"]
+    assert valid_final["preview"]["available"] is True
+    assert {key: valid_final[key] for key in compact} == compact
+
+    retry_id = "job-retry-failure-invalid-preview"
+    retry_repo = FakeRepository(make_job(retry_id))
+    retry_redis = FakeRedis()
+    retry_storage = FakeStorage(retry_redis, retry_repo)
+
+    async def invalidate_then_fail(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+        progress("running", {"workspace_revision": 1, "preview_task_id": task_id, **compact})
+        progress("running", {"workspace_revision": 2, "preview_invalidated": True})
+        raise RuntimeError("retryable failure")
+
+    with pytest.raises(worker.RetryableJobError):
+        worker.execute_job(
+            retry_id,
+            can_retry=True,
+            dependencies=make_dependencies(settings, retry_redis, retry_repo, retry_storage, invalidate_then_fail),
+        )
+
+    async def fail_after_retry(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+        raise RuntimeError("final failure")
+
+    retry_result = worker.execute_job(
+        retry_id,
+        can_retry=False,
+        dependencies=make_dependencies(settings, retry_redis, retry_repo, retry_storage, fail_after_retry),
+    )
+    assert retry_result["status"] == "failed"
+    invalid_final = retry_repo.job["progress"]
+    assert invalid_final["preview"]["available"] is False
+    assert not any(key in invalid_final for key in compact)
+
+
 def test_final_storage_factory_failure_marks_claimed_job_failed(tmp_path):
     job_id = "job-storage-init-final"
     settings = Settings(work_root=tmp_path / "work")
@@ -736,6 +1062,403 @@ def test_execute_job_with_real_repository_attempt_guards(tmp_path):
     assert storage.save_calls[-1]["lock_value"]
 
 
+def test_preview_capture_uses_runtime_settings_copy_and_preserves_pointer(tmp_path):
+    job_id = "job-preview"
+    task_id = "a" * 32
+    created_at = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
+    settings = _service_settings(tmp_path)
+    settings = settings.model_copy(update={"task_timeout_seconds": 3600.0})
+    job = make_job(job_id)
+    job["created_at"] = created_at
+    redis_client = FakeRedis()
+    repository = FakeRepository(job)
+    storage = FakeStorage(redis_client, repository)
+    seen: dict[str, object] = {}
+    delivery = SimpleNamespace(version="version-preview", status="completed", decision="done")
+
+    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+        seen["settings"] = agent_settings
+        progress(
+            "running",
+            {"workspace_revision": 1, "preview_task_id": task_id},
+        )
+        seen["captured"] = deepcopy(repository.job["progress"]["preview"])
+        progress("running", {"phase": "after-preview"})
+        return SimpleNamespace(problems=[], delivery=delivery)
+
+    result = worker.execute_job(
+        job_id,
+        dependencies=make_dependencies(settings, redis_client, repository, storage, runtime),
+    )
+
+    assert result["status"] == "completed"
+    assert seen["settings"] is not settings
+    assert seen["settings"].job_started_at == pytest.approx(
+        datetime.fromisoformat(created_at).timestamp()
+    )
+    assert settings.job_started_at is None
+    assert storage.save_calls[0]["preview_task_id"] == task_id
+    assert storage.save_calls[0]["preview_revision"] == 1
+    assert storage.save_calls[0]["attempt"] == repository.job["attempt"]
+    captured = seen["captured"]
+    assert captured["available"] is True
+    assert captured["first_available_at"]
+    assert captured["first_version"] == "preview-1"
+    assert captured["index"]["version"] == "preview-1"
+    final = repository.job["progress"]["preview"]
+    assert final["available"] is True
+    assert final["first_available_at"] == captured["first_available_at"]
+    assert final["first_version"] == captured["first_version"]
+    assert final["version"] == "preview-1"
+    assert "preview_task_id" not in repository.job["progress"]
+    assert "preview_invalidated" not in repository.job["progress"]
+
+
+def test_preview_invalidation_and_recapture_preserve_first_available_time(tmp_path):
+    job_id = "job-preview-invalidate"
+    task_id = "b" * 32
+    settings = Settings(work_root=tmp_path / "work")
+    redis_client = FakeRedis()
+    repository = FakeRepository(make_job(job_id))
+    storage = FakeStorage(redis_client, repository)
+    observed: list[dict] = []
+
+    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+        progress("running", {"workspace_revision": 1, "preview_task_id": task_id})
+        observed.append(deepcopy(repository.job["progress"]["preview"]))
+        progress("running", {"workspace_revision": 2, "preview_invalidated": True})
+        observed.append(deepcopy(repository.job["progress"]["preview"]))
+        progress("running", {"workspace_revision": 3, "preview_task_id": task_id})
+        observed.append(deepcopy(repository.job["progress"]["preview"]))
+        return SimpleNamespace(problems=[], delivery=None)
+
+    result = worker.execute_job(
+        job_id,
+        dependencies=make_dependencies(settings, redis_client, repository, storage, runtime),
+    )
+
+    assert result["status"] == "incomplete"
+    first, invalidated, recaptured = observed
+    assert first["available"] is True
+    first_available_at = first["first_available_at"]
+    first_version = first["first_version"]
+    assert first_version == "preview-1"
+    assert invalidated["available"] is False
+    assert invalidated["first_available_at"] == first_available_at
+    assert invalidated["first_version"] == first_version
+    assert "index" not in invalidated
+    assert recaptured["available"] is True
+    assert recaptured["first_available_at"] == first_available_at
+    assert recaptured["first_version"] == first_version
+    assert recaptured["version"] == "preview-3"
+    assert [
+        call["preview_revision"] for call in storage.save_calls if "preview_task_id" in call
+    ] == [1, 3]
+    assert repository.job["progress"]["preview"]["first_available_at"] == first_available_at
+    assert repository.job["progress"]["preview"]["first_version"] == first_version
+
+
+def test_legacy_preview_without_first_version_does_not_backfill_later_version(tmp_path):
+    job_id = "job-preview-legacy-first-version"
+    task_id = "4" * 32
+    legacy_first = "2026-01-01T00:00:00+00:00"
+    job = make_job(job_id)
+    job["progress"] = {
+        "preview": {
+            "available": False,
+            "first_available_at": legacy_first,
+            "attempt": "older-attempt",
+        }
+    }
+    settings = Settings(work_root=tmp_path / "work")
+    redis_client = FakeRedis()
+    repository = FakeRepository(job)
+    storage = FakeStorage(redis_client, repository)
+    observed: dict = {}
+
+    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+        progress("running", {"workspace_revision": 2, "preview_task_id": task_id})
+        observed.update(deepcopy(repository.job["progress"]))
+        return SimpleNamespace(problems=[], delivery=None)
+
+    result = worker.execute_job(
+        job_id,
+        dependencies=make_dependencies(settings, redis_client, repository, storage, runtime),
+    )
+
+    assert result["status"] == "incomplete"
+    assert observed["preview"]["version"] == "preview-2"
+    assert observed["preview"]["first_available_at"] == legacy_first
+    assert "first_version" not in observed["preview"]
+    final = repository.job["progress"]["preview"]
+    assert final["first_available_at"] == legacy_first
+    assert "first_version" not in final
+
+
+@pytest.mark.parametrize("mode", ["cancelled", "superseded", "superseded_during_save"])
+def test_preview_pointer_requires_current_attempt(tmp_path, mode):
+    job_id = f"job-preview-{mode}"
+    task_id = "c" * 32
+    settings = Settings(work_root=tmp_path / "work")
+    redis_client = FakeRedis()
+    repository = FakeRepository(make_job(job_id))
+    storage = FakeStorage(redis_client, repository)
+    saved = storage.save_work
+
+    def save_then_cancel(job, root, **kwargs):
+        result = saved(job, root, **kwargs)
+        if kwargs.get("preview_task_id"):
+            if mode == "cancelled":
+                repository.cancel(job, "alice")
+            elif mode == "superseded_during_save":
+                repository.current_attempt = "newer-attempt"
+        return result
+
+    storage.save_work = save_then_cancel
+
+    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+        if mode == "superseded":
+            repository.current_attempt = "newer-attempt"
+        progress("running", {"workspace_revision": 1, "preview_task_id": task_id})
+        raise AssertionError("preview pointer must not commit after cancellation or replacement")
+
+    result = worker.execute_job(
+        job_id,
+        dependencies=make_dependencies(settings, redis_client, repository, storage, runtime),
+    )
+
+    assert result["status"] == ("cancelled" if mode == "cancelled" else "running")
+    assert "preview" not in repository.job["progress"]
+    assert repository.job["index"] is None
+    assert not repository.finish_calls
+    if mode == "superseded":
+        assert not storage.save_calls
+    else:
+        assert len(storage.save_calls) == 1
+
+
+def test_retry_claim_and_terminal_failure_preserve_preview(tmp_path):
+    job_id = "job-preview-retry"
+    task_id = "d" * 32
+    settings = Settings(work_root=tmp_path / "work")
+    repository = FakeRepository(make_job(job_id))
+    first_redis = FakeRedis()
+    first_storage = FakeStorage(first_redis, repository)
+
+    async def fail_after_preview(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+        progress("running", {"workspace_revision": 1, "preview_task_id": task_id})
+        raise RuntimeError("transient failure")
+
+    with pytest.raises(worker.RetryableJobError):
+        worker.execute_job(
+            job_id,
+            can_retry=True,
+            dependencies=make_dependencies(
+                settings, first_redis, repository, first_storage, fail_after_preview
+            ),
+        )
+
+    first_preview = deepcopy(repository.job["progress"]["preview"])
+    assert first_preview["available"] is True
+    assert first_preview["first_version"] == "preview-1"
+
+    second_redis = FakeRedis()
+    second_storage = FakeStorage(second_redis, repository)
+    delivery = SimpleNamespace(version="version-retry", status="completed", decision="resumed")
+
+    async def finish_after_retry(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+        progress("running", {"phase": "resume"})
+        return SimpleNamespace(problems=[], delivery=delivery)
+
+    result = worker.execute_job(
+        job_id,
+        can_retry=False,
+        dependencies=make_dependencies(
+            settings, second_redis, repository, second_storage, finish_after_retry
+        ),
+    )
+
+    assert result["status"] == "completed"
+    assert repository.job["progress"]["preview"] == first_preview
+    assert repository.job["progress"]["preview"]["first_version"] == "preview-1"
+    assert second_storage.save_calls and not any(
+        "preview_task_id" in call for call in second_storage.save_calls
+    )
+
+    failed_id = "job-preview-final-failed"
+    failed_repo = FakeRepository(make_job(failed_id))
+    failed_redis = FakeRedis()
+    failed_storage = FakeStorage(failed_redis, failed_repo)
+
+    async def capture_then_fail(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+        progress("running", {"workspace_revision": 1, "preview_task_id": task_id})
+        raise RuntimeError("final failure")
+
+    failed = worker.execute_job(
+        failed_id,
+        can_retry=False,
+        dependencies=make_dependencies(
+            settings, failed_redis, failed_repo, failed_storage, capture_then_fail
+        ),
+    )
+
+    assert failed["status"] == "failed"
+    assert failed_repo.job["progress"]["preview"]["available"] is True
+    assert failed_repo.job["progress"]["preview"]["first_version"] == "preview-1"
+
+
+def test_timeout_before_and_after_restore_marks_incomplete_and_keeps_preview(tmp_path, monkeypatch):
+    preview = {
+        "available": True,
+        "first_available_at": "2026-01-01T00:00:00+00:00",
+        "version": "preview-old",
+        "index": {"version": "preview-old"},
+    }
+    expired_job = make_job("job-expired-before-restore")
+    expired_job["created_at"] = (
+        datetime.now(timezone.utc) - timedelta(seconds=120)
+    ).isoformat()
+    expired_job["progress"] = {"preview": deepcopy(preview)}
+    expired_settings = _service_settings(tmp_path, task_timeout_seconds=60.0)
+    expired_redis = FakeRedis()
+    expired_repo = FakeRepository(expired_job)
+    expired_storage = FakeStorage(expired_redis, expired_repo)
+    called = False
+
+    async def must_not_run(*args):
+        nonlocal called
+        called = True
+        raise AssertionError("runtime must not run after deadline")
+
+    result = worker.execute_job(
+        "job-expired-before-restore",
+        dependencies=make_dependencies(
+            expired_settings, expired_redis, expired_repo, expired_storage, must_not_run
+        ),
+    )
+    assert result["status"] == "incomplete"
+    assert not called
+    assert not expired_storage.restore_calls
+    assert expired_repo.job["progress"]["preview"] == preview
+    assert expired_repo.job["progress"]["problems"][0]["type"] == "task_timeout"
+
+    restored_job = make_job("job-expired-after-restore")
+    restored_job["created_at"] = 1000.0
+    restored_job["progress"] = {"preview": deepcopy(preview)}
+    restored_settings = _service_settings(tmp_path, task_timeout_seconds=120.0)
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(worker.time, "time", lambda: clock["now"])
+    restored_redis = FakeRedis()
+    restored_repo = FakeRepository(restored_job)
+
+    def expire_during_restore(job_id, root):
+        clock["now"] = 1200.0
+
+    restored_storage = FakeStorage(
+        restored_redis, restored_repo, on_restore=expire_during_restore
+    )
+    result = worker.execute_job(
+        "job-expired-after-restore",
+        dependencies=make_dependencies(
+            restored_settings, restored_redis, restored_repo, restored_storage, must_not_run
+        ),
+    )
+    assert result["status"] == "incomplete"
+    assert len(restored_storage.restore_calls) == 1
+    assert not called
+    assert restored_repo.job["progress"]["preview"] == preview
+    assert restored_repo.job["progress"]["problems"][0]["type"] == "task_timeout"
+
+
+@pytest.mark.parametrize("outcome", ["returned", "timeout_error"])
+def test_runtime_deadline_expiry_marks_incomplete_without_publishing(tmp_path, monkeypatch, outcome):
+    job_id = f"job-deadline-{outcome}"
+    task_id = "e" * 32
+    settings = _service_settings(tmp_path, task_timeout_seconds=120.0)
+    job = make_job(job_id)
+    job["created_at"] = 1000.0
+    redis_client = FakeRedis()
+    repository = FakeRepository(job)
+    storage = FakeStorage(redis_client, repository)
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(worker.time, "time", lambda: clock["now"])
+    seen: dict[str, object] = {}
+    delivery = SimpleNamespace(version="version-too-late", status="completed", decision="done")
+
+    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+        seen["settings"] = agent_settings
+        progress("running", {"workspace_revision": 1, "preview_task_id": task_id})
+        clock["now"] = 1200.0
+        if outcome == "timeout_error":
+            raise TimeoutError("runtime deadline reached")
+        return SimpleNamespace(problems=[], delivery=delivery)
+
+    result = worker.execute_job(
+        job_id,
+        dependencies=make_dependencies(settings, redis_client, repository, storage, runtime),
+    )
+
+    assert result["status"] == "incomplete"
+    assert seen["settings"].job_started_at == 1000.0
+    assert repository.job["status"] == "incomplete"
+    assert repository.job["index"] is None
+    assert not storage.publish_calls
+    assert repository.job["progress"]["preview"]["available"] is True
+    timeout_problems = [
+        item for item in repository.job["progress"]["problems"] if item.get("type") == "task_timeout"
+    ]
+    assert len(timeout_problems) == 1
+
+
+@pytest.mark.parametrize("stage", ["before_publish", "after_publish"])
+def test_publish_deadline_checks_stop_before_final_index(tmp_path, monkeypatch, stage):
+    job_id = f"job-publish-deadline-{stage}"
+    task_id = "f" * 32
+    settings = _service_settings(tmp_path, task_timeout_seconds=120.0)
+    job = make_job(job_id)
+    job["created_at"] = 1000.0
+    redis_client = FakeRedis()
+    repository = FakeRepository(job)
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(worker.time, "time", lambda: clock["now"])
+    delivery = SimpleNamespace(version="version-deadline", status="completed", decision="done")
+
+    def on_publish(job_id, _delivery):
+        if stage == "after_publish":
+            clock["now"] = 1200.0
+
+    storage = FakeStorage(redis_client, repository, on_publish=on_publish)
+    if stage == "before_publish":
+        original_save = storage.save_work
+
+        def expire_on_validating_save(job, root, **kwargs):
+            result = original_save(job, root, **kwargs)
+            if kwargs.get("preview_task_id") is None:
+                clock["now"] = 1200.0
+            return result
+
+        storage.save_work = expire_on_validating_save
+
+    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+        progress("running", {"workspace_revision": 1, "preview_task_id": task_id})
+        return SimpleNamespace(problems=[], delivery=delivery)
+
+    result = worker.execute_job(
+        job_id,
+        dependencies=make_dependencies(settings, redis_client, repository, storage, runtime),
+    )
+
+    assert result["status"] == "incomplete"
+    assert repository.job["status"] == "incomplete"
+    assert repository.job["index"] is None
+    assert len(storage.publish_calls) == (1 if stage == "after_publish" else 0)
+    assert repository.job["progress"]["preview"]["available"] is True
+    assert any(
+        item.get("type") == "task_timeout"
+        for item in repository.job["progress"]["problems"]
+    )
+
+
 def test_corrupt_input_fails_without_retry(tmp_path):
     job_id = "job-corrupt"
     settings = Settings(work_root=tmp_path / "work")
@@ -809,6 +1532,41 @@ def test_celery_task_retries_with_sanitized_error(monkeypatch):
             task.run("job-retry")
     finally:
         task.pop_request()
+
+
+def test_celery_defaults_match_service_redis_and_disable_stdout_redirect(tmp_path, monkeypatch):
+    monkeypatch.delenv("PV_REDIS_URL", raising=False)
+    (tmp_path / ".env").write_text(
+        "\n".join(
+            (
+                f"PV_DATABASE_URL=sqlite:///{tmp_path / 'worker.db'}",
+                "PV_REDIS_URL=redis://cache.internal:6380/7",
+                "PV_CELERY_QUEUE=eval.extract",
+                "PV_MONGODB_URI=mongodb://127.0.0.1:27017",
+                "PV_MINIO_ENDPOINT=127.0.0.1:9000",
+                "PV_MINIO_ACCESS_KEY=test-access",
+                "PV_MINIO_SECRET_KEY=test-secret",
+                "PV_MINIO_SECURE=false",
+                "PV_MINIO_BUCKET=pv-results",
+                f"PV_WORK_ROOT={tmp_path / 'work'}",
+                "PV_API_TOKENS={}",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    settings = ServiceSettings()
+    app = worker._build_celery()
+
+    assert settings.redis_url == "redis://cache.internal:6380/7"
+    assert app.conf.broker_url == settings.redis_url
+    assert app.conf.result_backend == settings.redis_url
+    assert app.conf.task_default_queue == "eval.extract"
+    assert app.conf.task_routes == {worker.TASK_NAME: {"queue": "eval.extract"}}
+    assert app.conf.worker_redirect_stdouts is False
+    assert worker.celery_app.conf.worker_redirect_stdouts is False
 
 
 def test_compose_declares_services_and_never_packages_env():

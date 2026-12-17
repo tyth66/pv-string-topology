@@ -55,6 +55,10 @@ class FakeStorage:
         self.download_payloads: dict[str, bytes] = {}
         self.result_calls: list[tuple] = []
         self.download_calls: list[tuple] = []
+        self.preview_payloads: dict[str, dict] = {}
+        self.preview_download_payloads: dict[str, bytes] = {}
+        self.preview_calls: list[tuple] = []
+        self.preview_download_calls: list[tuple] = []
 
     def put_inputs(self, job_id: str, files: dict[str, bytes]) -> dict[str, str]:
         self.inputs[job_id] = {name: bytes(data) for name, data in files.items()}
@@ -83,6 +87,24 @@ class FakeStorage:
         if job_id not in self.download_payloads:
             raise FileNotFoundError(job_id)
         return self.download_payloads[job_id]
+
+    def preview(
+        self,
+        job_id: str,
+        index: dict,
+        page: int | None = None,
+        page_size: int | None = None,
+    ) -> dict:
+        self.preview_calls.append((job_id, dict(index), page, page_size))
+        if job_id not in self.preview_payloads:
+            raise FileNotFoundError(job_id)
+        return self.preview_payloads[job_id]
+
+    def download_preview(self, job_id: str, index: dict) -> bytes:
+        self.preview_download_calls.append((job_id, dict(index)))
+        if job_id not in self.preview_download_payloads:
+            raise FileNotFoundError(job_id)
+        return self.preview_download_payloads[job_id]
 
 
 class FakeQueue:
@@ -512,6 +534,257 @@ def test_api_cancel_blocks_worker_publish_and_enqueue_failure_is_reported(tmp_pa
             assert failed_job["status"] == "failed"
             assert failed_job["progress"] == {"error": "enqueue_failed"}
             assert failed_job["index"] is None
+
+
+def test_api_preview_status_paging_download_and_invalidation(tmp_path):
+    settings = _settings(tmp_path, max_page_size=2)
+    repo = Repository(settings)
+    storage = FakeStorage()
+    app = create_app(settings, repository=repo, storage=storage, enqueue=FakeQueue())
+
+    with TestClient(app) as client:
+        created_response = _upload(client)
+        assert created_response.status_code == 202
+        created = created_response.json()
+        job_id = created["id"]
+        assert created["preview_available"] is False
+        assert created["preview_first_available_at"] is None
+        assert created["preview_first_version"] is None
+        assert created["preview_version"] is None
+
+        assert repo.claim(job_id, "attempt-preview") is not None
+        first_available_at = "2026-01-01T00:00:00+00:00"
+        preview_index = {
+            "schema_version": 1,
+            "job_id": job_id,
+            "task_id": "a" * 32,
+            "version": "workspace-v1",
+            "workspace_version": "workspace-v1",
+            "preview_sha256": "b" * 64,
+            "result_object": f"jobs/{job_id}/previews/workspace-v1/{'b' * 64}.json",
+            "result_size": 256,
+            "content_type": "application/json",
+            "filename": f"{job_id}-preview.json",
+            "provisional": True,
+        }
+        assert repo.progress(
+            job_id,
+            "attempt-preview",
+            "running",
+            {
+                "preview": {
+                    "available": True,
+                    "first_available_at": first_available_at,
+                    "first_version": "workspace-v1",
+                    "available_at": first_available_at,
+                    "attempt": "attempt-preview",
+                    "task_id": "a" * 32,
+                    "version": "workspace-v1",
+                    "index": preview_index,
+                }
+            },
+        )
+
+        running = client.get(f"/jobs/{job_id}", headers=ALICE_HEADERS).json()
+        assert running["status"] == "running"
+        assert running["preview_available"] is True
+        assert running["preview_first_available_at"] == first_available_at
+        assert running["preview_first_version"] == "workspace-v1"
+        assert running["preview_version"] == "workspace-v1"
+        for suffix, params in (("results", {"page_size": 2}), ("download", None)):
+            blocked = client.get(
+                f"/jobs/{job_id}/{suffix}", params=params, headers=ALICE_HEADERS
+            )
+            assert blocked.status_code == 409
+            assert blocked.json()["detail"] == {
+                "message": "Result is not published",
+                "status": "running",
+            }
+
+        storage.preview_payloads[job_id] = {
+            "schema_version": 1,
+            "job_id": job_id,
+            "version": "workspace-v1",
+            "provisional": True,
+            "records": [{"string_id": "S1"}],
+        }
+        full = client.get(f"/jobs/{job_id}/preview", headers=ALICE_HEADERS)
+        assert full.status_code == 200
+        assert full.json()["provisional"] is True
+        assert storage.preview_calls[-1] == (job_id, preview_index, None, None)
+
+        paged = client.get(
+            f"/jobs/{job_id}/preview",
+            params={"page": 1, "page_size": 1},
+            headers=ALICE_HEADERS,
+        )
+        assert paged.status_code == 200
+        assert storage.preview_calls[-1] == (job_id, preview_index, 1, 1)
+
+        too_large = client.get(
+            f"/jobs/{job_id}/preview",
+            params={"page_size": 3},
+            headers=ALICE_HEADERS,
+        )
+        assert too_large.status_code == 422
+        assert "between 1 and 2" in too_large.json()["detail"]
+        assert len(storage.preview_calls) == 2
+
+        storage.preview_download_payloads[job_id] = b'{"provisional":true}'
+        download = client.get(f"/jobs/{job_id}/preview/download", headers=ALICE_HEADERS)
+        assert download.status_code == 200
+        assert download.content == b'{"provisional":true}'
+        assert download.headers["content-type"].startswith("application/json")
+        assert f'filename="{job_id}-preview.json"' in download.headers["content-disposition"]
+        assert storage.preview_download_calls[-1] == (job_id, preview_index)
+
+        preview_call_count = len(storage.preview_calls)
+        download_call_count = len(storage.preview_download_calls)
+        for suffix in ("preview", "preview/download"):
+            denied = client.get(f"/jobs/{job_id}/{suffix}", headers=BOB_HEADERS)
+            assert denied.status_code == 404
+        assert len(storage.preview_calls) == preview_call_count
+        assert len(storage.preview_download_calls) == download_call_count
+
+        assert repo.progress(
+            job_id,
+            "attempt-preview",
+            "running",
+            {
+                "preview": {
+                    "available": False,
+                    "first_available_at": first_available_at,
+                    "first_version": "workspace-v1",
+                    "invalidated_at": "2026-01-01T00:01:00+00:00",
+                    "attempt": "attempt-preview",
+                }
+            },
+        )
+        invalidated = client.get(f"/jobs/{job_id}", headers=ALICE_HEADERS).json()
+        assert invalidated["preview_available"] is False
+        assert invalidated["preview_first_available_at"] == first_available_at
+        assert invalidated["preview_first_version"] == "workspace-v1"
+        assert invalidated["preview_version"] is None
+        for suffix in ("preview", "preview/download"):
+            unavailable = client.get(f"/jobs/{job_id}/{suffix}", headers=ALICE_HEADERS)
+            assert unavailable.status_code == 409
+            assert unavailable.json()["detail"] == {
+                "message": "Preview is not available",
+                "status": "running",
+            }
+        assert len(storage.preview_calls) == preview_call_count
+        assert len(storage.preview_download_calls) == download_call_count
+
+        preview_index_v2 = {
+            **preview_index,
+            "version": "workspace-v2",
+            "workspace_version": "workspace-v2",
+        }
+        assert repo.progress(
+            job_id,
+            "attempt-preview",
+            "running",
+            {
+                "preview": {
+                    "available": True,
+                    "first_available_at": first_available_at,
+                    "first_version": "workspace-v1",
+                    "available_at": "2026-01-01T00:02:00+00:00",
+                    "attempt": "attempt-preview",
+                    "version": "workspace-v2",
+                    "index": preview_index_v2,
+                }
+            },
+        )
+        current = client.get(f"/jobs/{job_id}", headers=ALICE_HEADERS).json()
+        assert current["preview_version"] == "workspace-v2"
+        assert current["preview_first_version"] == "workspace-v1"
+        assert current["preview_first_available_at"] == first_available_at
+        storage.preview_payloads[job_id] = {
+            "schema_version": 1,
+            "job_id": job_id,
+            "version": "workspace-v2",
+            "provisional": True,
+            "records": [{"string_id": "S2"}],
+        }
+        latest = client.get(f"/jobs/{job_id}/preview", headers=ALICE_HEADERS)
+        assert latest.status_code == 200
+        assert latest.json()["version"] == "workspace-v2"
+        assert storage.preview_calls[-1] == (job_id, preview_index_v2, None, None)
+        assert client.get(f"/jobs/{job_id}/preview", headers=BOB_HEADERS).status_code == 404
+
+
+def test_job_view_does_not_infer_first_version_for_legacy_preview(tmp_path):
+    settings = _settings(tmp_path)
+    repo = Repository(settings)
+    storage = FakeStorage()
+    app = create_app(settings, repository=repo, storage=storage, enqueue=FakeQueue())
+
+    with TestClient(app) as client:
+        job_id = _upload(client).json()["id"]
+        assert repo.claim(job_id, "attempt-preview") is not None
+        first_available_at = "2026-01-01T00:00:00+00:00"
+        preview_index = {"version": "workspace-v1"}
+        assert repo.progress(
+            job_id,
+            "attempt-preview",
+            "running",
+            {
+                "preview": {
+                    "available": True,
+                    "first_available_at": first_available_at,
+                    "version": "workspace-v1",
+                    "index": preview_index,
+                }
+            },
+        )
+
+        job = client.get(f"/jobs/{job_id}", headers=ALICE_HEADERS).json()
+        assert job["preview_version"] == "workspace-v1"
+        assert job["preview_first_available_at"] == first_available_at
+        assert job["preview_first_version"] is None
+
+
+def test_api_preview_maps_storage_errors(tmp_path):
+    settings = _settings(tmp_path)
+    repo = Repository(settings)
+    storage = FakeStorage()
+    app = create_app(settings, repository=repo, storage=storage, enqueue=FakeQueue())
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        job_id = _upload(client).json()["id"]
+        assert repo.claim(job_id, "attempt-preview") is not None
+        index = {
+            "schema_version": 1,
+            "job_id": job_id,
+            "version": "workspace-v1",
+            "preview_sha256": "b" * 64,
+        }
+        assert repo.progress(
+            job_id,
+            "attempt-preview",
+            "running",
+            {"preview": {"available": True, "first_available_at": "2026-01-01T00:00:00+00:00", "index": index}},
+        )
+
+        for error, expected_status in (
+            (FileNotFoundError("missing"), 404),
+            (ValueError("bad page"), 400),
+            (RuntimeError("storage down"), 502),
+        ):
+            def fail_preview(*args, _error=error, **kwargs):
+                raise _error
+
+            storage.preview = fail_preview
+            response = client.get(f"/jobs/{job_id}/preview", headers=ALICE_HEADERS)
+            assert response.status_code == expected_status
+
+        def fail_download(*args, **kwargs):
+            raise RuntimeError("storage down")
+
+        storage.download_preview = fail_download
+        response = client.get(f"/jobs/{job_id}/preview/download", headers=ALICE_HEADERS)
+        assert response.status_code == 502
 
 
 @pytest.mark.skipif(not os.environ.get("PV_TEST_MYSQL_URL"), reason="real MySQL URL not configured")

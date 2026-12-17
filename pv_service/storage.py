@@ -34,6 +34,8 @@ from pymongo.errors import (
 )
 from urllib3.exceptions import HTTPError as Urllib3HTTPError
 
+from pv_agent.delivery import public_delivery_data
+
 if TYPE_CHECKING:
     from .settings import ServiceSettings
 
@@ -256,6 +258,9 @@ class Storage:
         self._published = self._db["published_versions"]
         self._published_strings = self._db["published_strings"]
         self._published_chunks = self._db["published_chunks"]
+        self._previews = self._db["preview_versions"]
+        self._preview_strings = self._db["preview_strings"]
+        self._preview_chunks = self._db["preview_chunks"]
 
     # -- lifecycle and indexes -------------------------------------------------
 
@@ -282,6 +287,14 @@ class Storage:
                     [("job_id", 1), ("version", 1), ("ordinal", 1)], unique=True
                 )
                 self._published_chunks.create_index(
+                    [("job_id", 1), ("version", 1), ("scope", 1), ("name", 1), ("part", 1)],
+                    unique=True,
+                )
+                self._previews.create_index([("job_id", 1), ("version", 1)], unique=True)
+                self._preview_strings.create_index(
+                    [("job_id", 1), ("version", 1), ("ordinal", 1)], unique=True
+                )
+                self._preview_chunks.create_index(
                     [("job_id", 1), ("version", 1), ("scope", 1), ("name", 1), ("part", 1)],
                     unique=True,
                 )
@@ -722,10 +735,380 @@ class Storage:
                 raise StorageIntegrityError("Stored workspace artifact failed its digest check")
         return stored
 
-    def save_work(self, job_id: str, root: Path) -> None:
+    @staticmethod
+    def _snapshot_json(
+        root: Path,
+        snapshot_files: Mapping[str, Mapping[str, Any]],
+        relative: str,
+        *,
+        required: bool = False,
+    ) -> tuple[Any | None, str | None]:
+        entry = snapshot_files.get(relative)
+        if entry is None:
+            if required:
+                raise ValueError(f"Workspace is missing required artifact: {relative}")
+            return None, None
+        path = root.joinpath(*PurePosixPath(relative).parts)
+        raw = path.read_bytes()
+        digest = _sha256_bytes(raw)
+        if digest != entry.get("sha256"):
+            raise RuntimeError(f"Workspace file changed while it was saved: {relative}")
+        try:
+            parsed = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+            if required:
+                raise ValueError(f"Workspace artifact is not valid JSON: {relative}") from error
+            return None, digest
+        if not isinstance(parsed, Mapping):
+            if required:
+                raise ValueError(f"Workspace artifact must be a JSON object: {relative}")
+            return None, digest
+        return dict(parsed), digest
+
+    @staticmethod
+    def _preview_gaps(
+        result: Mapping[str, Any],
+        issues: Mapping[str, Any],
+        issue_records: list[dict[str, Any]],
+        topology_unresolved: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        regions = result.get("region_results") if isinstance(result.get("region_results"), Mapping) else {}
+        failed_regions = [
+            {
+                "region_id": region_id,
+                **{
+                    key: value.get(key)
+                    for key in ("unit_id", "role", "status", "error")
+                    if value.get(key) is not None
+                },
+            }
+            for region_id, value in regions.items()
+            if isinstance(value, Mapping) and value.get("status") != "done"
+        ]
+        pending = result.get("pending_units")
+        duplicates = result.get("duplicates")
+        open_issues = [item for item in issue_records if item.get("status") == "open"]
+        unresolved_issues = [item for item in issue_records if item.get("status") == "unresolved"]
+        open_count = (
+            _issue_count(issues.get("open"))
+            if issues.get("open") is not None
+            else len(open_issues)
+        )
+        unresolved_count = (
+            _issue_count(issues.get("unresolved"))
+            if issues.get("unresolved") is not None
+            else len(unresolved_issues)
+        )
+        return {
+            "pending_units": list(pending) if isinstance(pending, list) else [],
+            "duplicates": list(duplicates) if isinstance(duplicates, list) else [],
+            "failed_regions": failed_regions,
+            "open_issues": open_issues,
+            "unresolved_issues": unresolved_issues,
+            "topology_unresolved": topology_unresolved,
+            "open_count": open_count,
+            "unresolved_count": unresolved_count,
+        }
+
+    def _capture_preview(
+        self,
+        job_id: str,
+        root: Path,
+        snapshot_files: Mapping[str, Mapping[str, Any]],
+        workspace_version: str,
+        task_id: str,
+        requested_revision: int | None,
+    ) -> dict[str, Any]:
+        from pv_topology.contracts import ARTIFACT_PATHS
+
+        base = f"runs/{task_id}"
+        result_doc, result_sha = self._snapshot_json(
+            root, snapshot_files, f"{base}/{ARTIFACT_PATHS['result']}", required=True
+        )
+        topology_doc, topology_sha = self._snapshot_json(
+            root, snapshot_files, f"{base}/{ARTIFACT_PATHS['topology']}", required=True
+        )
+        issues_doc, issues_sha = self._snapshot_json(
+            root, snapshot_files, f"{base}/{ARTIFACT_PATHS['issues']}", required=True
+        )
+        task_doc, _ = self._snapshot_json(
+            root, snapshot_files, f"{base}/{ARTIFACT_PATHS['task']}"
+        )
+        if result_doc is None or topology_doc is None or issues_doc is None:
+            raise ValueError("Preview artifacts are unavailable")
+        if result_doc.get("task_id") not in (None, task_id):
+            raise ValueError("Preview result belongs to a different task")
+        public = public_delivery_data(
+            {"result": result_doc, "topology": topology_doc, "issues": issues_doc},
+            task=task_doc,
+            root=root,
+        )
+        result_doc, topology_doc, issues_doc = (
+            public["result"], public["topology"], public["issues"]
+        )
+
+        selection, selection_sha = self._snapshot_json(root, snapshot_files, "selection.json")
+        revision_doc, _ = self._snapshot_json(root, snapshot_files, "workspace_revision.json")
+        snapshot_revision = revision_doc.get("revision") if isinstance(revision_doc, Mapping) else None
+        if isinstance(snapshot_revision, bool) or not isinstance(snapshot_revision, int) or snapshot_revision < 0:
+            snapshot_revision = requested_revision
+        if isinstance(snapshot_revision, bool) or not isinstance(snapshot_revision, int) or snapshot_revision < 0:
+            snapshot_revision = None
+
+        strings = [
+            dict(item)
+            for item in (topology_doc.get("strings") if isinstance(topology_doc.get("strings"), list) else [])
+            if isinstance(item, Mapping)
+        ]
+        electrical = (
+            topology_doc.get("electrical_topology")
+            if isinstance(topology_doc.get("electrical_topology"), Mapping)
+            else {}
+        )
+        connections = [
+            dict(item)
+            for item in (
+                electrical.get("string_connections")
+                if isinstance(electrical.get("string_connections"), list)
+                else []
+            )
+            if isinstance(item, Mapping)
+        ]
+        connection_map: dict[str, dict[str, Any]] = {}
+        for connection in connections:
+            string_id = connection.get("string_id")
+            if isinstance(string_id, str) and string_id and string_id not in connection_map:
+                connection_map[string_id] = connection
+        try:
+            modules = self._module_map(topology_doc)
+        except (TypeError, ValueError):
+            modules = {}
+        issue_records = [
+            dict(item)
+            for item in (issues_doc.get("issues") if isinstance(issues_doc.get("issues"), list) else [])
+            if isinstance(item, Mapping)
+        ]
+        topology_unresolved = [
+            dict(item)
+            for item in (
+                topology_doc.get("unresolved")
+                if isinstance(topology_doc.get("unresolved"), list)
+                else []
+            )
+            if isinstance(item, Mapping)
+        ]
+        coverage = result_doc.get("coverage") if isinstance(result_doc.get("coverage"), Mapping) else {}
+        gaps = self._preview_gaps(result_doc, issues_doc, issue_records, topology_unresolved)
+        working_status = result_doc.get("status")
+        summary = topology_doc.get("summary") or result_doc.get("topology_summary") or {}
+        source = topology_doc.get("source") or result_doc.get("source")
+        artifacts = {
+            "result": result_sha,
+            "topology": topology_sha,
+            "issues": issues_sha,
+        }
+        if selection_sha is not None:
+            artifacts["selection"] = selection_sha
+
+        preview_document = {
+            "schema_version": 1,
+            "job_id": job_id,
+            "task_id": task_id,
+            "version": workspace_version,
+            "workspace_version": workspace_version,
+            "workspace_revision": snapshot_revision,
+            "provisional": True,
+            "status": working_status,
+            "working_status": working_status,
+            "selection": selection or {},
+            "coverage": dict(coverage),
+            "gaps": gaps,
+            "summary": summary,
+            "source": source,
+            "result": result_doc,
+            "topology": topology_doc,
+            "issues": issues_doc,
+            "artifacts": artifacts,
+        }
+        payload = _canonical_json(preview_document)
+        digest = _sha256_bytes(payload)
+        object_key = f"jobs/{job_id}/previews/{workspace_version}/{digest}.json"
+        filename = f"{job_id}-preview.json"
+
+        existing = self._find_one(self._previews, {"job_id": job_id, "version": workspace_version})
+        if existing is not None:
+            if (
+                existing.get("preview_sha256") != digest
+                or existing.get("result_object") != object_key
+                or existing.get("task_id") != task_id
+                or existing.get("workspace_revision") != snapshot_revision
+            ):
+                raise StorageIntegrityError("Preview version already exists with different content")
+            self._read_version_overview(
+                self._preview_chunks, existing, scope="overview", name="preview", label="Preview"
+            )
+
+        self._put_bytes(object_key, payload, digest, content_type="application/json")
+        chunk_manifest = self._write_version_chunks(
+            self._preview_chunks,
+            job_id=job_id,
+            version=workspace_version,
+            scope="preview",
+            name="preview",
+            data=payload,
+            label="Preview",
+        )
+
+        for ordinal, string in enumerate(strings):
+            raw_string_id = string.get("string_id")
+            string_id = raw_string_id if isinstance(raw_string_id, str) and raw_string_id else f"preview-{ordinal}"
+            connection = connection_map.get(string_id)
+            related_modules: dict[str, dict[str, Any]] = {}
+            for key in ("member_ids", "ordered_module_ids"):
+                member_ids = string.get(key)
+                if not isinstance(member_ids, list):
+                    continue
+                for module_id in member_ids:
+                    module = modules.get(module_id) if isinstance(module_id, str) else None
+                    if isinstance(module, Mapping):
+                        related_modules[module_id] = dict(module)
+            body = {
+                "string_id": string_id,
+                "string": string,
+                "connection": connection,
+                "modules": related_modules,
+                "evidence": self._string_evidence(string, connection, modules),
+                "issues": [
+                    item for item in issue_records if item.get("string_id") == string_id
+                ],
+                "unresolved": [
+                    item for item in topology_unresolved if item.get("string_id") == string_id
+                ],
+            }
+            self._store_version_row(
+                self._preview_strings,
+                self._preview_chunks,
+                "preview_string",
+                "Preview",
+                job_id,
+                workspace_version,
+                ordinal,
+                string_id,
+                body,
+            )
+        stored_rows = self._count(self._preview_strings, {"job_id": job_id, "version": workspace_version})
+        if stored_rows != len(strings):
+            raise StorageIntegrityError("Preview string index is inconsistent")
+
+        overview = {
+            "schema_version": topology_doc.get("schema_version"),
+            "provisional": True,
+            "task_id": task_id,
+            "version": workspace_version,
+            "workspace_version": workspace_version,
+            "workspace_revision": snapshot_revision,
+            "status": working_status,
+            "working_status": working_status,
+            "selection": selection or {},
+            "summary": summary,
+            "source": source,
+            "coverage": dict(coverage),
+            "gaps": gaps,
+            "result": self._result_overview(result_doc),
+            "issues": {
+                "total": len(issue_records),
+                "open": gaps["open_count"],
+                "unresolved": gaps["unresolved_count"],
+            },
+            "electrical": {
+                "inverters": electrical.get("inverters") or [],
+                "mppts": electrical.get("mppts") or [],
+                "mppts_scope": electrical.get("mppts_scope"),
+            },
+        }
+        overview_fields = self._write_version_overview(
+            self._preview_chunks, job_id, workspace_version, "overview", "preview", overview
+        )
+        index = {
+            "schema_version": 1,
+            "job_id": job_id,
+            "task_id": task_id,
+            "version": workspace_version,
+            "workspace_version": workspace_version,
+            "workspace_revision": snapshot_revision,
+            "preview_sha256": digest,
+            "result_object": object_key,
+            "result_size": len(payload),
+            "content_type": "application/json",
+            "filename": filename,
+            "string_count": len(strings),
+            "module_count": len(modules),
+            "connection_count": len(connections),
+            "chunk_count": len(chunk_manifest),
+            "provisional": True,
+        }
+        meta = {
+            "_id": _doc_id("preview_version", job_id, workspace_version),
+            "schema_version": 1,
+            "job_id": job_id,
+            "version": workspace_version,
+            "task_id": task_id,
+            "workspace_revision": snapshot_revision,
+            "preview_sha256": digest,
+            "preview_size": len(payload),
+            "result_object": object_key,
+            "content_type": "application/json",
+            "filename": filename,
+            "status": working_status,
+            "string_count": len(strings),
+            "module_count": len(modules),
+            "connection_count": len(connections),
+            "chunk_count": len(chunk_manifest),
+            "chunk_manifest": chunk_manifest,
+            "index": index,
+            **overview_fields,
+        }
+        self._insert_immutable(
+            self._previews,
+            meta,
+            (
+                "job_id",
+                "version",
+                "task_id",
+                "workspace_revision",
+                "preview_sha256",
+                "preview_size",
+                "result_object",
+                "content_type",
+                "filename",
+                "status",
+                "string_count",
+                "module_count",
+                "connection_count",
+                "chunk_count",
+                "chunk_manifest",
+                "index",
+                "overview_encoding",
+                "overview_sha256",
+                "overview_size",
+                "overview",
+            ),
+        )
+        return index
+
+    def save_work(
+        self,
+        job_id: str,
+        root: Path,
+        *,
+        preview_task_id: str | None = None,
+        preview_revision: int | None = None,
+    ) -> dict[str, Any] | None:
         """Snapshot a task-exclusive working directory and its structured JSON artifacts."""
         self._ensure_open()
         job_id = _validate_identifier(job_id, "job_id")
+        if preview_task_id is not None:
+            preview_task_id = _validate_identifier(preview_task_id, "task_id")
         try:
             resolved = Path(root).resolve(strict=True)
         except FileNotFoundError as error:
@@ -807,6 +1190,16 @@ class Storage:
             "structured_artifacts": structured,
         }
         _retry_call(lambda: self._work.replace_one({"_id": job_id}, manifest, upsert=True))
+        if preview_task_id is None:
+            return None
+        return self._capture_preview(
+            job_id,
+            resolved,
+            snapshot_files,
+            workspace_version,
+            preview_task_id,
+            preview_revision,
+        )
 
     @staticmethod
     def _replace_directory(staging: Path, target: Path) -> None:
@@ -970,15 +1363,21 @@ class Storage:
                 module_evidence.append(entry)
         return {"source_refs": references, "modules": module_evidence}
 
-    @staticmethod
-    def _published_row_id(job_id: str, version: str, ordinal: int, string_id: str) -> str:
-        return _doc_id("published_string", job_id, version, str(ordinal), string_id)
-
-    def _store_published_row(self, job_id: str, version: str, ordinal: int, string_id: str,
-                             body: dict[str, Any]) -> None:
+    def _store_version_row(
+        self,
+        rows: Any,
+        chunks: Any,
+        id_prefix: str,
+        label: str,
+        job_id: str,
+        version: str,
+        ordinal: int,
+        string_id: str,
+        body: dict[str, Any],
+    ) -> None:
         encoded = _canonical_json(body)
         body_sha = _sha256_bytes(encoded)
-        row_id = self._published_row_id(job_id, version, ordinal, string_id)
+        row_id = _doc_id(id_prefix, job_id, version, str(ordinal), string_id)
         common = {
             "_id": row_id,
             "job_id": job_id,
@@ -990,13 +1389,11 @@ class Storage:
         }
         if len(encoded) <= _INLINE_BYTES:
             document = {**common, "encoding": "inline", "body": body}
-            self._insert_immutable(
-                self._published_strings, document, ("body_sha256", "body_size", "encoding", "string_id")
-            )
+            self._insert_immutable(rows, document, ("body_sha256", "body_size", "encoding", "string_id"))
         else:
             chunk_count = (len(encoded) + _CHUNK_BYTES - 1) // _CHUNK_BYTES
             self._write_chunks(
-                self._published_chunks,
+                chunks,
                 identity={
                     "job_id": job_id,
                     "version": version,
@@ -1006,23 +1403,21 @@ class Storage:
                 data=encoded,
             )
             document = {**common, "encoding": "chunks", "chunk_count": chunk_count}
-            self._insert_immutable(
-                self._published_strings, document, ("body_sha256", "body_size", "encoding", "string_id")
-            )
-        stored = self._find_one(self._published_strings, {"_id": row_id})
+            self._insert_immutable(rows, document, ("body_sha256", "body_size", "encoding", "string_id"))
+        stored = self._find_one(rows, {"_id": row_id})
         if stored is None:
-            raise StorageIntegrityError("Published string row disappeared after insert")
-        self._load_published_row(stored)
+            raise StorageIntegrityError(f"{label} string row disappeared after insert")
+        self._load_version_row(chunks, stored, label=label)
 
-    def _load_published_row(self, row: dict[str, Any]) -> dict[str, Any]:
+    def _load_version_row(self, chunks: Any, row: Mapping[str, Any], *, label: str) -> dict[str, Any]:
         if row.get("encoding") == "inline":
             body = row.get("body")
             if not isinstance(body, Mapping):
-                raise StorageIntegrityError("Published string row has an invalid body")
+                raise StorageIntegrityError(f"{label} string row has an invalid body")
             encoded = _canonical_json(body)
         elif row.get("encoding") == "chunks":
             encoded = self._read_chunks(
-                self._published_chunks,
+                chunks,
                 {
                     "job_id": row["job_id"],
                     "version": row["version"],
@@ -1034,12 +1429,48 @@ class Storage:
             try:
                 body = json.loads(encoded.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as error:
-                raise StorageIntegrityError("Published string row is not valid JSON") from error
+                raise StorageIntegrityError(f"{label} string row is not valid JSON") from error
         else:
-            raise StorageIntegrityError("Published string row uses an unknown encoding")
+            raise StorageIntegrityError(f"{label} string row uses an unknown encoding")
         if len(encoded) != row.get("body_size") or _sha256_bytes(encoded) != row.get("body_sha256"):
-            raise StorageIntegrityError("Published string row failed its digest check")
+            raise StorageIntegrityError(f"{label} string row failed its digest check")
         return {"ordinal": int(row["ordinal"]), **dict(body)}
+
+    def _write_version_chunks(
+        self,
+        chunks: Any,
+        *,
+        job_id: str,
+        version: str,
+        scope: str,
+        name: str,
+        data: bytes,
+        label: str,
+    ) -> list[dict[str, Any]]:
+        identity = {"job_id": job_id, "version": version, "scope": scope, "name": name}
+        manifest = self._write_chunks(chunks, identity=identity, data=data)
+        expected = (len(data) + _CHUNK_BYTES - 1) // _CHUNK_BYTES or 1
+        stored = self._count(chunks, identity)
+        if len(manifest) != expected or stored != expected:
+            raise StorageIntegrityError(f"{label} chunk set is inconsistent")
+        return manifest
+
+    def _store_published_row(self, job_id: str, version: str, ordinal: int, string_id: str,
+                             body: dict[str, Any]) -> None:
+        self._store_version_row(
+            self._published_strings,
+            self._published_chunks,
+            "published_string",
+            "Published",
+            job_id,
+            version,
+            ordinal,
+            string_id,
+            body,
+        )
+
+    def _load_published_row(self, row: Mapping[str, Any]) -> dict[str, Any]:
+        return self._load_version_row(self._published_chunks, row, label="Published")
 
     @staticmethod
     def _overview_document(data: dict[str, Any], topology: Mapping[str, Any],
@@ -1066,7 +1497,15 @@ class Storage:
             },
         }
 
-    def _write_overview(self, job_id: str, version: str, overview: dict[str, Any]) -> dict[str, Any]:
+    def _write_version_overview(
+        self,
+        chunks: Any,
+        job_id: str,
+        version: str,
+        scope: str,
+        name: str,
+        overview: Mapping[str, Any],
+    ) -> dict[str, Any]:
         encoded = _canonical_json(overview)
         digest = _sha256_bytes(encoded)
         if len(encoded) <= _INLINE_BYTES:
@@ -1076,41 +1515,53 @@ class Storage:
                 "overview_size": len(encoded),
                 "overview": overview,
             }
-        chunks = self._write_chunks(
-            self._published_chunks,
-            identity={"job_id": job_id, "version": version, "scope": "overview", "name": "overview"},
+        manifest = self._write_chunks(
+            chunks,
+            identity={"job_id": job_id, "version": version, "scope": scope, "name": name},
             data=encoded,
         )
         return {
             "overview_encoding": "chunks",
             "overview_sha256": digest,
             "overview_size": len(encoded),
-            "overview_chunk_count": len(chunks),
+            "overview_chunk_count": len(manifest),
         }
 
-    def _read_overview(self, row: Mapping[str, Any]) -> dict[str, Any]:
+    def _read_version_overview(
+        self, chunks: Any, row: Mapping[str, Any], *, scope: str, name: str, label: str
+    ) -> dict[str, Any]:
         if row.get("overview_encoding") == "inline":
             overview = row.get("overview")
             if not isinstance(overview, Mapping):
-                raise StorageIntegrityError("Published version overview is missing")
+                raise StorageIntegrityError(f"{label} version overview is missing")
             encoded = _canonical_json(overview)
         elif row.get("overview_encoding") == "chunks":
             encoded = self._read_chunks(
-                self._published_chunks,
-                {"job_id": row["job_id"], "version": row["version"], "scope": "overview", "name": "overview"},
+                chunks,
+                {"job_id": row["job_id"], "version": row["version"], "scope": scope, "name": name},
                 int(row.get("overview_chunk_count", 0)),
             )
             try:
                 overview = json.loads(encoded.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as error:
-                raise StorageIntegrityError("Published version overview is not valid JSON") from error
+                raise StorageIntegrityError(f"{label} version overview is not valid JSON") from error
         else:
-            raise StorageIntegrityError("Published version uses an unknown overview encoding")
+            raise StorageIntegrityError(f"{label} version uses an unknown overview encoding")
         if len(encoded) != row.get("overview_size") or _sha256_bytes(encoded) != row.get("overview_sha256"):
-            raise StorageIntegrityError("Published version overview failed its digest check")
+            raise StorageIntegrityError(f"{label} version overview failed its digest check")
         if not isinstance(overview, Mapping):
-            raise StorageIntegrityError("Published version overview is invalid")
+            raise StorageIntegrityError(f"{label} version overview is invalid")
         return dict(overview)
+
+    def _write_overview(self, job_id: str, version: str, overview: dict[str, Any]) -> dict[str, Any]:
+        return self._write_version_overview(
+            self._published_chunks, job_id, version, "overview", "overview", overview
+        )
+
+    def _read_overview(self, row: Mapping[str, Any]) -> dict[str, Any]:
+        return self._read_version_overview(
+            self._published_chunks, row, scope="overview", name="overview", label="Published"
+        )
 
     @staticmethod
     def _module_map(topology: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
@@ -1196,18 +1647,15 @@ class Storage:
             self._read_overview(existing_version)
 
         self._put_bytes(object_key, payload, delivery_sha, content_type="application/json")
-        delivery_chunks = self._write_chunks(
+        delivery_chunks = self._write_version_chunks(
             self._published_chunks,
-            identity={"job_id": job_id, "version": version, "scope": "delivery", "name": "delivery"},
+            job_id=job_id,
+            version=version,
+            scope="delivery",
+            name="delivery",
             data=payload,
+            label="Published delivery",
         )
-        chunk_count = (len(payload) + _CHUNK_BYTES - 1) // _CHUNK_BYTES or 1
-        stored_chunk_count = self._count(
-            self._published_chunks,
-            {"job_id": job_id, "version": version, "scope": "delivery", "name": "delivery"},
-        )
-        if len(delivery_chunks) != chunk_count or stored_chunk_count != chunk_count:
-            raise StorageIntegrityError("Published delivery chunk set is inconsistent")
 
         for ordinal, (string_id, string) in enumerate(zip(string_ids, strings)):
             connection = connection_map.get(string_id)
@@ -1399,3 +1847,166 @@ class Storage:
             raise ValueError("Publication index size does not match the stored version")
         return self._get_bytes(object_key, expected_digest, expected_size)
 
+    def _preview_index_version(self, job_id: str, index: Mapping[str, Any]) -> tuple[str, str]:
+        if not isinstance(index, Mapping):
+            raise ValueError("A preview index is required")
+        if index.get("job_id") not in (None, job_id):
+            raise ValueError("Preview index belongs to another job")
+        raw_version = index.get("version")
+        raw_workspace = index.get("workspace_version")
+        if raw_version is not None and raw_workspace is not None and raw_version != raw_workspace:
+            raise ValueError("Preview index versions do not match")
+        version = _validate_identifier(raw_version or raw_workspace, "preview version")
+        expected_digest = _normalize_sha(index.get("preview_sha256"), "preview digest")
+        schema_version = index.get("schema_version", 1)
+        if isinstance(schema_version, bool) or not isinstance(schema_version, int) or schema_version != 1:
+            raise ValueError("Unsupported preview index schema")
+        return version, expected_digest
+
+    def _preview_row(self, job_id: str, version: str) -> dict[str, Any]:
+        row = self._find_one(self._previews, {"job_id": job_id, "version": version})
+        if row is None:
+            raise FileNotFoundError("Preview version is missing")
+        return row
+
+    def preview(
+        self,
+        job_id: str,
+        index: dict,
+        page: int | None = None,
+        page_size: int | None = None,
+    ) -> dict[str, Any]:
+        """Return the provisional preview, or one explicit page when paging is requested."""
+        self._ensure_open()
+        job_id = _validate_identifier(job_id, "job_id")
+        version, expected_digest = self._preview_index_version(job_id, index)
+        if page_size is not None and (
+            isinstance(page_size, bool) or not isinstance(page_size, int) or page_size < 1
+        ):
+            raise ValueError("page_size must be a positive integer")
+        if page is not None and (isinstance(page, bool) or not isinstance(page, int) or page < 1):
+            raise ValueError("page must be a positive integer")
+
+        self._prepare()
+        meta = self._preview_row(job_id, version)
+        if meta.get("preview_sha256") != expected_digest:
+            raise ValueError("Preview index does not match the stored version")
+        if index.get("result_size") is not None and int(index["result_size"]) != int(
+            meta.get("preview_size", 0)
+        ):
+            raise ValueError("Preview index size does not match the stored version")
+        if index.get("task_id") is not None and index.get("task_id") != meta.get("task_id"):
+            raise ValueError("Preview index task does not match the stored version")
+        if index.get("result_object") not in (None, meta.get("result_object")):
+            raise ValueError("Preview index object key does not match the stored version")
+
+        overview = self._read_version_overview(
+            self._preview_chunks, meta, scope="overview", name="preview", label="Preview"
+        )
+        total = int(meta.get("string_count", 0))
+        if page is None and page_size is None:
+            selected_page = 1
+            effective_page_size = max(1, total)
+            pages = 1 if total else 0
+        else:
+            selected_page = 1 if page is None else page
+            effective_page_size = 50 if page_size is None else page_size
+            pages = (total + effective_page_size - 1) // effective_page_size
+            if selected_page > max(1, pages):
+                raise ValueError("Requested page is outside the preview")
+        offset = (selected_page - 1) * effective_page_size
+        expected_rows = max(0, min(effective_page_size, total - offset))
+        rows = self._find_all(
+            self._preview_strings,
+            {"job_id": job_id, "version": version},
+            sort=[("ordinal", 1)],
+            skip=offset,
+            limit=effective_page_size,
+        )
+        expected_ordinals = list(range(offset, offset + expected_rows))
+        if len(rows) != expected_rows or [row.get("ordinal") for row in rows] != expected_ordinals:
+            raise StorageIntegrityError("Preview string rows are incomplete")
+        records = [self._load_version_row(self._preview_chunks, row, label="Preview") for row in rows]
+
+        page_issues: list[dict[str, Any]] = []
+        page_unresolved: list[dict[str, Any]] = []
+        page_modules: dict[str, dict[str, Any]] = {}
+        for record in records:
+            page_issues.extend(item for item in record.get("issues") or [] if isinstance(item, Mapping))
+            page_unresolved.extend(
+                item for item in record.get("unresolved") or [] if isinstance(item, Mapping)
+            )
+            record_modules = record.get("modules")
+            if isinstance(record_modules, Mapping):
+                for module_id, module in record_modules.items():
+                    if isinstance(module, Mapping):
+                        page_modules[str(module_id)] = dict(module)
+        electrical = overview.get("electrical") if isinstance(overview.get("electrical"), Mapping) else {}
+        summary = overview.get("summary") or {}
+        issue_counts = overview.get("issues") if isinstance(overview.get("issues"), Mapping) else {}
+        working_status = overview.get("working_status", overview.get("status"))
+        return {
+            "schema_version": 1,
+            "job_id": job_id,
+            "task_id": meta.get("task_id"),
+            "version": version,
+            "workspace_version": version,
+            "workspace_revision": overview.get("workspace_revision", meta.get("workspace_revision")),
+            "preview_sha256": expected_digest,
+            "provisional": True,
+            "status": working_status,
+            "working_status": working_status,
+            "selection": overview.get("selection") or {},
+            "summary": summary,
+            "source": overview.get("source"),
+            "coverage": overview.get("coverage") or {},
+            "gaps": overview.get("gaps") or {},
+            "result": overview.get("result") or {},
+            "issues": {
+                **issue_counts,
+                "page_records": page_issues,
+                "page_unresolved": page_unresolved,
+            },
+            "page": selected_page,
+            "page_size": effective_page_size,
+            "total": total,
+            "pages": pages,
+            "has_more": selected_page < pages,
+            "records": records,
+            "items": records,
+            "topology": {
+                "schema_version": overview.get("schema_version"),
+                "source": overview.get("source"),
+                "summary": summary,
+                "modules": page_modules,
+                "strings": [record["string"] for record in records],
+                "electrical_topology": {
+                    "inverters": electrical.get("inverters") or [],
+                    "mppts": electrical.get("mppts") or [],
+                    "mppts_scope": electrical.get("mppts_scope"),
+                    "string_connections": [
+                        record["connection"] for record in records if record.get("connection") is not None
+                    ],
+                },
+            },
+        }
+
+    def download_preview(self, job_id: str, index: dict) -> bytes:
+        """Download the exact provisional preview JSON after checking its version digest."""
+        self._ensure_open()
+        job_id = _validate_identifier(job_id, "job_id")
+        version, expected_digest = self._preview_index_version(job_id, index)
+        self._prepare()
+        meta = self._preview_row(job_id, version)
+        if meta.get("preview_sha256") != expected_digest:
+            raise ValueError("Preview index does not match the stored version")
+        if index.get("task_id") is not None and index.get("task_id") != meta.get("task_id"):
+            raise ValueError("Preview index task does not match the stored version")
+        expected_key = f"jobs/{job_id}/previews/{version}/{expected_digest}.json"
+        object_key = meta.get("result_object")
+        if object_key != expected_key or index.get("result_object") not in (None, expected_key):
+            raise ValueError("Preview index object key does not match the stored version")
+        expected_size = int(meta.get("preview_size", 0))
+        if index.get("result_size") is not None and int(index["result_size"]) != expected_size:
+            raise ValueError("Preview index size does not match the stored version")
+        return self._get_bytes(object_key, expected_digest, expected_size)
