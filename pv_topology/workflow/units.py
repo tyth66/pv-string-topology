@@ -159,6 +159,13 @@ def pending_review(ledger, pending):
     return {cause: {"ids": ids, "action": PENDING_ACTIONS[cause]} for cause, ids in groups.items()}
 
 
+def _write_ledger(directory, ledger):
+    from pv_topology.tools.candidate_versions import require_unfrozen
+
+    require_unfrozen(directory)
+    write_json(directory / "units.json", ledger)
+
+
 def record_view(directory, unit_id, source_ref, full, overlay):
     ledger = read_json(directory / "units.json")
     views = ledger.setdefault("views", [])
@@ -166,7 +173,7 @@ def record_view(directory, unit_id, source_ref, full, overlay):
             "full": full, "overlay": overlay}
     if view not in views:
         views.append(view)
-    write_json(directory / "units.json", ledger)
+    _write_ledger(directory, ledger)
 
 
 def _pdf_unit(page):
@@ -208,7 +215,7 @@ def _pdf_unit(page):
         elif words >= 40:
             roles.append("notes")
             reasons.append(f"{words} words without a module array")
-    signals = {"bounds": page.get("bounds_pt"), "module_like": module_like, "array_like": array_like,
+    signals = {"bounds": page.get("bounds_pt"), "rotation_deg": page.get("rotation", 0), "module_like": module_like, "array_like": array_like,
                "linework": linework, "stroke_paths": strokes, "label_count": page.get("string_label_count"),
                "access_headings": len(headings), "mppt_tokens": mppt, "system_tokens": page.get("system_tokens"),
                "word_count": words, "raster_fraction": raster, "title_hints": titles,
@@ -279,7 +286,10 @@ def build_units(discovery):
     for page in discovery.get("pages") or []:
         units.append(_pdf_unit(page))
     for index, layout in enumerate(discovery.get("layouts") or [], 1):
-        units.append(_cad_unit(index, layout))
+        unit = _cad_unit(index, layout)
+        unit["signals"]["drawing_unit"] = {1: "in", 2: "ft", 4: "mm", 5: "cm", 6: "m"}.get(
+            discovery.get("insunits_code"), "drawing_unit")
+        units.append(unit)
     return units
 
 
@@ -594,7 +604,7 @@ def classify_units(directory, decisions):
     _check_region_ids(stored, units)
     _check_duplicates(stored, units)
     ledger.pop("regions", None)
-    write_json(directory / "units.json", ledger)
+    _write_ledger(directory, ledger)
     counts = Counter()
     pending_ids = []
     scan_review = []

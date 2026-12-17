@@ -292,6 +292,7 @@ def parse_access_page(page, data_x_bounds, row_tolerance, column_tolerance, inve
     starts = sorted({w["bbox_pt"][1] for w in words if w["text"] == title})
     inverter_label = re.compile(inverter_id_pattern) if inverter_id_pattern is not None else None
     inverters, mppt_inventory, rows, issues = [], [], [], []
+    terminals = []
 
     def center(word, axis):
         bbox = word["bbox_pt"]
@@ -367,6 +368,22 @@ def parse_access_page(page, data_x_bounds, row_tolerance, column_tolerance, inve
                 right = min((a for a in xs if a > x), default=None)
                 if left is not None and right is not None:
                     (cells if low_x < left and right < high_x else clipped).append((left, right, item))
+            for word in bands.get("MPPT端子编号", []):
+                if not word["text"].isdecimal():
+                    continue
+                x = center(word, 0)
+                parents = [item for left, right, item in cells if left < x < right]
+                labels = [w["text"] for w in bands["组串编号"]
+                          if abs(center(w, 0) - x) <= column_tolerance]
+                if len(parents) == 1:
+                    usage = "unknown"
+                    if len(labels) == 1 and labels[0] in {"备用", "空闲", "未接入"}:
+                        usage = "unused"
+                    elif len(labels) == 1 and labels[0].removeprefix(f"{group}-").isdecimal():
+                        usage = "used"
+                    terminals.append({"inverter_id": group, "mppt": parents[0]["text"],
+                                      "terminal": word["text"], "source_ref": ref(word),
+                                      "usage_status": usage})
             for tag in bands["组串编号"]:
                 token = tag["text"]
                 if token.isdecimal():
@@ -405,7 +422,7 @@ def parse_access_page(page, data_x_bounds, row_tolerance, column_tolerance, inve
         issues.append(raster_note or {"description": "No supported PDF access-table entries found; check the row-label layout.",
                                       "source_ref": page_ref})
     return {"page": page["page"], "source_ref": page_ref, "inverters": inverters, "mppt_inventory": mppt_inventory,
-            "rows": rows, "unresolved": issues}
+            "terminal_inventory": terminals, "rows": rows, "unresolved": issues}
 
 
 def native_access_search(page, bounds, *, include_mppt_gap_candidates=False):

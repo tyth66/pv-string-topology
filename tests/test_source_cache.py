@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import ezdxf
+import ezdxf.recover
 import pymupdf
 
 import pv_topology.extract.sources as inspect_source

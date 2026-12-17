@@ -101,7 +101,8 @@ def _read_page_region(drawing, region):
     unresolved = [{**issue, "source_id": source_id, "region_id": region_id}
                   for issue in table.get("unresolved") or []]
     return {"kind": "page", "page": region["page"], "rows": rows, "inverters": inverters,
-            "mppt_inventory": inventory, "unresolved": unresolved}
+            "mppt_inventory": inventory, "terminal_inventory": table.get("terminal_inventory", []),
+            "unresolved": unresolved}
 
 
 def _table_bounds_review(table, region, source_id, region_id, layout, tolerance=0.0):
@@ -170,7 +171,7 @@ def _read_layout_region(drawing, region, document_cache=None):
         issues.append({"description": f"Region {region_id or layout.name} has no supported access table."})
     unresolved = [{**issue, "source_id": source_id, "region_id": region_id} for issue in issues]
     body = {"kind": "layout", "layout": layout.name, "rows": rows, "inverters": inverters,
-            "mppt_inventory": inventory, "unresolved": unresolved}
+            "mppt_inventory": inventory, "terminal_inventory": [], "unresolved": unresolved}
     if table_bounds_review:
         body["table_bounds_review"] = table_bounds_review
     return body
@@ -274,6 +275,9 @@ def apply_region_access(manifest, tables):
         inverters.extend(table.get("inverters") or [])
     manifest.setdefault("access_rows", []).extend(rows)
     source = manifest.setdefault("source", {})
+    terminals = [entry for table in tables for entry in table.get("terminal_inventory", [])]
+    if terminals:
+        source.setdefault("terminal_inventory", []).extend(terminals)
     source.setdefault("mppt_inventory", []).extend(
         entry for table in tables for entry in table.get("mppt_inventory", []))
     if tables:

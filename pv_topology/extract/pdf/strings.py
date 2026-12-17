@@ -352,7 +352,8 @@ def prepare_region(page, source, region, x_offset, atlas, glyph_tolerance, multi
                 routes[r]["ambiguous_crossings"] = [item for item in routes[r]["ambiguous_crossings"]
                                                     if item["module_id"] != module_id]
 
-    annotate_polarity(routes, page["paths"], page=number, region_id=region_id, bounds=bounds)
+    if not region.get("skip_polarity"):
+        annotate_polarity(routes, page["paths"], page=number, region_id=region_id, bounds=bounds)
 
     width_trials = []
     owners = Counter(mid for route in routes for mid in route["ordered_module_ids"])

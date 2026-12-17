@@ -15,8 +15,12 @@ from unicodedata import normalize
 CAD_TYPES = ("LINE", "LWPOLYLINE", "POLYLINE", "ARC", "CIRCLE", "TEXT", "MTEXT", "INSERT")
 
 
+def _file_identity(stat):
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
 @lru_cache(maxsize=32)
-def _source_info_cached(resolved, mtime_ns, size, display):
+def _source_info_cached(resolved, identity, display):
     digest = hashlib.sha256()
     with open(resolved, "rb") as stream:
         for chunk in iter(lambda: stream.read(1 << 20), b""):
@@ -27,7 +31,7 @@ def _source_info_cached(resolved, mtime_ns, size, display):
 def source_info(path):
     path = Path(path)
     stat = path.stat()
-    return dict(_source_info_cached(str(path.resolve()), stat.st_mtime_ns, stat.st_size, str(path)))
+    return dict(_source_info_cached(str(path.resolve()), _file_identity(stat), str(path)))
 
 
 def pdf_page(page, detailed):
@@ -85,7 +89,7 @@ def pdf_page(page, detailed):
 
 
 @lru_cache(maxsize=8)
-def _pdf_page_cached(resolved, mtime_ns, size, number, detailed):
+def _pdf_page_cached(resolved, identity, number, detailed):
     import pymupdf
 
     with pymupdf.open(resolved) as document:
@@ -96,12 +100,12 @@ def load_pdf_page(path, number, detailed=True):
     """Return a cached detailed PDF page record, isolated from caller mutation."""
     path = Path(path)
     stat = path.stat()
-    return deepcopy(_pdf_page_cached(str(path.resolve()), stat.st_mtime_ns, stat.st_size,
+    return deepcopy(_pdf_page_cached(str(path.resolve()), _file_identity(stat),
                                      int(number), bool(detailed)))
 
 
 @lru_cache(maxsize=4)
-def _dxf_document_cached(resolved, mtime_ns, size):
+def _dxf_document_cached(resolved, identity):
     from ezdxf import recover
 
     return recover.readfile(resolved)
@@ -111,7 +115,7 @@ def load_dxf_document(path):
     """Return a cached read-only DXF document and audit for the current file version."""
     path = Path(path)
     stat = path.stat()
-    return _dxf_document_cached(str(path.resolve()), stat.st_mtime_ns, stat.st_size)
+    return _dxf_document_cached(str(path.resolve()), _file_identity(stat))
 
 
 def inspect_pdf(path, page_number):
