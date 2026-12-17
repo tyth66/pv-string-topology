@@ -20,6 +20,7 @@ from pymongo.errors import DuplicateKeyError
 from pv_service.database import Repository
 from pv_service.storage import Storage, StorageIntegrityError
 from pv_topology.contracts import ARTIFACT_PATHS
+from pv_topology.workspace.artifacts import ArtifactCache
 
 
 def _matches(document: dict, query: dict) -> bool:
@@ -342,6 +343,111 @@ def test_preview_requires_artifact_paths_and_rejects_corruption(tmp_path):
     storage._preview_strings.docs.pop(row)
     with pytest.raises(StorageIntegrityError, match="incomplete"):
         storage.preview(legacy_job, index)
+
+
+def test_workspace_snapshot_excludes_rebuildable_artifact_cache(tmp_path):
+    storage = _memory_storage()
+    job_id = "job-artifact-cache"
+    task_id = "c" * 32
+    root = tmp_path / job_id
+    _write_workspace(root, task_id)
+    storage.save_work(job_id, root)
+    first = storage._work.find_one({"_id": job_id})
+    assert first is not None
+
+    ArtifactCache(root).compute("root-leaf", {"x": 1}, lambda: {"result": 1})
+    ArtifactCache(root / "runs" / task_id).compute("task-leaf", {"x": 1}, lambda: {"result": 2})
+
+    storage.save_work(job_id, root)
+    second = storage._work.find_one({"_id": job_id})
+    assert second is not None
+    assert second["workspace_version"] == first["workspace_version"]
+    assert ".artifacts" not in second["directories"]
+    assert all(".artifacts" not in path for path in second["directories"])
+    assert all(".artifacts" not in path for path in second["files"])
+    assert all(".artifacts" not in path for path in second["structured_artifacts"])
+    assert not any(".artifacts" in row.get("path", "") for row in storage._artifacts.find({}))
+
+
+def test_workspace_snapshot_excludes_only_rebuildable_region_prepared_cache(tmp_path):
+    storage = _memory_storage()
+    job_id = "job-region-cache"
+    task_id = "d" * 32
+    trial_id = "e" * 32
+    root = tmp_path / job_id
+    _write_workspace(root, task_id)
+    task_root = root / "runs" / task_id
+    region_dir = task_root / "regions" / "P1-R1"
+    trial_root = task_root / "trials" / trial_id
+    trial_region_dir = trial_root / "regions" / "P1-R1"
+    region_dir.mkdir(parents=True)
+    trial_region_dir.mkdir(parents=True)
+
+    evidence_files = {
+        region_dir / "prepared.json": {"prepared": True},
+        region_dir / "extraction.json": {"status": "done"},
+        region_dir / "calibration.json": {"trials": [{"selected": True}]},
+        trial_root / "digests.json": {"P1-R1": "a" * 64},
+        trial_region_dir / "prepared.json": {"prepared": True},
+        trial_region_dir / "extraction.json": {"status": "done"},
+        trial_region_dir / "calibration.json": {"trials": [{"selected": True}]},
+    }
+    for path, payload in evidence_files.items():
+        path.write_text(json.dumps(payload), encoding="utf-8")
+    (region_dir / "page.png").write_bytes(b"winner-product")
+    (root / "prepared-cache-outside.json").write_text(json.dumps({"keep": True}), encoding="utf-8")
+    nested_cache = region_dir / "notes" / "prepared-cache-nested.json"
+    nested_cache.parent.mkdir()
+    nested_cache.write_text(json.dumps({"keep": True}), encoding="utf-8")
+
+    storage.save_work(job_id, root)
+    first = storage._work.find_one({"_id": job_id})
+    assert first is not None
+
+    caches = [
+        region_dir / "prepared-cache-aaa.json",
+        region_dir / "prepared-cache-bbb.json",
+        trial_region_dir / "prepared-cache-ccc.json",
+    ]
+    for cache in caches:
+        cache.write_text(json.dumps({"candidate": True}), encoding="utf-8")
+
+    storage.save_work(job_id, root)
+    second = storage._work.find_one({"_id": job_id})
+    assert second is not None
+    assert second["workspace_version"] == first["workspace_version"]
+    assert all(cache.is_file() for cache in caches)
+
+    prefix = f"runs/{task_id}/"
+    expected = {
+        f"{prefix}regions/P1-R1/prepared.json",
+        f"{prefix}regions/P1-R1/page.png",
+        f"{prefix}regions/P1-R1/extraction.json",
+        f"{prefix}regions/P1-R1/calibration.json",
+        f"{prefix}regions/P1-R1/notes/prepared-cache-nested.json",
+        f"{prefix}trials/{trial_id}/digests.json",
+        f"{prefix}trials/{trial_id}/regions/P1-R1/prepared.json",
+        f"{prefix}trials/{trial_id}/regions/P1-R1/extraction.json",
+        f"{prefix}trials/{trial_id}/regions/P1-R1/calibration.json",
+        "prepared-cache-outside.json",
+    }
+    assert expected <= set(second["files"])
+    cache_paths = {cache.relative_to(root).as_posix() for cache in caches}
+    assert cache_paths.isdisjoint(second["files"])
+    assert cache_paths.isdisjoint(second["structured_artifacts"])
+    assert cache_paths.isdisjoint(row.get("path") for row in storage._artifacts.find({}))
+    assert {
+        f"{prefix}regions/P1-R1/calibration.json",
+        f"{prefix}regions/P1-R1/notes/prepared-cache-nested.json",
+        f"{prefix}trials/{trial_id}/digests.json",
+        "prepared-cache-outside.json",
+    } <= set(second["structured_artifacts"])
+
+    (region_dir / "prepared.json").write_text(json.dumps({"prepared": False}), encoding="utf-8")
+    storage.save_work(job_id, root)
+    third = storage._work.find_one({"_id": job_id})
+    assert third is not None
+    assert third["workspace_version"] != second["workspace_version"]
 
 
 def test_sql_preview_pointer_requires_current_attempt(tmp_path):

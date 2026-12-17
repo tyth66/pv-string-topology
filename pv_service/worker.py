@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import inspect
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -38,6 +39,9 @@ _REFERENCE_SOURCE = re.compile(r"ref([1-9][0-9]*)\.[A-Za-z0-9][A-Za-z0-9._-]*")
 _COMPACT_PROGRESS_KEYS = ("coverage", "open_issues", "topology_summary")
 _URL_CREDENTIALS = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s@]+@")
 _NAMED_SECRET = re.compile(r"(?i)((?:password|passwd|secret|token|api[_-]?key)\s*[=:]\s*)[^\s,;]+")
+_TASK_ID = re.compile(r"[0-9a-f]{32}")
+
+logger = logging.getLogger(__name__)
 
 _EXTEND_LOCK = """
 if redis.call('get', KEYS[1]) == ARGV[1] then
@@ -269,7 +273,7 @@ def _job_root(settings: Any, job_id: str) -> Path:
     candidate = base / job_id
     candidate.mkdir(parents=True, exist_ok=True)
     root = candidate.resolve()
-    if root.parent != base:
+    if root != candidate or root.parent != base:
         raise PermanentJobError("Job workspace escaped the configured work root")
     return root
 
@@ -697,6 +701,109 @@ def _finish_incomplete(
     return {"job_id": publisher.job_id, "status": "incomplete", "problem_count": len(problems)}
 
 
+def _published_candidate(root: Path, delivery: Any) -> tuple[str, str, str | None] | None:
+    provenance = getattr(delivery, "provenance", None)
+    provenance = provenance if isinstance(provenance, Mapping) else {}
+    selection = provenance.get("candidate_selection")
+    selection = selection if isinstance(selection, Mapping) else {}
+
+    task_id = None
+    booklet_path = root / "booklet.json"
+    if booklet_path.is_file():
+        try:
+            booklet = json.loads(booklet_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            booklet = None
+        if isinstance(booklet, dict):
+            task_id = booklet.get("task_id")
+    if task_id is None:
+        result = getattr(delivery, "result", None)
+        if isinstance(result, Mapping):
+            task_id = result.get("task_id")
+    if task_id is None:
+        task_id = selection.get("task_id")
+    if not isinstance(task_id, str) or not _TASK_ID.fullmatch(task_id):
+        return None
+
+    candidate_id = provenance.get("candidate")
+    if candidate_id is None:
+        candidate_id = provenance.get("candidate_id")
+    if candidate_id is None:
+        candidate_id = selection.get("candidate_id")
+    if candidate_id is None:
+        receipt_path = root / "selection.json"
+        if receipt_path.is_file():
+            try:
+                receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                receipt = None
+            if isinstance(receipt, dict):
+                candidate_id = receipt.get("candidate")
+    if not isinstance(candidate_id, str) or not candidate_id:
+        return None
+
+    selection_digest = selection.get("selection_digest")
+    if not isinstance(selection_digest, str) or not selection_digest:
+        selection_digest = None
+    return task_id, candidate_id, selection_digest
+
+
+def _cleanup_delivery(storage, repository, lease, root, job_id, index):
+    import shutil
+
+    lease.ensure_owned()
+    storage.cleanup_delivery(job_id, index)
+    lease.ensure_owned()
+    if root.is_dir():
+        shutil.rmtree(root)
+    repository.cleanup_complete(job_id, index["version"])
+
+
+def _finalize_published_candidate(
+    *,
+    storage: Any,
+    lease: RedisJobLease,
+    root: Path,
+    job_id: str,
+    delivery: Any,
+    settings: Any,
+) -> None:
+    candidate = _published_candidate(root, delivery)
+    if candidate is None:
+        return
+    task_id, candidate_id, selection_digest = candidate
+    freeze_error: Exception | None = None
+    try:
+        from pv_topology.tools.candidate_versions import freeze_candidate_selection
+        from pv_topology.workspace import TaskStore
+
+        lease.ensure_owned()
+        freeze_candidate_selection(
+            TaskStore(root),
+            task_id,
+            candidate_id,
+            selection_digest=selection_digest,
+        )
+    except Exception as exc:
+        freeze_error = exc
+    try:
+        lease.ensure_owned()
+        storage.save_work(job_id, root)
+    except Exception as exc:
+        logger.warning(
+            "Published job %s could not save frozen candidate workspace: %s",
+            job_id,
+            _safe_error(exc, settings),
+        )
+    if freeze_error is not None:
+        logger.warning(
+            "Published job %s could not finish freezing candidate %s: %s",
+            job_id,
+            candidate_id,
+            _safe_error(freeze_error, settings),
+        )
+
+
 def _run_claimed(
     *,
     job: Mapping[str, Any],
@@ -790,21 +897,37 @@ def _run_claimed(
     if expired():
         return _finish_incomplete(publisher, _with_timeout_problem(problems, timeout()), save=False)
     lease.ensure_owned()
+    progress = publisher.finish_data({"version": version, "decision": getattr(delivery, "decision", None),
+                                      "problems": problems})
+    if index.get("schema_version") == "2.0":
+        status, version = index["status"], index["version"]
+        preview = progress.get("preview", {})
+        progress = {"version": version, "cleanup_pending": True,
+                    "preview": {"available": False, **{k: preview[k] for k in
+                                ("first_available_at", "first_version") if k in preview}}}
     accepted = repository.finish(
         job_id,
         attempt,
         status,
-        publisher.finish_data(
-            {
-                "version": version,
-                "decision": getattr(delivery, "decision", None),
-                "problems": problems,
-            }
-        ),
+        progress,
         index=index,
     )
     if not accepted:
         return _job_summary(repository, job_id)
+    if index.get("schema_version") == "2.0":
+        try:
+            _cleanup_delivery(storage, repository, lease, root, job_id, index)
+        except Exception as exc:
+            raise RetryableJobError(JobExecutionError(_safe_error(exc, settings))) from None
+        return {"job_id": job_id, "status": status, "version": version}
+    _finalize_published_candidate(
+        storage=storage,
+        lease=lease,
+        root=root,
+        job_id=job_id,
+        delivery=delivery,
+        settings=settings,
+    )
     return {"job_id": job_id, "status": status, "version": version}
 
 
@@ -834,6 +957,8 @@ def _run_claimed_guarded(
             attempt=attempt,
             can_retry=can_retry,
         )
+    except RetryableJobError:
+        raise
     except AttemptLost:
         return _job_summary(repository, job_id)
     except LeaseLost:
@@ -907,7 +1032,7 @@ def _load_storage(settings: Any) -> Any:
 def _load_runtime(*args: Any) -> Any:
     from pv_agent.runtime import run_booklet
 
-    return run_booklet(*args)
+    return run_booklet(*args, freeze_after_delivery=False)
 
 
 def _redis_client(url: str) -> Any:
@@ -954,6 +1079,11 @@ def execute_job(
                 raise RetryableJobError(JobExecutionError("job lock is busy"))
             job = repository.claim(job_id, attempt)
             if job is None:
+                current = repository.get(job_id)
+                if current and (current.get("progress") or {}).get("cleanup_pending"):
+                    storage = deps.storage_factory(settings)
+                    _cleanup_delivery(storage, repository, lease, _job_root(settings, job_id),
+                                      job_id, current["index"])
                 return _job_summary(repository, job_id)
         except RetryableJobError:
             raise

@@ -280,6 +280,12 @@ class Repository:
                 )
                 return bool(result.rowcount)
 
+    def cleanup_complete(self, job_id: str, version: str) -> None:
+        with self._guard(), Session(self.engine) as session, session.begin():
+            job = session.get(Job, job_id, with_for_update=True)
+            if job and job.result_index and job.result_index["version"] == version:
+                job.progress = {**job.progress, "cleanup_pending": False}
+
     def finish(
         self,
         job_id: str,

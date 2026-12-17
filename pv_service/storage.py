@@ -575,7 +575,7 @@ class Storage:
 
     # -- task inputs and workspace recovery -----------------------------------
 
-    def put_inputs(self, job_id: str, files: dict[str, bytes]) -> dict[str, str]:
+    def put_inputs(self, job_id: str, files: dict[str, bytes], *, contract=None) -> dict[str, str]:
         """Store immutable task inputs and return their SHA-256 index."""
         self._ensure_open()
         job_id = _validate_identifier(job_id, "job_id")
@@ -624,6 +624,10 @@ class Storage:
             },
             "sha256": _sha256_bytes(_canonical_json(hashes)),
         }
+        if contract:
+            document.update(contract)
+            for name, filename in document.pop("filenames").items():
+                document["files"][name]["filename"] = filename
         try:
             _retry_call(lambda: self._inputs.update_one(
                 {"_id": job_id}, {"$setOnInsert": document}, upsert=True
@@ -846,6 +850,15 @@ class Storage:
         result_doc, topology_doc, issues_doc = (
             public["result"], public["topology"], public["issues"]
         )
+
+        inputs = self._find_one(self._inputs, {"_id": job_id})
+        if inputs and inputs.get("schema_version") == "2.0":
+            data = {"topology": topology_doc, "issues": issues_doc}
+            for role, path in (("scope", "units.json"), ("manifest", ARTIFACT_PATHS["manifest"]),
+                               ("settings", "settings.json")):
+                doc, _ = self._snapshot_json(root, snapshot_files, f"{base}/{path}", required=role != "settings")
+                data[role] = doc or {}
+            return self._save_bundle(job_id, data, inputs, preview=True)
 
         selection, selection_sha = self._snapshot_json(root, snapshot_files, "selection.json")
         revision_doc, _ = self._snapshot_json(root, snapshot_files, "workspace_revision.json")
@@ -1125,6 +1138,8 @@ class Storage:
                 path = current / name
                 if path.is_symlink():
                     raise ValueError("Workspace must not contain symbolic links")
+            if ".artifacts" in names:
+                names.remove(".artifacts")
             names.sort()
             filenames.sort()
             for name in filenames:
@@ -1132,8 +1147,14 @@ class Storage:
                 stats = path.lstat()
                 if stat.S_ISLNK(stats.st_mode) or not stat.S_ISREG(stats.st_mode):
                     raise ValueError("Workspace must contain only regular files and directories")
-                relative = path.relative_to(resolved).as_posix()
+                relative_path = path.relative_to(resolved)
+                relative = relative_path.as_posix()
                 _validate_relative_path(relative)
+                parts = relative_path.parts
+                if (len(parts) >= 3 and parts[-3] == "regions"
+                        and parts[-1].startswith("prepared-cache-")
+                        and parts[-1].endswith(".json")):
+                    continue
                 digest, size = _sha256_file(path)
                 snapshot_files[relative] = {"sha256": digest, "size": size}
             if current != resolved:
@@ -1283,6 +1304,8 @@ class Storage:
                 actual, _ = _sha256_file(staging / name)
                 if actual != expected:
                     raise StorageIntegrityError("Restored input failed its digest check")
+            if input_document.get("schema_version") == "2.0":
+                (staging / ".contract-v2").write_bytes(_canonical_json({"expected": input_document["expected"]}))
             self._replace_directory(staging, target)
             staging = None
         finally:
@@ -1578,6 +1601,96 @@ class Storage:
             }
         raise ValueError("Topology modules must be an object or list")
 
+    def _save_bundle(self, job_id, data, inputs, *, preview=False):
+        from pv_topology.contracts.bundle import build_bundle, page_items
+
+        if not preview:
+            for item in inputs["files"].values():
+                if self._remote_digest(item["object_key"]) != (item["sha256"], item["size"]):
+                    raise StorageIntegrityError("Input object differs from the accepted drawing")
+        bundle = build_bundle(job_id, data, inputs, preview=preview)
+        manifest = bundle["manifest.json"]
+        version = manifest["version"]
+        namespace = "previews" if preview else "published"
+        prefix = f"jobs/{job_id}/{namespace}/{version}/"
+        for name, body in bundle.items():
+            raw = _canonical_json(body)
+            digest = _sha256_bytes(raw)
+            self._put_bytes(prefix + name, raw, digest, content_type="application/json")
+            self._get_bytes(prefix + name, digest, len(raw))
+        rows = self._preview_strings if preview else self._published_strings
+        chunks = self._preview_chunks if preview else self._published_chunks
+        for ordinal, item in enumerate(page_items(bundle)):
+            self._store_version_row(rows, chunks, namespace, namespace, job_id, version, ordinal,
+                                    item["string"]["uid"], item)
+        report = bundle["report.json"]
+        index = {
+            "schema_version": "2.0", "job_id": job_id, "version": version,
+            "preview": preview, "status": report["status"], "total": report["summary"]["string_count"],
+            "filename": f"{job_id}-{namespace}.json", "content_type": "application/json",
+            "object_key": prefix + "manifest.json", "sha256": _sha256_bytes(_canonical_json(manifest)),
+            "coverage": report["coverage"], "open_issues": sum(
+                item["status"] == "open" for item in bundle["issues.json"]["issues"]
+            ),
+        }
+        self._insert_immutable(self._previews if preview else self._published,
+                               {"_id": _doc_id(namespace, job_id, version), **index}, tuple(index))
+        return index
+
+    def _bundle_index(self, job_id, index, preview):
+        version = _validate_identifier(index["version"], "version")
+        meta = self._preview_row(job_id, version) if preview else self._published_row(job_id, version)
+        if index["preview"] != preview or index["job_id"] != job_id or meta["sha256"] != index["sha256"] or any(
+                meta.get(k) != v for k, v in index.items()):
+            raise StorageIntegrityError("Version index is inconsistent")
+        return meta
+
+    def _bundle_download(self, job_id, index, preview):
+        meta = self._bundle_index(job_id, index, preview)
+        key = meta["object_key"]
+        manifest = json.loads(self._get_bytes(key, meta["sha256"]))
+        if manifest["version"] != meta["version"] or manifest["job_id"] != job_id:
+            raise StorageIntegrityError("Unexpected manifest identity")
+        bundle = {"manifest.json": manifest}
+        for entry in manifest["artifacts"]:
+            name = entry["file"]
+            raw = self._get_bytes(key.removesuffix("manifest.json") + name, entry["sha256"], entry["size_bytes"])
+            bundle[name] = json.loads(raw)
+        if preview:
+            bundle.update(preview=True, version=meta["version"], status=meta["status"])
+        return _canonical_json(bundle)
+
+    def _bundle_page(self, job_id, index, preview, page, page_size):
+        meta = self._bundle_index(job_id, index, preview)
+        total = meta["total"]
+        size = page_size or (max(1, total) if preview and page is None else 50)
+        offset = ((page or 1) - 1) * size
+        if offset and offset >= total:
+            raise ValueError("Requested page is outside the snapshot")
+        rows = self._find_all(self._preview_strings if preview else self._published_strings,
+                              {"job_id": job_id, "version": meta["version"]},
+                              sort=[("ordinal", 1)], skip=offset, limit=size)
+        if len(rows) != min(size, total - offset):
+            raise StorageIntegrityError("Version rows are incomplete")
+        chunks = self._preview_chunks if preview else self._published_chunks
+        items = [self._load_version_row(chunks, row, label="Topology") for row in rows]
+        return {"schema_version": "2.0", "job_id": job_id, "version": meta["version"],
+                "preview": preview, "status": meta["status"], "page": page or 1,
+                "page_size": size, "total": total, "items": items}
+
+    def cleanup_delivery(self, job_id, index):
+        self._prepare()
+        self._bundle_index(job_id, index, False)
+        for scope in ("work", "previews"):
+            prefix = f"jobs/{job_id}/{scope}/"
+            for item in self._minio.list_objects(self._bucket, prefix=prefix, recursive=True):
+                self._delete_object(item.object_name)
+        for collection in (self._work, self._artifacts, self._artifact_chunks,
+                           self._previews, self._preview_strings, self._preview_chunks):
+            collection.delete_many({"job_id": job_id})
+        for name in ("checkpoints", "checkpoint_writes"):
+            self._db[name].delete_many({"thread_id": job_id})
+
     def publish(self, job_id: str, delivery: Any) -> dict[str, Any]:
         """Persist one validated delivery version and return its publication index."""
         self._ensure_open()
@@ -1585,6 +1698,12 @@ class Storage:
         data = _plain_data(delivery)
         if not isinstance(data, dict):
             raise TypeError("delivery must provide a mapping of delivery fields")
+        self._prepare()
+        inputs = self._find_one(self._inputs, {"_id": job_id})
+        if inputs and inputs.get("schema_version") == "2.0":
+            if data["settings"].get("delivery_schema") != "2.0":
+                raise ValueError("Delivery was not verified under the registered input contract")
+            return self._save_bundle(job_id, data, inputs)
         version = _validate_identifier(data.get("version"), "version")
         topology = data.get("topology")
         if not isinstance(topology, Mapping):
@@ -1751,6 +1870,9 @@ class Storage:
         """Return one page of published strings, connections and evidence for an exact version."""
         self._ensure_open()
         job_id = _validate_identifier(job_id, "job_id")
+        if index.get("schema_version") == "2.0":
+            self._prepare()
+            return self._bundle_page(job_id, index, False, page, page_size)
         version, expected_digest = self._index_version(job_id, index)
         if isinstance(page_size, bool) or not isinstance(page_size, int) or page_size < 1:
             raise ValueError("page_size must be a positive integer")
@@ -1833,6 +1955,9 @@ class Storage:
         """Download the exact published delivery JSON after checking its version digest."""
         self._ensure_open()
         job_id = _validate_identifier(job_id, "job_id")
+        if index.get("schema_version") == "2.0":
+            self._prepare()
+            return self._bundle_download(job_id, index, False)
         version, expected_digest = self._index_version(job_id, index)
         self._prepare()
         meta = self._published_row(job_id, version)
@@ -1879,6 +2004,9 @@ class Storage:
         """Return the provisional preview, or one explicit page when paging is requested."""
         self._ensure_open()
         job_id = _validate_identifier(job_id, "job_id")
+        if index.get("schema_version") == "2.0":
+            self._prepare()
+            return self._bundle_page(job_id, index, True, page, page_size)
         version, expected_digest = self._preview_index_version(job_id, index)
         if page_size is not None and (
             isinstance(page_size, bool) or not isinstance(page_size, int) or page_size < 1
@@ -1995,6 +2123,9 @@ class Storage:
         """Download the exact provisional preview JSON after checking its version digest."""
         self._ensure_open()
         job_id = _validate_identifier(job_id, "job_id")
+        if index.get("schema_version") == "2.0":
+            self._prepare()
+            return self._bundle_download(job_id, index, True)
         version, expected_digest = self._preview_index_version(job_id, index)
         self._prepare()
         meta = self._preview_row(job_id, version)
