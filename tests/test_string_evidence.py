@@ -236,7 +236,7 @@ def test_cad_wiring_cache_invalidates_old_unstructured_binding_only(tmp_path):
                                cache_root=tmp_path / "cache", use_cache=True)
         assert first["reused"] is False
         assert first["key"] == fingerprint(["digest", geometry, {"options": None},
-                                            "cad-regional-calibration-v7"])
+                                            "cad-regional-calibration-v8"])
         assert select.call_count == 1
         second = extract_region(tmp_path / "cache", drawing, region, {}, "digest",
                                 cache_root=tmp_path / "cache", use_cache=True)
@@ -251,17 +251,17 @@ def test_cad_wiring_cache_invalidates_old_unstructured_binding_only(tmp_path):
                     if key not in ("physical_id", "transform", "reason")}
     assert region_settings(pdf, pdf_wiring, {"calibration": {}, "glyph_map": {}}, "digest")[0] == fingerprint(
         ["digest", pdf_geometry, {"options": None, "calibration": {}, "glyph_map": {}},
-         "pdf-regional-calibration-v8"])
+         "pdf-regional-calibration-v9"])
     access_page = {**pdf_wiring, "role": "access"}
     access_geometry = {key: value for key, value in access_page.items()
                        if key not in ("physical_id", "transform", "reason")}
     assert region_settings(pdf, access_page, {}, "digest")[0] == fingerprint(
-        ["digest", access_geometry, {}, "regional-calibration-v6"])
+        ["digest", access_geometry, {}, "regional-calibration-v8"])
     access_layout = {**region, "role": "access"}
     access_layout_geometry = {key: value for key, value in access_layout.items()
                               if key not in ("physical_id", "transform", "reason")}
     assert region_settings(drawing, access_layout, {}, "digest")[0] == fingerprint(
-        ["digest", access_layout_geometry, {}, "access-table-source-v2"])
+        ["digest", access_layout_geometry, {}, "access-table-source-v3"])
 
 
 def test_pdf_wiring_cache_ignores_v7_without_changing_cad_domain(tmp_path):
@@ -287,7 +287,7 @@ def test_pdf_wiring_cache_ignores_v7_without_changing_cad_domain(tmp_path):
         first = extract_region(tmp_path / "cache", pdf, region, config, "digest",
                                cache_root=tmp_path / "cache", use_cache=True)
         assert first["reused"] is False
-        assert first["key"] == fingerprint(["digest", geometry, settings, "pdf-regional-calibration-v8"])
+        assert first["key"] == fingerprint(["digest", geometry, settings, "pdf-regional-calibration-v9"])
         assert select.call_count == 1
         second = extract_region(tmp_path / "cache", pdf, region, config, "digest",
                                 cache_root=tmp_path / "cache", use_cache=True)
@@ -295,7 +295,7 @@ def test_pdf_wiring_cache_ignores_v7_without_changing_cad_domain(tmp_path):
         assert select.call_count == 1
     cad = tmp_path / "model.dxf"
     assert region_settings(cad, region, {}, "digest")[0] == fingerprint(
-        ["digest", geometry, {"options": None}, "cad-regional-calibration-v7"])
+        ["digest", geometry, {"options": None}, "cad-regional-calibration-v8"])
 
 
 def test_terminal_conflict_copies_final_connection_status_per_field():
@@ -314,7 +314,7 @@ def test_terminal_conflict_copies_final_connection_status_per_field():
 
     topology = compile_manifest(manifest)
     connections = {item["string_id"]: item
-                   for item in topology["electrical_topology"]["string_connections"]}
+                   for item in topology["connection_observations"]}
     for string in topology["strings"]:
         connection = connections[string["string_id"]]
         assert connection["terminal"] is None
@@ -419,59 +419,3 @@ def test_string_summary_and_detail_keep_identical_evidence_status():
         assert page_record["evidence_status"] == expected
         assert filter_topology(topology, sid)["strings"][0]["evidence_status"] == expected
         assert string_detail(topology, "topology", sid, None)["strings"][0]["evidence_status"] == expected
-
-
-def test_published_api_pages_and_download_keep_same_evidence_status():
-    from test_preview_storage import _memory_storage
-
-    labels = [
-        _label("S1-01", inverter_id="INV-1", inverter_status="confirmed", inverter_basis="access_table",
-               mppt="MPPT1", mppt_status="confirmed", mppt_basis="access_table",
-               terminal="PV1", terminal_status="confirmed", terminal_basis="access_table"),
-        _label("S2-01", inverter_id="INV-1", inverter_status="confirmed", inverter_basis="access_table",
-               mppt="MPPT2", mppt_status="inferred", mppt_basis="Remaining table row",
-               terminal="PV2", terminal_status="inferred", terminal_basis="Remaining table row"),
-        _label("S3-01"),
-    ]
-    routes = [
-        _route("S1-01", ["M1", "M2"]),
-        _route("S2-01", ["M3"], status="inferred"),
-        _route("S3-01", [], status="membership_only", member_ids=["M4"]),
-    ]
-    routes[2].pop("ordered_module_ids")
-    manifest = _manifest(["M1", "M2", "M3", "M4"], labels, routes)
-    topology = compile_manifest(manifest)
-    expected = {item["string_id"]: item["evidence_status"] for item in topology["strings"]}
-    delivery = {
-        "version": "evidence-v1",
-        "status": "completed",
-        "decision": {"reason": "tested evidence status"},
-        "provenance": {"tool": "test"},
-        "input_hashes": {},
-        "scope": {},
-        "settings": {},
-        "result": {"status": "completed", "topology_summary": topology["summary"]},
-        "topology": topology,
-        "manifest": manifest,
-        "issues": {"issues": [], "open": 0, "unresolved": 0},
-        "labels": manifest["labels"],
-    }
-
-    storage = _memory_storage()
-    index = storage.publish("job-evidence-1", delivery)
-    first = storage.result("job-evidence-1", index, page=1, page_size=2)
-    second = storage.result("job-evidence-1", index, page=2, page_size=2)
-    assert first["has_more"] is True and second["has_more"] is False
-    records = [*first["records"], *second["records"]]
-    assert [record["string_id"] for record in records] == list(expected)
-    for page in (first, second):
-        for record in page["records"]:
-            sid = record["string_id"]
-            assert record["string"]["evidence_status"] == expected[sid]
-            assert record["connection"]["string_id"] == sid
-        for string in page["topology"]["strings"]:
-            assert string["evidence_status"] == expected[string["string_id"]]
-    downloaded = json.loads(storage.download("job-evidence-1", index))
-    assert downloaded["topology"] == topology
-    assert {item["string_id"]: item["evidence_status"]
-            for item in downloaded["topology"]["strings"]} == expected

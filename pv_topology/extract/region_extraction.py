@@ -11,6 +11,7 @@ from shutil import copy2, copytree
 from tempfile import TemporaryDirectory
 
 import pv_topology.extract.calibration as calibration
+from pv_topology.contracts.drawing import module_uid
 from pv_topology.extract.cad.segmented import build_manifest as build_segmented_manifest
 from pv_topology.extract.cad.strings import build_manifest as build_polyline_manifest
 from pv_topology.extract.pdf.strings import build_manifest as build_pdf_manifest
@@ -23,8 +24,8 @@ from pv_topology.workflow.glyph_evidence import (
 from pv_topology.workflow.units import access_spec_error
 
 
-_CACHE_SCHEMA = 3
-_PDF_PREPROCESS_VERSION = "pdf-preprocess-v1"
+_CACHE_SCHEMA = 4
+_PDF_PREPROCESS_VERSION = "pdf-preprocess-v2"
 _PREPARED_CACHE_PREFIX = "prepared-cache-"
 
 
@@ -142,8 +143,7 @@ def _cad_manifest(drawing, region, options):
 def _pdf_prepare_config(region, options, config):
     settings = {**options, "page": region["page"], "region_id": region["region_id"],
                 "bounds_pt": region["bounds"], "labels": region.get("labels", [])}
-    if config.get("delivery_schema") == "2.0":
-        settings["skip_polarity"] = True
+    settings["skip_polarity"] = True
     return {**config["calibration"], "regions": [settings]}
 
 
@@ -378,8 +378,7 @@ def _pdf_trial_key(drawing, region, options, config, drawing_digest=None):
 def _trial(drawing, region, options, config, output, *, drawing_digest=None, prepared_dirs=(),
            cache_directory=None):
     if drawing.suffix.lower() != ".pdf":
-        if config.get("delivery_schema") == "2.0":
-            options = {**options, "terminal_blocks": None}
+        options = {**options, "terminal_blocks": None}
         return _cad_manifest(drawing, region, options), None
     prepare_config = _pdf_prepare_config(region, options, config)
     if drawing_digest is None:
@@ -426,6 +425,8 @@ def locate_objects(manifest, region):
         if "bbox" not in reference:
             reference["bbox"] = module.get("bbox") or _box(module["polygon"])
         module["source_ref"] = reference
+        if "unit_id" in reference:
+            module["module_uid"] = module_uid(reference["unit_id"], reference)
     for route in manifest["routes"]:
         reference = {**scope, **(route.get("source_ref") or {})}
         if "source_entity_handles" in route:
@@ -561,8 +562,6 @@ def _select(drawing, region, settings, directory, *, drawing_digest=None, prepar
 def region_settings(drawing, region, config, digest, *, drawing_digest=None):
     """Derive a shared cache identity for the same measurement in any workspace."""
     settings = {}
-    if config.get("delivery_schema") == "2.0":
-        settings["delivery_schema"] = "2.0"
     if region["role"] == "wiring":
         settings["options"] = config["parameters"][region["parameters"]] if region.get("parameters") else None
         if drawing.suffix.lower() == ".pdf":
@@ -577,12 +576,12 @@ def region_settings(drawing, region, config, digest, *, drawing_digest=None):
                 settings["glyph_chars"] = {region["region_id"]: glyph_chars[region["region_id"]]}
     geometry = {key: value for key, value in region.items() if key not in ("physical_id", "transform", "reason")}
     if region["role"] == "access" and "page" not in region:
-        cache_scope = "access-table-source-v2"
+        cache_scope = "access-table-source-v3"
     elif region["role"] == "wiring":
-        cache_scope = ("pdf-regional-calibration-v8" if drawing.suffix.lower() == ".pdf"
-                       else "cad-regional-calibration-v7")
+        cache_scope = ("pdf-regional-calibration-v9" if drawing.suffix.lower() == ".pdf"
+                       else "cad-regional-calibration-v8")
     else:
-        cache_scope = "regional-calibration-v6"
+        cache_scope = "regional-calibration-v8"
     dependencies = [digest, geometry, settings, cache_scope]
     actual_drawing = _drawing_sha256(drawing, digest, drawing_digest)
     if actual_drawing is not None and actual_drawing != digest:
@@ -771,8 +770,6 @@ def extract_region(directory, drawing, region, config, digest, document_cache=No
         region = {**region, "bounds": layout_bounds(drawing, region["layout"])}
     if region["role"] == "access":
         table = read_region_access(drawing, region, document_cache=document_cache)
-        if config.get("delivery_schema") != "2.0":
-            table.pop("terminal_inventory", None)
         if table["rows"] or table.get("terminal_inventory"):
             result = {"status": "done", "table": table}
         else:

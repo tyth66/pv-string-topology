@@ -119,7 +119,10 @@ def resolve_glyph_map(prepared, region_id, config):
     glyph_chars = config.get("glyph_chars") or {}
     if not isinstance(glyph_chars, dict):
         raise ValueError("config.glyph_chars must be an object keyed by region_id.")
-    return resolve_glyph_chars(prepared, region_id, glyph_chars, base)
+    explicit = resolve_glyph_chars(prepared, region_id, glyph_chars, base)
+    if region_id in glyph_chars:
+        return explicit
+    return {**prepared.get("automatic_glyphs", {}), **explicit}
 
 
 def _region_glyph_ids(prepared, region_id):

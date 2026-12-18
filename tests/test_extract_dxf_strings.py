@@ -17,7 +17,7 @@ from pv_topology.extract.discovery import cad_candidates
 from pv_topology.extract.cad.segmented import scan, trace
 from pv_topology.extract.cad.strings import match_routes
 from pv_topology.topology.compile import compile_manifest
-from pv_topology.workflow.pipeline import _coverage
+from pv_topology.tools.validation import _coverage
 from pv_topology.workflow.units import _drawing_document, _read_last_drawing, build_units
 from pv_topology.extract.access.region import read_region_access
 

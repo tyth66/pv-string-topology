@@ -3,6 +3,7 @@
 from collections import Counter, defaultdict
 from copy import deepcopy
 
+from pv_topology.topology.views import associate_views
 from pv_topology.topology.ids import rename_issue_ids
 from pv_topology.topology.string_identity import ensure_string_uid
 
@@ -278,6 +279,36 @@ def _deduplicate(records, issues, summary):
     return unique
 
 
+def _merge_views(records, modules, manifests, summary):
+    inventory = {m["module_id"]: m for m in modules}
+    aliases = {}
+    unlabeled = {i["route_id"] for manifest in manifests for i in manifest["unresolved"]
+                 if i.get("reason") == "missing_label" and i.get("route_id") and i.get("candidate_labels") == []}
+    for matches, report in associate_views(records, modules, unlabeled):
+        summary.setdefault("view_matches", []).append(report)
+        for detail, primary, step in matches:
+            ids = primary.route["ordered_module_ids"][::step]
+            for old, new in zip(detail.route["ordered_module_ids"], ids, strict=True):
+                _refs(inventory[new], inventory.pop(old))
+            detail.route["ordered_module_ids"] = ids
+            detail.label["string_id"] = primary.label["string_id"]
+            aliases[detail.route["route_id"]] = primary.route
+    if not aliases:
+        return
+    modules[:] = inventory.values()
+    for manifest in manifests:
+        retained = []
+        for issue in manifest["unresolved"]:
+            target = aliases.get(issue.get("route_id"))
+            if target:
+                if issue.get("reason") == "missing_label":
+                    continue
+                issue["route_id"] = target["route_id"]
+            retained.append(issue)
+        manifest["unresolved"] = retained
+    records.sort(key=lambda record: bool(record[2] and record[2]["route_id"] in aliases))
+
+
 def merge_manifests(manifests, continuations=()):
     manifests = deepcopy(manifests)
     assign_string_uids(manifests)
@@ -300,6 +331,7 @@ def merge_manifests(manifests, continuations=()):
     _modules(manifests, merged["inventory"]["modules"])
     issues = merged["unresolved"]
     records = _join(list(_records(manifests)), continuations, issues, summary)
+    _merge_views(records, merged["inventory"]["modules"], manifests, summary)
     records = _deduplicate(records, issues, summary)
     counts = Counter(label["string_id"] for _, label, _ in records)
     names, used, repeated = defaultdict(dict), set(), defaultdict(list)

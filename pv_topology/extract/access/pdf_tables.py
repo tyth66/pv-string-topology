@@ -368,22 +368,47 @@ def parse_access_page(page, data_x_bounds, row_tolerance, column_tolerance, inve
                 right = min((a for a in xs if a > x), default=None)
                 if left is not None and right is not None:
                     (cells if low_x < left and right < high_x else clipped).append((left, right, item))
+            # A slash represents a free numbered input only in a populated, intact grid.
+            count_row = bands.get("组串块数", [])
+            populated = any(tag["text"].removeprefix(f"{group}-").isdecimal()
+                            and any(value["text"].isdecimal()
+                                    and abs(center(value, 0) - center(tag, 0)) <= column_tolerance
+                                    for value in count_row) for tag in bands["组串编号"])
             for word in bands.get("MPPT端子编号", []):
                 if not word["text"].isdecimal():
                     continue
                 x = center(word, 0)
                 parents = [item for left, right, item in cells if left < x < right]
-                labels = [w["text"] for w in bands["组串编号"]
-                          if abs(center(w, 0) - x) <= column_tolerance]
-                if len(parents) == 1:
-                    usage = "unknown"
-                    if len(labels) == 1 and labels[0] in {"备用", "空闲", "未接入"}:
-                        usage = "unused"
-                    elif len(labels) == 1 and labels[0].removeprefix(f"{group}-").isdecimal():
-                        usage = "used"
-                    terminals.append({"inverter_id": group, "mppt": parents[0]["text"],
-                                      "terminal": word["text"], "source_ref": ref(word),
-                                      "usage_status": usage})
+                if len(parents) != 1:
+                    continue
+                labels = [w for w in bands["组串编号"] if abs(center(w, 0) - x) <= column_tolerance]
+                entry = {"inverter_id": group, "mppt": parents[0]["text"], "terminal": word["text"],
+                         "source_ref": ref(word), "usage_status": "unknown"}
+                if len(labels) == 1:
+                    tag, = labels
+                    text = tag["text"]
+                    if text in {"备用", "空闲", "未接入"}:
+                        entry["usage_status"] = "unused"
+                    elif text.removeprefix(f"{group}-").isdecimal():
+                        entry["usage_status"] = "used"
+                    elif text in {"/", "／"} and populated:
+                        y = center(headers["组串块数"], 1)
+                        cuts = [a for a, b, _, d in dividers if b < center(word, 1) < y < d and low_x < a < high_x]
+                        left = max((a for a in cuts if a < x), default=None)
+                        right = min((a for a in cuts if a > x), default=None)
+                        if left is not None and right is not None:
+                            top_y = word["bbox_pt"][1]
+                            bottom_y = headers["组串块数"]["bbox_pt"][3]
+                            occupied = any(w != word and w != tag and left < center(w, 0) < right
+                                           and top_y <= center(w, 1) <= bottom_y for w in below)
+                            if not occupied and left < center(tag, 0) < right:
+                                entry["usage_status"] = "unused"
+                                entry["usage_source_ref"] = {**ref(tag), "bbox": [
+                                    left, top_y, right, bottom_y]}
+                    if entry["usage_status"] == "unused":
+                        entry.setdefault("usage_source_ref", ref(tag))
+                        entry["usage_marker"] = text
+                terminals.append(entry)
             for tag in bands["组串编号"]:
                 token = tag["text"]
                 if token.isdecimal():

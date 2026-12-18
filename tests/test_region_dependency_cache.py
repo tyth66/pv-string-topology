@@ -111,7 +111,7 @@ def _explicit_access_region(source_ref):
     }
 
 
-def test_region_settings_keep_legacy_keys_and_add_drawing_digest_when_distinct(tmp_path):
+def test_region_settings_use_current_keys_and_add_drawing_digest_when_distinct(tmp_path):
     cad = tmp_path / "model.dxf"
     cad.write_bytes(b"x")
     pdf = tmp_path / "book.pdf"
@@ -121,7 +121,7 @@ def test_region_settings_keep_legacy_keys_and_add_drawing_digest_when_distinct(t
     cad_geometry = {key: value for key, value in cad_wiring.items()
                     if key not in ("physical_id", "transform", "reason")}
     assert region_settings(cad, cad_wiring, {}, "digest")[0] == fingerprint(
-        ["digest", cad_geometry, {"options": None}, "cad-regional-calibration-v7"])
+        ["digest", cad_geometry, {"options": None}, "cad-regional-calibration-v8"])
 
     pdf_wiring = {"source_id": "main", "unit_id": "P1", "region_id": "P1-R1", "role": "wiring",
                   "page": 1, "bounds": [0, 0, 140, 90]}
@@ -129,19 +129,19 @@ def test_region_settings_keep_legacy_keys_and_add_drawing_digest_when_distinct(t
                     if key not in ("physical_id", "transform", "reason")}
     settings = {"options": None, "calibration": {}, "glyph_map": {}}
     assert region_settings(pdf, pdf_wiring, {"calibration": {}, "glyph_map": {}}, "digest")[0] == fingerprint(
-        ["digest", pdf_geometry, settings, "pdf-regional-calibration-v8"])
+        ["digest", pdf_geometry, settings, "pdf-regional-calibration-v9"])
 
     access_page = {**pdf_wiring, "role": "access"}
     access_page_geometry = {key: value for key, value in access_page.items()
                             if key not in ("physical_id", "transform", "reason")}
     assert region_settings(pdf, access_page, {}, "digest")[0] == fingerprint(
-        ["digest", access_page_geometry, {}, "regional-calibration-v6"])
+        ["digest", access_page_geometry, {}, "regional-calibration-v8"])
 
     access_layout = {**cad_wiring, "role": "access"}
     access_layout_geometry = {key: value for key, value in access_layout.items()
                               if key not in ("physical_id", "transform", "reason")}
     assert region_settings(cad, access_layout, {}, "digest")[0] == fingerprint(
-        ["digest", access_layout_geometry, {}, "access-table-source-v2"])
+        ["digest", access_layout_geometry, {}, "access-table-source-v3"])
 
     converted = tmp_path / "converted.pdf"
     converted.write_bytes(b"first")
@@ -150,10 +150,10 @@ def test_region_settings_keep_legacy_keys_and_add_drawing_digest_when_distinct(t
     config = {"calibration": {}, "glyph_map": {}}
     key, _ = region_settings(converted, pdf_wiring, config, original, drawing_digest=actual)
     assert key == fingerprint([
-        original, pdf_geometry, settings, "pdf-regional-calibration-v8", {"drawing_sha256": actual}])
+        original, pdf_geometry, settings, "pdf-regional-calibration-v9", {"drawing_sha256": actual}])
     assert region_settings(converted, pdf_wiring, config, original)[0] == key
     assert region_settings(converted, pdf_wiring, config, actual, drawing_digest=actual)[0] == fingerprint(
-        [actual, pdf_geometry, settings, "pdf-regional-calibration-v8"])
+        [actual, pdf_geometry, settings, "pdf-regional-calibration-v9"])
     converted.write_bytes(b"second")
     changed = _sha256(converted)
     assert region_settings(converted, pdf_wiring, config, original, drawing_digest=changed)[0] != key
@@ -217,7 +217,7 @@ def test_old_workspace_and_unversioned_prepared_cold_recompute(tmp_path):
     assert select.call_count == 1
     assert prepare.call_count == 1
     record = json.loads(record_path.read_text(encoding="utf-8"))
-    assert record["cache_schema"] == 3
+    assert record["cache_schema"] == 4
     assert region_extraction._valid_content_digest(record, required=True)
     assert "preprocessing" in json.loads(prepared_path.read_text(encoding="utf-8"))
 

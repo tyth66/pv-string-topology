@@ -121,7 +121,7 @@ class DuplicateViewMergeTests(unittest.TestCase):
                          ("unresolved", "duplicate_view_conflict"))
         issue, = [item for item in merged["unresolved"] if item["type"] == "duplicate_view_conflict"]
         self.assertEqual(sorted(issue["candidates"]), ["MPPT1", "MPPT2"])
-        connection, = compile_manifest(merged)["electrical_topology"]["string_connections"]
+        connection, = compile_manifest(merged)["connection_observations"]
         self.assertEqual((connection["mppt"], connection["mppt_status"], connection["mppt_basis"]),
                          (None, "unresolved", "duplicate_view_conflict"))
 
@@ -154,7 +154,7 @@ class DuplicateViewMergeTests(unittest.TestCase):
                          mppt_status=second, mppt_basis=second_basis),
             ])
             label, = merged["labels"]
-            connection, = compile_manifest(merged)["electrical_topology"]["string_connections"]
+            connection, = compile_manifest(merged)["connection_observations"]
             outcomes.append((label["mppt"], label["mppt_status"], connection["mppt_status"]))
         self.assertEqual(outcomes, [("MPPT1", "inferred", "inferred")] * 2)
 
@@ -170,7 +170,7 @@ class DuplicateViewMergeTests(unittest.TestCase):
                          ("unresolved", "duplicate_view_conflict"))
         self.assertIsNone(assignment["mppt"])
         self.assertEqual(assignment["status"], "conflict")
-        connection, = compile_manifest(merged)["electrical_topology"]["string_connections"]
+        connection, = compile_manifest(merged)["connection_observations"]
         self.assertIsNone(connection["mppt"])
         self.assertEqual((connection["mppt_status"], connection["mppt_basis"]),
                          ("unresolved", "duplicate_view_conflict"))
@@ -184,7 +184,7 @@ class DuplicateViewMergeTests(unittest.TestCase):
         self.assertEqual((label["electrical_assignment"]["status"],
                           label["electrical_assignment"]["mppt"]), ("confirmed", "MPPT1"))
         self.assertNotIn("duplicate_view_conflict", {item["type"] for item in merged["unresolved"]})
-        connection, = compile_manifest(merged)["electrical_topology"]["string_connections"]
+        connection, = compile_manifest(merged)["connection_observations"]
         self.assertEqual((connection["mppt"], connection["mppt_status"]), ("MPPT1", "confirmed"))
 
     def test_duplicate_views_keep_both_assignment_claims_and_sources(self):
@@ -229,6 +229,6 @@ class DuplicateViewMergeTests(unittest.TestCase):
         ])
         apply_electrical(merged, [{"type": "electrical", "route_id": "left", "region_id": "left",
                                   "mppt": "MPPT7", "status": "confirmed", "basis": "manual_review"}])
-        connection, = compile_manifest(merged)["electrical_topology"]["string_connections"]
+        connection, = compile_manifest(merged)["connection_observations"]
         self.assertEqual((connection["mppt"], connection["mppt_status"], connection["mppt_basis"]),
                          ("MPPT7", "confirmed", "manual_review"))

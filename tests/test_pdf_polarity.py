@@ -12,7 +12,7 @@ from pv_topology.extract.pdf.polarity import annotate_polarity
 from pv_topology.extract.pdf.strings import build_manifest, prepare_region
 from pv_topology.extract.region_extraction import fingerprint, locate_objects
 from pv_topology.extract.sources import load_pdf_page, source_info
-from pv_topology.topology.compile import compile_manifest, polarity_state
+from pv_topology.topology.compile import compile_manifest
 
 
 def _bar(page, cx, cy, horizontal, radius, *, triangles=True):
@@ -182,8 +182,7 @@ def test_pdf_polarity_preserves_route_ids_labels_and_undirected_edges(tmp_path, 
                 (label["string_id"], label["source_ref"]["bbox"], label["route_id"])
                 for label in new_manifest["labels"]]
     old_topology, new_topology = compile_manifest(old_manifest), compile_manifest(new_manifest)
-    assert sorted({polarity_state(item) for item in old_topology["strings"]}) == ["unknown"]
-    assert sorted({polarity_state(item) for item in new_topology["strings"]}) == ["verified"]
+    assert "polarity" not in old_topology["summary"] and "polarity" not in new_topology["summary"]
     old_strings = {item["string_id"]: item for item in old_topology["strings"]}
     new_strings = {item["string_id"]: item for item in new_topology["strings"]}
     assert set(old_strings) == set(new_strings)
@@ -194,7 +193,7 @@ def test_pdf_polarity_preserves_route_ids_labels_and_undirected_edges(tmp_path, 
         assert set(new_string["ordered_module_ids"]) == set(old_string["ordered_module_ids"])
         assert {frozenset(edge) for edge in new_string["edges"]} == {
             frozenset(edge) for edge in old_string["edges"]}
-        assert polarity_state(new_string) == "verified"
+        assert "direction_basis" not in new_string
 
     restored = copy.deepcopy(new_manifest)
     for route in restored["routes"]:
@@ -347,7 +346,7 @@ def test_pdf_polarity_merges_duplicate_symbol_geometry_and_keeps_all_seqnos(tmp_
     assert len(ends[1]["bar_seqnos"]) == 4
 
 
-def test_pdf_polarity_publishes_through_normal_extraction(tmp_path):
+def test_normal_extraction_skips_polarity_and_preserves_routes(tmp_path):
     drawing = tmp_path / "wiring.pdf"
     _wiring_pdf(drawing)
     store = tools.TaskStore(tmp_path / "workspace")
@@ -360,13 +359,10 @@ def test_pdf_polarity_publishes_through_normal_extraction(tmp_path):
         "parameters": {"wiring_pdf": {key: region[key] for key in ("module", "cable", "label")}},
         "by_role": {"wiring": "wiring_pdf"},
     })
-    assert result["topology_summary"]["polarity"] == {"verified": 2, "inferred": 0, "unknown": 0}
-    assert result["topology_summary"]["polarity_review"] is None
+    assert "polarity" not in result["topology_summary"]
     manifest = tools.read_artifact(store, task_id, "manifest")
     assert len(manifest["routes"]) == 2
-    assert all(route["direction_basis"] == "verified_polarity" for route in manifest["routes"])
-    assert all([end["polarity"] for end in route["direction_evidence"]["ends"]] == ["+", "-"]
-               for route in manifest["routes"])
+    assert all("direction_evidence" not in route for route in manifest["routes"])
     topology = tools.read_artifact(store, task_id, "topology")
     assert {item["route_id"] for item in topology["strings"]} == {
         route["route_id"] for route in manifest["routes"]}

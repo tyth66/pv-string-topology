@@ -34,10 +34,10 @@ def source_info(path):
     return dict(_source_info_cached(str(path.resolve()), _file_identity(stat), str(path)))
 
 
-def pdf_page(page, detailed):
+def pdf_page(page, detailed, *, drawings=None):
     rotation = page.rotation_matrix
     words = page.get_text("words")
-    paths = page.get_drawings()
+    paths = page.get_drawings() if drawings is None else drawings
     result = {
         "page": page.number + 1,
         "display_bbox_pt": list(page.rect),

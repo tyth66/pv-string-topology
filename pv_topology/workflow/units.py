@@ -8,6 +8,7 @@ from math import isfinite
 from pathlib import Path
 
 from pv_topology.topology.compile import read_json, write_json
+from pv_topology.extract.access import merge_access_tiles
 from pv_topology.extract.access.pdf_tables import explicit_access_rows, region_spec
 from pv_topology.contracts.units import UNIT_DECISIONS as DECISIONS, UNIT_ROLES as ROLES
 
@@ -121,14 +122,14 @@ def _evidenced(decision):
 
 
 def _classified(ledger, unit_id, decision):
-    return (bool(decision) and decision.get("viewed") is True
-            and _viewed(ledger, unit_id) and _evidenced(decision))
+    return _pending_cause(ledger, unit_id, decision) is None
 
 
 PENDING_ACTIONS = {
     "unclassified": "view the whole page or layout, then classify_units with roles and reason",
     "unviewed": "view the whole page or layout, then classify_units with roles and reason",
     "stale_view": "this page was viewed after its decision was saved; re-send classify_units for these ids",
+    "overview_only": "inspect the array or linework at scale >= 1 on the original page or a detailed crop",
     "missing_reason": "add a visible-purpose reason to the saved decision in classify_units",
     "view_missing": "view the whole page or layout again, then classify_units",
     "scan_without_outlines": ("give this wiring region a parameters group with raster_wiring, "
@@ -146,6 +147,12 @@ def _pending_cause(ledger, unit_id, decision):
         return "stale_view" if _viewed(ledger, unit_id) else "unviewed"
     if not _viewed(ledger, unit_id):
         return "view_missing"
+    if not any(view_matches_unit(ledger, view, unit_id) and view.get("overlay") is False
+               and not view.get("overview") for view in ledger["views"]):
+        unit = next(u for u in ledger["units"] if u["unit_id"] == unit_id)
+        signals = unit["signals"]
+        if signals.get("array_like") or signals.get("linework") or signals.get("module_layer"):
+            return "overview_only"
     return None
 
 
@@ -166,11 +173,13 @@ def _write_ledger(directory, ledger):
     write_json(directory / "units.json", ledger)
 
 
-def record_view(directory, unit_id, source_ref, full, overlay):
+def record_view(directory, unit_id, source_ref, full, overlay, *, overview=False):
     ledger = read_json(directory / "units.json")
     views = ledger.setdefault("views", [])
     view = {"unit_id": _resolved_unit_id(ledger, unit_id), "source_ref": source_ref,
             "full": full, "overlay": overlay}
+    if overview:
+        view["overview"] = True
     if view not in views:
         views.append(view)
     _write_ledger(directory, ledger)
@@ -597,7 +606,7 @@ def classify_units(directory, decisions):
         stored[unit_id] = {"roles": roles, "decision": decision, "viewed": _viewed(ledger, unit_id),
                            **({"duplicate_of": duplicate_of} if duplicate_of else {}),
                            **({"parameters": parameters} if parameters else {}),
-                           **({"access": access} if access else {}),
+                           **({"access": merge_access_tiles(access)} if access else {}),
                            **({"labels": labels} if labels else {}),
                            **({"regions": regions} if regions else {}),
                            **({"reason": reason} if reason else {})}
@@ -675,7 +684,7 @@ def _normalize_region(unit_id, entry):
     if entry.get("access") is not None:
         if not isinstance(entry["access"], dict) or role != "access":
             raise ValueError(f"{label}: access must be an object on an access region")
-        value["access"] = entry["access"]
+        value["access"] = merge_access_tiles(entry["access"])
     if entry.get("labels") is not None:
         _validate_labels(entry["labels"], (role,), label)
         value["labels"] = entry["labels"]

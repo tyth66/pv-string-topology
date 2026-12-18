@@ -109,7 +109,7 @@ class CalibrationTests(unittest.TestCase):
             document.save(pdf)
         review = calibration.pdf_overlap_review(pdf, {"P1": 1, "P2": 2, "P3": 3})
         self.assertEqual(review, {"overview": "P1", "outline_counts": {"P1": 4, "P2": 2, "P3": 2},
-                                  "label_counts": {"P1": 4, "P2": 2, "P3": 2}})
+                                  "overview_label_count_at_least_details": True, "label_counts": {"P1": 4, "P2": 2, "P3": 2}})
 
     def test_nearby_sizes_and_local_labels_share_one_inventory(self):
         pdf = self.root / "book.pdf"

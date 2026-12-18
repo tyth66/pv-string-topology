@@ -21,6 +21,7 @@ from pv_topology.extract.sources import load_pdf_page, source_info
 from pv_topology.extract.pdf.regions import pdf_regions
 from pv_topology.extract.linework_chains import interior_passages
 from pv_topology.extract.access.pdf_tables import attach_pdf_access, parse_access_page, pdf_access_specs
+from pv_topology.extract.glyph.recognition import atlas_readings
 from pv_topology.extract.glyph.runs import (fragmented_runs, glyph_runs, glyph_text, outlined_text_runs, record_fragments, record_glyph,
                             record_stroked_glyph, stroked_glyph_runs, write_atlas)
 from pv_topology.extract.pdf.raster_outlines import raster_outline_paths
@@ -527,7 +528,7 @@ def prepare(source_path, config, output, *, quiet=False):
         raise ValueError("--out-dir must be a new directory") from exc
     sheets = write_atlas(atlas, output / "glyph-atlas.png")
     write_json(output / "prepared.json", {"source": source, "regions": regions, "access_table": tables,
-        "glyph_review_sheets": sheets, "glyphs": [
+        "automatic_glyphs": atlas_readings(regions, atlas), "glyph_review_sheets": sheets, "glyphs": [
         {key: entry[key] for key in ("id", "page", "seqno", "bbox", "uses", "max_distance") if key in entry}
         for entry in atlas
     ]})

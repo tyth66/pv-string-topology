@@ -141,6 +141,9 @@ def pdf_overlap_review(drawing, pages):
         review = {"overview": largest, "outline_counts": counts}
         if label_counts:
             review["label_counts"] = label_counts
+            review["overview_label_count_at_least_details"] = (
+                len(label_counts) == len(counts) and label_counts[largest] * 2 >= sum(label_counts.values())
+            )
         return review
     return None
 
