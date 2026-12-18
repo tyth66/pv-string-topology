@@ -2,11 +2,22 @@
 
 `pv_topology` 从一册 PDF、DXF 或 DWG 施工图及本次指定的参考图中提取逆变器、MPPT、端子、组串和组件关系。一个任务处理一册图纸，所有区域汇入同一份整站拓扑。
 
+- [光伏电气拓扑统一架构与重构设计方案](docs/光伏电气拓扑统一架构与重构设计方案.md)（目标架构、迁移计划与验收标准）
+- [统一架构迁移验证记录](docs/统一架构迁移验证记录.md)（验收场景、真实图册对照与旧路径退出条件）
 - [自主智能体架构与交付边界](docs/自主智能体架构与交付边界.md)
 - [光伏电气拓扑提取架构](docs/光伏电气拓扑提取架构.md)
 - [专业工具操作说明](SKILL.md)
 
-依赖方向为 `pv_service → pv_agent → pv_topology`。MySQL 保存任务、状态以及发布和预览索引，MongoDB 保存拓扑证据和 `MongoDBSaver` 检查点，Redis 负责队列、缓存和任务锁，MinIO 保存原图、工作文件和发布对象。基础 MCP 支持 Python 3.10 及以上，服务与自主智能体支持 Python 3.11 及以上。
+依赖方向为 `pv_service → pv_agent → pv_topology`。MySQL 保存任务、恢复指针、调用预算及发布和预览索引，MongoDB 保存输入登记和 `MongoDBSaver` 检查点，Redis 负责队列、缓存和任务锁，MinIO 保存原图、工作文件和发布对象。基础 MCP 支持 Python 3.10 及以上，服务与自主智能体支持 Python 3.11 及以上。
+
+## 任务调查与核验
+
+- 主智能体先收到整册原图观测分组，使用 `view_unit` 每批最多查看八个单元。用 `classify_units(units=例外页, groups=[{"unit_ids":["P1","P2"],"decision":共同分类}])` 批量保存。图集的 `inspect_detail` 标出密度异常、图表混合或以扫描为主的单元。PDF 概览（`scale < 1`）不能单独支撑阵列和线路页分类、预期串数变更或关系修订。
+- 后台自动测量接线和原生接入表。全册分类完成时冻结初始判断，返回 `first_trial` 差异。若状态为 `running`，可继续调查原图，读取候选时再等待后台完成。可用 `read_artifact(role="first_trial", page=1)` 查看候选。只有主智能体选定并写入工作版本后才生成预览。`read_artifact(role="station", page=1)` 提供当前领域模型的逐串查询。通过 `read_artifact(role="topology", page=1)` 取得 `string_uid` 后，可直接用 `read_artifact(role="station", string_id=string_uid)` 查询单串及对应原图证据。
+- `reverse_check` 按整册原图检查重复轮廓及线路穿越顺序。分别记录几何支持、歧义、冲突和证据不足。错边同时列出候选中缺乏支持的边和原图中未解释的边。对不支持的编码及缺少独立走线依据的关系，仍须查阅原图。几何支持数不能代表准确率。
+- Python、MCP、Gateway 和服务固定使用 2.0。直接调用工具时从当前任务和原图生成站级输入。本地命令与服务在原图调查前绑定任务标识、输入文件、预期数量和创建时间。后台试提取与正式提取共享区域测量规则。结构化修订的组件目标和 `module_updates` 可使用 `module_uid`，同时提供 `module_id` 时须指向同一组件。
+- 验收生成 `StationSnapshot`，工作区 `accepted.json` 只保存验收凭据。恢复时核对来源和选择，重新验收并比对版本。正式包由该快照生成，发布前检查任务输入与快照摘要。
+- 服务将不可变工作清单和内容对象写入 MinIO，SQL 在当前执行轮次内更新恢复指针。模型和工具预占计数独立于快照。正式发布清理恢复指针及工作对象，保留调用计数。
 
 ## 源码启动
 
@@ -19,7 +30,7 @@ uv sync --frozen --extra service --no-install-project
 .venv/bin/python -B -m pv_topology.interfaces.mcp_server --professional
 ```
 
-基础 MCP 环境使用 `uv sync --frozen --extra mcp --no-install-project`，启动时省略 `--professional`。Gateway 在任务目录用同一 Python 解释器启动 `pv_topology.interfaces.mcp_server --professional`，并把仓库根目录传给子进程的 `PYTHONPATH`。
+基础 MCP 环境使用 `uv sync --frozen --extra mcp --no-install-project`，启动时省略 `--professional`。Gateway 在 Worker 进程内直接调用 Python 专业工具，每个任务共享一个 TaskStore 和选定的领域快照。外部 MCP 单独启动。
 
 MCP 使用 stdio。在客户端中把路径替换为项目目录和该目录的 `.venv`：
 
@@ -51,29 +62,35 @@ cwd = "/path/to/repo"
 
 `compose.yaml` 是可选的本地部署。默认 profile 只启动 MySQL、Redis、MongoDB 和 MinIO，`api` 与 `worker` 位于可选的 `backend` profile。宿主机源码启动连接 `127.0.0.1` 上映射的端口，容器内后端使用 Compose 服务名。
 
+## 原图工具与视觉探针
+
+单张纵长 PDF 原图在图像预算内可自动分片，按从上到下顺序返回，整组共享原图引用。转录时用 `access.row_tiles` 传入各片的行列表，跨片边界仅合并完全相同且有组串编号的连续行。CAD 接入表仅在表格层唯一且具有文字候选层时自动试测。数量提示不自动确定重复页，最终范围由智能体决定。
+
+安装 `service` 依赖后可用 `pv-topology-check-api` 验证 `PV_VLM_*` 对应模型能否读出合成图中的 `PV-OK`。运行该命令会调用配置的模型服务。
+
 ## HTTP 服务契约
 
 接口使用 `PV_API_TOKENS` 配置的 Bearer token 鉴权。任务和结果只允许所属用户访问。当前权限边界仅按任务 `owner` 隔离，`projects` 和 `project_permissions` 只记录元数据。
 
-创建及读取 2.0 任务时发送请求头 `Accept: application/json;version=2.0`。创建时确定交付格式，省略版本沿用旧版。2.0 对旧任务请求新版结果返回 `409`，不支持的版本返回 `406`。字段见[统一数据契约与字段规范](docs/光伏电气拓扑统一数据契约与字段规范.md)。
+HTTP 仅支持 2.0。省略版本或发送 `Accept: application/json;version=2.0` 均可。显式仅请求 1.0 或其他不支持的版本返回 `406`。字段见[统一数据契约与字段规范](docs/光伏电气拓扑统一数据契约与字段规范.md)。
 
 2.0 分页按组串 UID 排序，预览标记 `preview: true`。正式下载是一个以 `manifest.json`、`topology.json`、`evidence.json`、`issues.json`、`report.json` 为键的 JSON 对象。发布完成后清理工作区与预览，保留首次预览记录、原图对象和正式版本。已提交的产物读取失败返回 `502`。
 
 | 接口 | 用途 |
 |---|---|
 | `POST /jobs` | 以 multipart 提交 `project`、`source`、可重复的 `references` 和可选外部预期 `expected`，返回 `202`、任务标识和 `Location` |
-| `GET /jobs/{job_id}` | 查询任务状态、进度、预览可见性与版本字段、正式发布索引 |
+| `GET /jobs/{job_id}` | 查询任务状态、进度、预览可见性与版本字段、正式版本和清单摘要 |
 | `POST /jobs/{job_id}/cancel` | 取消尚无发布索引的任务，后续旧 attempt 写入被拒绝 |
 | `GET /jobs/{job_id}/results?page=1&page_size=50` | 分页读取已发布版本的组串、连接和原图证据 |
-| `GET /jobs/{job_id}/download` | 下载已发布版本的 2.0 文件包或旧版 Delivery JSON |
+| `GET /jobs/{job_id}/download` | 下载已发布版本的 2.0 文件包 |
 | `GET /jobs/{job_id}/preview?page=1&page_size=50` | 读取当前可用预览。省略分页参数时返回完整单页预览 |
 | `GET /jobs/{job_id}/preview/download` | 下载当前预览索引对应的完整预览 JSON |
 
-输入只接受 PDF、DXF 或 DWG。单个文件或参考图数量超限返回 `413`，分页 `page_size` 超限返回 `422`，不存在的对象返回 `404`。输入登记后若任务创建失败，已写入对象会被清理。
+输入只接受 PDF、DXF 或 DWG。单个文件或参考图数量超限返回 `413`，分页 `page_size` 超限返回 `422`，不存在或无权查看的任务返回 `404`。输入登记后若任务创建失败，已写入对象会被清理。
 
-`GET /jobs/{job_id}` 返回 `preview_available`、`preview_first_available_at`、`preview_first_version` 和 `preview_version`。阶段预览与正式发布使用独立索引和摘要校验。`extract` 或 `commit_candidate` 成功保存工作区后生成独立预览版本，只有当前未取消、未被替代的 attempt 可以提交指针。首次预览记录 `preview_first_available_at` 和 `preview_first_version`，后续刷新、失效和重生成不改写这两个字段，旧服务缺失的首版本字段不回填。
+`GET /jobs/{job_id}` 返回 `preview_available`、`preview_first_available_at`、`preview_first_version` 和 `preview_version`。阶段预览与正式发布使用独立索引和摘要校验。`extract` 或 `commit_candidate` 成功保存工作区后生成独立预览版本，只有当前未取消、未被替代的 attempt 可以提交指针。首次预览记录 `preview_first_available_at` 和 `preview_first_version`，后续刷新、失效和重生成不改写这两个字段。
 
-有效分类变化会使当前工作结果和预览失效。旧版历史版本对象及首次字段保留，`/preview` 与 `/preview/download` 返回 `409`。预览不可用或失效为 `409`，对象缺失为 `404`，存储读取故障为 `502`，分页参数错误为 `400` 或 `422`。旧版预览响应标记 `provisional: true`，包含暂定工作状态、覆盖、缺口、问题、结果和分页记录，不能替代正式交付。
+有效分类变化和正式发布都会使当前预览失效。此时 `/preview` 与 `/preview/download` 返回 `409`。已提交版本的对象缺失或摘要校验失败返回 `502`，分页参数错误返回 `400` 或 `422`。
 
 `/results` 与 `/download` 只读取通过交付校验并发布的版本。未发布、`incomplete`、`failed` 或 `cancelled` 返回 `409`。只有 `completed` 或 `completed_with_unresolved` 提供正式结果。
 
@@ -177,7 +194,7 @@ revision = {
 result = tools.extract(store, task_id, {**base_config, "revisions": [revision]})
 ```
 
-通用目标 `artifact` 通过 `role` 和 `path` 定位业务字段。`role` 支持 `discovery`、`units`、`settings`、`region`、`manifest`、`labels`、`corrections`、`topology`、`issues`、`result`。区域观测以区域 ID 作为路径首项。路径逐级使用字段名、从零开始的数组下标或唯一匹配的对象选择器。组串优先使用稳定的 `string_uid`。目标值和原图依据写入修订记录，实际修改通过同次请求中的参数、字形、范围或修正项生效。以下示例让程序核对上面电气修订生成的 MPPT。
+通用目标 `artifact` 通过 `role` 和 `path` 定位业务字段。`role` 支持 `discovery`、`units`、`settings`、`region`、`manifest`、`labels`、`corrections`、`topology`、`issues`、`result`。区域观测以区域 ID 作为路径首项。路径逐级使用字段名、从零开始的数组下标或唯一匹配的对象选择器。组串优先使用稳定的 `string_uid`。目标值和原图依据写入修订记录，实际修改通过同次请求中的参数、字形、范围或修正项生效。以下示例核对电气修订生成的 MPPT 原文。核对最终设备归属时，使用 `relations.string_connections` 中的 `mppt.target_uid`。
 
 ```python
 topology = tools.read_artifact(store, task_id, "topology")
@@ -187,7 +204,7 @@ proposal = {
     "revision_id": "check-mppt",
     "action": "propose",
     "target": {"kind": "artifact", "role": "topology",
-               "path": ["electrical_topology", "string_connections", {"string_uid": uid}, "mppt"]},
+               "path": ["connection_observations", {"string_uid": uid}, "mppt"]},
     "change": {"value": "MPPT1"},
     "depends_on": [{"revision_id": revision["revision_id"]}],
     "basis": "逐串核对接入表的 MPPT 标注",
@@ -200,7 +217,7 @@ result = tools.extract(store, task_id, {**base_config, "revisions": [revision, p
 
 `request_delivery` 遇到失效项会返回 `revision_invalidations` 并阻止发布。主智能体的工具回复自动附带最多两处可定位的原图，其余位置按 `source_ref` 调用 `view_unit`。重新判断后用新的 `revision_id` 提交 `supersede` 或 `revoke`，以 `replaces` 指向旧记录。
 
-候选构建、比较和择优使用同一套修订与校验接口。`list_candidates` 返回 `candidates`、`valid_candidate_ids`、`selection` 和 `frozen`。`diff_candidates` 按稳定 `string_uid`、`module_id` 和 `issue_id` 比较，返回 `changed`、`equal`、`summary`、`strings`、`connections`、`modules`、`issues`、`inputs`、`validation` 和 `invalidations`。`select_candidate` 记录基于已查看非叠加原图 `source_ref` 的择优依据，不删除候选。`commit_candidate` 核验原图和已选试验证据后，不使用增量缓存重建站级合并、接入匹配、编译和校验并比对已校验候选，拒绝待分类、失败或仍有修订失效的候选。存在多个有效候选时，先记录选择，或同时向 `commit_candidate` 传入 `rationale` 与 `evidence_refs`；否则交付校验会以 `candidate_selection` 阻止发布。
+候选构建、比较和择优使用同一套修订与校验接口。`list_candidates` 返回 `candidates`、`valid_candidate_ids`、`selection` 和 `frozen`。`diff_candidates` 对已形成站级关系的候选按组串、组件、设备、关系和问题 UID 比较。未形成站级关系的草稿按观测记录比较，返回 `changed`、`equal`、`summary`、`strings`、`connections`、`modules`、`issues`、`inputs`、`validation` 和 `invalidations`。`select_candidate` 记录基于已查看非叠加原图 `source_ref` 的择优依据，不删除候选。`commit_candidate` 核验原图和已选试验证据后，不使用增量缓存重建站级合并、接入匹配、编译和校验并比对已校验候选，拒绝待分类、失败或仍有修订失效的候选。存在多个有效候选时，先记录选择，或同时向 `commit_candidate` 传入 `rationale` 与 `evidence_refs`；否则交付校验会以 `candidate_selection` 阻止发布。
 
 ```python
 def build_candidate(revision):
@@ -230,7 +247,7 @@ candidate_versions.select_candidate(
 tools.commit_candidate(store, task_id, candidate_a)
 ```
 
-本地运行时在交付接受后、服务 Worker 在发布后调用 `freeze_candidate_selection`。冻结时删除淘汰候选的系统生成目录和独占试验，并按获选候选的缓存选择裁剪 `.artifacts`，保留共享产物、试验和证据；冻结后拒绝继续修改工作区。`commit_candidate` 与 `inspect_delivery` 的增量边界见下节。
+服务 Worker 在发布提交后清理工作区。本地运行时默认在交付接受后调用 `freeze_candidate_selection`。冻结时删除淘汰候选的系统生成目录和独占试验，并按获选候选的缓存选择裁剪 `.artifacts`，保留共享产物、试验和证据；冻结后拒绝继续修改工作区。`commit_candidate` 与 `inspect_delivery` 的增量边界见下节。
 
 ### 中间产物依赖与增量重算
 
@@ -264,7 +281,7 @@ tools.commit_candidate(store, task_id, candidate_a)
 
 ### 分类、范围与参数
 
-整页单一用途可只给 `decision` 与 `roles`，混合页用 `regions`。`decision` 取 `extract`、`reference`、`ignore`，`roles` 取 `wiring`、`access`、`system`、`drawing`、`notes`。整页或区域重复用 `duplicate_of`；移除区域用 `{"region_id":"roof-A","remove":true}`；确认不同视图表示同一物理区域时给相同 `physical_id`。
+整页单一用途可只给 `decision` 与 `roles`，混合页用 `regions`。`decision` 取 `extract`、`reference`、`ignore`，`roles` 取 `wiring`、`access`、`system`、`drawing`、`notes`。整页或区域完全重复用 `duplicate_of`；移除区域用 `{"region_id":"roof-A","remove":true}`；确认不同视图表示同一物理区域时给相同 `physical_id`。
 
 ```json
 {
@@ -274,7 +291,7 @@ tools.commit_candidate(store, task_id, candidate_a)
     {"region_id": "table-A", "role": "access", "bounds": [630, 10, 810, 510],
      "access": {"row_tolerance_pt": 1, "column_tolerance_pt": 3}}
   ]},
-  "P3": {"decision": "reference", "roles": ["wiring"], "duplicate_of": "P2", "reason": "局部与 P2 重复"},
+  "P3": {"decision": "reference", "roles": ["wiring"], "duplicate_of": "P2", "reason": "整页接线与 P2 重复"},
   "ref1-L1": {"decision": "reference", "roles": ["access"],
               "access": {"access_table_layer": "TABLE", "access_text_layer": ["TEXT"],
                          "inverter_group": ["G1=INV-7"]}}
@@ -320,7 +337,28 @@ PDF `access.rows` 只用于 PDF 页面，区域须有 `bounds`，不得提供 `a
 
 PDF `access.source_ref` 可覆盖或位于区域 `bounds` 内，供整块行共用。单行 `source_ref` 位于区域 `bounds` 内并覆盖整块引用。所有引用都必须来自已查看的非叠加 `view_unit`，整块和逐行来源都在 `extract` 时校验。
 
+### 总图和分图的重复拓扑
+
+局部放大图和总图都选为接线提取范围。程序在匹配接入表之前比较同一 PDF 不同页面的接线区域。已有 `physical_id` 或显式区域变换时沿用原有配准规则。
+
+- 自动关联要求总图包含更多线路，分图按统一比例缩小并平移后，至少三条具有相同完整标签的线路在二维空间分散分布。逐串比较全部组件框、顺序和原始线形，允许整串反序。误差上限取总图该串最短组件边长的 5%。不自动推断旋转、镜像或非等比例变换。
+- `result.merge.view_matches` 记录区域对、比例、显示坐标平移量、匹配与未匹配数量。多个总图均可匹配时保留独立候选。局部冲突只保留相关线路。缺标签且没有候选文字时，只有唯一对应的完整几何才可归并，编号列在 `geometry_only_codes`。总图 UID 和两页来源保留，推断线路仍为推断状态。
+- `reverse_check.duplicate_views` 按区域对逐边检查两页原图。任一侧缺证会产生 `duplicate_view_review`。两侧几何均支持的线路仍可能跨越其他组串，须同时查看 `original_path_boundary`。
+
 ### 结果、证据与终验
+
+`result.reverse_check` 独立读取整册原图，按图纸摘要和单元定位缓存原始观测。修改候选时重新比较，服务终验从原图复查。手工清单也执行反向检查，服务正式交付仍要求可复算的提取模式。
+
+- `supported / conflict / ambiguous / insufficient` 统计逐串几何结论，单串见 `relations.series[].reverse_status`。`observed_modules` 仅计与原始路径上轮廓唯一匹配的组件，`unmatched_modules` 不能直接解释为漏提数量。
+- PDF 反向核验在拼接导线前辨认线槽等狭长闭合外框。要求四边能由连续的三角形图元还原，且有同页成组的图例色框支持。未直接匹配色框的轮廓还须与相邻两段已识别外框的双边对齐。开口折线、独立导线及单凭颜色无法区分的穿越仍按原图路径检查。`excluded_outlines` 记录排除的外框总数、各单元数量、仅靠对齐识别的数量和示例定位。外框数量与异常数量不一一对应。
+- `labels_matched / labels_review / labels_unverified` 统计带块数的原生文字和支持的 PDF 轮廓字核对结果。正向提取从字形图集自动读取三横杠、16 位的分片轮廓字，例如 `AB12-03-MPPT1-14`，也识别 `MTTP`。显式字形配置优先。反向核验重新测量全页每处笔画，不读取正向字典或接入表答案。两次识别共享模板，仍可能有相同的误读。
+- `outline_labels` 统计完整识别的轮廓字位置。`cross_page` 按编号核对逆变器分组、MPPT 分栏、端子列和块数。`matched` 表示原图编号有唯一完整接入列，且各视图的 MPPT 和块数一致。`agreeing_views` 列出最多八对共同编号较多的页面，不自动合并页面或确认物理接线。缺号、重号或矛盾按编号生成 `cross_page_review`，附原图位置和候选列。已确认接入与唯一原表列直接矛盾时须修订。
+- `cross_page.paired_code_conflicts` 统计同一逆变器下能唯一配对的缺号与重号。要求同源多页串标一致、实走块数一致、原表两列属于不同 MPPT 且能一一对应。此时可用 `cross_page_agreement` 确认 MPPT 并引用原表格位置，端子只保留候选。单页、多解或接入行已修正时不做自动配对。
+- 有编号端子可依据组串编号栏的明确空闲标记判定未接入。斜杠还要求同表段有编号及块数样例、MPPT 归属唯一、列界完整且列内除端子号和斜杠外没有其他文字。空白不作空闲依据。占用和未接入证据冲突时保留 `unknown`。
+- 同一串的接线标注和接入表块数一致、走线计数不同时，按 `plan_table_agree_trace_differs` 合并为一项，保留各页标签、线路及表格位置。登记未决须用非叠加原图覆盖全部证据区域。
+- 单串详情只返回相关设备。超出分页预算且返回 `unresolved_scope=issue_refs` 时，按 `issue_id` 在问题清单中核读完整证据。`detail_scope=station_relations` 表示已省略重复的原始观测与设备证据列表，串联边证据仍保留。可用 `role=station` 和组串 UID 读取关联证据。
+- `unexplained_access_cells` 统计 PDF 接入表组串编号行中未解释的编号。空白及备用位不算组串。`access_labels_matched` 只表示表内编号回查一致。接入值按独立可读的原始单元格或 CAD 句柄核对，见 `access_fields_matched / access_fields_unverified / access_conflicts`。
+- `issue_groups` 按原因汇总，附受影响单元、有限数量的坐标和差异。使用非叠加原图覆盖每个待复核区域，跨页关系需核对两端。直接矛盾须修订。缺证或多解边经复核保留未决后，`checked_edges` 仍统计检查过的候选边，`series_edge_count` 只计已确认片段内的边。
 
 工作结果状态取 `needs_classification`、`needs_correction`、`completed`、`completed_with_unresolved` 或 `failed`。`failed` 优先于待分类和问题状态，其他区域已有结果保留。服务层另维护 `queued`、`running`、`recovering`、`validating`、`correcting`、`completed`、`completed_with_unresolved`、`incomplete`、`failed`、`cancelled`。
 
@@ -330,7 +368,7 @@ PDF `access.source_ref` 可覆盖或位于区域 `bounds` 内，供整块行共�
 - `membership`、`order`、`edges` 依据路线证据和一致性判定。无 `trace_evidence`、`source_ref` 或 `source_refs`，以及缺成员、孤立共享成员、成员集合不一致时为 `unresolved`。路线状态 `traced` 对应 `confirmed`，`inferred` 对应 `inferred`，`membership_only` 的成员为 `confirmed` 且顺序与边为 `unresolved`。顺序只在路线有可追溯顺序且与成员一致时成立，边必须与顺序生成的相邻对完全一致。
 - `inverter_id`、`mppt`、`terminal` 取自校验后的连接状态，只有 `confirmed` 或 `inferred` 保留，其余为 `unresolved`。
 
-旧版工作结果缺少 `evidence_status`，或重放规则与当前代码不一致时，`inspect_delivery` 报 `replay_mismatch`。需要重新调用 `extract` 或 `commit_candidate` 生成当前规则的工作版本并再次申请交付。
+工作结果缺少 `evidence_status`，或重放规则与当前代码不一致时，`inspect_delivery` 报 `replay_mismatch`。需要重新调用 `extract` 或 `commit_candidate` 生成当前规则的工作版本并再次申请交付。
 
 `inspect_delivery` 不读取 `.artifacts` 或磁盘区域缓存。默认 `use_verified_cache=True` 时，首次验收从原图独立测量全部区域；验收通过后写入进程内可信区域记录，同进程重复验收只复用完整区域依赖指纹未变的记录，仍每次执行合并、接入匹配、编译和整站校验，并与保存的 `result`、`topology`、`issues`、`manifest`、`labels` 逐项比对。进程重启、规则版本或依赖变化、记录缺失或损坏时回退冷测。`use_verified_cache=False` 从原图全量冷测对照。重算异常报 `replay_error`，原图变化报 `source_changed`。日常交互的增量重算和缓存边界见上文“中间产物依赖与增量重算”。
 
@@ -342,34 +380,30 @@ PDF `access.source_ref` 可覆盖或位于区域 `bounds` 内，供整块行共�
 
 ### 源码基准和自动运行器
 
-`pv_topology.evaluation.topology_eval` 对比预测与基准 JSON，组件按几何就近一对一匹配，组串按成员重叠匹配，相邻边按无向边集合比较，设备字段单独统计，可用 `--module-map` 提供模块映射并用 `--tolerance` 设置几何容差。
+`pv_topology.evaluation.topology_eval` 对比预测与基准 JSON，首个参数可传正式包目录或单份预测 JSON。正式包目录会校验版本和文件摘要。组件按几何就近一对一匹配，组串按成员重叠匹配，相邻边按无向边集合比较，设备字段单独统计，可用 `--module-map` 提供模块映射并用 `--tolerance` 设置几何容差。
 
 ```bash
-.venv/bin/python -B -m pv_topology.evaluation.topology_eval predicted.json truth.json --module-map map.json --tolerance 5
+.venv/bin/pv-topology-eval "$BUNDLE_PATH" truth.json --module-map map.json --tolerance 5
 ```
 
-`pv_topology.automation.runner` 是本地无人值守旧路径，复用同一任务台账和提取核心，由程序驱动分诊、提取和纠错，模型只回答受限看图问题；它不是 HTTP 自主智能体链路。位置参数为 `source`，可选 `--reference NAME=PATH`（可重复）、`--label-pattern`、`--budget-seconds`（默认 `900`）、`--max-issue-rounds`（`2`）、`--triage-batch-size`（`4`）、`--image-max-px`（`1600`）、`--access-image-max-px`（`3200`）、`--concurrency`（`4`）和 `--output`。
+### 本地单册提取和批量评测
+
+使用 Python 3.11 及以上版本，执行 `uv sync --extra service`。两个命令共用服务的 `run_booklet`、Gateway、模型配置和调用预算。每册在独立任务目录中保存输入、预算及 `run.json`。通过验收后，`bundle_path` 指向按版本保存的五文件包。未完成任务保留调查问题，不参与正式评分。
 
 ```bash
-.venv/bin/python -B -m pv_topology.automation.runner drawing.pdf \
-  --reference access=table.dxf --budget-seconds 900
+.venv/bin/pv-topology-runner drawing.pdf --reference access=table.dxf \
+  --workspace runs --budget-seconds 900 --output report.json
+.venv/bin/pv-topology-benchmark manifest.json --workspace runs \
+  --output results.json --tolerance 5 --budget-seconds 900
 ```
 
-旧流程验收覆盖逆变器、MPPT、端子、组串、组件成员和组件间无向相邻边，不处理正负极方向；扫描件的 `raster_wiring` 参数和部分 CAD 接入表图层选择仍需手工依据。旧路径模型客户端默认读取 `PV_VLM_API_KEY`（未设置时回退 `DEEPSEEK_API_KEY`），并可用 `PV_VLM_BASE_URL`、`PV_VLM_MODEL` 覆盖连接和模型。
-
-`.venv/bin/python -B -m pv_topology.model.probe` 无需参数，使用同一 `DeepSeekVisionClient` 配置生成一张小图并请求模型，仅用于部署连通性检查。
-
-`pv_topology.evaluation.benchmark` 继续逐册调用旧 `AutoRunner`，有真值时调用 `topology_eval` 并在顶层 `metrics` 按计数合并。清单格式为 JSON 数组或 `{"booklets":[...]}`，每项至少含 `source`，可选 `name`、`references`、`truth`、`label_pattern`，相对路径相对清单文件解析。
-
-```bash
-.venv/bin/python -B -m pv_topology.evaluation.benchmark manifest.json --output results.json \
-  --tolerance 5 --budget-seconds 900 --max-issue-rounds 2 --triage-batch-size 4 \
-  --concurrency 4 --image-max-px 1600 --access-image-max-px 3200
-```
+清单为数组或 `{"booklets":[...]}`，每项必须含 `source`，可选 `name`、`references`、`truth`、`label_pattern` 和非负整数 `expected`。图纸和真值路径相对清单解析。单册对应参数为 `--label-pattern` 和 `--expected`。两条命令均移除了旧调度器的分诊批次、图片尺寸、并发和纠错轮次选项。出现未完成任务、运行失败或评分错误时命令返回非零退出码。
 
 ### HTTP 服务评测
 
-新服务链路使用 `pv_service.evaluation`：
+预测输入须包含站级 `relations`。评测器从工作拓扑、正式拓扑或五文件包读取组串成员、已确认相邻边和设备接入。未完成分类或存在结构冲突的草稿可查看观测，需完成站级校验后再评分。经验验证对所有有真值标注的接入字段检查确认状态和取值。
+
+`pv_service.evaluation` 在提交、查询和下载时请求 2.0，核对任务、版本、清单及四份业务文件的摘要后评分。多坐标系评测的真值组件需要 `coordinate_frame_uid`，避免跨页按相同 XY 配对。
 
 ```bash
 .venv/bin/python -B -m pv_service.evaluation manifest.json --base-url http://127.0.0.1:8000 \
@@ -382,7 +416,7 @@ PDF `access.source_ref` 可覆盖或位于区域 `bounds` 内，供整块行共�
 {"booklets": [{"name": "booklet-a", "group": "main_acceptance", "project": "evaluation", "source": "../pdf/booklet-a.pdf", "truth": "truth/booklet-a.json"}]}
 ```
 
-`pv_service.evaluation` 轮询 `GET /jobs/{job_id}`。首次出现可读预览时读取 `/preview?page=1&page_size=1` 和 `/preview/download`，正式结果仍从已发布 `/download` 读取。评测比对任务 `preview_first_version`、当前 `preview_version`、预览页版本和下载版本，出现版本不一致即标记 `version_mismatch`；不一致预览不计入 `preview_metrics` 和首次预览耗时。旧服务缺少 `preview_first_version` 且没有已知版本冲突时保持兼容。
+`pv_service.evaluation` 轮询 `GET /jobs/{job_id}`。首次出现可读预览时读取 `/preview?page=1&page_size=1` 和 `/preview/download`，正式结果仍从已发布 `/download` 读取。评测比对任务 `preview_first_version`、当前 `preview_version`、预览页版本和下载版本，出现版本不一致即标记 `version_mismatch`；不一致预览不计入 `preview_metrics` 和首次预览耗时。可用预览必须提供首版本、当前版本及清单摘要。
 
 首次预览耗时优先使用服务端 `created_at` 到 `preview_first_available_at` 的 `server_timestamps`，缺失时回退客户端 HTTP 时钟。正式交付耗时从提交到正式下载完成。动作摘要按 `lead`、`reviewer`、`analyst`、`general-purpose`、`unknown`、`other` 统计模型成功、错误、恢复、Token、耗时、`calls_with_tool_requests` 和 `truncated_calls`；同角色后续成功最多抵消一次更早的同角色错误，不跨角色抵消。摘要另记续行请求与停止、委派 `started`、`graph_created`、`graph_reused`、`history_inherited`、裁剪、校准、提取重跑、交付尝试和问题减少。委派统计不混入模型和工具调用总数。未提供计价或缺 Token 时费用为 `null`，批次费用只在该批全部册都有费用且币种一致时汇总。
 

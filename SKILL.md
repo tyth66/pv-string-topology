@@ -77,6 +77,8 @@ description: 用 pv_topology MCP 逐页或逐布局查看 PDF、DXF 或 DWG，�
 
 ## 问题分组、清单与修正
 
+先看 `reverse_check` 和 `issue_groups`，按单元合并查看异常坐标。漏表先查表头和范围，跳接同时核对缺证边与未解释原图边。原图明确矛盾时修订并重算。保留未决时，非叠加原图须覆盖所涉区域和跨页两端，只把完整顺序或 `confirmed_segments` 内的相邻边计为已确认。
+
 `extract` 返回的 `issue_groups` 按根因（`type`，可带 `reason`/`basis`/`source_section`）汇总 `count`、`open`、`unresolved`、`regions` 和 `example`。先用 `read_artifact(task_id, role="issues", group="<group>", page=N)` 定位，从 `page=1` 的 `pages` 确认总页数，仅在还原整组时取齐；`read_artifact(task_id, role="topology", page=N)` 分页列出 `string_id`、`region_id`、`route_id`、`label_text`、模块与边数、`direction_basis`、`status`、设备字段及 `*_status`、`open_issues`。优先按组定位并纠正关联，再按需用 `string_id` 读单串 `topology`/`manifest` 明细。定位后用 `source_ref` 调 `view_unit` 看原图、再 `overlay=true` 对照路径。
 
 改范围或用途时更新 `classify_units`；改串标、成员、顺序、表格行、续接或设备关系时用原 `region_id`、`route_id` 或 `row_id` 只提交差异到 `extract(task_id, {"corrections":[...]})`。类型与最小字段：
