@@ -4,7 +4,6 @@ from copy import deepcopy
 
 import pytest
 
-import pv_topology.workflow.pipeline as pipeline
 from pv_topology import tools
 from pv_topology.tools.planning import ExtractionPlan
 from pv_topology.topology.revisions import apply_revisions, semantic_state
@@ -60,12 +59,12 @@ def _documents():
             {"route_id": "R1-b", "region_id": "R1", "string_id": "Q1-02",
              "ordered_module_ids": ["M2", "M3"], "member_ids": ["M2", "M3"], "status": "traced"},
         ],
-        "electrical_topology": {"string_connections": [
+        "connection_observations": [
             {"route_id": "R1-a", "region_id": "R1", "string_id": "Q1-01",
              "inverter_id": "INV-A", "mppt": None, "terminal": None},
             {"route_id": "R1-b", "region_id": "R1", "string_id": "Q1-02",
              "inverter_id": "INV-A", "mppt": None, "terminal": None},
-        ]},
+        ],
     }
     issues = {"issues": [{
         "issue_id": "issue-1", "type": "missing_mppt", "region_id": "R1", "route_id": "R1-a",
@@ -101,26 +100,25 @@ def _assert_flat_changes(changes):
 
 
 def _task_workspace(tmp_path, monkeypatch):
-    monkeypatch.setattr(pipeline, "WORKSPACE", tmp_path)
-    monkeypatch.setattr(pipeline, "RUNS", tmp_path / "runs")
+    store = tools.TaskStore(tmp_path)
     wiring_pdf(tmp_path / "book.pdf")
-    task_id = pipeline.discover("book.pdf")["task_id"]
-    viewed = view_and_classify(task_id, {"P1": {"roles": ["wiring"], "decision": "extract"}})
+    task_id = tools.discover(store, "book.pdf")["task_id"]
+    viewed = view_and_classify(store, task_id, {"P1": {"roles": ["wiring"], "decision": "extract"}})
     config = wiring_config()
-    pipeline.extract(task_id, config)
-    topology = pipeline.read_artifact(task_id, "topology")
+    tools.extract(store, task_id, config)
+    topology = tools.read_artifact(store, task_id, "topology")
     return {
         "task_id": task_id, "config": config, "topology": topology,
         "route_id": topology["strings"][0]["route_id"],
         "string_uid": topology["strings"][0]["string_uid"],
         "view_ref": viewed["view_refs"]["P1"],
-        "store": pipeline.task_store(),
+        "store": store,
         "directory": tmp_path / "runs" / task_id,
     }
 
 
 def test_extraction_plan_revision_fields_default_empty():
-    plan = ExtractionPlan("task", {}, {}, "pdf", {}, [], [], [], [])
+    plan = ExtractionPlan("task", {}, {}, "pdf", {}, [], [], [], [], inputs={"job_id": "task"})
     assert plan.revisions == []
     assert plan.invalidations == []
 
@@ -312,7 +310,7 @@ def test_planning_persists_history_and_rejects_forgery(tmp_path, monkeypatch):
                  "string_id": "Q1-09", "bbox": [34.0, 32.4, 66.0, 43.4],
                  "cache_key": "forged", "basis": "visible original evidence"})]})
 
-    pipeline.extract(task["task_id"], {**task["config"], "revisions": [revision]})
+    tools.extract(task["store"], task["task_id"], {**task["config"], "revisions": [revision]})
     settings = read_json(task["directory"] / "settings.json")
     assert "revisions" not in settings
     assert settings["revision_history"][0]["revision_id"] == "rev-label"
@@ -330,7 +328,7 @@ def test_planning_multifield_electrical_roundtrip_and_replay(tmp_path, monkeypat
          "basis": "visible original evidence", "status": "confirmed",
          "source_ref": task["view_ref"]},
     )
-    result = pipeline.extract(task["task_id"], {**task["config"], "revisions": [revision]})
+    result = tools.extract(task["store"], task["task_id"], {**task["config"], "revisions": [revision]})
     assert result["status"] == "completed"
     directory = task["directory"]
     settings = read_json(directory / "settings.json")
@@ -360,7 +358,7 @@ def test_explicit_supersede_and_revoke_take_effect_end_to_end(tmp_path, monkeypa
          "inverter_id": "INV-A", "mppt": "MPPT1", "terminal": "PV1",
          "basis": "visible original evidence", "status": "inferred"},
     )
-    pipeline.extract(task["task_id"], {**task["config"], "revisions": [first]})
+    tools.extract(task["store"], task["task_id"], {**task["config"], "revisions": [first]})
     second = _revision(
         "rev-2", "electrical",
         {"kind": "electrical", "region_id": "P1-R1", "route_id": task["route_id"]},
@@ -373,9 +371,9 @@ def test_explicit_supersede_and_revoke_take_effect_end_to_end(tmp_path, monkeypa
     assert plan.invalidations == []
     assert {item["revision_id"]: item["status"] for item in plan.revisions} == {
         "rev-1": "superseded", "rev-2": "active"}
-    pipeline.extract(task["task_id"], {**task["config"], "revisions": [second]})
-    topology = pipeline.read_artifact(task["task_id"], "topology")
-    connection = topology["electrical_topology"]["string_connections"][0]
+    tools.extract(task["store"], task["task_id"], {**task["config"], "revisions": [second]})
+    topology = tools.read_artifact(task["store"], task["task_id"], "topology")
+    connection = topology["connection_observations"][0]
     assert (connection["mppt"], connection["terminal"]) == ("MPPT2", "PV2")
 
     revoke = {"revision_id": "rev-3", "action": "revoke", "replaces": "rev-2",
@@ -383,9 +381,9 @@ def test_explicit_supersede_and_revoke_take_effect_end_to_end(tmp_path, monkeypa
     revoked_plan = tools.prepare_plan(task["store"], task["task_id"], {"revisions": [revoke]})
     assert revoked_plan.invalidations == []
     assert {item["revision_id"]: item["status"] for item in revoked_plan.revisions}["rev-2"] == "revoked"
-    pipeline.extract(task["task_id"], {**task["config"], "revisions": [revoke]})
-    topology = pipeline.read_artifact(task["task_id"], "topology")
-    connection = topology["electrical_topology"]["string_connections"][0]
+    tools.extract(task["store"], task["task_id"], {**task["config"], "revisions": [revoke]})
+    topology = tools.read_artifact(task["store"], task["task_id"], "topology")
+    connection = topology["connection_observations"][0]
     assert connection["mppt"] is None and connection["terminal"] is None
 
 
@@ -398,7 +396,7 @@ def test_label_route_and_module_revisions_roundtrip_without_false_invalidation(t
          "string_id": "Q1-09", "bbox": [34.0, 32.4, 66.0, 43.4],
          "label_text": "Q1-09(2)", "basis": "visible original evidence"},
     )
-    pipeline.extract(task["task_id"], {**task["config"], "revisions": [label]})
+    tools.extract(task["store"], task["task_id"], {**task["config"], "revisions": [label]})
     assert tools.prepare_plan(task["store"], task["task_id"]).invalidations == []
     route = _revision(
         "rev-route", "route",
@@ -406,10 +404,10 @@ def test_label_route_and_module_revisions_roundtrip_without_false_invalidation(t
         {"type": "route", "region_id": "P1-R1", "route_id": task["route_id"],
          "ordered_module_ids": ["P1-Q1", "P1-Q0"], "basis": "visible original evidence"},
     )
-    pipeline.extract(task["task_id"], {**task["config"], "revisions": [route]})
+    tools.extract(task["store"], task["task_id"], {**task["config"], "revisions": [route]})
     plan = tools.prepare_plan(task["store"], task["task_id"])
     assert plan.invalidations == []
-    topology = pipeline.read_artifact(task["task_id"], "topology")
+    topology = tools.read_artifact(task["store"], task["task_id"], "topology")
     assert topology["strings"][0]["string_id"] == "Q1-09"
     assert topology["strings"][0]["ordered_module_ids"] == ["P1-Q1", "P1-Q0"]
 
@@ -420,9 +418,9 @@ def test_label_route_and_module_revisions_roundtrip_without_false_invalidation(t
          "module_updates": [{"module_id": "P1-Q0", "center": [42.0, 45.0]}],
          "basis": "visible original evidence"},
     )
-    pipeline.extract(task["task_id"], {**task["config"], "revisions": [module]})
+    tools.extract(task["store"], task["task_id"], {**task["config"], "revisions": [module]})
     assert tools.prepare_plan(task["store"], task["task_id"]).invalidations == []
-    manifest = pipeline.read_artifact(task["task_id"], "manifest")
+    manifest = tools.read_artifact(task["store"], task["task_id"], "manifest")
     changed = next(item for item in manifest["inventory"]["modules"] if item["module_id"] == "P1-Q0")
     assert changed["center"] == [42.0, 45.0]
 
@@ -441,7 +439,7 @@ def test_artifact_binding_uses_previous_base_and_current_dependencies(tmp_path, 
                  "base_digest": fingerprint(1), "change": {"value": 1}}
     config = task["config"]
     config["parameters"]["view"]["label"]["match_distance_pt"] = 14
-    result = pipeline.extract(task["task_id"], {**config, "revisions": [proposal, dependent]})
+    result = tools.extract(task["store"], task["task_id"], {**config, "revisions": [proposal, dependent]})
     assert not result.get("invalidations")
     plan = tools.prepare_plan(task["store"], task["task_id"])
     assert not plan.invalidations
@@ -457,5 +455,23 @@ def test_artifact_binding_uses_previous_base_and_current_dependencies(tmp_path, 
         tools.prepare_plan(task["store"], task["task_id"], {
             "revisions": [{**proposal, "target": {**target, "role": "region", "path": ["../outside"]}}]})
     revoked = {"revision_id": "undo", "action": "revoke", "replaces": "count"}
-    assert not pipeline.extract(task["task_id"], {"revisions": [revoked]}).get("invalidations")
+    assert not tools.extract(task["store"], task["task_id"], {"revisions": [revoked]}).get("invalidations")
     assert tools.prepare_plan(task["store"], task["task_id"]).revisions[1]["status"] == "revoked"
+
+
+def test_module_uid_revision_resolves_observation_and_rejects_mixed_identity(tmp_path, monkeypatch):
+    task = _task_workspace(tmp_path, monkeypatch)
+    store, task_id = task["store"], task["task_id"]
+    module = task["topology"]["modules"]["P1-Q0"]
+    uid = module["module_uid"]
+    target = {"kind": "module", "region_id": "P1-R1", "module_uid": uid}
+    change = {"type": "route", "region_id": "P1-R1", "route_id": task["route_id"],
+              "module_updates": [{"module_uid": uid, "original_code": "L03"}],
+              "source_ref": task["view_ref"], "basis": "original module label"}
+    revision = _revision("module-label", "module", target, change)
+    with pytest.raises(ValueError, match="Module target"):
+        tools.prepare_plan(store, task_id, {"revisions": [{**revision, "target": {**target, "module_id": "P1-Q1"}}]})
+    tools.extract(store, task_id, {"revisions": [revision]})
+    updated = tools.read_artifact(store, task_id, "topology")["modules"]["P1-Q0"]
+    assert (updated["module_uid"], updated["original_code"]) == (uid, "L03")
+    assert not tools.prepare_plan(store, task_id).invalidations

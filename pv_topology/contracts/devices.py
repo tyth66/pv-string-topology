@@ -39,10 +39,12 @@ def build_devices(work, manifest, strings, drawing, issue, reviews):
     inventory = {}
     by_code = defaultdict(list)
     source = manifest["source"]
-    connections = work["electrical_topology"]["string_connections"]
+    connections = work["connection_observations"]
 
     unknown_parent = {}
     identities = set()
+    usage_conflicts = set()
+    usage_conflict_reason = "同一端子同时存在占用和未接入证据"
     groups = {
         row["group_id"]: row["inverter_id"] for row in source.get("inverter_groups", []) if row.get("inverter_id")
     }
@@ -69,8 +71,11 @@ def build_devices(work, manifest, strings, drawing, issue, reviews):
         device = inventory[path]
         if evidence not in device["evidence_uids"]:
             device["evidence_uids"].append(evidence)
-        if usage != "unknown" and device["usage_status"] == "unknown":
-            device["usage_status"] = usage
+        if usage != "unknown":
+            if level == "terminal" and device["usage_status"] not in ("unknown", usage):
+                usage_conflicts.add(path)
+            elif device["usage_status"] == "unknown":
+                device["usage_status"] = usage
 
     paths_by_key = {}
     observations = source.get("device_inventory", [])
@@ -145,6 +150,9 @@ def build_devices(work, manifest, strings, drawing, issue, reviews):
             if field == kind:
                 anchor = ref
             add(path, anchor or ref, usage, anchor=anchor)
+            if field == "terminal" and row.get("usage_source_ref"):
+                evidence = drawing.observe(row["usage_source_ref"], f"组串编号栏标记 {row['usage_marker']}，端子未接入")
+                inventory[path]["evidence_uids"].append(evidence)
 
     scopes = defaultdict(list)
     for path, device in inventory.items():
@@ -211,14 +219,15 @@ def build_devices(work, manifest, strings, drawing, issue, reviews):
                 issue("terminal_assignment_conflict", device, "assignment", "同一端子存在多条组串记录")
     for path, links_for_device in owners.items():
         device = inventory[path]
-        if len(path) == 3 and (len(links_for_device) > 1 or device["usage_status"] == "unused"):
-            reason = "同一输入端子的占用记录冲突"
-            issue("terminal_assignment_conflict", device, "assignment", reason)
+        if len(path) == 3 and device["usage_status"] == "unused":
+            usage_conflicts.add(path)
+        if path in usage_conflicts or len(path) == 3 and len(links_for_device) > 1:
+            reason = usage_conflict_reason if path in usage_conflicts else "同一输入端子的占用记录冲突"
+            if path not in usage_conflicts:
+                issue("terminal_assignment_conflict", device, "assignment", reason)
             for link in links_for_device:
                 link["terminal"].update(target_uid=None, status="unresolved", basis=reason, candidates=[device["uid"]])
-            device["usage_status"] = "unknown" if device["usage_status"] == "unused" else "used"
-        else:
-            device["usage_status"] = "used"
+        device["usage_status"] = "used"
     for link in links:
         for field in LEVELS:
             target = link[field]
@@ -228,7 +237,10 @@ def build_devices(work, manifest, strings, drawing, issue, reviews):
     devices = {level + "s": [] for level in LEVELS}
     for path, device in sorted(inventory.items(), key=lambda item: -len(item[0])):
         devices[LEVELS[len(path) - 1] + "s"].append(device)
-        if device["usage_status"] == "unknown":
+        if path in usage_conflicts:
+            device["usage_status"] = "unknown"
+            issue("terminal_assignment_conflict", device, "assignment", usage_conflict_reason)
+        elif device["usage_status"] == "unknown":
             issue("device_usage_unknown", device, "usage_status", "图纸缺少明确占用或空闲依据")
         if len(path) > 1:
             if path in unknown_parent:

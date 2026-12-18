@@ -4,11 +4,9 @@ CLI:
     .venv/bin/python -m pv_topology.evaluation.topology_eval predicted.json truth.json \
         [--module-map map.json] [--tolerance 5]
 
-Predicted input is the topology.json written by pv_topology.topology.compile:
-    modules: mapping module_id -> {"center", "bbox", "polygon"}
-    strings: list of {"string_id", "member_ids", "ordered_module_ids", "edges"}
-    electrical_topology.string_connections: list of {"string_id", "inverter_id",
-        "mppt", "terminal", "*_status"}
+Accepts a verified five-file 2.0 bundle, its UID topology, or compiler records.
+For multiple coordinate frames provide coordinate_frame_uid on truth modules
+or an explicit module map. Predictions require UID series and device relations.
 
 Independent benchmark ("truth") input:
     {
@@ -34,7 +32,8 @@ Conventions:
 - Module matching is one-to-one: an explicit module_map (predicted id ->
   truth id) replaces geometry, otherwise nearest centers within
   module_tolerance are matched greedily.
-- Every ratio and F1 is 0.0 when its denominator is zero.
+- complete_strings excludes incomplete truth paths and returns null for no
+  eligible truth. Legacy ratios and F1 use 0.0 for an empty denominator.
 - Strings are matched one-to-one greedily by mapped member overlap (largest
   overlap first, then smallest size difference); only overlapping pairs match.
 - member_* scores compare the mapped predicted member set with the truth set;
@@ -75,6 +74,8 @@ import json
 import math
 import sys
 from pathlib import Path
+
+from pv_topology.evaluation.relations import scoring_records
 
 FIELDS = ("inverter_id", "mppt", "terminal")
 STATUS_FIELDS = {
@@ -121,7 +122,7 @@ def _truth_modules(truth):
     return modules, sorted(duplicates)
 
 
-def _match_modules(predicted_centers, truth_centers, module_map, module_tolerance):
+def _match_modules(predicted_centers, truth_centers, module_map, module_tolerance, predicted_frames, truth_frames):
     mapping, used_truth = {}, set()
     if module_map is not None:
         for predicted_id, truth_id in sorted(module_map.items()):
@@ -132,6 +133,8 @@ def _match_modules(predicted_centers, truth_centers, module_map, module_toleranc
     candidates = []
     for predicted_id, (px, py) in predicted_centers.items():
         for truth_id, (tx, ty) in truth_centers.items():
+            if truth_frames.get(truth_id) and predicted_frames.get(predicted_id) != truth_frames[truth_id]:
+                continue
             distance = math.hypot(px - tx, py - ty)
             if distance <= module_tolerance:
                 candidates.append((distance, predicted_id, truth_id))
@@ -208,12 +211,13 @@ def _pair_strings(predicted_members, truth_members):
 
 def prediction_status(topology):
     """Count predicted field states without consulting any truth input."""
+    return _prediction_status(scoring_records(topology))
+
+
+def _prediction_status(topology):
     strings = topology.get("strings") or []
     module_ids = set(topology.get("modules") or {})
-    connections = {}
-    electrical = topology.get("electrical_topology") or {}
-    for connection in electrical.get("string_connections") or []:
-        connections[connection["string_id"]] = connection
+    connections = {row["string_id"]: row for row in topology["connection_observations"]}
     fields = {name: {state: 0 for state in STATES} for name in FIELDS}
     for string in strings:
         connection = connections.get(string["string_id"], {})
@@ -229,11 +233,20 @@ def prediction_status(topology):
 
 def evaluate_topology(predicted, truth, *, module_map=None, module_tolerance=5.0):
     """Score predicted topology against the independent benchmark; see the module docstring."""
+    return score_records(scoring_records(predicted), truth, module_map=module_map, module_tolerance=module_tolerance)
+
+
+def score_records(predicted, truth, *, module_map=None, module_tolerance=5.0):
     predicted_modules = predicted.get("modules") or {}
     truth_modules, duplicate_ids = _truth_modules(truth)
     predicted_centers = _centers(predicted_modules)
     truth_centers = _centers(truth_modules)
-    mapping = _match_modules(predicted_centers, truth_centers, module_map, module_tolerance)
+    predicted_frames = {key: row.get("coordinate_frame_uid") for key, row in predicted_modules.items()}
+    truth_frames = {key: row.get("coordinate_frame_uid") for key, row in truth_modules.items()}
+    if module_map is None and len(set(predicted_frames.values())) > 1 and not all(truth_frames.values()):
+        raise ValueError("Multi-frame scoring needs truth coordinate_frame_uid or an explicit module map")
+    mapping = _match_modules(predicted_centers, truth_centers, module_map, module_tolerance,
+                             predicted_frames, truth_frames)
     truth_ids = set(truth_modules)
     duplicate_id_set = set(duplicate_ids)
 
@@ -290,10 +303,7 @@ def evaluate_topology(predicted, truth, *, module_map=None, module_tolerance=5.0
     edge_predicted = sum(len(predicted_edges[predicted_index]) for predicted_index, _ in pairs)
     edge_truth = sum(len(truth_edges[truth_index]) for _, truth_index in pairs)
 
-    connections = {}
-    electrical = predicted.get("electrical_topology") or {}
-    for connection in electrical.get("string_connections") or []:
-        connections[connection["string_id"]] = connection
+    connections = {row["string_id"]: row for row in predicted["connection_observations"]}
     field_counts = {name: {"correct": 0, "incorrect": 0, "missing": 0} for name in FIELDS}
     for predicted_index, truth_index in pairs:
         connection = connections.get(predicted_strings[predicted_index]["string_id"], {})
@@ -374,6 +384,38 @@ def evaluate_topology(predicted, truth, *, module_map=None, module_tolerance=5.0
     full_edge_predicted = sum(len(edges) for edges in predicted_local_edges)
     full_edge_precision = _ratio(edge_correct, full_edge_predicted)
     full_edge_recall = _ratio(edge_correct, full_edge_truth)
+    eligible = set()
+    for i, clean in enumerate(truth_clean):
+        if not clean or len(truth_edges[i]) != len(truth_members[i]) - 1:
+            continue
+        adjacency = {m: set() for m in truth_members[i]}
+        for first, second in truth_edges[i]:
+            if first not in adjacency or second not in adjacency:
+                break
+            adjacency[first].add(second)
+            adjacency[second].add(first)
+        else:
+            if any(len(neighbors) > 2 for neighbors in adjacency.values()):
+                continue
+            pending, visited = [next(iter(adjacency))], set()
+            while pending:
+                current = pending.pop()
+                visited.add(current)
+                pending.extend(adjacency[current] - visited)
+            if len(visited) == len(adjacency):
+                eligible.add(i)
+    complete = 0
+    for p, t in pairs:
+        if (t not in eligible or not predicted_clean[p] or predicted_members[p] != truth_members[t]
+                or predicted_edges[p] != truth_edges[t] or len(predicted_local_edges[p]) != len(truth_edges[t])):
+            continue
+        candidate = predicted_strings[p]
+        if candidate.get("order_confirmed") is False:
+            continue
+        link = connections.get(candidate["string_id"], {})
+        if all(link.get(STATUS_FIELDS[k]) in ("confirmed", "inferred")
+               and link.get(k) == truth_strings[t][k] for k in FIELDS if truth_strings[t].get(k) is not None):
+            complete += 1
     return {
         "modules": {
             "predicted": len(predicted_modules),
@@ -416,7 +458,7 @@ def evaluate_topology(predicted, truth, *, module_map=None, module_tolerance=5.0
             "unresolved_strings": unresolved,
             "unresolved_ratio": _ratio(unresolved, len(predicted_strings)),
         },
-        "prediction_status": prediction_status(predicted),
+        "prediction_status": _prediction_status(predicted),
         "full_truth": {
             "strings": {
                 "truth": len(truth_strings),
@@ -438,6 +480,8 @@ def evaluate_topology(predicted, truth, *, module_map=None, module_tolerance=5.0
             },
             "fields": full_fields,
         },
+        "complete_strings": {"correct": complete, "eligible": len(eligible),
+                             "ratio": complete / len(eligible) if eligible else None},
         "parameters": {
             "module_tolerance": module_tolerance,
             "module_mapping": "explicit" if module_map is not None else "geometry",
@@ -451,13 +495,18 @@ def _read_json(path):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Score predicted topology against an independent benchmark.")
-    parser.add_argument("predicted", help="predicted topology.json")
+    parser.add_argument("predicted", help="published 2.0 directory or predicted topology.json")
     parser.add_argument("truth", help="independent benchmark JSON")
     parser.add_argument("--module-map", help="JSON object mapping predicted module ids to truth module ids")
     parser.add_argument("--tolerance", type=float, default=5.0,
                         help="maximum center distance for geometry matching (default: 5.0)")
     args = parser.parse_args(argv)
-    predicted = _read_json(args.predicted)
+    path = Path(args.predicted)
+    if path.is_dir():
+        from pv_topology.contracts.bundle import read_delivery_directory
+        predicted = read_delivery_directory(path).topology
+    else:
+        predicted = _read_json(path)
     truth = _read_json(args.truth)
     module_map = _read_json(args.module_map) if args.module_map else None
     report = evaluate_topology(predicted, truth, module_map=module_map, module_tolerance=args.tolerance)

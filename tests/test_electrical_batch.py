@@ -72,7 +72,7 @@ def _files(directory):
 
 def _connections(store, task):
     topology = tools.read_artifact(store, task, "topology")
-    return {item["string_id"]: item for item in topology["electrical_topology"]["string_connections"]}
+    return {item["string_id"]: item for item in topology["connection_observations"]}
 
 
 def test_batch_expands_to_single_electrical_and_preserves_other_fields():
@@ -286,7 +286,7 @@ def test_full_mcp_batch_and_unresolved_group_guard(tmp_path):
             assert result["status"] == "completed"
             topology = await call("read_artifact", task_id=task, role="topology")
             connections = {item["string_id"]: item
-                           for item in topology["electrical_topology"]["string_connections"]}
+                           for item in topology["connection_observations"]}
             assert [(connections[sid]["inverter_id"], connections[sid]["mppt"], connections[sid]["terminal"])
                     for sid in ("Q1-01", "Q1-02")] == [
                 ("INV-A", "MPPT1", "PV1"), ("INV-A", "MPPT2", "PV2")]

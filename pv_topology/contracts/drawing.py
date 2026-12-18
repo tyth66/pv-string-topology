@@ -15,10 +15,22 @@ def uid(kind, *identity):
     return kind + "_" + hashlib.sha256(encode(identity)).hexdigest()[:32]
 
 
+def module_uid(unit_id, ref):
+    """Keep the original observation identity through renames and geometry corrections."""
+    return uid("module", unit_id, ref.get("entity_handles") or ref.get("seqnos"), ref["bbox"])
+
+
 def assessment(confirmed, basis, refs, method="observed"):
     return dict(
         status="confirmed" if confirmed else "unresolved", method=method, basis=basis, evidence_uids=sorted(set(refs))
     )
+
+
+def module_polygon(module, region, page_height):
+    points = module["polygon"]
+    if page_height is not None:
+        points = [[x - region.get("offset_x_pt", 0), page_height - y] for x, y in points]
+    return points[:-1] if points[0] == points[-1] else points
 
 
 def transform_points(matrix, points):
@@ -268,12 +280,9 @@ class Drawing:
     def geometry(self, module):
         ref = module["source_ref"]
         frame = self.frames[self.locate(ref)]
-        points = module["polygon"]
-        if frame["type"] == "pdf_display":
-            region = self.regions.get(ref.get("region_id"), {})
-            height = region.get("page_height_pt", frame["bounds"][3])
-            points = [[x - region.get("offset_x_pt", 0), height - y] for x, y in points]
-        return self.device_geometry(ref, points)
+        region = self.regions.get(ref.get("region_id"), {})
+        height = region.get("page_height_pt", frame["bounds"][3]) if frame["type"] == "pdf_display" else None
+        return self.device_geometry(ref, module_polygon(module, region, height))
 
     def device_geometry(self, ref, points):
         frame = self.frames[self.locate(ref)]

@@ -2,7 +2,7 @@ import unittest
 
 from pv_topology.topology.corrections import apply_geometry, correct_rows, update_changes
 from pv_topology.topology.merge import merge_manifests
-from pv_topology.topology.compile import _POLARITY_HINTS, compile_manifest
+from pv_topology.topology.compile import compile_manifest
 from pv_topology.extract.access.region import apply_region_access
 from pv_topology.topology.checks import collect_issues
 
@@ -75,7 +75,7 @@ def issues_manifest():
         "labels": [{"string_id": "A-01", "group_id": "A", "expected_count": 3, "label_text": "A-01(3)",
                     "electrical_assignment": {"mppt": "MPPT1", "terminal": "PV1"}},
                    {"string_id": "A-02", "group_id": "A", "expected_count": 2, "label_text": "A-02(2)",
-                    "electrical_assignment": {"mppt": "MPPT2", "terminal": "PV1"}},
+                    "electrical_assignment": {"mppt": "MPPT1", "terminal": "PV1"}},
                    {"string_id": "12NB1-01", "group_id": "12NB1", "label_text": "12NB1-01"},
                    {"string_id": "D-01", "group_id": "D", "label_text": "D-01"},
                    {"string_id": "C-01", "group_id": "C", "label_text": "C-01"}],
@@ -143,10 +143,7 @@ class CompileTests(unittest.TestCase):
         topology = compile_manifest(grid_manifest())
         self.assertEqual(topology["summary"], {"module_count": 4, "assigned_module_count": 4,
                                                 "string_count": 2, "series_edge_count": 2,
-                                                "strings_with_inverter": 2, "strings_with_mppt": 2,
-                                                "polarity": {"verified": 0, "inferred": 0, "unknown": 2},
-                                                "polarity_review": {"missing": 2, "scope": [],
-                                                                    "hint": _POLARITY_HINTS["other"]}})
+                                                "strings_with_inverter": 2, "strings_with_mppt": 2})
         strings = {row["string_id"]: row for row in topology["strings"]}
         self.assertEqual(strings["A-01"]["ordered_module_ids"], ["R01C01", "R01C02"])
         self.assertEqual(strings["A-02"]["ordered_module_ids"], ["R01C03", "R01C04"])
@@ -156,12 +153,9 @@ class CompileTests(unittest.TestCase):
 
     def test_electrical_layer_uses_group_and_assignment(self):
         topology = compile_manifest(grid_manifest())
-        graph = topology["electrical_topology"]
-        self.assertEqual(graph["inverters"], [{"inverter_id": "INV-A"}])
-        self.assertEqual(graph["mppts"], [{"inverter_id": "INV-A", "mppt": "MPPT1"}])
-        self.assertEqual(graph["mppts_scope"], "mppts_referenced_by_string_connections")
+        connections = topology["connection_observations"]
         self.assertEqual([(row["string_id"], row["mppt"], row["terminal"])
-                          for row in graph["string_connections"]],
+                          for row in connections],
                          [("A-01", "MPPT1", "PV1"), ("A-02", "MPPT1", "PV2")])
 
     def test_mppt_inventory_scope_keeps_unconnected_mppts_without_adding_connections(self):
@@ -174,10 +168,8 @@ class CompileTests(unittest.TestCase):
         self.assertEqual(topology["source"]["mppt_inventory_scope"],
                          "all_access_table_mppts_including_unconnected")
         self.assertEqual(len(topology["source"]["mppt_inventory"]), 2)
-        graph = topology["electrical_topology"]
-        self.assertEqual(graph["mppts_scope"], "mppts_referenced_by_string_connections")
-        self.assertEqual(graph["mppts"], [{"inverter_id": "INV-A", "mppt": "MPPT1"}])
-        self.assertEqual(len(graph["string_connections"]), 2)
+        connections = topology["connection_observations"]
+        self.assertEqual(len(connections), 2)
         self.assertEqual(sum(len(item["edges"]) for item in topology["strings"]), 2)
 
     def test_membership_only_has_no_series_edges(self):
@@ -208,7 +200,7 @@ class CompileTests(unittest.TestCase):
         self.assertEqual(string["missing_module_ids"], ["R01C03"])
         self.assertEqual(string["edges"], [["R01C01", "R01C02"]])
         self.assertEqual(string["route_id"], "R-07")
-        self.assertEqual(string["direction_basis"], "canonical")
+        self.assertNotIn("direction_basis", string)
         self.assertEqual(topology["modules"]["R01C04"]["series_index"], 3)
         gap = next(item for item in topology["unresolved"] if item["type"] == "path_gap")
         self.assertEqual(gap["module_ids"], ["R01C03"])
@@ -241,7 +233,7 @@ class CompileTests(unittest.TestCase):
             "routes": [{"string_id": "A-01", "status": "traced", "ordered_module_ids": ["M1", "M2"]}],
             "unresolved": [],
         }
-        row = compile_manifest(manifest)["electrical_topology"]["string_connections"][0]
+        row = compile_manifest(manifest)["connection_observations"][0]
         self.assertEqual(row["inverter_id"], "INV-A")
         self.assertEqual((row["inverter_status"], row["inverter_basis"]), ("confirmed", "access_table"))
         self.assertEqual((row["mppt"], row["mppt_status"], row["mppt_basis"]), ("MPPT1", "confirmed", "access_table"))
@@ -260,7 +252,7 @@ class CompileTests(unittest.TestCase):
                         "routes": [{"string_id": "12NB1-01", "status": "traced",
                                     "ordered_module_ids": ["M1", "M2"]}],
                         "unresolved": []}
-            row = compile_manifest(manifest)["electrical_topology"]["string_connections"][0]
+            row = compile_manifest(manifest)["connection_observations"][0]
             self.assertEqual((row["inverter_id"], row["inverter_status"], row["inverter_basis"]), expected)
             self.assertEqual((row["mppt_status"], row["terminal_status"]), ("unresolved", "unresolved"))
 
@@ -281,9 +273,9 @@ class CompileTests(unittest.TestCase):
         topology = compile_manifest(manifest)
         string = topology["strings"][0]
         self.assertEqual(string["route_id"], "R-11")
-        self.assertEqual(string["direction_basis"], "canonical")
+        self.assertNotIn("direction_basis", string)
         self.assertEqual(len(string["source_refs"]), 2)
-        self.assertEqual(topology["electrical_topology"]["string_connections"][0]["route_id"], "R-11")
+        self.assertEqual(topology["connection_observations"][0]["route_id"], "R-11")
         self.assertEqual(collect_issues(topology, manifest), [])
 
 
@@ -294,9 +286,9 @@ class ChecksTests(unittest.TestCase):
         issues = collect_issues(topology, manifest)
         self.assertEqual({issue["type"] for issue in issues},
                          {"unit_failed", "missing_label", "missing_route", "count_mismatch", "membership_only",
-                          "unassigned_module", "terminal_conflict", "inferred_inverter", "missing_inverter",
+                          "module_membership_unresolved", "terminal_conflict", "inferred_inverter", "missing_inverter",
                           "missing_mppt", "missing_terminal"})
-        self.assertEqual([issue["module_ids"] for issue in issues if issue["type"] == "unassigned_module"],
+        self.assertEqual([issue["module_ids"] for issue in issues if issue["type"] == "module_membership_unresolved"],
                          [["M0"]])
         count = next(issue for issue in issues if issue["type"] == "count_mismatch")
         self.assertEqual((count["string_id"], count["declared_module_count"], count["module_count"]), ("A-01", 3, 2))
@@ -342,7 +334,7 @@ class ChecksTests(unittest.TestCase):
         published = manifest([{"group_id": "A", "inverter_id": "INV-A", "source_refs": [{"page": 2}]}])
         topology = compile_manifest(published)
         self.assertIn("terminal_conflict", {issue["type"] for issue in collect_issues(topology, published)})
-        for connection in topology["electrical_topology"]["string_connections"]:
+        for connection in topology["connection_observations"]:
             self.assertIsNone(connection["terminal"])
             self.assertEqual(connection["terminal_candidate"], "PV1")
             self.assertEqual(connection["terminal_status"], "unresolved")
@@ -359,51 +351,18 @@ class ChecksTests(unittest.TestCase):
                             "source_ref": {"region_id": "P7-R1"}}],
                 "unresolved": [],
             }
-        cases = [("verified_polarity", set(), {"verified": 1, "inferred": 0, "unknown": 0}),
-                 ("inferred_polarity", {"inferred_polarity"}, {"verified": 0, "inferred": 1, "unknown": 0}),
-                 ("canonical", set(), {"verified": 0, "inferred": 0, "unknown": 1}),
-                 (None, set(), {"verified": 0, "inferred": 0, "unknown": 1})]
-        for direction_basis, expected, rollup in cases:
-            with self.subTest(direction_basis=direction_basis):
-                topology = compile_manifest(manifest(direction_basis))
-                self.assertEqual(topology["summary"]["polarity"], rollup)
-                issues = collect_issues(topology, manifest(direction_basis))
-                self.assertEqual({issue["type"] for issue in issues} & {"inferred_polarity", "unverified_polarity"},
-                                 expected)
-        inferred = next(issue for issue in collect_issues(compile_manifest(manifest("inferred_polarity")),
-                                                          manifest("inferred_polarity"))
-                        if issue["type"] == "inferred_polarity")
-        self.assertEqual((inferred["string_id"], inferred["route_id"], inferred["region_id"],
-                          inferred["direction_basis"]), ("A-01", "R-02", "P7-R1", "inferred_polarity"))
-        verified = {issue["type"] for issue in collect_issues(compile_manifest(manifest("verified_polarity")),
-                                                              manifest("verified_polarity"))}
-        self.assertIn("missing_terminal", verified)
-        self.assertNotIn("inferred_polarity", verified)
-        self.assertIsNone(compile_manifest(manifest("inferred_polarity"))["summary"]["polarity_review"])
-        review = compile_manifest(manifest("canonical"))["summary"]["polarity_review"]
-        self.assertEqual((review["missing"], review["scope"]), (1, ["P7-R1"]))
-
-    def test_unknown_cad_polarity_points_back_to_terminal_blocks(self):
-        def manifest(coordinate_frame, direction_basis="canonical"):
-            return {
-                "source": {"name": "book.dxf", "coordinate_frame": coordinate_frame,
-                           "inverter_groups": [{"group_id": "A", "inverter_id": "INV-A"}]},
-                "inventory": {"type": "explicit", "modules": [{"module_id": "M1", "bbox": [0, 0, 1, 1]},
-                                                               {"module_id": "M2", "bbox": [2, 0, 3, 1]}]},
-                "labels": [{"string_id": "A-01", "group_id": "A", "expected_count": 2}],
-                "routes": [{"string_id": "A-01", "route_id": "R-02", "status": "traced",
-                            "ordered_module_ids": ["M1", "M2"], "direction_basis": direction_basis,
-                            "source_line_handle": "P", "source_ref": {"region_id": "arrays"}}],
-                "unresolved": [],
-            }
-        review = compile_manifest(manifest("drawing_xy"))["summary"]["polarity_review"]
-        self.assertEqual((review["missing"], review["scope"]), (1, ["arrays"]))
-        self.assertIn("terminal_blocks", review["hint"])
-        self.assertIsNone(compile_manifest(manifest("drawing_xy", "verified_polarity"))
-                          ["summary"]["polarity_review"])
+        for basis in ("verified_polarity", "inferred_polarity", "canonical", None):
+            with self.subTest(basis=basis):
+                data = manifest(basis)
+                topology = compile_manifest(data)
+                self.assertNotIn("polarity", topology["summary"])
+                self.assertNotIn("direction_basis", topology["strings"][0])
+                issues = {i["type"] for i in collect_issues(topology, data)}
+                self.assertNotIn("inferred_polarity", issues)
+                self.assertIn("missing_mppt", issues)
 
     def test_inferred_label_keeps_path_ownership_apart_from_confirmed_table_fields(self):
-        from pv_topology.interfaces.mcp_server import _filter_topology
+        from pv_topology.interfaces.operations import _filter_topology
         change = {"type": "label", "region_id": "wiring-1", "route_id": "R-1",
                   "string_id": "2NB03-15", "bbox": [1, 1, 2, 2], "status": "inferred",
                   "basis": "Only unmatched array string in the same-sheet table"}
@@ -428,7 +387,7 @@ class ChecksTests(unittest.TestCase):
         string, = topology["strings"]
         self.assertEqual((string["string_id"], string["label_status"], string["label_evidence"]),
                          ("2NB03-15", "inferred", change["basis"]))
-        connection, = topology["electrical_topology"]["string_connections"]
+        connection, = topology["connection_observations"]
         self.assertEqual((connection["inverter_status"], connection["mppt_status"],
                           connection["terminal_status"]), ("confirmed", "confirmed", "confirmed"))
         self.assertEqual((connection["label_status"], connection["label_evidence"]),
@@ -437,7 +396,7 @@ class ChecksTests(unittest.TestCase):
         self.assertEqual((single["labels"][0]["status"], single["labels"][0]["evidence"]),
                          ("inferred", change["basis"]))
         self.assertEqual(single["strings"][0]["label_status"], "inferred")
-        self.assertEqual(single["electrical_topology"]["string_connections"][0]["label_status"], "inferred")
+        self.assertEqual(single["connection_observations"][0]["label_status"], "inferred")
         self.assertNotIn("missing_label", {item["type"] for item in topology["unresolved"]})
 
     def test_label_status_requires_basis_and_keeps_legacy_calls(self):
@@ -505,7 +464,7 @@ class ChecksTests(unittest.TestCase):
         apply_region_access(manifest, [table])
         topology = compile_manifest(manifest)
         connections = {item["string_id"]: item
-                       for item in topology["electrical_topology"]["string_connections"]}
+                       for item in topology["connection_observations"]}
         corrected = connections["G1-01"]
         self.assertEqual((corrected["inverter_id"], corrected["mppt"], corrected["terminal"]),
                          ("G1", "MPPT1", "PV02"))
@@ -541,8 +500,7 @@ class ChecksTests(unittest.TestCase):
         manifest = access_correction_manifest()
         correct_rows([table], update_changes([], [change], []))
         apply_region_access(manifest, [table])
-        connection = next(item for item in compile_manifest(manifest)["electrical_topology"]
-                          ["string_connections"] if item["string_id"] == "G1-02")
+        connection = next(item for item in compile_manifest(manifest)["connection_observations"] if item["string_id"] == "G1-02")
         self.assertEqual((connection["mppt"], connection["mppt_status"], connection["mppt_basis"]),
                          ("MPPT4", "inferred", "access_row_inferred"))
         self.assertEqual((connection["inverter_status"], connection["terminal_status"]),
@@ -552,8 +510,7 @@ class ChecksTests(unittest.TestCase):
         legacy_manifest = access_correction_manifest()
         correct_rows([legacy], update_changes([], [{**change, "status": None}], []))
         apply_region_access(legacy_manifest, [legacy])
-        legacy_connection = next(item for item in compile_manifest(legacy_manifest)["electrical_topology"]
-                                 ["string_connections"] if item["string_id"] == "G1-02")
+        legacy_connection = next(item for item in compile_manifest(legacy_manifest)["connection_observations"] if item["string_id"] == "G1-02")
         self.assertEqual((legacy_connection["mppt"], legacy_connection["mppt_status"],
                           legacy_connection["mppt_basis"]), ("MPPT4", "confirmed", "access_table"))
 

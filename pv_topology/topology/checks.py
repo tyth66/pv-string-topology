@@ -7,7 +7,7 @@ from copy import deepcopy
 import hashlib
 from typing import TYPE_CHECKING
 
-from pv_topology.topology.compile import _ordered_ids, polarity_state
+from pv_topology.topology.compile import _ordered_ids
 from pv_topology.topology.string_identity import derive_string_uid
 
 if TYPE_CHECKING:
@@ -137,7 +137,7 @@ def _unassigned_issues(topology, manifest, *, claims=None):
     if not module_ids:
         return []
     source_refs = [modules[mid].get("source_ref") for mid in module_ids if modules[mid].get("source_ref")]
-    return [{"type": "unassigned_module",
+    return [{"type": "module_membership_unresolved",
              "description": f"{len(module_ids)} component(s) belong to no string.",
              "module_ids": module_ids, "source_refs": source_refs}]
 
@@ -200,11 +200,10 @@ def _consistency_issues(topology, manifest):
 
 def _terminal_issues(topology):
     uses = defaultdict(list)
-    local = (topology.get("source") or {}).get("delivery_schema") == "2.0"
-    for row in (topology.get("electrical_topology") or {}).get("string_connections") or []:
+    for row in topology["connection_observations"]:
         terminal = row.get("terminal_candidate", row.get("terminal"))
         if terminal is not None and row.get("inverter_status") == "confirmed":
-            parent = row.get("mppt") if local and row.get("mppt_status") == "confirmed" else None
+            parent = row.get("mppt") if row.get("mppt_status") == "confirmed" else None
             uses[(row.get("inverter_id"), parent, terminal)].append(row)
     issues = []
     for (inverter, _, terminal), rows in uses.items():
@@ -240,30 +239,8 @@ def _connection_electrical_issues(row):
 
 def _electrical_issues(topology):
     issues = []
-    for row in (topology.get("electrical_topology") or {}).get("string_connections") or []:
+    for row in topology["connection_observations"]:
         issues.extend(_connection_electrical_issues(row))
-    return issues
-
-
-def _string_polarity_issues(string):
-    """Report inferred string-end DC polarity that still needs the source pair confirmed.
-
-    An unmarked drawing stays a reasonable unknown: it is counted in the topology summary, not
-    raised per string, so it neither blocks completion nor adds exemptions for every string.
-    """
-    if not string.get("ordered_module_ids") or polarity_state(string) != "inferred":
-        return []
-    return [{"type": "inferred_polarity", "string_id": string["string_id"],
-             "route_id": string.get("route_id"), "region_id": string.get("region_id"),
-             "source_ref": string.get("source_ref"), "direction_basis": string.get("direction_basis"),
-             "description": f"String {string['string_id']} polarity rests on an inferred "
-                            "positive/negative pair and needs the source pair confirmed."}]
-
-
-def _polarity_issues(topology):
-    issues = []
-    for string in topology.get("strings") or []:
-        issues.extend(_string_polarity_issues(string))
     return issues
 
 
@@ -276,7 +253,6 @@ def _collect_issues_uncached(topology, manifest):
     issues.extend(_consistency_issues(topology, manifest))
     issues.extend(_terminal_issues(topology))
     issues.extend(_electrical_issues(topology))
-    issues.extend(_polarity_issues(topology))
     return issues
 
 
@@ -326,7 +302,7 @@ def _build_string_checks(dependencies):
     string = dependencies["string"]
     connection = dependencies["connection"]
     result = {"path_route": [], "path_string": [], "count": [], "consistency": [],
-              "electrical": [], "polarity": []}
+              "electrical": []}
     if label is not None:
         result["path_route"] = _string_path_route_issues(label["string_id"], label, route)
     if string is not None:
@@ -336,7 +312,6 @@ def _build_string_checks(dependencies):
             string, dependencies["raw_path"]["ordered"], dependencies["raw_path"]["members"],
             set(dependencies["shared"]), dependencies["modules"],
         )
-        result["polarity"] = _string_polarity_issues(string)
     if connection is not None:
         result["electrical"] = _connection_electrical_issues(connection)
     return result
@@ -344,7 +319,7 @@ def _build_string_checks(dependencies):
 
 def _collect_issues_cached(topology, manifest, cache):
     strings = topology.get("strings") or []
-    connections = (topology.get("electrical_topology") or {}).get("string_connections") or []
+    connections = topology["connection_observations"]
     modules = topology.get("modules") or {}
     labels = {label["string_id"]: label for label in manifest.get("labels") or [] if label.get("string_id")}
     routes = {route["string_id"]: route for route in manifest.get("routes") or [] if route.get("string_id")}
@@ -370,7 +345,7 @@ def _collect_issues_cached(topology, manifest, cache):
         )
         result = cache.compute(
             _check_node_name(identity), dependencies,
-            lambda dependencies=dependencies: _build_string_checks(dependencies), version=2,
+            lambda dependencies=dependencies: _build_string_checks(dependencies), version=3,
         )
         string_results.append(result)
         if sid is not None:
@@ -388,7 +363,7 @@ def _collect_issues_cached(topology, manifest, cache):
         )
         label_results[sid] = cache.compute(
             _check_node_name(identity), dependencies,
-            lambda dependencies=dependencies: _build_string_checks(dependencies), version=2,
+            lambda dependencies=dependencies: _build_string_checks(dependencies), version=3,
         )
     issues = _unresolved_issues(topology.get("unresolved"))
     issues.extend(_missing_label_issues(topology, manifest))
@@ -408,8 +383,6 @@ def _collect_issues_cached(topology, manifest, cache):
             issues.extend(result["electrical"])
     else:
         issues.extend(_electrical_issues(topology))
-    for result in string_results:
-        issues.extend(result["polarity"])
     return issues
 
 

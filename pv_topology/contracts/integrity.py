@@ -3,6 +3,7 @@
 from collections import Counter
 
 from .devices import LEVELS
+from .snapshot import series_edges
 
 
 def validate_references(bodies):
@@ -61,6 +62,7 @@ def validate_references(bodies):
         if claim["source"] != "external":
             check_evidence(claim)
     for issue in issues:
+        require(issue["status"] == "unresolved" and issue["reason"].strip(), "Unreviewed issue")
         require({issue["target_uid"], *issue["related_uids"], *issue["candidate_uids"]} <= ids, "Unknown issue target")
     gaps = {(i["target_uid"], i["field"]) for i in issues}
     for name in ("strings", "modules", "inverters"):
@@ -71,6 +73,8 @@ def validate_references(bodies):
         require(Counter(r["string_uid"] for r in relations[field]) == Counter(strings), f"Incomplete {field}")
     modules = {m["uid"] for m in topology["modules"]}
     assigned = set()
+    checked = unsupported = 0
+    verification = bodies["report"].get("reverse_check")
     for series in relations["series"]:
         members = series["module_uids"]
         require(
@@ -94,16 +98,48 @@ def validate_references(bodies):
                 and all(len(segment) > 1 for segment in segments),
                 "Invalid series segments",
             )
+        if "reverse_status" in series:
+            require(verification is not None and "edge_observations" in series,
+                    "Reverse check is missing from the delivery")
+        if "edge_observations" in series:
+            observations = series["edge_observations"]
+            require([row["module_uids"] for row in observations] == [list(pair) for pair in series_edges(series)],
+                    "Observations differ from series edges")
+            require(all(row["evidence_uids"] for row in observations), "Reverse check lacks confirmed edge evidence")
+            withheld = series.get("unresolved_edges", [])
+            if withheld:
+                pairs = [frozenset(edge["module_uids"]) for edge in withheld]
+                require(not order and len(pairs) == len(set(pairs))
+                        and all(len(edge["module_uids"]) == 2 and len(pair) == 2 and pair <= set(members)
+                                for edge, pair in zip(withheld, pairs))
+                        and not set(pairs).intersection(map(frozenset, series_edges(series))),
+                        "Invalid unresolved edges")
+            checked += len(observations) + len(withheld)
+            for row in observations + withheld:
+                if row["evidence_uids"]:
+                    check_evidence(row)
+                else:
+                    unsupported += 1
         for name in ("membership", "order"):
+            require(series[name]["status"] in ("confirmed", "unresolved"), "Pending series assessment")
             check_evidence(series[name])
             if series[name]["status"] != "confirmed":
                 require((series["uid"], name) in gaps, "Unexplained series gap")
 
+    if verification is not None:
+        outcomes = Counter(row.get("reverse_status") for row in relations["series"])
+        require(all("edge_observations" in row for row in relations["series"])
+                and verification["strings"] == len(strings)
+                and not verification["conflict"] and not verification["access_conflicts"]
+                and outcomes == Counter({k: verification[k] for k in ("supported", "conflict", "insufficient", "ambiguous")})
+                and checked == verification["checked_edges"] and unsupported == verification["unsupported_edges"],
+                "Reverse check does not cover the selected edges")
     require(all((mid, "membership") in gaps for mid in modules - assigned), "Missing module membership issue")
     device_ids = {level: {d["uid"] for d in topology[level + "s"]} for level in LEVELS}
 
     def check_target(row, field, level):
         target = row[field]
+        require(target["status"] in ("confirmed", "unresolved"), "Pending target")
         check_evidence(target)
         chosen = target["target_uid"]
         if target["status"] == "confirmed":

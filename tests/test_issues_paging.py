@@ -1,4 +1,5 @@
 import json
+from pv_topology.contracts import stamp_artifact
 from pathlib import Path
 import tempfile
 import unittest
@@ -6,7 +7,7 @@ import unittest
 from mcp import ClientSession
 from mcp.client.stdio import stdio_client
 
-from pv_topology.interfaces.mcp_server import ISSUES_PAGE_BUDGET, STRINGS_PAGE_BUDGET
+from pv_topology.interfaces.operations import ISSUES_PAGE_BUDGET, STRINGS_PAGE_BUDGET
 from _mcp_stdio import stdio_server_parameters
 
 TASK_ID = "0" * 31 + "1"
@@ -22,7 +23,7 @@ def issues_document():
         "issues": [
             {"type": "missing_terminal", "issue_id": "book-0001", "region_id": "P1-R1",
              "description": "terminal missing", "source_ref": references[0]},
-            {"type": "unassigned_module", "issue_id": "roof_layouts-17dd8e1bc21f4077",
+            {"type": "module_membership_unresolved", "issue_id": "roof_layouts-17dd8e1bc21f4077",
              "region_id": "roof_layouts", "question": "assign modules",
              "can_defer": True, "status": "open", "source_ref": references[0],
              "module_ids": list(range(4000)), "source_refs": references},
@@ -81,14 +82,14 @@ def topology_document():
         "summary": {"string_count": len(strings), "series_edge_count": 2 * len(strings)},
         "modules": {}, "labels": [],
         "strings": strings,
-        "electrical_topology": {"inverters": [], "mppts": [], "string_connections": connections},
+        "connection_observations": connections,
         "unresolved": [{"string_id": "S-0", "type": "missing_terminal", "issue_id": "book-0001"}],
     }
 
 
 class IssuesPagingTests(unittest.IsolatedAsyncioTestCase):
     async def test_issues_page_is_bounded_and_merges_back(self):
-        original = issues_document()
+        original = stamp_artifact("issues", issues_document())
         with tempfile.TemporaryDirectory() as work:
             result = Path(work) / "runs" / TASK_ID / "result"
             result.mkdir(parents=True)
@@ -143,7 +144,7 @@ class IssuesPagingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(topology.is_error)
 
     async def test_issue_group_reads_one_root_cause_in_bounded_pages(self):
-        original = issues_document()
+        original = stamp_artifact("issues", issues_document())
         with tempfile.TemporaryDirectory() as work:
             result = Path(work) / "runs" / TASK_ID / "result"
             result.mkdir(parents=True)
@@ -158,18 +159,18 @@ class IssuesPagingTests(unittest.IsolatedAsyncioTestCase):
                     return response.content[0].text
 
                 expected = [issue for issue in original["issues"]
-                            if issue["type"] == "unassigned_module"]
-                first_text = await call(task_id=TASK_ID, role="issues", group="unassigned_module")
+                            if issue["type"] == "module_membership_unresolved"]
+                first_text = await call(task_id=TASK_ID, role="issues", group="module_membership_unresolved")
                 first = json.loads(first_text)
                 self.assertEqual((first["group"], first["page"], first["group_total"]),
-                                 ("unassigned_module", 1, len(expected)))
+                                 ("module_membership_unresolved", 1, len(expected)))
                 self.assertEqual(first["issues_total"], len(original["issues"]))
                 self.assertGreater(first["pages"], 1)
 
                 records, sizes = [], [len(first_text.encode("utf-8"))]
                 records.extend(first["records"])
                 for number in range(2, first["pages"] + 1):
-                    text = await call(task_id=TASK_ID, role="issues", group="unassigned_module", page=number)
+                    text = await call(task_id=TASK_ID, role="issues", group="module_membership_unresolved", page=number)
                     sizes.append(len(text.encode("utf-8")))
                     records.extend(json.loads(text)["records"])
                 self.assertLessEqual(max(sizes), ISSUES_PAGE_BUDGET)
@@ -180,12 +181,12 @@ class IssuesPagingTests(unittest.IsolatedAsyncioTestCase):
                                                   {"task_id": TASK_ID, "role": "issues", "group": "nope"})
                 wrong_role = await session.call_tool("read_artifact",
                                                      {"task_id": TASK_ID, "role": "topology",
-                                                      "group": "unassigned_module"})
+                                                      "group": "module_membership_unresolved"})
                 self.assertTrue(unknown.is_error)
                 self.assertTrue(wrong_role.is_error)
 
     async def test_topology_string_listing_is_compact_and_paged(self):
-        topology = topology_document()
+        topology = stamp_artifact("topology", topology_document())
         with tempfile.TemporaryDirectory() as work:
             result = Path(work) / "runs" / TASK_ID / "result"
             result.mkdir(parents=True)

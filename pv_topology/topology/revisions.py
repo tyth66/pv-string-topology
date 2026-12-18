@@ -34,7 +34,7 @@ _HISTORY_FIELDS = (_REVISION_FIELDS - {"base"}) | frozenset({
     "post_objects", "invalidated", "superseded_by", "revoked_by",
 })
 _ADDRESS_FIELDS = {
-    "module": (("region_id", "module_id"), ("route_id", "string_uid")),
+    "module": (("region_id",), ("module_id", "module_uid", "route_id", "string_uid")),
     "label": (("region_id",), ("route_id", "string_uid")),
     "route": (("region_id",), ("route_id", "string_uid")),
     "access_row": (("region_id", "row_id"), ()),
@@ -125,6 +125,8 @@ def _normalize_address(value, *, allow_digest=False, label="target"):
         if not isinstance(item, str) or not item.strip():
             raise ValueError(f"{label}.{field} must be a non-empty string.")
         result[field] = item
+    if kind == "module" and not (result.get("module_id") or result.get("module_uid")):
+        raise ValueError(f"{label} requires module_id or module_uid.")
     if kind in ("label", "route") and not (result.get("route_id") or result.get("string_uid")):
         raise ValueError(f"{label} requires route_id or string_uid.")
     if kind == "continuation":
@@ -175,7 +177,7 @@ def _address_key(address):
     if kind == "artifact":
         return kind, *artifact_key(address)
     if kind == "module":
-        return kind, address["region_id"], address["module_id"]
+        return kind, address["region_id"], address.get("module_id") or ("uid", address["module_uid"])
     if kind in ("label", "route"):
         return kind, address["region_id"], address.get("route_id") or ("uid", address.get("string_uid"))
     if kind == "access_row":
@@ -230,7 +232,13 @@ def _uid_index(state):
         scoped[key] = None if key in scoped and scoped[key] != route_id else route_id
         value = (region_id, route_id)
         global_index[uid] = None if uid in global_index and global_index[uid] != value else value
-    return {"scoped": scoped, "global": global_index}
+    modules = {}
+    for (region, mid), value in state["objects"]["module"].items():
+        identifier = _pick(value["manifest"], "module_uid", value["compiled"])
+        if identifier:
+            key = region, identifier
+            modules[key] = None if key in modules else mid
+    return {"scoped": scoped, "global": global_index, "modules": modules}
 
 
 def _resolve_route_ref(state, region_id, route_id=None, string_uid=None, index=None):
@@ -253,6 +261,14 @@ def _resolve_route_ref(state, region_id, route_id=None, string_uid=None, index=N
     return resolved[1] if resolved else None
 
 
+def _resolve_module(index, region, address):
+    identifier = address["module_uid"]
+    if not isinstance(identifier, str) or not isinstance(region, str):
+        return None
+    mid = index["modules"].get((region, identifier))
+    return mid if address.get("module_id", mid) == mid else None
+
+
 def _canonical_address(state, address, index=None):
     kind = address["kind"]
     digest = address.get("digest")
@@ -269,16 +285,21 @@ def _canonical_address(state, address, index=None):
             result["digest"] = digest
         return result
     if kind == "module":
+        module_id = address.get("module_id")
+        if "module_uid" in address:
+            module_id = _resolve_module(index or _uid_index(state), address["region_id"], address)
+            if module_id is None:
+                return None
         if address.get("string_uid") or address.get("route_id"):
             route_id = _resolve_route_ref(state, address["region_id"], address.get("route_id"),
                                           address.get("string_uid"), index)
             if route_id is None:
                 return None
             if state.get("available"):
-                module = state["objects"]["module"].get((address["region_id"], address["module_id"]))
+                module = state["objects"]["module"].get((address["region_id"], module_id))
                 if module is not None and (module.get("association") or {}).get("route_id") != route_id:
                     return None
-        result = {"kind": kind, "region_id": address["region_id"], "module_id": address["module_id"]}
+        result = {"kind": kind, "region_id": address["region_id"], "module_id": module_id}
         if digest is not None:
             result["digest"] = digest
         return result
@@ -465,8 +486,7 @@ def semantic_state(manifest=None, topology=None, issues=None):
                 "manifest": None, "compiled": None, "association": None,
             })
             target["compiled"] = deepcopy(module)
-        electrical_topology = topology.get("electrical_topology") or {}
-        for connection in electrical_topology.get("string_connections") or []:
+        for connection in topology["connection_observations"]:
             if not isinstance(connection, dict):
                 continue
             route_id = connection.get("route_id")
@@ -532,6 +552,7 @@ def _project_object(kind, value):
         return _clean({
             "region_id": value.get("region_id"),
             "module_id": value.get("module_id"),
+            "module_uid": _pick(manifest, "module_uid", compiled),
             **({"original_code": manifest["original_code"]} if "original_code" in manifest else {}),
             "polygon": _pick(manifest, "polygon", compiled),
             "bbox": _pick(manifest, "bbox", compiled),
@@ -1282,10 +1303,20 @@ def _prepare_revision(raw, history_by_id, changes, issues, evidence, state):
     for target in raw_targets:
         canonical = _canonical_address(state, target, index)
         if canonical is None:
+            if target["kind"] == "module":
+                raise ValueError(f"Module target could not be resolved: {target}.")
             raise ValueError(f"target string_uid could not be resolved: {target}.")
         targets.append(canonical)
     change = deepcopy(raw["change"])
     _reject_forbidden_change_keys(change)
+    if change.get("type") == "route" and isinstance(change.get("module_updates"), list):
+        for update in change["module_updates"]:
+            if isinstance(update, dict) and "module_uid" in update:
+                module_id = _resolve_module(index, change.get("region_id"), update)
+                if module_id is None:
+                    raise ValueError("Module update does not identify a unique component in this region")
+                update.pop("module_uid")
+                update["module_id"] = module_id
     change_basis = change.get("basis")
     if change_basis is not None and (not isinstance(change_basis, str) or not change_basis.strip()):
         raise ValueError("change.basis must be a non-empty string.")
@@ -1562,6 +1593,8 @@ def _validate_stored_address(address, *, label):
     kind = address["kind"]
     if kind == "module" and "route_id" in address:
         raise ValueError(f"Stored {label} module address must not carry route_id.")
+    if kind == "module" and "module_uid" in address:
+        raise ValueError(f"Stored {label} must resolve module_uid to module_id.")
     if kind in ("label", "route") and not address.get("route_id"):
         raise ValueError(f"Stored {label} requires route_id.")
     if kind == "continuation":

@@ -93,7 +93,7 @@ def test_candidates_survive_issue_topology_string_and_delivery_replay(tmp_path):
 
     topology = tools.read_artifact(store, task, "topology")
     assert topology["unresolved"] == issues
-    connection = topology["electrical_topology"]["string_connections"][0]
+    connection = topology["connection_observations"][0]
     assert (connection["inverter_id"], connection["inverter_status"]) == (None, "unresolved")
     assert (connection["mppt"], connection["mppt_status"]) == (None, "unresolved")
     assert (connection["terminal"], connection["terminal_status"]) == (None, "unresolved")

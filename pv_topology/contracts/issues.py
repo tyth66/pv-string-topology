@@ -6,8 +6,9 @@ NON_DEFERRABLE_ISSUE_TYPES = frozenset({
     "unit_failed", "unclassified", "stale_correction", "empty_scope", "missing_result",
     "source_changed", "no_calibration", "invalid_continuation", "membership_inconsistency",
     "order_inconsistency", "edge_inconsistency", "module_string_mismatch",
-    "series_index_mismatch", "station_unassigned", "unassigned_module",
-    "duplicate_module_ownership",
+    "series_index_mismatch", "station_unassigned",
+    "duplicate_module_ownership", "original_order_conflict", "unretained_duplicate", "duplicate_wiring_mismatch",
+    "original_access_conflict", "original_geometry_conflict",
 })
 
 ELECTRICAL_ISSUE_FIELDS = {

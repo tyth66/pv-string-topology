@@ -4,18 +4,11 @@ import re
 import unittest
 from pathlib import Path
 
-import pv_topology.automation.runner as auto_runner
 from pv_topology.topology.corrections import correction_key, review_issues
 from pv_topology.workflow.units import DECISIONS as UNIT_DECISIONS_LEGACY, ROLES as UNIT_ROLES_LEGACY
 import pv_topology.automation.tasks as automation_tasks
 from pv_topology.contracts.issues import (
-    ACCESS_REVIEW_TYPES,
     CORRECTION_TYPES,
-    DEFER_AFTER_REVIEW_TYPES,
-    ELECTRICAL_ISSUE_FIELDS,
-    GENERIC_REVIEW_TYPES,
-    HANDLED_ISSUE_TYPES,
-    IGNORED_ISSUE_TYPES,
     NON_DEFERRABLE_ISSUE_TYPES,
     issue_can_defer,
 )
@@ -26,19 +19,11 @@ class IssueCorrectionContractTests(unittest.TestCase):
     def test_unit_roles_and_decisions_have_one_contract_source(self):
         self.assertEqual(UNIT_ROLES_LEGACY, UNIT_ROLES)
         self.assertEqual(UNIT_DECISIONS_LEGACY, UNIT_DECISIONS)
-        self.assertEqual(auto_runner.ROLES, UNIT_ROLES)
-        self.assertEqual(auto_runner.EXTRACTION_ROLES, EXTRACTION_ROLES)
         self.assertEqual(automation_tasks.UNIT_ROLES, UNIT_ROLES)
         self.assertEqual(automation_tasks.EXTRACTION_ROLES, EXTRACTION_ROLES)
         self.assertEqual(automation_tasks.DECISIONS, UNIT_DECISIONS)
 
     def test_auto_policy_sets_use_the_shared_registry(self):
-        self.assertEqual(auto_runner.ACCESS_REVIEW_TYPES, ACCESS_REVIEW_TYPES)
-        self.assertEqual(auto_runner.DEFER_AFTER_REVIEW_TYPES, DEFER_AFTER_REVIEW_TYPES)
-        self.assertEqual(auto_runner.ELECTRICAL_FIELDS, ELECTRICAL_ISSUE_FIELDS)
-        self.assertEqual(auto_runner.GENERIC_REVIEW_TYPES, GENERIC_REVIEW_TYPES)
-        self.assertEqual(auto_runner.HANDLED_ISSUE_TYPES, HANDLED_ISSUE_TYPES)
-        self.assertEqual(auto_runner.IGNORED_ISSUE_TYPES, IGNORED_ISSUE_TYPES)
         self.assertIn("unclassified", NON_DEFERRABLE_ISSUE_TYPES)
 
     def test_defer_rule_is_shared_by_review_issues(self):

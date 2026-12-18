@@ -9,7 +9,7 @@ import pymupdf
 
 from pv_topology import tools
 from pv_topology.tools import candidate_versions as versions
-from pv_topology.tools.candidates import _revision
+import pytest
 import pv_topology.tools.station as station
 import pv_topology.tools.validation as validation
 from pv_topology.topology import checks as checks_module
@@ -360,7 +360,7 @@ def test_damaged_station_compile_rebuilds_parent_and_reuses_string_nodes(tmp_pat
     assert any(name.startswith("station.string.") for name in _cache_references(task_dir, "station.compile"))
 
 
-def test_old_task_and_candidate_without_string_uid_recover(tmp_path):
+def test_recompute_missing_string_uids_and_reject_unversioned_candidate(tmp_path):
     old_task_root = tmp_path / "old-task"
     old_task_root.mkdir()
     store, task = _booklet(old_task_root)
@@ -398,7 +398,6 @@ def test_old_task_and_candidate_without_string_uid_recover(tmp_path):
 
     candidate_a = build_candidate("MPPT1", "PV1")
     candidate_b = build_candidate("MPPT2", "PV2")
-    revision = _revision(store.task_directory(task))
     for candidate_id in (candidate_a, candidate_b):
         root = store.task_directory(task) / "candidates" / candidate_id
         for name in ("merged", "connected", "compiled", "validated"):
@@ -410,19 +409,9 @@ def test_old_task_and_candidate_without_string_uid_recover(tmp_path):
         inputs = json.loads(inputs_path.read_text(encoding="utf-8"))
         for key in ("schema_version", "artifacts", "cache"):
             inputs.pop(key, None)
-        inputs["revision"] = revision
         inputs_path.write_text(json.dumps(inputs), encoding="utf-8")
 
     listed = versions.list_candidates(store, task)
-    assert {candidate_a, candidate_b} <= set(listed["valid_candidate_ids"])
-    diff = versions.diff_candidates(store, task, candidate_a, candidate_b)
-    assert diff["changed"] is True
-    assert diff["connections"]["changed"]
-    assert all("string_id" in item and "string_uid" not in item
-               for item in diff["connections"]["changed"])
-    tools.match_candidate(store, task, candidate_a)
-    tools.compile_candidate(store, task, candidate_a)
-    assert tools.validate_candidate(store, task, candidate_a)["status"] == "completed"
-    committed = tools.commit_candidate(store, task, candidate_a)
-    assert committed["status"] == "completed"
-    assert all(item.get("string_uid") for item in store.read_artifact(task, "topology")["strings"])
+    assert not listed["valid_candidate_ids"]
+    with pytest.raises(ValueError, match="Unsupported candidate schema"):
+        tools.commit_candidate(store, task, candidate_a)

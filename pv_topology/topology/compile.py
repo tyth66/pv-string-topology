@@ -65,25 +65,6 @@ def _ordered_ids(route, prefix):
     return ordered or None
 
 
-def polarity_state(string):
-    """Classify a string's DC polarity, keeping geometric order apart from a source pair."""
-    basis = string.get("direction_basis")
-    if basis == "verified_polarity":
-        return "verified"
-    if basis == "inferred_polarity":
-        return "inferred"
-    return "unknown"
-
-
-_POLARITY_HINTS = {
-    "cad": ("Strings have an ordered path but no verified DC polarity. Recheck the original positive/negative INSERT "
-            "blocks and pass parameters[<group>].terminal_blocks as [positive, negative]; cable geometry alone is not "
-            "a confirmed terminal pair."),
-    "other": ("Strings have an ordered path but no verified DC polarity and stay unknown. Confirm from the original "
-              "only when it marks a positive/negative pair."),
-}
-
-
 def _string_node_name(uid):
     digest = hashlib.sha256(uid.encode("utf-8")).hexdigest()[:32]
     return f"station.string.{digest}"
@@ -213,8 +194,8 @@ def _assignment_relation(label, route, field):
     return (None if status == "unresolved" else value), status, basis
 
 
-def _connections(strings, labels, routes, groups, *, local_terminals=False):
-    inverters, mppts, connections = [], [], []
+def _connections(strings, labels, routes, groups):
+    connections = []
     terminal_users = defaultdict(list)
     for string in strings:
         sid = string["string_id"]
@@ -223,10 +204,6 @@ def _connections(strings, labels, routes, groups, *, local_terminals=False):
         inverter, inverter_status, inverter_basis = _inverter_relation(label, route, groups)
         mppt, mppt_status, mppt_basis = _assignment_relation(label, route, "mppt")
         terminal, terminal_status, terminal_basis = _assignment_relation(label, route, "terminal")
-        if inverter and inverter not in inverters:
-            inverters.append(inverter)
-        if inverter and mppt and {"inverter_id": inverter, "mppt": mppt} not in mppts:
-            mppts.append({"inverter_id": inverter, "mppt": mppt})
         connection = {"string_id": sid, "string_uid": string.get("string_uid"),
                       "inverter_id": inverter, "mppt": mppt, "terminal": terminal,
                       "inverter_status": inverter_status, "inverter_basis": inverter_basis,
@@ -239,14 +216,14 @@ def _connections(strings, labels, routes, groups, *, local_terminals=False):
             connection["access_row_correction_ids"] = list(label["access_row_correction_ids"])
         connections.append(connection)
         if inverter_status == "confirmed" and terminal is not None:
-            parent = mppt if local_terminals and mppt_status == "confirmed" else None
+            parent = mppt if mppt_status == "confirmed" else None
             terminal_users[inverter, parent, terminal].append(connections[-1])
     for users in terminal_users.values():
         if len(users) > 1:
             for connection in users:
                 connection.update(terminal_candidate=connection["terminal"], terminal=None,
                                   terminal_status="unresolved", terminal_basis="terminal_conflict")
-    return inverters, mppts, connections
+    return connections
 
 
 def _attach_access_sources(strings, labels, connections, access_rows):
@@ -421,7 +398,6 @@ def _string_record(sid, label, route, ordered, members, absent, conflict_ids, ed
                    *, string_uid=None):
     record = {
         "string_id": sid, "group_id": label.get("group_id"), "status": route.get("status"),
-        "direction_basis": route.get("direction_basis"), "direction_evidence": route.get("direction_evidence"),
         "declared_module_count": label.get("expected_count", label.get("declared_module_count")),
         "module_count": len(members), "member_ids": members, "ordered_module_ids": ordered,
         "missing_module_ids": absent, "conflict_module_ids": conflict_ids, "edges": edges,
@@ -488,7 +464,7 @@ def compile_manifest(manifest, *, cache=None):
             )
             payload = cache.compute(
                 _string_node_name(uid), dependencies,
-                lambda dependencies=dependencies: _build_string_node(dependencies), version=1,
+                lambda dependencies=dependencies: _build_string_node(dependencies), version=2,
             )
         payload = deepcopy(payload)
         for mid, position in payload["series"]:
@@ -509,8 +485,7 @@ def compile_manifest(manifest, *, cache=None):
             sid = next(iter(ids))
             module.update(string_id=sid, group_id=labels[sid].get("group_id"), series_index=series.get(mid))
 
-    unified = (manifest.get("source") or {}).get("delivery_schema") == "2.0"
-    inverters, mppts, connections = _connections(strings, labels, routes, groups, local_terminals=unified)
+    connections = _connections(strings, labels, routes, groups)
     _attach_access_sources(strings, labels, connections, manifest.get("access_rows") or [])
     connection_by_id = {connection["string_id"]: connection for connection in connections}
     for string in strings:
@@ -519,15 +494,6 @@ def compile_manifest(manifest, *, cache=None):
             status = connection.get(f"{name}_status")
             string["evidence_status"][field] = status if status in _ELECTRICAL_STATUS else "unresolved"
     assigned = [module for module in modules.values() if module["string_id"]]
-    polarity = Counter(polarity_state(string) for string in strings if not unified and string["ordered_module_ids"])
-    unknown = [string for string in strings
-               if not unified and string["ordered_module_ids"] and polarity_state(string) == "unknown"]
-    cad = any("source_line_handle" in route for route in routes.values())
-    polarity_review = {
-        "missing": len(unknown),
-        "scope": sorted({string["region_id"] for string in unknown if string.get("region_id")}),
-        "hint": _POLARITY_HINTS["cad" if cad else "other"],
-    } if unknown else None
     source = manifest.get("source") or {}
     source_out = {key: value for key, value in source.items()
                   if key not in ("sha256", "original_source", "regions")}
@@ -542,9 +508,7 @@ def compile_manifest(manifest, *, cache=None):
         "summary": {"module_count": len(modules), "assigned_module_count": len(assigned),
                     "string_count": len(strings), "series_edge_count": sum(len(s["edges"]) for s in strings),
                     "strings_with_inverter": sum(1 for item in connections if item["inverter_id"]),
-                    "strings_with_mppt": sum(1 for item in connections if item["mppt"]),
-                    "polarity": {state: polarity.get(state, 0) for state in ("verified", "inferred", "unknown")},
-                    "polarity_review": polarity_review},
+                    "strings_with_mppt": sum(1 for item in connections if item["mppt"])},
         "modules": modules,
         "labels": [{"string_id": label["string_id"], "group_id": label.get("group_id"),
                     "label_text": label.get("label_text"),
@@ -552,18 +516,9 @@ def compile_manifest(manifest, *, cache=None):
                     "status": label.get("status"), "evidence": label.get("evidence"),
                     "source_ref": label.get("source_ref")} for label in labels.values()],
         "strings": strings,
-        "electrical_topology": {"inverters": [{"inverter_id": item} for item in inverters],
-                                "mppts": mppts,
-                                "mppts_scope": "mppts_referenced_by_string_connections",
-                                "string_connections": connections},
+        "connection_observations": connections,
         "unresolved": [*(manifest.get("unresolved") or []), *conflicts],
     }
-    if unified:
-        topology["summary"].pop("polarity")
-        topology["summary"].pop("polarity_review")
-        for string in strings:
-            string.pop("direction_basis")
-            string.pop("direction_evidence")
     corrections = _access_row_corrections(manifest)
     if corrections:
         topology["access_row_corrections"] = corrections

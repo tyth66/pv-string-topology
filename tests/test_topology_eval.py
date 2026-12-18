@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 import pv_topology.evaluation.topology_eval as topology_eval
-from pv_topology.evaluation.topology_eval import evaluate_topology
+from pv_topology.evaluation.topology_eval import score_records
 
 
 def predicted_topology(modules, strings, connections=None):
@@ -17,7 +17,7 @@ def predicted_topology(modules, strings, connections=None):
     return {
         "modules": module_records,
         "strings": strings,
-        "electrical_topology": {"string_connections": connections or []},
+        "connection_observations": connections or [],
     }
 
 
@@ -73,7 +73,7 @@ def perfect_case():
 class EvaluateTopologyTest(unittest.TestCase):
     def test_perfect_topology_scores_one(self):
         predicted, truth = perfect_case()
-        report = evaluate_topology(predicted, truth)
+        report = score_records(predicted, truth)
         self.assertEqual(report["modules"]["matched"], 4)
         self.assertEqual(report["modules"]["f1"], 1.0)
         self.assertEqual(report["strings"]["matched"], 2)
@@ -89,7 +89,7 @@ class EvaluateTopologyTest(unittest.TestCase):
     def test_reversed_string_is_equivalent(self):
         predicted, truth = perfect_case()
         predicted["strings"][0] = predicted_string("A", ["P1", "P2"], ordered=["P2", "P1"])
-        report = evaluate_topology(predicted, truth)
+        report = score_records(predicted, truth)
         self.assertEqual(report["strings"]["member_exact"], 2)
         self.assertEqual(report["strings"]["edge_correct"], 2)
         self.assertEqual(report["strings"]["edge_f1"], 1.0)
@@ -100,7 +100,7 @@ class EvaluateTopologyTest(unittest.TestCase):
         predicted, truth = perfect_case()
         del predicted["modules"]["P2"]
         predicted["modules"]["P5"] = {"center": [99.0, 99.0]}
-        report = evaluate_topology(predicted, truth)
+        report = score_records(predicted, truth)
         self.assertEqual(report["modules"]["predicted"], 4)
         self.assertEqual(report["modules"]["truth"], 4)
         self.assertEqual(report["modules"]["matched"], 3)
@@ -125,7 +125,7 @@ class EvaluateTopologyTest(unittest.TestCase):
             [truth_module("T1", 0.0, 0.0), truth_module("T2", 10.0, 0.0), truth_module("T3", 20.0, 0.0)],
             [truth_string("S1", ["T1", "T2", "T3"], inverter_id="INV1", mppt="MPPT1", terminal="PV1")],
         )
-        report = evaluate_topology(predicted, truth)
+        report = score_records(predicted, truth)
         self.assertEqual(report["strings"]["member_exact"], 1)
         self.assertEqual(report["strings"]["edge_correct"], 1)
         self.assertEqual(report["strings"]["edge_predicted"], 2)
@@ -146,7 +146,7 @@ class EvaluateTopologyTest(unittest.TestCase):
              truth_string("S2", ["T2"], inverter_id="INV2", mppt="MPPT2", terminal="PV2"),
              truth_string("S3", ["T3"], inverter_id="INV3")],
         )
-        report = evaluate_topology(predicted, truth)
+        report = score_records(predicted, truth)
         inverter = report["fields"]["inverter_id"]
         self.assertEqual((inverter["correct"], inverter["incorrect"], inverter["missing"]), (1, 1, 1))
         self.assertEqual(inverter["evaluated"], 3)
@@ -173,7 +173,7 @@ class EvaluateTopologyTest(unittest.TestCase):
             [truth_string("S1", ["T1", "T2"], inverter_id="INV1", mppt="MPPT1", terminal="PV1"),
              truth_string("S2", ["T3", "T4"], inverter_id="INV2", mppt="MPPT2", terminal="PV2")],
         )
-        report = evaluate_topology(predicted, truth)
+        report = score_records(predicted, truth)
         self.assertEqual(report["fields"]["inverter_id"]["accuracy"], 1.0)
         full = report["full_truth"]
         strings = full["strings"]
@@ -210,7 +210,7 @@ class EvaluateTopologyTest(unittest.TestCase):
             [truth_module("T1", 0.0, 0.0), truth_module("T2", 10.0, 0.0)],
             [truth_string("S1", ["T1", "T2"], inverter_id="INV1", mppt="MPPT1", terminal="PV1")],
         )
-        report = evaluate_topology(predicted, truth)
+        report = score_records(predicted, truth)
         self.assertEqual(report["strings"]["edge_predicted"], 1)
         self.assertEqual(report["strings"]["edge_precision"], 1.0)
         self.assertEqual(report["prediction_status"]["edges"], 2)
@@ -236,7 +236,7 @@ class EvaluateTopologyTest(unittest.TestCase):
             [truth_string("S1", ["T1", "T2", "T3"]),
              truth_string("S2", ["T4", "T5", "T6"])],
         )
-        report = evaluate_topology(predicted, truth)
+        report = score_records(predicted, truth)
         self.assertEqual(report["strings"]["matched"], 2)
         self.assertEqual(report["strings"]["member_exact"], 0)
         self.assertEqual(report["strings"]["edge_predicted"], 4)
@@ -255,7 +255,7 @@ class EvaluateTopologyTest(unittest.TestCase):
             modules.update(predicted_modules or {})
             truth_modules_list = [truth_module("T1", 0.0, 0.0), truth_module("T2", 10.0, 0.0)]
             truth_modules_list.extend(truth_modules or [])
-            return evaluate_topology(
+            return score_records(
                 predicted_topology(modules, [predicted_string("A", predicted_ids)]),
                 truth_topology(truth_modules_list, [truth_string("S1", truth_ids)]),
             )
@@ -286,7 +286,7 @@ class EvaluateTopologyTest(unittest.TestCase):
     def test_full_truth_strict_strings_reject_empty_members(self):
         predicted = predicted_topology({}, [predicted_string("A", [])])
         truth = truth_topology([], [truth_string("S1", [])])
-        report = evaluate_topology(predicted, truth)
+        report = score_records(predicted, truth)
         self.assertEqual(report["strings"]["matched"], 0)
         strings = report["full_truth"]["strings"]
         self.assertEqual(strings["strict_matched"], 0)
@@ -305,7 +305,7 @@ class EvaluateTopologyTest(unittest.TestCase):
              truth_module("T2", 10.0, 0.0)],
             [truth_string("S1", ["T1", "T2"])],
         )
-        report = evaluate_topology(predicted, truth)
+        report = score_records(predicted, truth)
         self.assertEqual(report["modules"]["duplicate_truth_ids"], ["T1"])
         self.assertEqual(report["strings"]["member_exact"], 1)
         self.assertEqual(report["full_truth"]["strings"]["matched"], 1)
@@ -322,7 +322,7 @@ class EvaluateTopologyTest(unittest.TestCase):
             [truth_module("T1", 0.0, 0.0)],
             [truth_string("S1", ["T1"], inverter_id="INV1", mppt="MPPT1", terminal="PV1")],
         )
-        report = evaluate_topology(predicted, truth)
+        report = score_records(predicted, truth)
         self.assertEqual(report["electrical"]["unresolved_strings"], 0)
         states = report["prediction_status"]["fields"]
         self.assertEqual(states["inverter_id"], {"confirmed": 1, "inferred": 0, "unresolved": 0})
@@ -345,7 +345,7 @@ class EvaluateTopologyTest(unittest.TestCase):
             [truth_module("T1", 0.0, 0.0)],
             [{"id": "S1", "module_ids": ["T1"], "inverter_id": "INV1", "terminal": None}],
         )
-        report = evaluate_topology(predicted, truth)
+        report = score_records(predicted, truth)
         self.assertEqual(report["prediction_status"]["fields"]["inverter_id"],
                          {"confirmed": 0, "inferred": 1, "unresolved": 0})
         self.assertEqual(report["prediction_status"]["fields"]["mppt"],
@@ -359,7 +359,7 @@ class EvaluateTopologyTest(unittest.TestCase):
                           fields["terminal"]["truth_unresolved"], fields["terminal"]["accuracy"]), (0, 0, 1, 0.0))
 
     def test_empty_books_are_zero_without_division_errors(self):
-        report = evaluate_topology({"modules": {}, "strings": []}, {"modules": [], "strings": []})
+        report = score_records({"modules": {}, "strings": [], "connection_observations": []}, {"modules": [], "strings": []})
         self.assertEqual(report["modules"]["matched"], 0)
         self.assertEqual(report["modules"]["precision"], 0.0)
         self.assertEqual(report["modules"]["recall"], 0.0)
@@ -381,7 +381,7 @@ class EvaluateTopologyTest(unittest.TestCase):
         self.assertEqual(report["full_truth"]["fields"]["mppt"]["annotated"], 0)
         self.assertEqual(report["full_truth"]["fields"]["mppt"]["accuracy"], 0.0)
 
-        report = evaluate_topology({"modules": {}, "strings": []},
+        report = score_records({"modules": {}, "strings": [], "connection_observations": []},
                                    truth_topology([truth_module("T1", 0.0, 0.0)], []))
         self.assertEqual(report["modules"]["recall"], 0.0)
         self.assertEqual(report["modules"]["unmatched_truth"], ["T1"])
@@ -389,14 +389,14 @@ class EvaluateTopologyTest(unittest.TestCase):
     def test_explicit_module_map_overrides_geometry(self):
         predicted = predicted_topology({"P1": (1000.0, 1000.0)}, [], [])
         truth = truth_topology([truth_module("T1", 0.0, 0.0)], [])
-        report = evaluate_topology(predicted, truth, module_map={"P1": "T1"})
+        report = score_records(predicted, truth, module_map={"P1": "T1"})
         self.assertEqual(report["modules"]["matched"], 1)
         self.assertEqual(report["modules"]["f1"], 1.0)
         self.assertEqual(report["parameters"]["module_mapping"], "explicit")
 
         predicted = predicted_topology({"P1": (0.0, 0.0), "P2": (10.0, 0.0)}, [], [])
         truth = truth_topology([truth_module("T1", 0.0, 0.0), truth_module("T2", 10.0, 0.0)], [])
-        report = evaluate_topology(predicted, truth, module_map={"P1": "T2"})
+        report = score_records(predicted, truth, module_map={"P1": "T2"})
         self.assertEqual(report["modules"]["matched"], 1)
         self.assertEqual(report["modules"]["unmatched_predicted"], ["P2"])
         self.assertEqual(report["modules"]["unmatched_truth"], ["T1"])
@@ -411,15 +411,28 @@ class EvaluateTopologyTest(unittest.TestCase):
             [truth_module("T1", 0.0, 0.0), truth_module("T1", 99.0, 99.0), truth_module("T2", 10.0, 0.0)],
             [truth_string("S1", ["T1", "T2", "T9"])],
         )
-        report = evaluate_topology(predicted, truth)
+        report = score_records(predicted, truth)
         self.assertEqual(report["modules"]["truth"], 2)
         self.assertEqual(report["modules"]["duplicate_truth_ids"], ["T1"])
         self.assertEqual(report["modules"]["unknown_truth_member_refs"], 1)
         self.assertEqual(report["modules"]["unknown_predicted_member_refs"], 1)
         self.assertEqual(report["strings"]["member_exact"], 1)
 
-    def test_cli_prints_json_report(self):
+    def test_flat_observations_cannot_bypass_station_relations(self):
         predicted, truth = perfect_case()
+        with self.assertRaisesRegex(ValueError, "station relations"):
+            topology_eval.evaluate_topology(predicted, truth)
+        with self.assertRaisesRegex(ValueError, "station relations"):
+            topology_eval.prediction_status(predicted)
+
+    def test_cli_prints_json_report(self):
+        from _station_prediction import station_prediction
+
+        _, truth = perfect_case()
+        predicted = station_prediction({"P1": 0, "P2": 10, "P3": 20, "P4": 30}, [
+            ("A", ["P1", "P2"], "INV1", "MPPT1", "PV1"),
+            ("B", ["P3", "P4"], "INV1", "MPPT2", "PV2"),
+        ])
         with tempfile.TemporaryDirectory() as directory:
             predicted_path = Path(directory) / "predicted.json"
             truth_path = Path(directory) / "truth.json"
@@ -437,3 +450,17 @@ class EvaluateTopologyTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_complete_strings_exclude_partial_truth_and_include_missing_strings():
+    from pv_topology.evaluation.benchmark import aggregate_metrics
+
+    modules = {str(i): (10 * i, 0) for i in range(7)}
+    truth = {"modules": [truth_module(k, *xy) for k, xy in modules.items()],
+             "strings": [{"id": "a", "module_ids": ["0", "1"]}, {"id": "b", "module_ids": ["2", "3"]},
+                         {"id": "c", "module_ids": ["4", "5", "6"], "edges": [["4", "5"]]}]}
+    one = score_records(predicted_topology(modules, [predicted_string("a", ["1", "0"])]), truth)
+    empty = score_records(predicted_topology({}, []), truth)
+    assert one["complete_strings"] == {"correct": 1, "eligible": 2, "ratio": .5}
+    totals = aggregate_metrics([{"metrics": one}, {"metrics": empty}])
+    assert totals["complete_strings"] == {"correct": 1, "eligible": 4, "ratio": .25}

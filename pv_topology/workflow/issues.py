@@ -10,7 +10,12 @@ ISSUES_GROUP_RESERVE = 512
 ISSUES_EXAMPLE_LIST_LIMIT = 2
 ISSUES_EXAMPLE_FIELDS = ("issue_id", "source_ref")
 ISSUES_IDENTITY_TYPES = ("label", "route", "access_row", "electrical", "continuation")
-ISSUES_LOCATOR_TYPES = ("access_row_missing", "access_row_unmatched", "missing_label")
+REVERSE_LOCATOR_TYPES = (
+    "original_path_review", "original_path_ambiguous", "original_order_conflict", "original_path_boundary",
+    "original_geometry_conflict", "unexplained_wiring", "unexplained_access", "duplicate_wiring_mismatch",
+    "original_label_review", "original_access_conflict", "cross_page_review", "duplicate_view_review",
+)
+ISSUES_LOCATOR_TYPES = ("access_row_missing", "access_row_unmatched", "missing_label", *REVERSE_LOCATOR_TYPES)
 ISSUES_LOCATOR_FIELDS = (
     "issue_id", "region_id", "route_id", "string_id", "row_id", "group_id",
     "inverter_id", "mppt", "terminal", "count", "expected_count",
@@ -84,6 +89,14 @@ def issue_locators(issues, budget):
             if field == "candidate_string_ids" and isinstance(value, list):
                 value = value[:ISSUES_EXAMPLE_LIST_LIMIT]
             item[field] = value
+        if issue.get("type") in REVERSE_LOCATOR_TYPES:
+            item["bbox"] = issue["source_ref"].get("bbox")
+            for field in ("unsupported_edges", "unexplained_edges", "observed_codes", "string_ids"):
+                if issue.get(field):
+                    item[field] = issue[field][:ISSUES_EXAMPLE_LIST_LIMIT]
+            for field in ("missing", "observed_label", "observed_count", "field", "claimed_value", "observed_value"):
+                if field in issue:
+                    item[field] = issue[field]
         bucket["items"].append(item)
     total = len(issues)
     for keep in range(min(total, ISSUES_LOCATOR_LIMIT), 0, -1):
@@ -138,6 +151,15 @@ def issue_groups_summary(document):
         members.setdefault(issue_group(issue), []).append(issue)
     remaining = ISSUES_LOCATOR_BUDGET
     for entry in groups:
+        if entry["type"] in REVERSE_LOCATOR_TYPES:
+            by_unit = {}
+            for issue in members[entry["group"]]:
+                unit = issue["source_ref"].get("unit_id")
+                if unit:
+                    by_unit[unit] = by_unit.get(unit, 0) + 1
+            entry["units"] = dict(list(by_unit.items())[:ISSUES_LOCATOR_LIMIT])
+            if len(by_unit) > ISSUES_LOCATOR_LIMIT:
+                entry["units_omitted"] = len(by_unit) - ISSUES_LOCATOR_LIMIT
         if entry["group"].split(":", 1)[0] not in ISSUES_LOCATOR_TYPES:
             continue
         locators, used = issue_locators(
