@@ -4,7 +4,6 @@ import json
 
 import pytest
 
-pytest.importorskip("fastmcp")
 pytest.importorskip("jsonschema")
 pytest.importorskip("langchain_core")
 pytest.importorskip("mcp")

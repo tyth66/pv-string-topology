@@ -8,8 +8,9 @@ import pymupdf
 from mcp import ClientSession
 from mcp.client.stdio import stdio_client
 
+from pv_topology.contracts import stamp_artifact
 from pv_topology.topology.merge import merge_manifests
-from pv_topology.interfaces.mcp_server import (
+from pv_topology.interfaces.operations import (
     DISCOVERY_RECORD_BUDGET,
     ISSUES_LOCATOR_BUDGET,
     ISSUES_LOCATOR_GROUP_BUDGET,
@@ -267,7 +268,7 @@ class StringDetailBudgetTests(unittest.TestCase):
                 "ordered_module_ids": [module_id],
                 "edges": [],
             }],
-            "electrical_topology": {"inverters": [], "mppts": [], "string_connections": []},
+            "connection_observations": [],
             "unresolved": [],
         }
 
@@ -633,7 +634,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([item["string_id"] for item in filtered["strings"]], ["A-01"])
                 self.assertEqual(filtered["summary"], topology["summary"])
                 self.assertTrue(set(filtered["modules"]).issubset(filtered["selection"]["module_ids"]))
-                connection, = filtered["electrical_topology"]["string_connections"]
+                connection, = filtered["connection_observations"]
                 self.assertEqual(connection["string_id"], "A-01")
                 manifest = await call("read_artifact", task_id=task, role="manifest", string_id="A-01")
                 self.assertEqual([item["string_id"] for item in manifest["routes"]], ["A-01"])
@@ -690,7 +691,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
                 "unresolved": [],
             }
             self.assertGreater(_json_size(manifest), MANIFEST_DIRECT_BUDGET)
-            (result / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2))
+            (result / "manifest.json").write_text(json.dumps(stamp_artifact("manifest", manifest)))
             topology = {
                 "summary": {},
                 "strings": [{
@@ -698,10 +699,10 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
                     "label_text": item["string_id"], "module_count": 1, "declared_module_count": 1,
                     "edges": [], "direction_basis": "verified_polarity", "status": "traced",
                 } for item in routes],
-                "electrical_topology": {"string_connections": [], "inverters": [], "mppts": []},
+                "connection_observations": [],
                 "unresolved": [],
             }
-            (result / "topology.json").write_text(json.dumps(topology, ensure_ascii=False, indent=2))
+            (result / "topology.json").write_text(json.dumps(stamp_artifact("topology", topology)))
             server = stdio_server_parameters(work)
             async with stdio_client(server) as streams, ClientSession(*streams) as session:
                 await session.initialize()
@@ -820,18 +821,14 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
                     "source_ref": {"region_id": "wiring-main"},
                     "source_refs": [{"region_id": "access-INV1"}],
                 }],
-                "electrical_topology": {
-                    "inverters": [{"inverter_id": "INV1"}],
-                    "mppts": [{"inverter_id": "INV1", "mppt": "MPPT1"}],
-                    "string_connections": [{
+                "connection_observations": [{
                         "string_id": "S0", "inverter_id": "INV1", "mppt": "MPPT1", "terminal": "PV1",
                         "source_ref": {"region_id": "wiring-main"},
                     }],
-                },
                 "unresolved": [],
             }
-            (directory / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2))
-            (directory / "topology.json").write_text(json.dumps(topology, ensure_ascii=False, indent=2))
+            (directory / "manifest.json").write_text(json.dumps(stamp_artifact("manifest", manifest)))
+            (directory / "topology.json").write_text(json.dumps(stamp_artifact("topology", topology)))
             server = stdio_server_parameters(work)
             async with stdio_client(server) as streams, ClientSession(*streams) as session:
                 await session.initialize()
@@ -865,7 +862,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
                             page_modules = list(page["modules"].values())
                             self.assertEqual(page["strings"][0]["ordered_module_ids"], module_ids)
                             self.assertEqual(
-                                page["electrical_topology"]["string_connections"][0]["source_ref"],
+                                page["connection_observations"][0]["source_ref"],
                                 {"region_id": "wiring-main"})
                         for module in page_modules:
                             self.assertNotIn(module["module_id"], records)
@@ -1159,11 +1156,11 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
                 "signals": {}, "suggested": {},
             } for index, reference in enumerate(refs, 1)]
             (directory / "units.json").write_text(
-                json.dumps({"units": units}, ensure_ascii=False), encoding="utf-8")
-            (directory / "discovery.json").write_text(json.dumps({
+                json.dumps(stamp_artifact("units", {"units": units}), ensure_ascii=False), encoding="utf-8")
+            (directory / "discovery.json").write_text(json.dumps(stamp_artifact("discovery", {
                 "mode": "cad", "coordinate_frame": "cad_wcs",
                 "layouts": [large, small, empty], "drawing": "Model.dwg", "references": {},
-            }, ensure_ascii=False), encoding="utf-8")
+            }), ensure_ascii=False), encoding="utf-8")
             self.assertGreater(_json_size({
                 "unit_id": "L1", "source_ref": refs[0], "record": large,
             }), DISCOVERY_RECORD_BUDGET)

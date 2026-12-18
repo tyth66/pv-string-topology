@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import argparse
+from base64 import b64encode
 from io import BytesIO
 import json
 from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
 
-from pv_topology.model.vision_client import DeepSeekVisionClient
 
 SYSTEM = "你是图像识读助手，只输出一个 JSON 对象，不要输出 Markdown 代码块或解释。"
 PROMPT = "读取图中文字，返回 JSON：{\"visible\": true, \"text\": \"看到的内容\"}。"
@@ -26,16 +26,30 @@ def probe_image() -> bytes:
 
 
 def probe(client: Any) -> dict:
-    return client.ask_json(system=SYSTEM, prompt=PROMPT, images=[probe_image()], max_tokens=256)
+    image = "data:image/png;base64," + b64encode(probe_image()).decode("ascii")
+    response = client.invoke([
+        {"role": "system", "content": SYSTEM},
+        {"role": "user", "content": [
+            {"type": "text", "text": PROMPT},
+            {"type": "image_url", "image_url": {"url": image}},
+        ]},
+    ], max_tokens=256)
+    result = json.loads(response.text)
+    if result.get("visible") is not True or result.get("text") != "PV-OK":
+        raise ValueError("Vision model did not identify the probe text")
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:
-    argparse.ArgumentParser(description="Check live DeepSeek multimodal API connectivity").parse_args(argv)
+    from pv_agent.model import build_model
+    from pv_agent.settings import AgentSettings
+
+    argparse.ArgumentParser(description="Check configured multimodal API connectivity").parse_args(argv)
     try:
-        client = DeepSeekVisionClient()
+        client = build_model(AgentSettings())
         result = probe(client)
     except Exception as error:
-        print(f"check_vision_api: {type(error).__name__}: {error}")
+        print(f"check_vision_api: {type(error).__name__}")
         return 2
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0

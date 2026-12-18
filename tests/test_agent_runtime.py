@@ -30,7 +30,7 @@ from langgraph.checkpoint.mongodb import MongoDBSaver
 from pydantic import BaseModel, Field
 
 from pv_agent import runtime
-from pv_agent.delivery import Delivery
+from pv_agent.delivery import DeliveryReceipt
 from pv_agent.gateway import Gateway
 from pv_agent.model import build_model, model_parameters
 from pv_agent.settings import AgentSettings
@@ -266,18 +266,13 @@ def _media(messages: list[Any]) -> str:
     return "\n".join(_text(message) for message in messages)
 
 
-def _stale_delivery() -> Delivery:
-    return Delivery(
+def _stale_delivery() -> DeliveryReceipt:
+    return DeliveryReceipt(
         version="stale-version",
         status="completed",
         input_hashes={},
-        scope={},
-        settings={},
-        corrections={},
+        inputs_digest="a" * 64,
         result={},
-        topology={},
-        manifest={},
-        issues={},
         decision="stale conclusion",
         provenance={},
     )

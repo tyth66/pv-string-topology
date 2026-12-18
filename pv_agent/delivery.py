@@ -2,16 +2,20 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import json
 from math import isfinite
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from pv_topology import tools
 from pv_topology.contracts import (
     ISSUE_CANDIDATE_FIELDS, issue_can_defer, validate_unresolved_candidates,
 )
+from pv_topology.contracts.bundle import build_bundle
+from pv_topology.contracts.snapshot import StationSnapshot, relation_metrics
+from pv_topology.contracts.station import compile_station
 from pv_topology.extract.region_extraction import fingerprint
 from pv_topology.tools.evidence import _reference_unit, _source_matches, _validate_evidence
 from pv_topology.tools.planning import reconcile_revisions, revision_state
@@ -21,37 +25,46 @@ from pv_topology.topology.revisions import (
     apply_revisions, semantic_state,
 )
 from pv_topology.workflow.units import view_matches_unit
+from pv_topology.workspace.store import station_inputs
 
 from . import coverage as string_count_coverage
+from .settings import AgentSettings
 from .verified_delivery import VerifiedRegionCache
 
 
-class Delivery(BaseModel):
+class DeliveryReceipt(BaseModel, extra="forbid"):
+    inputs_digest: str
     version: str
     status: Literal["completed", "completed_with_unresolved"]
     input_hashes: dict[str, str]
-    scope: dict
-    settings: dict
-    corrections: dict
     result: dict
-    topology: dict
-    manifest: dict
-    issues: dict
     decision: str
     provenance: dict
+
+
+class AcceptedStation(DeliveryReceipt):
+    snapshot: StationSnapshot = Field(exclude=True)
+
+    def bundle(self, job_id, inputs):
+        if fingerprint(station_inputs(job_id, inputs)) != self.inputs_digest:
+            raise ValueError("Delivery inputs differ from the accepted job")
+        bundle = build_bundle(job_id, self.snapshot, inputs["created_at"])
+        if bundle["manifest.json"]["version"] != self.version:
+            raise ValueError("Station changed after acceptance")
+        return bundle
 
 
 @dataclass(frozen=True)
 class Review:
     problems: list[dict]
-    delivery: Delivery | None = None
+    delivery: AcceptedStation | None = None
 
 
 _RELATIONS = (("inverter", "inverter_id"), ("mppt", "mppt"), ("terminal", "terminal"))
 _LOCATOR_FIELDS = ("source_id", "unit_id", "region_id", "page", "layout", "coordinate_frame", "bbox")
 _ACCESS_ROW_REF_FIELDS = ("label_source_ref", "mppt_source_ref", "terminal_source_ref",
                           "count_source_ref", "row_source_ref")
-DELIVERY_RULES_VERSION = 3
+DELIVERY_RULES_VERSION = 11
 _VERIFIED_REGIONS = VerifiedRegionCache()
 
 
@@ -399,10 +412,9 @@ def _check_strings(topology, expected, result, problems, *, reviewed=()):
         return
     strings = topology.get("strings")
     modules = topology.get("modules")
-    electrical = topology.get("electrical_topology")
     summary = topology.get("summary")
     if (not isinstance(strings, list) or any(not isinstance(item, dict) for item in strings)
-            or not isinstance(modules, dict) or not isinstance(electrical, dict)
+            or not isinstance(modules, dict)
             or not isinstance(summary, dict)):
         problems.append({"type": "invalid_topology", "detail": "invalid topology containers"})
         return
@@ -517,7 +529,7 @@ def _check_strings(topology, expected, result, problems, *, reviewed=()):
                 problems.append({"type": "series_index_mismatch", "module_id": mid,
                                  "string_id": owner, "series_index": module.get("series_index")})
 
-    connections = electrical.get("string_connections")
+    connections = topology.get("connection_observations")
     if not isinstance(connections, list) or any(not isinstance(row, dict) for row in connections):
         problems.append({"type": "connection_coverage"})
         connections = []
@@ -527,8 +539,7 @@ def _check_strings(topology, expected, result, problems, *, reviewed=()):
                 or set(conn_ids) != unique_ids):
             problems.append({"type": "connection_coverage"})
 
-    counts = {state: 0 for state in ("confirmed", "inferred", "unresolved")}
-    relation_counts = {name: {state: 0 for state in counts} for name, _ in _RELATIONS}
+    states = ("confirmed", "inferred", "unresolved")
     for row in connections:
         sid = row.get("string_id")
         refs = row.get("source_refs")
@@ -536,7 +547,7 @@ def _check_strings(topology, expected, result, problems, *, reviewed=()):
             state = row.get(name + "_status")
             value = row.get(key)
             basis = row.get(name + "_basis")
-            valid = state in counts and isinstance(basis, str) and bool(basis.strip())
+            valid = state in states and isinstance(basis, str) and bool(basis.strip())
             if state == "confirmed":
                 valid = valid and value not in (None, "") and isinstance(refs, list) and bool(refs) and all(
                     isinstance(ref, dict) and ref for ref in refs)
@@ -547,9 +558,6 @@ def _check_strings(topology, expected, result, problems, *, reviewed=()):
             if not valid:
                 problems.append({"type": "invalid_relation", "field": name, "string_id": sid,
                                  "status": state, "value": value, "basis": basis})
-            if state in counts:
-                counts[state] += 1
-                relation_counts[name][state] += 1
         if row.get("terminal_status") == "unresolved" and row.get("terminal_basis") == "terminal_conflict":
             if row.get("terminal_candidate") in (None, ""):
                 problems.append({"type": "candidate_missing", "field": "terminal", "string_id": sid})
@@ -559,10 +567,13 @@ def _check_strings(topology, expected, result, problems, *, reviewed=()):
         "assigned_module_count": sum(1 for module in modules.values()
                                      if isinstance(module, dict) and module.get("string_id") is not None),
         "string_count": len(strings),
-        "series_edge_count": sum(len(row.get("edges") or []) for row in strings),
-        "strings_with_inverter": sum(1 for row in connections if row.get("inverter_id") is not None),
-        "strings_with_mppt": sum(1 for row in connections if row.get("mppt") is not None),
     }
+    try:
+        metrics, relation_counts = relation_metrics(topology["relations"])
+    except (KeyError, TypeError) as exc:
+        problems.append({"type": "invalid_topology", "detail": f"Invalid station relations: {exc}"})
+        return
+    actual_summary.update(metrics)
     for field, value in actual_summary.items():
         if summary.get(field) != value:
             problems.append({"type": "summary_inconsistency", "field": field,
@@ -571,14 +582,16 @@ def _check_strings(topology, expected, result, problems, *, reviewed=()):
         problems.append({"type": "summary_inconsistency", "field": "result.topology_summary"})
     recorded = result.get("relations") if isinstance(result.get("relations"), dict) else {}
     for name, values in relation_counts.items():
-        if recorded.get(name) != {key: count for key, count in values.items() if count}:
+        if recorded.get(name) != dict(values):
             problems.append({"type": "summary_inconsistency", "field": f"relations.{name}"})
 
 
 def _check_relation_issues(topology, issues_doc, problems):
     if not isinstance(topology, dict) or not isinstance(issues_doc, dict):
         return
-    connections = (topology.get("electrical_topology") or {}).get("string_connections") or []
+    connections = topology.get("connection_observations")
+    if not isinstance(connections, list):
+        return
     by_string = {row.get("string_id"): row for row in connections if isinstance(row, dict)}
     rows = issues_doc.get("issues") or []
     unresolved_types = {"missing_inverter", "missing_mppt", "missing_terminal",
@@ -1116,9 +1129,7 @@ def inspect_delivery(store: tools.TaskStore, task_id: str, expected: int | None,
             revision_history=revision_history, saved_changes=saved_changes, artifacts=saved,
         )
         _check_issues(plan, issues_doc, result, topology, problems)
-        reviewed = []
-        if plan.config.get("delivery_schema") == "2.0":
-            reviewed = [i for i in issues_doc["issues"] if i.get("status") == "unresolved"
+        reviewed = [i for i in issues_doc["issues"] if i.get("status") == "unresolved"
                         and i.get("checked_refs") and i.get("resolution")]
         _check_strings(topology, effective_expected, result, problems, reviewed=reviewed)
         _check_relation_issues(topology, issues_doc, problems)
@@ -1218,16 +1229,104 @@ def inspect_delivery(store: tools.TaskStore, task_id: str, expected: int | None,
             task=plan.task,
             root=store.root,
         )
-        if plan.config.get("delivery_schema") == "2.0":
-            from pv_topology.contracts.bundle import project_snapshot
-            from pv_topology.contracts.drawing import Drawing
-            from pv_topology.contracts.integrity import validate_references
+        if plan.inputs["expected"] is not None and plan.inputs["expected"] != expected:
+            return Review([{"type": "invalid_delivery_contract", "detail": "Job expected count changed"}])
+        try:
+            snapshot = compile_station(plan.station_id, public_data, plan.inputs, preview=False)
+        except ValueError as error:
+            return Review([{"type": "invalid_delivery_contract", "detail": str(error)}])
+        return Review([], AcceptedStation(
+            version=snapshot.version(plan.station_id, plan.inputs["created_at"]),
+            status=snapshot.report["status"], input_hashes=public_data["input_hashes"],
+            result={key: public_data["result"][key] for key in ("task_id", "source")},
+            decision=decision, provenance=public_data["provenance"],
+            inputs_digest=fingerprint(plan.inputs), snapshot=snapshot,
+        ))
 
-            try:
-                drawing = Drawing(task_id, None, public_data["scope"], public_data["manifest"])
-                bodies = project_snapshot(task_id, public_data, {"expected": plan.config.get("external_expected")},
-                                          drawing, False)
-                validate_references(bodies)
-            except ValueError as error:
-                return Review([{"type": "invalid_delivery_contract", "detail": str(error)}])
-        return Review([], Delivery(version=fingerprint(public_data), **public_data))
+
+def recover_delivery(
+    root: Path,
+    task_id: str,
+    expected: int | None,
+    settings: AgentSettings,
+) -> tuple[AcceptedStation | None, list[dict[str, Any]]]:
+    path = root / "accepted.json"
+    if not path.is_file():
+        return None, []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("accepted.json must contain an object")
+        delivery = DeliveryReceipt.model_validate(raw)
+    except (OSError, ValueError, TypeError) as exc:
+        return None, [{"type": "invalid_accepted", "detail": str(exc)[:500]}]
+
+    store = tools.TaskStore(root)
+    try:
+        task = store.read_task(task_id)
+        sources = task["sources"]
+        if not isinstance(sources, dict):
+            raise ValueError("task sources must be an object")
+        source_hashes = {}
+        for name, info in sources.items():
+            if not isinstance(info, dict) or not isinstance(info.get("sha256"), str):
+                raise ValueError(f"task source {name!r} has no sha256")
+            source_hashes[name] = info["sha256"]
+        public_source = public_delivery_data(
+            {"source": task.get("source")}, task=task, root=root
+        )["source"]
+        selection = json.loads((root / "selection.json").read_text(encoding="utf-8"))
+        if not isinstance(selection, dict):
+            raise ValueError("selection.json must contain an object")
+        selection_digest = string_count_coverage.selection_digest(store, task_id)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        return None, [{
+            "type": "stale_accepted",
+            "detail": f"Persisted accepted delivery cannot bind to this task and selection: {exc}"[:500],
+        }]
+
+    issues: list[dict[str, Any]] = []
+    if delivery.result.get("task_id") != task_id:
+        issues.append({"type": "stale_accepted", "detail": "accepted delivery belongs to another task"})
+    if delivery.result.get("source") != public_source:
+        issues.append({"type": "stale_accepted", "detail": "accepted delivery source differs from the task"})
+    if delivery.input_hashes != source_hashes:
+        issues.append({
+            "type": "stale_accepted",
+            "detail": "accepted delivery input hashes differ from the current task sources",
+        })
+    fields = ("tool", "candidate", "string_count_digest")
+    accepted_selection = {key: delivery.provenance.get(key) for key in fields if key in delivery.provenance}
+    current_selection = {key: selection.get(key) for key in fields if key in selection}
+    if accepted_selection != current_selection:
+        issues.append({
+            "type": "stale_selection",
+            "detail": "accepted delivery does not match the current selection; run extract or commit_candidate first",
+        })
+    elif selection.get("string_count_digest") != selection_digest:
+        issues.append({
+            "type": "stale_selection",
+            "detail": "string count changed after selection; run extract or commit_candidate before requesting delivery",
+        })
+    if issues:
+        return None, issues
+
+    provenance = {
+        **selection,
+        "model": settings.vlm_model,
+        "rules": DELIVERY_RULES_VERSION,
+    }
+    try:
+        review = inspect_delivery(store, task_id, expected, delivery.decision, provenance)
+    except (OSError, ValueError, TypeError) as exc:
+        return None, [{"type": "validation_error", "detail": str(exc)[:1000]}]
+    if review.delivery is not None:
+        if (review.delivery.version != delivery.version
+                or review.delivery.inputs_digest != delivery.inputs_digest
+                or review.delivery.status != delivery.status):
+            return None, [{"type": "stale_accepted", "detail": "Rebuilt station differs from the accepted version"}]
+        return review.delivery, []
+    return None, review.problems or [{
+        "type": "stale_accepted",
+        "detail": "persisted accepted delivery did not pass current validation; request delivery again after correction",
+    }]

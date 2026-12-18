@@ -6,7 +6,6 @@ from types import SimpleNamespace
 
 import pytest
 
-pytest.importorskip("fastmcp")
 pytest.importorskip("jsonschema")
 pytest.importorskip("langchain_core")
 pytest.importorskip("opentelemetry")
@@ -20,7 +19,7 @@ from pv_agent.gateway import Gateway, WorkspacePersistenceError, client_for
 from pv_agent.settings import AgentSettings
 import pv_agent.sandbox as sandbox_module
 from pv_topology.extract.region_extraction import fingerprint
-import pv_topology.interfaces.mcp_server as mcp_server
+from pv_topology.interfaces import operations
 
 
 def _draw_wiring_page(page, label):
@@ -63,7 +62,7 @@ async def _review_count(gateway, unit_ids, count, basis):
         return await gateway.record_independent_observation(unit_ids, count, basis)
 
 
-def test_fastmcp_gateway_config_role_isolation_and_audit(tmp_path):
+def test_local_gateway_config_role_isolation_and_audit(tmp_path):
     _wiring_pdf(tmp_path / "book.pdf", ("Q1-01(2)", "Q2-01(2)"))
 
     async def exercise():
@@ -836,21 +835,21 @@ def test_gateway_python_analysis_reads_only_allowed_artifacts(tmp_path, monkeypa
 def test_skill_doc_prefers_source_then_installed_share(tmp_path, monkeypatch):
     source = tmp_path / "source" / "SKILL.md"
     share = tmp_path / "prefix" / "share" / "pv-string-topology" / "SKILL.md"
-    monkeypatch.setattr(mcp_server, "SKILL_DOC", source)
+    monkeypatch.setattr(operations, "SKILL_DOC", source)
     monkeypatch.setattr(sys, "prefix", str(tmp_path / "prefix"))
 
     share.parent.mkdir(parents=True)
     share.write_text("installed skill", encoding="utf-8")
-    assert mcp_server._skill_doc_path() == share
+    assert operations._skill_doc_path() == share
 
     source.parent.mkdir(parents=True)
     source.write_text("source skill", encoding="utf-8")
-    assert mcp_server._skill_doc_path() == source
+    assert operations._skill_doc_path() == source
 
     source.unlink()
     share.unlink()
     with pytest.raises(ValueError, match="unavailable"):
-        mcp_server._skill_doc_path()
+        operations._skill_doc_path()
 
 
 def _install_fake_sandbox(monkeypatch, *, kill_error=None, run_error=None, exit_code=0):

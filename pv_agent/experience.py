@@ -27,13 +27,14 @@ import re
 import sys
 from typing import Any
 
-from pv_topology.evaluation.topology_eval import evaluate_topology
+from pv_topology.evaluation.relations import scoring_records
+from pv_topology.evaluation.topology_eval import FIELDS, score_records
 from pv_topology.workspace.io import read_json, write_json_atomic
 
 
 SCHEMA_VERSION = 1
 # Bump when scoring rules change so old reports and verified records require review.
-_RULE_VERSION = 1
+_RULE_VERSION = 2
 SKILL_SOURCE = "/skills/"
 
 _TASK_ID = re.compile(r"[0-9a-f]{32}")
@@ -47,7 +48,7 @@ _THRESHOLDS = {
     "strings_member_f1": 1.0,
     "strings_edge_f1_when_evaluated": 1.0,
     "evaluated_field_accuracy": 1.0,
-    "declared_status_field_accuracy": 1.0,
+    "annotated_field_accuracy": 1.0,
 }
 
 METHOD_LIBRARY: dict[str, dict[str, str]] = {
@@ -158,7 +159,7 @@ PROBLEM_METHODS: dict[str, tuple[str, ...]] = {
     "edge_inconsistency": ("series_edge_order_check",),
     "series_index_mismatch": ("series_edge_order_check",),
     "module_string_mismatch": ("series_edge_order_check",),
-    "unassigned_module": ("figure_first_evidence", "series_edge_order_check"),
+    "module_membership_unresolved": ("figure_first_evidence", "series_edge_order_check"),
     "station_unassigned": ("task_scope_isolation",),
     "unit_failed": ("hierarchical_image_review", "change_strategy_on_no_progress"),
     "unclassified": ("hierarchical_image_review", "change_strategy_on_no_progress"),
@@ -174,16 +175,11 @@ _CANDIDATE_INPUT_FIELDS = frozenset({
     "schema_version", "method_id", "problem_types", "source_task_ids", "source_sample_ids",
 })
 _SAMPLE_FIELDS = frozenset({"sample_id", "task_id", "predicted", "truth", "module_map", "module_tolerance"})
-_STATUS_FIELDS = {
-    "inverter_id": "inverter_status",
-    "mppt": "mppt_status",
-    "terminal": "terminal_status",
-}
 _VERIFIED_FIELDS = frozenset({
     "schema_version", "kind", "method_id", "candidate_id", "report_sha256",
     "skill_sha256", "reviewed_by", "rule_version",
 })
-_LEGACY_VERIFIED_FIELDS = _VERIFIED_FIELDS - {"rule_version"}
+
 
 
 def _canonical_json(value: Any) -> str:
@@ -457,8 +453,11 @@ def _load_samples(samples_path: Path) -> list[dict[str, Any]]:
         predicted, truth = item.get("predicted"), item.get("truth")
         if not isinstance(predicted, dict) or not isinstance(truth, dict):
             raise ValueError("regression sample predicted and truth must be objects")
-        predicted_strings = predicted.get("strings")
-        if not isinstance(predicted.get("modules"), dict) or not predicted["modules"] or not (
+        records = predicted.get("topology.json", predicted) if "manifest.json" in predicted else predicted
+        if not isinstance(records, dict):
+            raise ValueError("regression sample topology must be an object")
+        predicted_strings = records.get("strings")
+        if not isinstance(records.get("modules"), (dict, list)) or not records["modules"] or not (
             isinstance(predicted_strings, list) and predicted_strings
         ):
             raise ValueError("regression sample predicted must contain real modules and strings")
@@ -503,24 +502,6 @@ def _check_isolation(candidate: Mapping[str, Any], samples: Sequence[Mapping[str
             _sha256_text(sample["sample_id"]),
         } & source:
             raise ValueError("independent regression samples overlap candidate source")
-
-
-def _declared_status_fields(predicted: Mapping[str, Any]) -> frozenset[str]:
-    electrical = predicted.get("electrical_topology")
-    if not isinstance(electrical, Mapping):
-        return frozenset()
-    connections = electrical.get("string_connections")
-    if not isinstance(connections, list):
-        return frozenset()
-    string_ids = {row.get("string_id") for row in predicted["strings"]}
-    rows = [
-        row for row in connections
-        if isinstance(row, Mapping) and row.get("string_id") in string_ids
-    ]
-    return frozenset(
-        field for field, status_key in _STATUS_FIELDS.items()
-        if any(status_key in row for row in rows)
-    )
 
 
 def _member_refs_valid(
@@ -590,11 +571,7 @@ def _component_refs_valid(sample: Mapping[str, Any]) -> bool:
     return True
 
 
-def _metrics_pass(
-    metrics: Mapping[str, Any],
-    *,
-    declared_status_fields: frozenset[str] | None = None,
-) -> bool:
+def _metrics_pass(metrics: Mapping[str, Any]) -> bool:
     modules, strings, fields = metrics.get("modules"), metrics.get("strings"), metrics.get("fields")
     if not isinstance(modules, dict) or not isinstance(strings, dict) or not isinstance(fields, dict):
         return False
@@ -612,19 +589,8 @@ def _metrics_pass(
         if isinstance(counts, dict) and counts.get("evaluated", 0) > 0
     ):
         return False
-    strict_fields = _STATUS_FIELDS if declared_status_fields is None else declared_status_fields
-    if strict_fields:
-        full_truth = metrics.get("full_truth")
-        full_fields = full_truth.get("fields") if isinstance(full_truth, dict) else None
-        if not isinstance(full_fields, dict):
-            return False
-        for name in strict_fields:
-            counts = full_fields.get(name)
-            if not isinstance(counts, dict):
-                return False
-            if counts.get("annotated", 0) > 0 and counts.get("accuracy") != 1.0:
-                return False
-    return True
+    full_fields = metrics["full_truth"]["fields"]
+    return all(not full_fields[name]["annotated"] or full_fields[name]["accuracy"] == 1.0 for name in FIELDS)
 
 
 def _redact_metric_ids(metrics: Mapping[str, Any]) -> dict[str, Any]:
@@ -647,8 +613,9 @@ def _evaluate_samples(candidate: Mapping[str, Any], samples: Sequence[Mapping[st
     rows = []
     for index, sample in enumerate(samples, start=1):
         try:
-            metrics = evaluate_topology(
-                sample["predicted"],
+            predicted = scoring_records(sample["predicted"])
+            metrics = score_records(
+                predicted,
                 sample["truth"],
                 module_map=sample["module_map"],
                 module_tolerance=sample["module_tolerance"],
@@ -661,11 +628,8 @@ def _evaluate_samples(candidate: Mapping[str, Any], samples: Sequence[Mapping[st
             "input_sha256": _sha256_json(sample),
             "metrics": _redact_metric_ids(metrics),
             "passed": (
-                _metrics_pass(
-                    metrics,
-                    declared_status_fields=_declared_status_fields(sample["predicted"]),
-                )
-                and _component_refs_valid(sample)
+                _metrics_pass(metrics)
+                and _component_refs_valid({**sample, "predicted": predicted})
             ),
         })
     return {
@@ -749,7 +713,7 @@ def promote_candidate(
 
 
 def _verified_record_structure(record: Any, stem: str) -> bool:
-    if not isinstance(record, dict) or set(record) not in (_VERIFIED_FIELDS, _LEGACY_VERIFIED_FIELDS):
+    if not isinstance(record, dict) or set(record) != _VERIFIED_FIELDS:
         return False
     method_id = record.get("method_id")
     if (
@@ -760,10 +724,8 @@ def _verified_record_structure(record: Any, stem: str) -> bool:
         or record.get("kind") != "verified_experience"
     ):
         return False
-    rule_version = record.get("rule_version")
-    if "rule_version" in record and (
-        isinstance(rule_version, bool) or not isinstance(rule_version, int) or rule_version < 1
-    ):
+    rule_version = record["rule_version"]
+    if type(rule_version) is not int or rule_version < 1:
         return False
     return all(
         isinstance(record.get(key), str) and record[key]
@@ -774,7 +736,6 @@ def _verified_record_structure(record: Any, stem: str) -> bool:
 def _valid_verified_record(record: Any, stem: str) -> bool:
     return (
         _verified_record_structure(record, stem)
-        and set(record) == _VERIFIED_FIELDS
         and record.get("rule_version") == _RULE_VERSION
         and record["skill_sha256"] == _sha256_text(_skill_body(stem))
     )

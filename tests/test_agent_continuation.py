@@ -21,7 +21,8 @@ from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field
 
 from pv_agent import runtime
-from pv_agent.delivery import Delivery, inspect_delivery
+from pv_agent import delivery as delivery_module
+from pv_agent.delivery import DeliveryReceipt, inspect_delivery
 from pv_agent.settings import AgentSettings
 
 
@@ -99,7 +100,7 @@ class FakeGateway:
             "inventory": {"source_ids": ["main"]},
             "units": [{"unit_id": "P1", "signals": {}}],
         }
-        self.delivery: Delivery | None = None
+        self.delivery: DeliveryReceipt | None = None
         self.gaps: list[dict[str, Any]] = []
         self.lead_tools: list[Any] = []
         self.delivery_mode = delivery_mode
@@ -119,18 +120,13 @@ class FakeGateway:
         return {"accepted": self.delivery.version}
 
 
-def _delivery(version: str) -> Delivery:
-    return Delivery(
+def _delivery(version: str) -> DeliveryReceipt:
+    return DeliveryReceipt(
         version=version,
         status="completed",
         input_hashes={},
-        scope={},
-        settings={},
-        corrections={},
+        inputs_digest="a" * 64,
         result={},
-        topology={},
-        manifest={},
-        issues={},
         decision="validated",
         provenance={},
     )
@@ -548,7 +544,7 @@ def test_no_work_stop_and_accepted_delivery_semantics_are_preserved(
         task,
         1,
         "selected the reviewed station",
-        {**receipt, "model": accepted_settings.vlm_model, "rules": runtime.DELIVERY_RULES_VERSION},
+        {**receipt, "model": accepted_settings.vlm_model, "rules": delivery_module.DELIVERY_RULES_VERSION},
     )
     assert reviewed.delivery is not None
     (accepted_root / "accepted.json").write_text(reviewed.delivery.model_dump_json(), encoding="utf-8")

@@ -30,6 +30,7 @@ class AgentSettings(BaseSettings):
     sandbox_image: str = "python:3.12-slim"
     sandbox_protocol: str = "http"
     sandbox_timeout: int = Field(default=60, ge=1, le=600)
+    label_pattern: str | None = None
     task_timeout_seconds: float = Field(default=3600.0, ge=0, allow_inf_nan=False)
     job_started_at: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     experience_dir: Path | None = None

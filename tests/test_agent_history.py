@@ -318,7 +318,6 @@ def test_failed_selection_is_never_treated_as_a_superseding_write(failure: dict[
 
 
 def test_real_gateway_needs_correction_extract_supersedes_old_artifact(tmp_path: Path) -> None:
-    pytest.importorskip("fastmcp")
     pymupdf = pytest.importorskip("pymupdf")
     from pv_agent.gateway import Gateway, client_for
 

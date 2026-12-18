@@ -3,6 +3,7 @@ from pathlib import Path
 from pathlib import PurePosixPath
 
 import pytest
+from _station_prediction import station_prediction
 
 import pv_agent.experience as experience
 from pv_agent.experience import (
@@ -20,33 +21,10 @@ from pv_topology.workspace import TaskStore
 
 def _topology_pair(site_marker="SITE_SECRET"):
     inverter = f"INV-{site_marker}"
-    predicted = {
-        "modules": {
-            "P1": {"center": [0.0, 0.0]},
-            "P2": {"center": [10.0, 0.0]},
-            "P3": {"center": [20.0, 0.0]},
-        },
-        "strings": [
-            {
-                "string_id": "A",
-                "member_ids": ["P1", "P2"],
-                "ordered_module_ids": ["P1", "P2"],
-                "edges": [["P1", "P2"]],
-            },
-            {
-                "string_id": "B",
-                "member_ids": ["P3"],
-                "ordered_module_ids": ["P3"],
-                "edges": [],
-            },
-        ],
-        "electrical_topology": {
-            "string_connections": [
-                {"string_id": "A", "inverter_id": inverter, "mppt": "MPPT-1", "terminal": "PV-1"},
-                {"string_id": "B", "inverter_id": inverter, "mppt": "MPPT-2", "terminal": "PV-2"},
-            ],
-        },
-    }
+    predicted = station_prediction({"P1": 0, "P2": 10, "P3": 20}, [
+        ("A", ["P1", "P2"], inverter, "MPPT-1", "PV-1"),
+        ("B", ["P3"], inverter, "MPPT-2", "PV-2"),
+    ])
     truth = {
         "modules": [
             {"id": "T1", "center": [0.0, 0.0]},
@@ -260,12 +238,11 @@ def test_promotion_rejects_source_overlap_failed_regression_and_forged_report(tm
             verify_candidate(store, candidate["candidate_id"], overlap_path)
 
     failing = _one_sample(independent_task)
-    failing["predicted"]["strings"][0]["edges"] = [["P1", "P3"]]
-    failing["predicted"]["strings"].append({
-        "string_id": "STATION143-PRED-SECRET",
-        "member_ids": [],
-        "ordered_module_ids": [],
-        "edges": [],
+    failing["predicted"]["relations"]["series"][0]["ordered_module_uids"] = ["P1", "P3"]
+    failing["predicted"]["strings"].append({"uid": "STATION143-PRED-SECRET"})
+    failing["predicted"]["relations"]["series"].append({
+        "string_uid": "STATION143-PRED-SECRET", "module_uids": [], "ordered_module_uids": [],
+        "confirmed_segments": [], "order": {"status": "unresolved"},
     })
     failing["truth"]["strings"].append({
         "id": "STATION143-TRUTH-SECRET",
@@ -551,14 +528,15 @@ def test_verify_and_promote_enforce_explicit_statuses_for_annotated_fields(tmp_p
     independent_task = "b" * 32
     for index, status in enumerate(("unresolved", "unknown")):
         sample = _one_sample(independent_task)
-        for row in sample["predicted"]["electrical_topology"]["string_connections"]:
-            row.update(inverter_status=status, mppt_status=status, terminal_status=status)
+        for row in sample["predicted"]["relations"]["string_connections"]:
+            for level in ("inverter", "mppt", "terminal"):
+                row[level] = dict(status=status, target_uid=None)
         samples_path = tmp_path / f"status-{index}.json"
         _write_samples(samples_path, [sample])
         report = verify_candidate(store, candidate["candidate_id"], samples_path)
         metrics = report["samples"][0]["metrics"]
         assert report["passed"] is False
-        assert metrics["fields"]["inverter_id"]["accuracy"] == 1.0
+        assert metrics["fields"]["inverter_id"]["accuracy"] == 0.0
         assert metrics["full_truth"]["fields"]["inverter_id"]["correct"] == 0
         assert metrics["full_truth"]["fields"]["inverter_id"]["unresolved"] == 2
         with pytest.raises(ValueError, match="independent regression did not pass"):
@@ -568,10 +546,6 @@ def test_verify_and_promote_enforce_explicit_statuses_for_annotated_fields(tmp_p
         assert load_verified_experience(store) == {}
 
     sample = _one_sample(independent_task)
-    connections = sample["predicted"]["electrical_topology"]["string_connections"]
-    for key in ("inverter_status", "mppt_status", "terminal_status"):
-        connections[0][key] = "confirmed"
-        connections[1][key] = "inferred"
     samples_path = tmp_path / "resolved.json"
     _write_samples(samples_path, [sample])
     report = verify_candidate(store, candidate["candidate_id"], samples_path)
@@ -582,30 +556,16 @@ def test_verify_and_promote_enforce_explicit_statuses_for_annotated_fields(tmp_p
     }
 
 
-def test_historical_and_unannotated_truth_fields_remain_compatible(tmp_path: Path):
+def test_unannotated_truth_fields_do_not_require_confirmed_targets(tmp_path: Path):
     independent_task = "b" * 32
-    historical_store = tmp_path / "historical"
-    candidate = import_candidate(historical_store, {
-        "method_id": "record_string_count",
-        "source_task_ids": ["a" * 32],
-    })
-    historical_path = tmp_path / "historical.json"
-    _write_samples(historical_path, [_one_sample(independent_task)])
-    report = verify_candidate(historical_store, candidate["candidate_id"], historical_path)
-    assert report["passed"] is True
-    assert report["samples"][0]["metrics"]["full_truth"]["fields"]["inverter_id"]["unresolved"] == 2
-    promote_candidate(
-        historical_store, candidate["candidate_id"], historical_path, reviewed_by="reviewer-1",
-    )
-    assert load_verified_experience(historical_store)
-
     sample = _one_sample(independent_task)
     sample["truth"]["strings"][0].pop("mppt")
     sample["truth"]["strings"][0]["terminal"] = None
     sample["truth"]["strings"][1].pop("mppt")
     sample["truth"]["strings"][1].pop("terminal")
-    for row in sample["predicted"]["electrical_topology"]["string_connections"]:
-        row.update(inverter_status="confirmed", mppt_status="unresolved", terminal_status="unknown")
+    for row in sample["predicted"]["relations"]["string_connections"]:
+        for level in ("mppt", "terminal"):
+            row[level] = dict(status="unresolved", target_uid=None)
     store = tmp_path / "unannotated"
     candidate = import_candidate(store, {
         "method_id": "record_string_count",
@@ -622,16 +582,10 @@ def test_historical_and_unannotated_truth_fields_remain_compatible(tmp_path: Pat
     assert load_verified_experience(store)
 
     partial = _one_sample(independent_task)
-    for row in partial["predicted"]["electrical_topology"]["string_connections"]:
-        row["inverter_status"] = "confirmed"
-    partial_store = tmp_path / "partial"
-    partial_candidate = import_candidate(partial_store, {
-        "method_id": "record_string_count",
-        "source_task_ids": ["a" * 32],
-    })
-    partial_path = tmp_path / "partial.json"
-    _write_samples(partial_path, [partial])
-    assert verify_candidate(partial_store, partial_candidate["candidate_id"], partial_path)["passed"]
+    del partial["predicted"]["relations"]["string_connections"][0]["mppt"]["status"]
+    _write_samples(samples_path, [partial])
+    with pytest.raises(ValueError, match="invalid for topology_eval"):
+        verify_candidate(store, candidate["candidate_id"], samples_path)
 
 
 def test_verify_rejects_duplicate_or_missing_component_references(tmp_path: Path):
@@ -665,7 +619,7 @@ def test_verify_rejects_duplicate_or_missing_component_references(tmp_path: Path
 
     report = rejected(
         "unknown-predicted-member",
-        lambda sample: sample["predicted"]["strings"][0]["member_ids"].append("SECRET_REF_P"),
+        lambda sample: sample["predicted"]["relations"]["series"][0]["module_uids"].append("SECRET_REF_P"),
     )
     assert report["samples"][0]["metrics"]["modules"]["unknown_predicted_member_refs"] == 1
 
@@ -677,7 +631,7 @@ def test_verify_rejects_duplicate_or_missing_component_references(tmp_path: Path
 
     rejected(
         "duplicate-predicted-member",
-        lambda sample: sample["predicted"]["strings"][0]["member_ids"].append("P1"),
+        lambda sample: sample["predicted"]["relations"]["series"][0]["module_uids"].append("P1"),
     )
     rejected(
         "duplicate-truth-member",
@@ -685,22 +639,21 @@ def test_verify_rejects_duplicate_or_missing_component_references(tmp_path: Path
     )
     rejected(
         "unknown-ordered-member",
-        lambda sample: sample["predicted"]["strings"][0]["ordered_module_ids"].append("SECRET_REF_O"),
+        lambda sample: sample["predicted"]["relations"]["series"][0]["ordered_module_uids"].append("SECRET_REF_O"),
     )
     rejected(
         "duplicate-edge",
-        lambda sample: sample["predicted"]["strings"][0]["edges"].append(["P2", "P1"]),
+        lambda sample: sample["predicted"]["relations"]["series"][0]["ordered_module_uids"].append("P1"),
     )
     rejected(
         "unknown-edge-member",
-        lambda sample: sample["predicted"]["strings"][0]["edges"].append(["P1", "SECRET_REF_E"]),
+        lambda sample: sample["predicted"]["relations"]["series"][0]["ordered_module_uids"].insert(1, "SECRET_REF_E"),
     )
 
     def overlapping_strings(sample):
-        second = sample["predicted"]["strings"][1]
-        second["member_ids"] = ["P1", "P3"]
-        second["ordered_module_ids"] = ["P1", "P3"]
-        second["edges"] = [["P1", "P3"]]
+        second = sample["predicted"]["relations"]["series"][1]
+        second["module_uids"] = ["P1", "P3"]
+        second["ordered_module_uids"] = ["P1", "P3"]
         sample["truth"]["strings"][1]["module_ids"] = ["T1", "T3"]
 
     rejected("overlapping-string-members", overlapping_strings)
@@ -717,7 +670,7 @@ def test_rule_and_report_version_changes_require_fresh_review(tmp_path: Path, mo
     _write_samples(samples_path, [_one_sample("b" * 32)])
     report = verify_candidate(store, candidate["candidate_id"], samples_path)
     assert report["rule_version"] == experience._RULE_VERSION
-    assert report["thresholds"]["declared_status_field_accuracy"] == 1.0
+    assert report["thresholds"]["annotated_field_accuracy"] == 1.0
     verified = promote_candidate(
         store, candidate["candidate_id"], samples_path, reviewed_by="reviewer-1",
     )
@@ -739,23 +692,23 @@ def test_rule_and_report_version_changes_require_fresh_review(tmp_path: Path, mo
     legacy_record.pop("rule_version")
     verified_path.write_text(json.dumps(legacy_record), encoding="utf-8")
     assert load_verified_experience(store) == {}
-    promote_candidate(
-        store, candidate["candidate_id"], samples_path, reviewed_by="reviewer-3",
-    )
+    with pytest.raises(ValueError, match="different verified experience"):
+        promote_candidate(store, candidate["candidate_id"], samples_path, reviewed_by="reviewer-3")
+    verified_path.write_text(json.dumps(verified), encoding="utf-8")
     assert load_verified_experience(store)
 
-    monkeypatch.setattr(experience, "_RULE_VERSION", 2)
+    monkeypatch.setattr(experience, "_RULE_VERSION", 3)
     assert load_verified_experience(store) == {}
     with pytest.raises(ValueError, match="fresh topology_eval"):
         promote_candidate(
             store, candidate["candidate_id"], samples_path, reviewed_by="reviewer-4",
         )
     fresh_report = verify_candidate(store, candidate["candidate_id"], samples_path)
-    assert fresh_report["rule_version"] == 2
+    assert fresh_report["rule_version"] == 3
     fresh_record = promote_candidate(
         store, candidate["candidate_id"], samples_path, reviewed_by="reviewer-4",
     )
-    assert fresh_record["rule_version"] == 2
+    assert fresh_record["rule_version"] == 3
     assert load_verified_experience(store)
     for path in store.rglob("*.json"):
         assert "SITE_SECRET" not in path.read_text(encoding="utf-8")

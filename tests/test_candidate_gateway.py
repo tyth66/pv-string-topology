@@ -9,7 +9,6 @@ from types import SimpleNamespace
 
 import pytest
 
-pytest.importorskip("fastmcp")
 pytest.importorskip("jsonschema")
 pytest.importorskip("langchain_core")
 pytest.importorskip("opentelemetry")
@@ -21,12 +20,12 @@ pytest.importorskip("pymupdf")
 from mcp.server.mcpserver.exceptions import ToolError
 
 from pv_agent import runtime
-from pv_agent.delivery import Delivery
+from pv_agent.delivery import DeliveryReceipt
 from pv_agent.gateway import Gateway, client_for
 from pv_agent.settings import AgentSettings
 from pv_topology.interfaces import mcp_server
 from pv_topology.tools import candidate_versions as versions
-from pv_topology.workflow import pipeline
+from pv_topology.workspace import TaskStore
 from test_minimal_pipeline import wiring_config, wiring_pdf
 
 
@@ -263,8 +262,7 @@ def test_reopened_frozen_gateway_rejects_writes_and_allows_reads(
 
             units_path = tmp_path / "runs" / state["task"] / "units.json"
             units_before = units_path.read_bytes()
-            monkeypatch.setattr(pipeline, "WORKSPACE", tmp_path)
-            monkeypatch.setattr(pipeline, "RUNS", tmp_path / "runs")
+            monkeypatch.setattr(mcp_server, "STORE", TaskStore(tmp_path))
             with pytest.raises(ToolError, match="frozen"):
                 mcp_server.classify_units(state["task"], {"P1": WIRING})
             with pytest.raises(ToolError, match="frozen"):
@@ -324,7 +322,7 @@ class _FakeGateway:
 
 
 class _FakeAgent:
-    def __init__(self, gateway: _FakeGateway, delivery: Delivery) -> None:
+    def __init__(self, gateway: _FakeGateway, delivery: DeliveryReceipt) -> None:
         self.gateway = gateway
         self.delivery = delivery
 
@@ -333,18 +331,13 @@ class _FakeAgent:
         return {"messages": []}
 
 
-def _delivery(candidate_id: str) -> Delivery:
-    return Delivery(
+def _delivery(candidate_id: str) -> DeliveryReceipt:
+    return DeliveryReceipt(
         version="v1",
         status="completed",
         input_hashes={},
-        scope={},
-        settings={},
-        corrections={},
+        inputs_digest="a" * 64,
         result={},
-        topology={},
-        manifest={},
-        issues={},
         decision="selected from original image",
         provenance={
             "candidate": candidate_id,

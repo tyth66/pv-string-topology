@@ -248,9 +248,9 @@ def _check_source_ref(ledger, unit_id, source_ref):
     if not isinstance(source_ref, dict) or source_ref.get("unit_id") != unit_id:
         raise ValueError("source_ref.unit_id must match unit_id")
     if not _nonoverlay_view_matches(ledger, source_ref) or _reference_unit(ledger, source_ref) != unit_id:
-        raise ValueError("source_ref must match a viewed non-overlay source_ref for this unit")
+        raise ValueError("source_ref must match a viewed non-overlay source_ref for this unit (view_unit at scale >= 1)")
     if not any(isinstance(view, dict) and view.get("unit_id") == unit_id
-               and view.get("overlay") is False and view.get("source_ref") == source_ref
+               and view.get("overlay") is False and not view.get("overview") and view.get("source_ref") == source_ref
                for view in ledger.get("views") or []):
         raise ValueError("source_ref must exactly match a recorded view_unit result for this unit")
 

@@ -1,0 +1,123 @@
+"""Task-bound Python dispatch for the professional operations."""
+
+import asyncio
+import base64
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from dataclasses import dataclass
+from functools import partial
+from inspect import getdoc
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import shutil
+
+from types import SimpleNamespace
+
+from pydantic import TypeAdapter
+
+from pv_topology.tools.survey import measure_batch, trial_plan, trial_summary, compare_scope
+from pv_topology.workspace.io import read_json, write_json_atomic
+from pv_topology.workspace import TaskStore
+from . import operations
+from .professional import register_tools
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    name: str
+    description: str
+    input_schema: dict
+
+
+class LocalTools:
+    def __init__(self, root):
+        self.store = TaskStore(root)
+        self.executor = ThreadPoolExecutor(max_workers=1)
+        self.trial = None
+        self.functions = {}
+        for function in (operations.discover, operations.view_unit, operations.classify_units,
+                         operations.extract, operations.read_artifact):
+            self.tool()(function)
+        register_tools(self, self.store, lambda fn: fn, operations._glyph_reply)
+
+    def tool(self):
+        def register(function):
+            self.functions[function.__name__] = function
+            return function
+        return register
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        if self.trial is not None:
+            self.trial.cancel()
+            await asyncio.gather(self.trial, return_exceptions=True)
+        await asyncio.to_thread(self.executor.shutdown)
+        if self.trial is not None:
+            self.temp.cleanup()
+
+    async def run(self, fn, *args, **kwargs):
+        call = partial(fn, *args, **kwargs)
+        return await asyncio.get_running_loop().run_in_executor(self.executor, copy_context().run, call)
+
+    def start_survey(self, task_id):
+        self.directory = self.store.task_directory(task_id)
+        self.scope = self.directory / "initial_scope.json"
+        self.report = self.directory / "first_trial.json"
+        task = self.store.read_task(task_id)
+        self.digests = {k: [v["sha256"], v.get("drawing_sha256")] for k, v in task["sources"].items()}
+        if self.scope.exists():
+            saved = read_json(self.scope)
+            if saved["task_id"] != task_id or saved["digests"] != self.digests or saved["observation_version"] != 1:
+                raise ValueError("Initial scope belongs to another input version")
+        if self.trial is None and not self.report.exists():
+            units = self.store.read_artifact(task_id, "units")["units"]
+            plan = trial_plan(task_id, task, units, inputs=self.store.station_inputs(task_id, task))
+            self.temp = TemporaryDirectory()
+            self.trial = asyncio.create_task(self._measure(plan))
+
+    async def _measure(self, plan):
+        batches = []
+        for region in plan.regions:
+            batches.append(await self.run(measure_batch, plan, Path(self.temp.name), [region]))
+        return await self.run(trial_summary, plan, batches)
+
+    def freeze_scope(self, task_id, count):
+        if not self.scope.exists():
+            ledger = self.store.read_artifact(task_id, "units")
+            write_json_atomic(self.scope, dict(task_id=task_id, decisions=ledger["decisions"], views=ledger["views"],
+                                               digests=self.digests, count=count, observation_version=1))
+
+    async def compare(self, *, wait=False):
+        if not self.report.exists():
+            if not wait and not self.trial.done():
+                return {"status": "running", "next": "Continue original investigation or read_artifact(role='first_trial')"}
+            try:
+                trial = await self.trial
+            except (ValueError, OSError) as error:
+                trial = {"regions": [], "topology": None, "problems": [
+                    {"type": "first_trial_failed", "reason": str(error)[:300]}]}
+            if trial["regions"]:
+                cache = self.directory / "first_measurement"
+                await self.run(shutil.copytree, self.temp.name, cache, dirs_exist_ok=True)
+            write_json_atomic(self.report, trial)
+        else:
+            trial = read_json(self.report)
+        return compare_scope(trial, read_json(self.scope))
+
+    async def list_tools(self):
+        return [ToolSpec(name, getdoc(fn), TypeAdapter(fn).json_schema()) for name, fn in self.functions.items()]
+
+    async def call_tool(self, name, params):
+        token = operations.bound_store.set(self.store)
+        try:
+            result = await self.run(self.functions[name], **params)
+        finally:
+            operations.bound_store.reset(token)
+        if isinstance(result, dict):
+            return SimpleNamespace(structured_content=result, content=[])
+        return SimpleNamespace(structured_content=None, content=[
+            SimpleNamespace(type="image", mime_type="image/png", data=base64.b64encode(item.data).decode("ascii"))
+            if isinstance(item, operations.Image) else item for item in result
+        ])

@@ -1,4 +1,4 @@
-"""Bind MCP calls to one booklet and expose only the tools allowed for each role."""
+"""Bind professional calls to one booklet and expose only the tools allowed for each role."""
 
 import asyncio
 from contextlib import contextmanager
@@ -7,25 +7,23 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import re
-import sys
 from time import monotonic
 import uuid
 
-from fastmcp import Client
-from fastmcp.client.transports import StdioTransport
-from fastmcp.exceptions import ToolError
+from pv_topology.interfaces.local import LocalTools
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
 from langchain_core.tools import StructuredTool
 from opentelemetry import trace
 
 from pv_topology import tools
+from pv_topology.tools.survey import observation_groups
 from pv_topology.tools.evidence import _reference_unit
 from pv_topology.workspace.io import read_json, write_json_atomic
 
 from . import coverage
 from .budget import workspace_revisions
-from .delivery import DELIVERY_RULES_VERSION, Delivery, inspect_delivery
+from .delivery import DELIVERY_RULES_VERSION, inspect_delivery, recover_delivery
 from .sandbox import analyze
 
 
@@ -95,7 +93,7 @@ STRING_COUNT_SCHEMA = {
     "required": ["count", "unit_id", "source_ref", "basis"],
     "additionalProperties": False,
 }
-ARTIFACTS = {"units", "discovery", "manifest", "topology", "issues", "labels", "result", "corrections",
+ARTIFACTS = {"station", "first_trial", "units", "discovery", "manifest", "topology", "issues", "labels", "result", "corrections",
              "glyphs", "skill"}
 ANALYSIS_ARTIFACTS = {"topology", "manifest", "issues"}
 CONFIG_TOOLS = {"plan_regions", "trial_regions", "merge_regions", "extract"}
@@ -121,12 +119,7 @@ class WorkspacePersistenceError(RuntimeError):
     """A tool's workspace state could not be persisted before returning to the model."""
 
 
-def client_for(root: Path):
-    return Client(StdioTransport(
-        sys.executable, ["-B", "-m", "pv_topology.interfaces.mcp_server", "--professional"],
-        env={"PYTHONPATH": str(Path(__file__).resolve().parents[1])},
-        cwd=str(Path(root).resolve()), keep_alive=False,
-    ), timeout=600)
+client_for = LocalTools
 
 
 def _document(reply):
@@ -142,12 +135,13 @@ def _document(reply):
     return None
 
 
-def _view_key(unit_id, source_ref, full, overlay):
+def _view_key(view):
     return (
-        unit_id,
-        json.dumps(source_ref, sort_keys=True, separators=(",", ":"), ensure_ascii=False),
-        bool(full),
-        bool(overlay),
+        view["unit_id"],
+        json.dumps(view["source_ref"], sort_keys=True, separators=(",", ":"), ensure_ascii=False),
+        bool(view["full"]),
+        bool(view["overlay"]),
+        bool(view.get("overview")),
     )
 
 
@@ -170,6 +164,7 @@ def _reply_view_records(args, reply):
             "unit_id": meta["unit_id"],
             "source_ref": source_ref,
             "full": full,
+            **({"overview": True} if meta.get("scale", 1) < 1 else {}),
             "overlay": bool(meta.get("overlay", args.get("overlay", False))),
         })
     return views
@@ -250,7 +245,7 @@ def _text_summary_reply(data):
 class Gateway:
     def __init__(self, root, client, settings, expected, progress):
         self.root = Path(root).resolve()
-        self.store = tools.TaskStore(self.root)
+        self.store = client.store if isinstance(client, LocalTools) else tools.TaskStore(self.root)
         self.client = client
         self.settings = settings
         self.expected = expected
@@ -339,7 +334,7 @@ class Gateway:
         if review_session is None or not views:
             return False
         keys = {
-            _view_key(view["unit_id"], view["source_ref"], view["full"], view["overlay"])
+            _view_key(view)
             for view in views
         }
         session_keys = self._review_view_keys.setdefault(review_session, set())
@@ -369,7 +364,7 @@ class Gateway:
     def _ledger_view_keys(self):
         ledger = self.store.read_artifact(self.task, "units")
         return {
-            _view_key(view["unit_id"], view["source_ref"], view["full"], view["overlay"])
+            _view_key(view)
             for view in ledger.get("views") or []
         }
 
@@ -448,6 +443,7 @@ class Gateway:
                     raise ValueError("Saved booklet references do not match the task inputs")
             else:
                 result = await self.client.call_tool("discover", {
+                    **({"label_pattern": self.settings.label_pattern} if self.settings.label_pattern else {}),
                     "source": str(source_name), "reference_sources": {name: references[name] for name in names},
                 })
                 if getattr(result, "is_error", False):
@@ -468,6 +464,15 @@ class Gateway:
             self.task = task_id
             self.units = {entry["unit_id"] for entry in entries}
             self._view_keys = None
+            if isinstance(self.client, LocalTools):
+                ledger = self.store.read_artifact(task_id, "units")
+                booklet["inventory"] = {k: v for k, v in booklet["inventory"].items()
+                                        if k in {"mode", "source_ids", "units_total"}}
+                for entry in entries:
+                    entry.pop("priority", None)
+                    entry.pop("suggested", None)
+                booklet["observation_groups"] = observation_groups(ledger["units"])
+                self.client.start_survey(task_id)
             if created:
                 write_json_atomic(path, booklet)
             return self.booklet
@@ -589,6 +594,11 @@ class Gateway:
             raise ValueError("Task is frozen; modifications are not allowed")
         if (name in ANALYSIS or name == "select_candidate") and units != self.units:
             self._authorize_analysis(name, args, units)
+        if isinstance(self.client, LocalTools) and not self.client.scope.exists():
+            if (name not in ORIGINAL | {"classify_units", STRING_COUNT_TOOL, "read_artifact"}
+                    or name == "read_artifact" and args.get("role") != "skill"
+                    or name == "view_unit" and args.get("overlay")):
+                raise ValueError("View originals and classify all units before comparing results")
         return units
 
     def _filter_plan(self, data, units):
@@ -696,10 +706,18 @@ class Gateway:
             try:
                 if name == "view_unit" and self._view_keys is None:
                     self._view_keys = self._ledger_view_keys()
+                comparison = None
+                if isinstance(self.client, LocalTools) and self.client.scope.exists():
+                    if name == "read_artifact" and args.get("role") == "first_trial":
+                        comparison = await self.client.compare(wait=True)
+                    elif name == "extract" and not self.client.report.exists():
+                        comparison = await self.client.compare()
                 reply = await self.client.call_tool(name, params)
                 if getattr(reply, "is_error", False):
-                    raise ToolError(_reply_error(reply))
+                    raise ValueError(_reply_error(reply))
                 data = _document(reply)
+                if comparison is not None and (name == "extract" or not args.get("string_id") and args.get("page", 1) == 1):
+                    data["first_trial"] = comparison
             except Exception as exc:
                 if name == "view_unit":
                     self._view_keys = None
@@ -711,13 +729,13 @@ class Gateway:
             if name == "view_unit":
                 returned = _reply_view_records(args, reply)
                 keys = {
-                    _view_key(view["unit_id"], view["source_ref"], view["full"], view["overlay"])
+                    _view_key(view)
                     for view in returned
                 }
                 new_view = not keys <= self._view_keys
                 self._view_keys.update(keys)
                 if role == "reviewer":
-                    reviewer_progress = self._record_reviewer_views(returned)
+                    reviewer_progress = self._record_reviewer_views([v for v in returned if not v.get("overview")])
             if name == "plan_regions" and units != self.units:
                 data = self._filter_plan(data, units)
             if name == "list_candidates" and units != self.units:
@@ -731,6 +749,9 @@ class Gateway:
                     )
                 else:
                     effective_progress = True
+                if name == "classify_units" and not data["pending"] and isinstance(self.client, LocalTools):
+                    self.client.freeze_scope(self.task, coverage.load_record(self.store, self.task))
+                    data["first_trial"] = await self.client.compare()
                 self._record_tool_commit(name, args, data, effective_progress=effective_progress)
             self.record(role, name, args=args, seconds=monotonic() - start)
             if data is not None:
@@ -863,6 +884,8 @@ class Gateway:
                                           or not all(isinstance(role, str) for role in artifacts)):
                 self.record("lead", "run_python", error="TypeError")
                 return {"error": "artifacts must be a list of artifact names"}
+            if artifacts and isinstance(self.client, LocalTools) and not self.client.scope.exists():
+                return {"error": "Classify all units before reading working artifacts"}
             inputs = {"data": data}
             self._progress("running", {})
             try:
@@ -892,10 +915,11 @@ class Gateway:
             if self.delivery:
                 return {"accepted": self.delivery.version}
             if self._task_frozen():
-                try:
-                    accepted = Delivery.model_validate(read_json(self.root / "accepted.json"))
-                except (OSError, ValueError, TypeError):
-                    return {"error": "Task is frozen; accepted delivery is unavailable"}
+                accepted, problems = await asyncio.to_thread(
+                    recover_delivery, self.root, self.task, self.expected, self.settings
+                )
+                if accepted is None:
+                    return {"error": "Task is frozen; accepted delivery is unavailable", "problems": problems}
                 self.delivery = accepted
                 return {"accepted": accepted.version}
             if not isinstance(decision, str) or not decision.strip() or not self.receipt.exists():

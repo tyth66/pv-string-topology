@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from pv_agent import runtime
 from pv_agent.budget import TaskBudget, TaskBudgetExceeded, format_budget_note
-from pv_agent.delivery import Delivery
+from pv_agent.delivery import DeliveryReceipt
 from pv_agent.settings import AgentSettings
 
 
@@ -193,18 +193,13 @@ def _actions(root: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
-def _stale_delivery() -> Delivery:
-    return Delivery(
+def _stale_delivery() -> DeliveryReceipt:
+    return DeliveryReceipt(
         version="stale-version",
         status="completed",
         input_hashes={},
-        scope={},
-        settings={},
-        corrections={},
+        inputs_digest="a" * 64,
         result={},
-        topology={},
-        manifest={},
-        issues={},
         decision="stale conclusion",
         provenance={},
     )
@@ -483,6 +478,10 @@ def test_load_skill_files_adds_verified_experience_with_limits(
     assert any("safe absolute /skills/ path" in warning for warning in warnings)
     assert any("already exists in bundled skills" in warning for warning in warnings)
     assert any("exceeds 4096 bytes" in warning for warning in warnings)
+
+    small_files, warnings = runtime.load_skill_files(settings.model_copy(update={"skill_max_bytes": 256}))
+    assert "/skills/pv-booklet/SKILL.md" not in small_files
+    assert any("already exists in bundled skills" in warning for warning in warnings)
 
     limited = _settings(experience_dir=tmp_path, skill_max_count=1)
     limited_files, limited_warnings = runtime.load_skill_files(limited)
@@ -875,7 +874,6 @@ def test_task_budget_counts_only_effective_revision_advances(tmp_path: Path) -> 
 def test_real_gateway_duplicate_views_and_classifications_do_not_advance_budget(
     tmp_path: Path,
 ) -> None:
-    pytest.importorskip("fastmcp")
     from pv_agent.gateway import Gateway, client_for
 
     _wiring_pdf(tmp_path / "book.pdf", ("Q1-01(2)", "Q2-01(2)"))
@@ -973,7 +971,6 @@ def test_real_gateway_duplicate_views_and_classifications_do_not_advance_budget(
 def test_real_gateway_reviewer_evidence_and_restart_keep_effective_progress(
     tmp_path: Path,
 ) -> None:
-    pytest.importorskip("fastmcp")
     from pv_agent.gateway import Gateway, client_for
 
     _wiring_pdf(tmp_path / "book.pdf", ("Q1-01(2)", "Q2-01(2)"))
@@ -1064,3 +1061,33 @@ def test_real_gateway_reviewer_evidence_and_restart_keep_effective_progress(
             assert len(evidence["views"]) == 2
 
     asyncio.run(exercise())
+
+
+def test_call_reservations_survive_snapshot_rollback_and_reject_stale_attempt(tmp_path):
+    from types import SimpleNamespace
+    from pv_service.database import Repository
+    from pv_agent.budget import CALL_LEDGER, TaskBudget
+    from pv_agent.settings import AgentSettings
+
+    repo = Repository(SimpleNamespace(database_url="sqlite://"))
+    repo.create("user", "project", "job", {}, None)
+    settings = AgentSettings(_env_file=None)
+    repo.claim("job", "first")
+    token = CALL_LEDGER.set(lambda previous, **kwargs: repo.call_budget("job", "first", previous, **kwargs))
+    try:
+        budget = TaskBudget(tmp_path, settings)
+        budget.begin_model_call("lead")
+        before = budget.path.read_bytes()
+        budget.begin_model_call("lead")
+        budget.reserve_tool_call("analyst")
+        budget.path.write_bytes(before)
+    finally:
+        CALL_LEDGER.reset(token)
+    repo.claim("job", "retry")
+    assert repo.call_budget("job", "first", {}) is None
+    token = CALL_LEDGER.set(lambda previous, **kwargs: repo.call_budget("job", "retry", previous, **kwargs))
+    try:
+        restored = TaskBudget(tmp_path, settings)
+        assert restored.snapshot()["used"] == {"model_calls": 2, "tool_calls": 1}
+    finally:
+        CALL_LEDGER.reset(token)

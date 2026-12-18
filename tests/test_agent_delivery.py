@@ -8,7 +8,7 @@ ezdxf = pytest.importorskip("ezdxf")
 
 from pv_agent import coverage
 from pv_agent.delivery import (
-    Delivery,
+    AcceptedStation,
     Review,
     _access_row_reference,
     _decision_view_covers,
@@ -131,7 +131,7 @@ def test_extract_delivery_accepts_completed_and_freezes_version(tmp_path):
     review = inspect_delivery(store, task, 1, "selected the reviewed station", PROVENANCE)
     assert isinstance(review, Review)
     assert review.problems == []
-    assert isinstance(review.delivery, Delivery)
+    assert isinstance(review.delivery, AcceptedStation)
     assert review.delivery.status == "completed"
     assert review.delivery.version == inspect_delivery(
         store, task, 1, "selected the reviewed station", PROVENANCE).delivery.version
@@ -139,7 +139,8 @@ def test_extract_delivery_accepts_completed_and_freezes_version(tmp_path):
         key: value["sha256"] for key, value in store.read_task(task)["sources"].items()
     }
     changed = inspect_delivery(store, task, 1, "another reviewed decision", PROVENANCE).delivery
-    assert changed.version != review.delivery.version
+    assert changed.version == review.delivery.version
+    assert changed.decision != review.delivery.decision
 
 
 def test_commit_candidate_delivery_passes(tmp_path):
@@ -206,7 +207,7 @@ def test_completed_with_unresolved_preserves_candidates_and_checks_evidence(tmp_
     assert review.problems == []
     assert review.delivery.status == "completed_with_unresolved"
     topology = tools.read_artifact(store, task, "topology")
-    connection = topology["electrical_topology"]["string_connections"][0]
+    connection = topology["connection_observations"][0]
     assert connection["inverter_status"] == "confirmed"
     assert connection["mppt_status"] == connection["terminal_status"] == "unresolved"
     assert connection["mppt"] is None and connection["terminal"] is None
@@ -264,7 +265,7 @@ def test_replay_rejects_tampered_artifacts_and_expired_versions(tmp_path):
 
     correction_path = store.artifact_path(task, "corrections")
     original_corrections = _read(correction_path)
-    _write(correction_path, {"corrections": []})
+    store.write_artifact(task, "corrections", {"corrections": []})
     stale = inspect_delivery(store, task, 1, "selected", PROVENANCE)
     assert stale.delivery is None
     assert any(item["type"] == "replay_mismatch" for item in stale.problems)
@@ -313,7 +314,7 @@ def test_field_level_status_must_be_consistent(tmp_path, mutation):
     path = store.artifact_path(task, "topology")
     original = _read(path)
     tampered = json.loads(json.dumps(original))
-    connection = tampered["electrical_topology"]["string_connections"][0]
+    connection = tampered["connection_observations"][0]
     if mutation == "confirmed_without_basis":
         connection["inverter_basis"] = ""
     elif mutation == "inferred_without_value":

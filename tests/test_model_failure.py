@@ -50,7 +50,7 @@ from pydantic import Field, SecretStr
 
 from pv_agent import model_errors, runtime
 from pv_agent.budget import TaskBudget, TaskBudgetExceeded
-from pv_agent.delivery import Delivery
+from pv_agent.delivery import DeliveryReceipt
 from pv_agent.settings import AgentSettings
 
 
@@ -305,18 +305,13 @@ class _AsyncClient:
         return False
 
 
-def _delivery(version: str) -> Delivery:
-    return Delivery(
+def _delivery(version: str) -> DeliveryReceipt:
+    return DeliveryReceipt(
         version=version,
         status="completed",
         input_hashes={},
-        scope={},
-        settings={},
-        corrections={},
+        inputs_digest="a" * 64,
         result={},
-        topology={},
-        manifest={},
-        issues={},
         decision="accepted",
         provenance={},
     )
@@ -331,7 +326,7 @@ class _Gateway:
             "inventory": {"source_ids": ["main"]},
             "units": [{"unit_id": "P1", "signals": {}}],
         }
-        self.delivery: Delivery | None = None
+        self.delivery: DeliveryReceipt | None = None
         self.gaps: list[dict[str, Any]] = []
         self.lead_tools: list[Any] = []
 

@@ -143,9 +143,7 @@ def test_verified_delivery_reassembles_downstream_without_region_measurement(tmp
     assert incremental.delivery is not None
     assert counts["trials"] == 0
     _assert_station_reassembled(counts)
-    connections = tools.read_artifact(store, task, "topology")["electrical_topology"][
-        "string_connections"
-    ]
+    connections = tools.read_artifact(store, task, "topology")["connection_observations"]
     assert "PV9" in {row["terminal"] for row in connections}
 
     full, full_counts = _delivery(store, task, use_verified_cache=False)
@@ -270,7 +268,7 @@ def test_tampered_workspace_region_file_is_not_used_for_verification(tmp_path, m
     assert cold.delivery.model_dump() == baseline
     assert cold_counts["trials"] == 2
     _assert_station_reassembled(cold_counts)
-    assert "Q9-99(9)" not in json.dumps(cold.delivery.topology)
+    assert "Q9-99(9)" not in json.dumps(cold.delivery.snapshot.topology)
 
 
 def test_explicit_full_delivery_bypasses_verified_cache(tmp_path):

@@ -20,11 +20,11 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
 
 from pv_agent import coverage, gateway as gateway_module, runtime
-from pv_agent.delivery import Delivery, inspect_delivery
+from pv_agent import delivery as delivery_module
+from pv_agent.delivery import DeliveryReceipt, inspect_delivery
 from pv_agent.gateway import WorkspacePersistenceError
 from pv_agent.settings import AgentSettings
 from pv_topology import tools
-from pv_topology.extract.region_extraction import fingerprint
 from test_agent_continuation import FakeGateway, ScriptedModel
 from test_agent_continuation import (
     _AsyncClient,
@@ -49,7 +49,7 @@ def _write_selection(root: Path, store: tools.TaskStore, task: str) -> dict[str,
     return receipt
 
 
-def _write_accepted(root: Path, delivery: Delivery) -> None:
+def _write_accepted(root: Path, delivery: DeliveryReceipt) -> None:
     (root / "accepted.json").write_text(delivery.model_dump_json(), encoding="utf-8")
 
 
@@ -61,46 +61,18 @@ def _current_delivery(
     settings: AgentSettings,
     receipt: dict[str, Any],
     decision: str = "selected the reviewed station",
-) -> Delivery:
+) -> DeliveryReceipt:
     review = inspect_delivery(
         store,
         task,
         expected,
         decision,
-        {**receipt, "model": settings.vlm_model, "rules": runtime.DELIVERY_RULES_VERSION},
+        {**receipt, "model": settings.vlm_model, "rules": delivery_module.DELIVERY_RULES_VERSION},
     )
     assert review.problems == []
     assert review.delivery is not None
     _write_accepted(root, review.delivery)
     return review.delivery
-
-
-def _write_legacy_accepted(
-    root: Path,
-    store: tools.TaskStore,
-    task: str,
-    settings: AgentSettings,
-    receipt: dict[str, Any],
-    decision: str = "approved under legacy delivery rules",
-) -> Delivery:
-    plan = tools.prepare_plan(store, task)
-    saved = {
-        role: store.read_artifact(task, role)
-        for role in ("result", "topology", "issues", "manifest", "labels", "corrections")
-    }
-    provenance = {**receipt, "model": settings.vlm_model, "rules": 1}
-    data = dict(
-        saved,
-        status=saved["result"]["status"],
-        decision=decision,
-        provenance=provenance,
-        input_hashes={name: info["sha256"] for name, info in plan.task["sources"].items()},
-        scope=plan.ledger,
-        settings=plan.config,
-    )
-    delivery = Delivery(version=fingerprint(data), **data)
-    _write_accepted(root, delivery)
-    return delivery
 
 
 def _completed_two_string_station(root: Path) -> tuple[tools.TaskStore, str, dict[str, Any]]:
@@ -120,15 +92,6 @@ def _completed_two_string_station(root: Path) -> tuple[tools.TaskStore, str, dic
         })
     result = tools.extract(store, task, {**config, "corrections": corrections})
     assert result["status"] == "completed"
-    coverage.record_count(
-        store,
-        task,
-        count=1,
-        unit_id="L1",
-        source_ref=model_view["source_ref"],
-        basis="The synthetic drawing shows one continuous string path.",
-        external_expected=None,
-    )
     return store, task, model_view
 
 
@@ -141,15 +104,15 @@ def test_same_rule_accepted_is_rebuilt_to_the_same_version(
     receipt = _write_selection(tmp_path, store, task)
     original = _current_delivery(tmp_path, store, task, 1, settings, receipt)
     calls: list[int] = []
-    real_inspect = runtime.inspect_delivery
+    real_inspect = delivery_module.inspect_delivery
 
     def observe(*args: Any, **kwargs: Any) -> Any:
         calls.append(1)
         return real_inspect(*args, **kwargs)
 
-    monkeypatch.setattr(runtime, "inspect_delivery", observe)
+    monkeypatch.setattr(delivery_module, "inspect_delivery", observe)
 
-    restored, issues = runtime._accepted_delivery(tmp_path, task, 1, settings)
+    restored, issues = delivery_module.recover_delivery(tmp_path, task, 1, settings)
 
     assert issues == []
     assert calls == [1]
@@ -160,16 +123,14 @@ def test_tampered_same_version_accepted_is_not_returned(tmp_path: Path) -> None:
     store, task, _, _ = _complete_pdf(tmp_path)
     settings = _settings()
     receipt = _write_selection(tmp_path, store, task)
-    original = _current_delivery(tmp_path, store, task, 1, settings, receipt)
-    accepted = json.loads((tmp_path / "accepted.json").read_text(encoding="utf-8"))
-    accepted["topology"]["summary"]["string_count"] = 99
-    (tmp_path / "accepted.json").write_text(json.dumps(accepted), encoding="utf-8")
-
-    restored, issues = runtime._accepted_delivery(tmp_path, task, 1, settings)
-
-    assert issues == []
-    assert restored == original
-    assert restored is not None and restored.topology["summary"]["string_count"] == 1
+    _current_delivery(tmp_path, store, task, 1, settings, receipt)
+    path = tmp_path / "accepted.json"
+    accepted = json.loads(path.read_bytes())
+    accepted["topology"] = {"summary": {"string_count": 99}}
+    path.write_text(json.dumps(accepted))
+    restored, issues = delivery_module.recover_delivery(tmp_path, task, 1, settings)
+    assert restored is None
+    assert issues[0]["type"] == "invalid_accepted"
 
 
 def test_recovery_binding_rejects_task_selection_and_source_changes(
@@ -180,13 +141,13 @@ def test_recovery_binding_rejects_task_selection_and_source_changes(
     settings = _settings()
     receipt = _write_selection(tmp_path, store, task)
     original = _current_delivery(tmp_path, store, task, 1, settings, receipt)
-    real_inspect = runtime.inspect_delivery
-    monkeypatch.setattr(runtime, "inspect_delivery", lambda *args, **kwargs: pytest.fail("inspect should not run"))
+    real_inspect = delivery_module.inspect_delivery
+    monkeypatch.setattr(delivery_module, "inspect_delivery", lambda *args, **kwargs: pytest.fail("inspect should not run"))
 
     (tmp_path / "selection.json").write_text(
         json.dumps({**receipt, "candidate": "b" * 32}), encoding="utf-8"
     )
-    restored, issues = runtime._accepted_delivery(tmp_path, task, 1, settings)
+    restored, issues = delivery_module.recover_delivery(tmp_path, task, 1, settings)
     assert restored is None
     assert any(item["type"] == "stale_selection" for item in issues)
 
@@ -194,49 +155,45 @@ def test_recovery_binding_rejects_task_selection_and_source_changes(
     accepted = json.loads((tmp_path / "accepted.json").read_text(encoding="utf-8"))
     accepted["result"]["task_id"] = "b" * 32
     (tmp_path / "accepted.json").write_text(json.dumps(accepted), encoding="utf-8")
-    restored, issues = runtime._accepted_delivery(tmp_path, task, 1, settings)
+    restored, issues = delivery_module.recover_delivery(tmp_path, task, 1, settings)
     assert restored is None
     assert any(item["type"] == "stale_accepted" for item in issues)
 
     _write_accepted(tmp_path, original)
-    monkeypatch.setattr(runtime, "inspect_delivery", real_inspect)
+    monkeypatch.setattr(delivery_module, "inspect_delivery", real_inspect)
     (tmp_path / "array.pdf").write_bytes(b"changed source")
-    restored, issues = runtime._accepted_delivery(tmp_path, task, 1, settings)
+    restored, issues = delivery_module.recover_delivery(tmp_path, task, 1, settings)
     assert restored is None
     assert any(item["type"] == "source_changed" for item in issues)
 
 
-def test_valid_legacy_acceptance_is_rebuilt_with_current_rules(tmp_path: Path) -> None:
+def test_input_digest_change_does_not_authorize_current_snapshot(tmp_path: Path) -> None:
     store, task, _, _ = _complete_pdf(tmp_path)
     settings = _settings()
     receipt = _write_selection(tmp_path, store, task)
-    legacy = _write_legacy_accepted(tmp_path, store, task, settings, receipt)
-
-    restored, issues = runtime._accepted_delivery(tmp_path, task, 1, settings)
-
-    assert issues == []
-    assert restored is not None
-    assert restored.version != legacy.version
-    assert restored.provenance["rules"] == runtime.DELIVERY_RULES_VERSION
-    assert restored.provenance["effective_expected"] == 1
+    accepted = _current_delivery(tmp_path, store, task, 1, settings, receipt)
+    _write_accepted(tmp_path, accepted.model_copy(update={"inputs_digest": "0" * 64}))
+    restored, issues = delivery_module.recover_delivery(tmp_path, task, 1, settings)
+    assert restored is None
+    assert issues[0]["type"] == "stale_accepted"
 
 
-def test_legacy_acceptance_failure_reaches_model_without_checkpoint(
+def test_changed_count_acceptance_failure_reaches_model_without_checkpoint(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     store, task, _ = _completed_two_string_station(tmp_path)
     settings = _settings()
     receipt = _write_selection(tmp_path, store, task)
-    _write_legacy_accepted(tmp_path, store, task, settings, receipt)
+    _current_delivery(tmp_path, store, task, 2, settings, receipt)
     calls: list[int] = []
-    real_accepted = runtime._accepted_delivery
+    real_accepted = delivery_module.recover_delivery
 
     def observe(*args: Any, **kwargs: Any) -> Any:
         calls.append(1)
         return real_accepted(*args, **kwargs)
 
-    monkeypatch.setattr(runtime, "_accepted_delivery", observe)
+    monkeypatch.setattr(delivery_module, "recover_delivery", observe)
     _install_runtime(monkeypatch, task_id=task)
     model = ScriptedModel(responses=[_result(AIMessage(content="STOPPED"))])
 
@@ -244,7 +201,8 @@ def test_legacy_acceptance_failure_reaches_model_without_checkpoint(
         tmp_path,
         model,
         settings,
-        thread_id="thread-legacy-failure",
+        expected=1,
+        thread_id="thread-count-failure",
         source="bulk.dxf",
     )
 
@@ -314,7 +272,7 @@ class _PersistingGateway(FakeGateway):
     async def request_delivery(self, decision: str) -> dict[str, Any]:
         receipt = json.loads((self.root / "selection.json").read_text(encoding="utf-8"))
         review = await asyncio.to_thread(
-            runtime.inspect_delivery,
+            delivery_module.inspect_delivery,
             self.store,
             self.task,
             self.expected,
@@ -322,7 +280,7 @@ class _PersistingGateway(FakeGateway):
             {
                 **receipt,
                 "model": self.settings.vlm_model,
-                "rules": runtime.DELIVERY_RULES_VERSION,
+                "rules": delivery_module.DELIVERY_RULES_VERSION,
             },
         )
         self.gaps = review.problems
@@ -791,3 +749,36 @@ def test_recursion_limit_before_delivery_returns_problem(
         "limit": 10,
     }]
     assert model.index == 2
+
+
+def test_bound_delivery_rebuilds_from_receipt_and_rejects_changed_version(tmp_path):
+    from hashlib import sha256
+    from pv_topology.workspace.store import bind_station
+    store, task, _, _ = _complete_pdf(tmp_path)
+    source = tmp_path / "array.pdf"
+    inputs = {
+        "created_at": "2026-12-18T00:00:00Z", "expected": 1,
+        "files": {"main.pdf": dict(object_key="drawing", size=source.stat().st_size,
+                                   sha256=sha256(source.read_bytes()).hexdigest(), content_type="application/pdf")},
+    }
+    bind_station(tmp_path, "job", inputs)
+    tools.extract(store, task)
+    settings = _settings()
+    receipt = _write_selection(tmp_path, store, task)
+    accepted = _current_delivery(tmp_path, store, task, 1, settings, receipt)
+    restored, issues = delivery_module.recover_delivery(tmp_path, task, 1, settings)
+    assert not issues
+    assert restored.version == accepted.version
+    assert restored.bundle("job", inputs) == accepted.bundle("job", inputs)
+    with pytest.raises(ValueError, match="accepted job"):
+        restored.bundle("other", inputs)
+    restored.snapshot.report["summary"]["string_count"] += 1
+    with pytest.raises(ValueError, match="changed after acceptance"):
+        restored.bundle("job", inputs)
+    path = tmp_path / "accepted.json"
+    saved = json.loads(path.read_bytes())
+    assert "topology" not in saved and "snapshot" not in saved
+    saved["version"] = "0" * 64
+    path.write_text(json.dumps(saved))
+    restored, issues = delivery_module.recover_delivery(tmp_path, task, 1, settings)
+    assert restored is None and issues[0]["type"] == "stale_accepted"

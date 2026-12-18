@@ -5,7 +5,6 @@ import json
 
 import pytest
 
-pytest.importorskip("fastmcp")
 pytest.importorskip("jsonschema")
 pytest.importorskip("langchain_core")
 pytest.importorskip("opentelemetry")
@@ -53,7 +52,7 @@ async def _booklet(gateway):
 
 
 def _connection(topology):
-    connections = topology["electrical_topology"]["string_connections"]
+    connections = topology["connection_observations"]
     assert len(connections) == 1, connections
     return connections[0]
 
@@ -320,7 +319,7 @@ def test_artifact_proposal_returns_original_and_rechecks_rebuilt_value(tmp_path)
         async with gateway.client:
             config, ref, string = await _booklet(gateway)
             target = {"kind": "artifact", "role": "topology",
-                      "path": ["electrical_topology", "string_connections",
+                      "path": ["connection_observations",
                                {"string_uid": string["string_uid"]}, "mppt"]}
             proposal = {"revision_id": "draft", "action": "propose", "target": target,
                         "change": {"value": "MPPT9"}, "basis": "check original", "source_ref": ref}

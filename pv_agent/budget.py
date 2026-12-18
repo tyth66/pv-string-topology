@@ -7,6 +7,7 @@ import json
 import math
 import threading
 from collections.abc import Awaitable, Callable, Mapping
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from time import time
@@ -17,6 +18,7 @@ from pv_topology.workspace.io import read_json, write_json_atomic
 from .settings import AgentSettings
 
 
+CALL_LEDGER = ContextVar("task_call_ledger", default=None)
 BUDGET_FILE = "task_budget.json"
 WORKSPACE_REVISION_FILE = "workspace_revision.json"
 SOFT_TARGET_SECONDS = 30 * 60.0
@@ -196,6 +198,11 @@ class TaskBudget:
         self._lock = threading.RLock()
         self._fresh = not self.path.is_file()
         self._state = self._load_or_create(booklet)
+        self._ledger = CALL_LEDGER.get()
+        if self._ledger is not None:
+            roles = self._ledger(self._state["role_calls"])
+            self._state["role_calls"] = roles
+            self._state["used"] = {k: sum(r[k] for r in roles.values()) for k in self._state["used"]}
         self._save_locked()
 
     def _now(self) -> float:
@@ -486,8 +493,10 @@ class TaskBudget:
                 used=used,
                 detail=f"shared task {label} call budget exhausted ({used}/{limit})",
             )
-        self._state["used"][counter] = used + 1
         bucket = "lead" if agent_role == "lead" else "subagent"
+        if self._ledger is not None:
+            self._ledger(self._state["role_calls"], role=bucket, counter=counter)
+        self._state["used"][counter] = used + 1
         self._state["role_calls"][bucket][counter] += 1
 
     def _snapshot_locked(self, now: float, agent_role: str) -> dict[str, Any]:

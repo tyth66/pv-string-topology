@@ -1,23 +1,12 @@
-"""Tests for automation prompt/parser modules and compatibility aliases."""
+"""Tests for automation prompt/parser modules."""
 
 import unittest
 from pathlib import Path
 
-import pv_topology.automation.runner as auto_runner
-import pv_topology
 from pv_topology.automation.consistency import read_consistent, read_keyed_consistent, read_majority_sequence
 from pv_topology.automation.prompts import (
-    ACCESS_SYSTEM,
-    ELECTRICAL_SYSTEM,
-    GLYPH_SYSTEM,
-    LABEL_SYSTEM,
-    OVERLAP_SYSTEM,
     PROMPT_VERSIONS,
-    SCAN_SYSTEM,
-    TRIAGE_SYSTEM,
-    access_prompt,
     outline_prompt,
-    triage_prompt,
 )
 from pv_topology.automation.tasks import (
     access_payload,
@@ -37,7 +26,7 @@ class AutomationPackageTests(unittest.TestCase):
     def test_core_extraction_and_compile_modules_do_not_import_model_clients(self):
         root = Path(__file__).resolve().parents[1] / "pv_topology"
         modules = (
-            "workflow/pipeline.py", "workflow/units.py", "topology/compile.py", "extract/calibration.py",
+            "tools/extraction.py", "workflow/units.py", "topology/compile.py", "extract/calibration.py",
             "extract/region_extraction.py", "topology/corrections.py", "topology/merge.py",
             "topology/checks.py", "extract/pdf/strings.py", "extract/pdf/linework.py",
             "extract/cad/strings.py", "extract/cad/segmented.py", "extract/access/pdf_tables.py",
@@ -49,22 +38,9 @@ class AutomationPackageTests(unittest.TestCase):
             self.assertNotIn("pv_topology.automation", text, name)
             self.assertNotIn("pv_topology.model", text, name)
 
-    def test_prompt_versions_and_compatibility_exports(self):
+    def test_prompt_versions(self):
         self.assertEqual(set(PROMPT_VERSIONS), {"triage", "access", "label", "electrical", "overlap", "scan", "glyph", "outline"})
         self.assertTrue(all(isinstance(version, int) and version > 0 for version in PROMPT_VERSIONS.values()))
-        self.assertEqual(auto_runner.PROMPT_VERSIONS, PROMPT_VERSIONS)
-        self.assertEqual(auto_runner.PIPELINE_VERSION, pv_topology.__version__)
-        self.assertIs(auto_runner.TRIAGE_SYSTEM, TRIAGE_SYSTEM)
-        self.assertIs(auto_runner.ACCESS_SYSTEM, ACCESS_SYSTEM)
-        self.assertIs(auto_runner.LABEL_SYSTEM, LABEL_SYSTEM)
-        self.assertIs(auto_runner.ELECTRICAL_SYSTEM, ELECTRICAL_SYSTEM)
-        self.assertIs(auto_runner.OVERLAP_SYSTEM, OVERLAP_SYSTEM)
-        self.assertIs(auto_runner.SCAN_SYSTEM, SCAN_SYSTEM)
-        self.assertIs(auto_runner.GLYPH_SYSTEM, GLYPH_SYSTEM)
-        self.assertIs(auto_runner._triage_prompt, triage_prompt)
-        self.assertIs(auto_runner._access_prompt, access_prompt)
-        self.assertIs(auto_runner._label_payload, label_payload)
-        self.assertIs(auto_runner._native_access_conflict, native_access_conflict)
 
     def test_task_payload_parsers_keep_existing_contract(self):
         self.assertEqual(label_payload({"found": True, "label_text": "Q1-01(2)"}),

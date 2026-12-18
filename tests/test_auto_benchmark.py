@@ -5,25 +5,50 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import pv_topology.workflow.pipeline as pipeline
 from pv_topology.evaluation.benchmark import load_manifest, run_benchmark
-from test_auto_runner import ScriptedVLM, wiring_unlabeled_pdf
+from io import StringIO
+from unittest.mock import patch
+
+import pytest
+
+pytest.importorskip("deepagents")
+from pv_agent.delivery import inspect_delivery
+from pv_topology.contracts.bundle import read_delivery_directory
+from pv_topology.evaluation.topology_eval import main as score
+from pv_topology import tools
+from test_professional_observations import wiring_labeled_pdf
+from test_minimal_pipeline import wiring_config
+from test_structural_issue_gates import PROVENANCE
+
+
+async def reviewed_booklet(root, source, references, settings, expected, thread, checkpointer, progress):
+    store = tools.TaskStore(root)
+    task = tools.discover(store, source, references)["task_id"]
+    _, view = tools.view_unit(store, task, "P1")
+    tools.view_unit(store, task, "P2")
+    tools.classify_units(store, task, {
+        "P1": {"decision": "extract", "roles": ["wiring"], "reason": "wiring"},
+        "P2": {"decision": "ignore", "roles": [], "reason": "blank"},
+    })
+    tools.extract(store, task, wiring_config())
+    issues = tools.read_artifact(store, task, "issues")["issues"]
+    tools.extract(store, task, {"corrections": [
+        dict(type="unresolved", issue_id=i["issue_id"], checked_refs=[view["source_ref"]],
+             reason="No equipment labels on the wiring page or blank second page") for i in issues
+    ]})
+    return inspect_delivery(store, task, expected, "Reviewed paths", PROVENANCE)
 
 
 class BenchmarkTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
-        self.saved = (pipeline.WORKSPACE, pipeline.RUNS)
-        pipeline.WORKSPACE = self.root
-        pipeline.RUNS = self.root / "runs"
 
     def tearDown(self):
-        pipeline.WORKSPACE, pipeline.RUNS = self.saved
         self.temp.cleanup()
 
     def test_manifest_booklet_is_run_and_scored_against_truth(self):
-        wiring_unlabeled_pdf(self.root / "book.pdf")
+        wiring_labeled_pdf(self.root / "book.pdf")
         truth = {
             "modules": [{"id": "T1", "center": [42, 45]}, {"id": "T2", "center": [70, 45]}],
             "strings": [{"id": "S1", "module_ids": ["T1", "T2"]}],
@@ -34,19 +59,23 @@ class BenchmarkTests(unittest.TestCase):
         ]}
         (self.root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
         entries = load_manifest(self.root / "manifest.json")
-        triage = {"units": [
-            {"unit_id": "P1", "decision": "extract", "roles": ["wiring"], "reason": "组件组串接线图"},
-        ]}
-        vlm = ScriptedVLM(triage, label={"found": True, "label_text": "Q1-01(2)", "string_id": "Q1-01",
-                                         "count": 2})
-        summary = run_benchmark(entries, vlm, manifest_dir=self.root,
-                                runner_kwargs={"budget_seconds": 60.0})
+        with patch("pv_agent.cli.run_booklet", reviewed_booklet):
+            summary = run_benchmark(entries, manifest_dir=self.root, budget_seconds=60)
         self.assertEqual(summary["booklets"], 1)
-        self.assertEqual(summary["finished"], 1)
+        self.assertEqual(summary["finished"], 1, summary)
         item = summary["results"][0]
         self.assertEqual(item["name"], "sample")
         self.assertEqual(item["status"], "completed_with_unresolved")
-        self.assertGreater(item["vlm_calls"], 0)
+        directory = Path(item["bundle_path"])
+        self.assertEqual(len(list(directory.glob("*.json"))), 5)
+        with patch("sys.stdout", new_callable=StringIO) as output:
+            self.assertEqual(score([str(directory), str(self.root / "truth.json")]), 0)
+        self.assertEqual(json.loads(output.getvalue()), item["metrics"])
+        with self.assertRaisesRegex(ValueError, "version differs"):
+            read_delivery_directory(directory, version="another-run")
+        (directory / "issues.json").write_text("{}")
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            score([str(directory), str(self.root / "truth.json")])
         metrics = item["metrics"]
         self.assertEqual(metrics["modules"]["matched"], 2)
         self.assertEqual(metrics["modules"]["recall"], 1.0)
@@ -64,9 +93,7 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(aggregate["full_truth"]["strings"]["strict_f1"], 1.0)
 
     def test_missing_source_is_recorded_as_failed_booklet(self):
-        triage = {"units": []}
-        summary = run_benchmark([{"name": "missing", "source": "missing.pdf"}], ScriptedVLM(triage),
-                                manifest_dir=self.root, runner_kwargs={"budget_seconds": 60.0})
+        summary = run_benchmark([{"name": "missing", "source": "missing.pdf"}], manifest_dir=self.root)
         self.assertEqual(summary["finished"], 0)
         item = summary["results"][0]
         self.assertEqual(item["status"], "failed")
@@ -76,3 +103,18 @@ class BenchmarkTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_local_agent_without_delivery_keeps_consumption_and_no_package(tmp_path, monkeypatch):
+    from pv_agent.cli import run_local
+    from test_agent_runtime import RecordingModel
+
+    source = tmp_path / "book.pdf"
+    wiring_labeled_pdf(source)
+    model = RecordingModel(responses=["尚未交付"] * 5)
+    monkeypatch.setattr("pv_agent.runtime.build_model", lambda settings: model)
+    result = run_local(source, {}, workspace=tmp_path / "runs", budget_seconds=60)
+    assert result["status"] == "incomplete", result
+    assert result["vlm_calls"] == len(model.calls) > 0
+    assert "bundle_path" not in result
+    assert json.loads(Path(result["report_path"]).read_text()) == result

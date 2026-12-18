@@ -39,10 +39,10 @@ from typing_extensions import NotRequired
 from pv_topology import tools
 from pv_topology.tools.candidate_versions import freeze_candidate_selection
 
-from . import coverage
+from . import delivery as delivery_module
 from .budget import TaskBudget, TaskBudgetExceeded, format_budget_note
-from .delivery import Delivery, Review, inspect_delivery, public_delivery_data
-from .gateway import DELIVERY_RULES_VERSION, Gateway, client_for
+from .delivery import DeliveryReceipt, Review
+from .gateway import Gateway, client_for
 from .history import _HistoryImageFilesystemMiddleware, _compact_image_message
 from .model import build_model
 from .model_errors import (
@@ -95,7 +95,7 @@ LEAD_PROMPT = """你是整册光伏电气拓扑任务的主智能体，对全册
 4. 独立复核调用 independent_review(unit_ids=[...])。只传结构化单元标识，不要把候选、预测或分析结论传给它；收到独立观察后自行对照。
 5. 工具返回错误、校验问题或超时后读取具体失败信息，修正范围或参数并重试。保留失败调查记录，不要静默跳过。
 6. 多个候选都通过确定性校验时，先用 list_candidates 和 diff_candidates 比较差异，再回到原图核对；使用已查看的非叠加 view_unit source_ref 调用 select_candidate 或 commit_candidate(rationale=..., evidence_refs=[...]) 记录择优依据。只有一份有效候选时可直接 commit_candidate。需要结构化修订时通过 extract(extraction_config={"revisions": [...]}) 提交，保留 revision_id、action、target、change、basis 和 source_ref；若结果或 request_delivery 返回 invalidations，重新核对随附的原图（最多两处），其余位置用 view_unit 查看。根据原图用新 revision_id 和 replaces 指向失效记录，提交 supersede 或 revoke，复算后再申请交付。
-7. 2.0 任务逐串追踪实际走线，无需分析正负极。清点空闲设备。提取遗漏或无编号设备可通过 device_inventory 数组补录，每项含稳定 key、kind（inverter/mppt/terminal）、非叠加 source_ref、basis，可给 original_code、parent_key、candidate_keys、usage_status（used/unused/unknown）。部分串联路径使用 route 修正的 member_ids 和 confirmed_segments。原图声明通过 declared_totals 与 source_ref 单独记录，外部 expected 由任务传入，排查遗漏页、重复图框、续接和接入表后，再对 declared_total_mismatch 和 module_membership_unresolved 逐项提交带 checked_refs 和 reason 的未决复核。完成提取或候选验证后调用 request_delivery(decision=...)。若返回 problems，按问题位置继续调查、修正并重新申请；不要声称未通过校验的版本已交付。
+7. 逐串追踪实际走线，无需分析正负极。清点空闲设备。提取遗漏或无编号设备可通过 device_inventory 数组补录，每项含稳定 key、kind（inverter/mppt/terminal）、非叠加 source_ref、basis，可给 original_code、parent_key、candidate_keys、usage_status（used/unused/unknown）。部分串联路径使用 route 修正的 member_ids 和 confirmed_segments。原图声明通过 declared_totals 与 source_ref 单独记录，外部 expected 由任务传入，排查遗漏页、重复图框、续接和接入表后，再对 declared_total_mismatch 和 module_membership_unresolved 逐项提交带 checked_refs 和 reason 的未决复核。完成提取或候选验证后调用 request_delivery(decision=...)。若返回 problems，按问题位置继续调查、修正并重新申请；不要声称未通过校验的版本已交付。
 8. 不要尝试读取其他任务、宿主凭据或未授权路径。
 9. 任务预算按图册复杂度分配并随有效进展调整。每次模型调用会提供余量、硬截止剩余时间、无进展反馈和已记录预期组串数；结合这些信息自主决定并行调查、调整策略或收敛交付。30 分钟是软目标，硬截止独立执行；接近硬截止时停止无效重复调用并申请已具备条件的交付。
 10. 控制单次输出，推理保持简短，直接调用工具分小步调查和提取，避免把长篇分析或完整方案写进回复。收到长度截断或“只给阶段说明”的续行反馈时，立即调用工具继续当前任务，每次处理少量单元并将结果落到工作产物，具备条件时调用 request_delivery(decision=...)。"""
@@ -722,12 +722,13 @@ def load_skill_files(
     verified = load_verified_experience(settings.experience_dir)
     total_limit = settings.skill_max_bytes * settings.skill_max_count
     pending_experience: list[tuple[str, str]] = []
+    bundled_paths = {SKILL_SOURCE + path.relative_to(skill_root).as_posix() for path in skill_files}
     for raw_path, text in sorted(verified.items()):
         virtual_path = _safe_experience_path(raw_path)
         if virtual_path is None:
             warnings.append("verified experience path must be a safe absolute /skills/ path")
             continue
-        if virtual_path in files:
+        if virtual_path in bundled_paths or virtual_path in files:
             warnings.append(f"{virtual_path} already exists in bundled skills")
             continue
         if loaded_skills + len(pending_experience) >= settings.skill_max_count:
@@ -1374,91 +1375,7 @@ def _input_path(root: Path, name: str, label: str) -> None:
         raise FileNotFoundError(f"{label} is missing: {name}")
 
 
-def _accepted_delivery(
-    root: Path,
-    task_id: str,
-    expected: int | None,
-    settings: AgentSettings,
-) -> tuple[Delivery | None, list[dict[str, Any]]]:
-    path = root / "accepted.json"
-    if not path.is_file():
-        return None, []
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            raise ValueError("accepted.json must contain an object")
-        delivery = Delivery.model_validate(raw)
-    except (OSError, ValueError, TypeError) as exc:
-        return None, [{"type": "invalid_accepted", "detail": str(exc)[:500]}]
-
-    store = tools.TaskStore(root)
-    try:
-        task = store.read_task(task_id)
-        sources = task["sources"]
-        if not isinstance(sources, dict):
-            raise ValueError("task sources must be an object")
-        source_hashes = {}
-        for name, info in sources.items():
-            if not isinstance(info, dict) or not isinstance(info.get("sha256"), str):
-                raise ValueError(f"task source {name!r} has no sha256")
-            source_hashes[name] = info["sha256"]
-        public_source = public_delivery_data(
-            {"source": task.get("source")}, task=task, root=root
-        )["source"]
-        selection = json.loads((root / "selection.json").read_text(encoding="utf-8"))
-        if not isinstance(selection, dict):
-            raise ValueError("selection.json must contain an object")
-        selection_digest = coverage.selection_digest(store, task_id)
-    except (OSError, ValueError, TypeError, KeyError) as exc:
-        return None, [{
-            "type": "stale_accepted",
-            "detail": f"Persisted accepted delivery cannot bind to this task and selection: {exc}"[:500],
-        }]
-
-    issues: list[dict[str, Any]] = []
-    if delivery.result.get("task_id") != task_id:
-        issues.append({"type": "stale_accepted", "detail": "accepted delivery belongs to another task"})
-    if delivery.result.get("source") not in (task.get("source"), public_source):
-        issues.append({"type": "stale_accepted", "detail": "accepted delivery source differs from the task"})
-    if delivery.input_hashes != source_hashes:
-        issues.append({
-            "type": "stale_accepted",
-            "detail": "accepted delivery input hashes differ from the current task sources",
-        })
-    fields = ("tool", "candidate", "string_count_digest")
-    accepted_selection = {key: delivery.provenance.get(key) for key in fields if key in delivery.provenance}
-    current_selection = {key: selection.get(key) for key in fields if key in selection}
-    if accepted_selection != current_selection:
-        issues.append({
-            "type": "stale_selection",
-            "detail": "accepted delivery does not match the current selection; run extract or commit_candidate first",
-        })
-    elif selection.get("string_count_digest") != selection_digest:
-        issues.append({
-            "type": "stale_selection",
-            "detail": "string count changed after selection; run extract or commit_candidate before requesting delivery",
-        })
-    if issues:
-        return None, issues
-
-    provenance = {
-        **selection,
-        "model": settings.vlm_model,
-        "rules": DELIVERY_RULES_VERSION,
-    }
-    try:
-        review = inspect_delivery(store, task_id, expected, delivery.decision, provenance)
-    except (OSError, ValueError, TypeError) as exc:
-        return None, [{"type": "validation_error", "detail": str(exc)[:1000]}]
-    if review.delivery is not None:
-        return review.delivery, []
-    return None, review.problems or [{
-        "type": "stale_accepted",
-        "detail": "persisted accepted delivery did not pass current validation; request delivery again after correction",
-    }]
-
-
-async def _freeze_delivery(root: Path, task_id: str, delivery: Delivery, audit: AgentAudit) -> None:
+async def _freeze_delivery(root: Path, task_id: str, delivery: DeliveryReceipt, audit: AgentAudit) -> None:
     """Best-effort local finalization; a freeze failure must not invalidate the accepted delivery."""
     provenance = delivery.provenance if isinstance(delivery.provenance, dict) else {}
     selection = provenance.get("candidate_selection")
@@ -1637,7 +1554,7 @@ async def run_booklet(
     """Run or resume one autonomous booklet task and return the deterministic delivery review.
 
     Local callers freeze accepted candidate deliveries by default. Service workers pass
-    ``freeze_after_delivery=False`` and freeze only after the publication transaction commits.
+    ``freeze_after_delivery=False`` and clean up the workspace after the publication transaction commits.
     """
     root = Path(root).resolve()
     if not root.is_dir():
@@ -1725,7 +1642,7 @@ async def run_booklet(
                         resumed = pending or bool(messages)
                         state_issues = _recovery_issues(snapshot, root, gateway.task)
                         accepted, accepted_issues = await asyncio.to_thread(
-                            _accepted_delivery,
+                            delivery_module.recover_delivery,
                             root,
                             gateway.task,
                             expected,
@@ -1787,8 +1704,12 @@ async def run_booklet(
                                 return resumed
 
                         start_prompt = _start_prompt(source, references, expected)
-                        if (root / ".contract-v2").is_file():
-                            start_prompt += "本任务使用统一契约 2.0。跨页同名点可通过 registration_controls 提交，提供两页原图引用、对应点、误差容限和依据，最后一对点独立检验。"
+                        groups = gateway.booklet.get("observation_groups")
+                        if groups:
+                            start_prompt += ("按图元与文字分组的原图单元如下。用 view_unit 批量查看每组，相关或不清晰页单独放大。"
+                                             "先独立完成全册 classify_units，再检查返回的 first_trial 差异，自主选择提取范围。"
+                                             + json.dumps(groups, ensure_ascii=False))
+                        start_prompt += "本任务使用统一契约 2.0。跨页同名点可通过 registration_controls 提交，提供两页原图引用、对应点、误差容限和依据，最后一对点独立检验。"
                         if recovery_issues:
                             if pending:
                                 model_audit.reset_main_call()

@@ -3,7 +3,6 @@ import json
 
 import pytest
 
-pytest.importorskip("fastmcp")
 pytest.importorskip("jsonschema")
 pytest.importorskip("langchain_core")
 pytest.importorskip("mcp")
@@ -61,9 +60,8 @@ def test_gateway_text_summary_keeps_one_reply_per_mcp_page_and_exact_detail(tmp_
                         "task_id": gateway.task, "unit_id": "P1", "kind": "text",
                         "offset": offset, "limit": 200,
                     })
-                    assert not reply.is_error
                     page = _document(reply)
-                    raw_text = reply.content[0].text
+                    raw_text = json.dumps(page, ensure_ascii=False)
                     assert json.loads(raw_text) == page
                     text_bytes += len(raw_text.encode("utf-8"))
                     pages.append(page)
@@ -175,7 +173,7 @@ def test_gateway_cad_text_summary_preserves_locator_fields_and_fragments(tmp_pat
             assert all(row[1] == "TEXT" and row[2] and row[3] == "TEXT" for row in summary["records"])
             assert all(len(row[4]) == 3 and all(round(value, 1) == value for value in row[4])
                        for row in summary["records"])
-            raw_bytes = len(raw_reply.content[0].text.encode("utf-8"))
+            raw_bytes = len(json.dumps(raw, ensure_ascii=False).encode("utf-8"))
             assert len(encoded.encode("utf-8")) < raw_bytes * .35
 
             exact = json.loads(await lead["query_primitives"].ainvoke({

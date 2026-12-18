@@ -6,10 +6,8 @@ import argparse
 from collections import Counter
 import json
 from pathlib import Path
-from typing import Any
 
-import pv_topology.workflow.pipeline as pipeline
-from pv_topology.automation.runner import AutoRunner
+from pv_topology.contracts.bundle import read_delivery_directory
 from pv_topology.evaluation.topology_eval import evaluate_topology
 
 FIELDS = ("inverter_id", "mppt", "terminal")
@@ -104,6 +102,11 @@ def aggregate_metrics(results: list[dict]) -> dict | None:
     result = {"booklets": len(scored), "modules": modules, "strings": strings, "fields": fields,
               "electrical": {"predicted_strings": predicted_strings, "unresolved_strings": unresolved,
                              "unresolved_ratio": _ratio(unresolved, predicted_strings)}}
+    if all("complete_strings" in m for m in scored):
+        correct = sum(m["complete_strings"]["correct"] for m in scored)
+        eligible = sum(m["complete_strings"]["eligible"] for m in scored)
+        result["complete_strings"] = {"correct": correct, "eligible": eligible,
+                                      "ratio": _ratio(correct, eligible) if eligible else None}
     if prediction is not None:
         result["prediction_status"] = prediction
     if full_truth is not None:
@@ -142,41 +145,25 @@ def load_manifest(path: str | Path) -> list[dict]:
     return entries
 
 
-def run_benchmark(entries: list[dict], vlm: Any, *, manifest_dir: str | Path = ".",
-                  runner_kwargs: dict | None = None, module_tolerance: float = 5.0) -> dict:
+def run_benchmark(entries: list[dict], *, manifest_dir: str | Path = ".", workspace=None,
+                  budget_seconds=900, module_tolerance: float = 5.0) -> dict:
+    from pv_agent.cli import run_local
+
     base = Path(manifest_dir)
-    runner_kwargs = dict(runner_kwargs or {})
     results = []
     for entry in entries:
         source = _resolve(base, entry["source"])
-        item: dict[str, Any] = {"name": entry.get("name") or source.stem, "source": str(source)}
-        references = {name: str(_resolve(base, value))
-                      for name, value in (entry.get("references") or {}).items()}
-        try:
-            runner = AutoRunner(vlm, **runner_kwargs)
-            report = runner.run_file(str(source), references, entry.get("label_pattern"))
-        except Exception as error:
-            item.update(status="failed", error=f"{type(error).__name__}: {error}")
-            results.append(item)
-            continue
-        result = report.get("result") or {}
-        report_task_id = report.get("task_id")
-        report_path = (str(pipeline.task_store().task_directory(report_task_id) / "auto_report.json")
-                       if isinstance(report_task_id, str) else None)
-        item.update(
-            task_id=report.get("task_id"),
-            status=result.get("status"),
-            elapsed_seconds=report.get("elapsed_seconds"),
-            vlm_calls=report.get("vlm_calls"),
-            issues_by_type=report.get("issues_by_type"),
-            budget_exhausted=report.get("budget_exhausted"),
-            report_path=report_path,
-        )
+        item = {"name": entry.get("name") or source.stem, "source": str(source)}
+        references = {name: _resolve(base, value) for name, value in (entry.get("references") or {}).items()}
+        item.update(run_local(source, references, workspace=workspace or base / "runs",
+                              budget_seconds=budget_seconds, expected=entry.get("expected"),
+                              label_pattern=entry.get("label_pattern")))
         truth_value = entry.get("truth")
-        if truth_value:
+        if truth_value and "bundle_path" in item:
             try:
                 truth = json.loads(_resolve(base, truth_value).read_text(encoding="utf-8"))
-                topology = pipeline.read_artifact(str(report["task_id"]), "topology")
+                directory = Path(item["bundle_path"])
+                topology = read_delivery_directory(directory, version=item["version"]).topology
                 item["metrics"] = evaluate_topology(topology, truth, module_tolerance=module_tolerance)
             except Exception as error:
                 item["metrics_error"] = f"{type(error).__name__}: {error}"
@@ -188,6 +175,7 @@ def run_benchmark(entries: list[dict], vlm: Any, *, manifest_dir: str | Path = "
         "status_counts": dict(statuses),
         "elapsed_seconds": round(sum(item.get("elapsed_seconds") or 0.0 for item in results), 3),
         "vlm_calls": sum(item.get("vlm_calls") or 0 for item in results),
+        "tool_calls": sum(item.get("tool_calls") or 0 for item in results),
         "results": results,
     }
     metrics = aggregate_metrics(results)
@@ -201,39 +189,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("manifest", type=Path, help="Manifest JSON: array or {booklets: [...]} of {source, references, truth}")
     parser.add_argument("--output", type=Path, help="Write the benchmark result JSON to this path")
     parser.add_argument("--budget-seconds", type=float, default=900.0)
-    parser.add_argument("--max-issue-rounds", type=int, default=2)
-    parser.add_argument("--triage-batch-size", type=int, default=4)
-    parser.add_argument("--concurrency", type=int, default=4)
-    parser.add_argument("--image-max-px", type=int, default=1600)
-    parser.add_argument("--access-image-max-px", type=int, default=3200)
+    parser.add_argument("--workspace", type=Path)
     parser.add_argument("--tolerance", type=float, default=5.0)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    try:
-        from pv_topology.model.vision_client import DeepSeekVisionClient
-        client = DeepSeekVisionClient()
-        entries = load_manifest(args.manifest)
-    except Exception as error:
-        print(f"auto_benchmark: {error}")
-        return 2
-    runner_kwargs = {
-        "budget_seconds": args.budget_seconds,
-        "max_issue_rounds": args.max_issue_rounds,
-        "triage_batch_size": args.triage_batch_size,
-        "image_max_px": args.image_max_px,
-        "access_image_max_px": args.access_image_max_px,
-        "concurrency": args.concurrency,
-    }
-    summary = run_benchmark(entries, client, manifest_dir=args.manifest.parent,
-                            runner_kwargs=runner_kwargs, module_tolerance=args.tolerance)
+    summary = run_benchmark(load_manifest(args.manifest), manifest_dir=args.manifest.parent,
+                            workspace=args.workspace, budget_seconds=args.budget_seconds,
+                            module_tolerance=args.tolerance)
     payload = json.dumps(summary, ensure_ascii=False, indent=2)
     if args.output is not None:
         args.output.write_text(payload + "\n", encoding="utf-8")
     print(payload)
-    return 0
+    return int(summary["finished"] != summary["booklets"] or any("metrics_error" in r for r in summary["results"]))
 
 
 if __name__ == "__main__":
