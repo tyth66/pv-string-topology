@@ -11,7 +11,8 @@ from unittest.mock import patch
 import ezdxf
 import pymupdf
 
-import pv_topology.workflow.pipeline as pipeline
+from pv_topology.tools.regions import run_regions
+from pv_topology.extract.sources import source_info
 from pv_topology.topology.corrections import correct_rows, review_issues
 from pv_topology.extract.cad.segmented import build_manifest as build_segmented
 from pv_topology.extract.cad.strings import build_manifest as build_polyline
@@ -214,7 +215,7 @@ class RegionAccessTests(unittest.TestCase):
 
     def test_regions_share_one_document_per_extract_and_isolate_another_extract(self):
         drawing = access_table_dxf(self.root / "table.dxf")
-        digest = pipeline.source_info(drawing)["sha256"]
+        digest = source_info(drawing)["sha256"]
         task = {"sources": {"main": {"source": str(drawing), "drawing": str(drawing), "sha256": digest}}}
         ledger = {"units": [{"unit_id": "L2-U1", "signals": {}}, {"unit_id": "L2-U2", "signals": {}}]}
         regions = [
@@ -222,8 +223,8 @@ class RegionAccessTests(unittest.TestCase):
             self.region(drawing, region_id="L2-R2", unit_id="L2-U2", role="access"),
         ]
         with patch("ezdxf.recover.readfile", wraps=ezdxf.recover.readfile) as readfile:
-            first = pipeline._run_regions(self.root / "extract-1", task, ledger, regions, {})[2]
-            second = pipeline._run_regions(self.root / "extract-2", task, ledger, regions, {})[2]
+            first = run_regions(self.root / "extract-1", task, ledger, regions, {})[2]
+            second = run_regions(self.root / "extract-2", task, ledger, regions, {})[2]
         self.assertEqual(readfile.call_count, 2)
         self.assertEqual({entry["status"] for entry in first.values()}, {"done"})
         self.assertEqual({entry["status"] for entry in second.values()}, {"done"})
@@ -710,7 +711,7 @@ class RegionAccessTests(unittest.TestCase):
         apply_region_access(manifest, [table])
         issue, = manifest["unresolved"]
         self.assertEqual((issue["drawing_value"], issue["candidate_mppts"]), ("MPPT9", ["MPPT1"]))
-        row, = compile_manifest(manifest)["electrical_topology"]["string_connections"]
+        row, = compile_manifest(manifest)["connection_observations"]
         self.assertIsNone(row["mppt"])
         self.assertEqual(row["mppt_status"], "unresolved")
         self.assertEqual(row["inverter_status"], "confirmed")

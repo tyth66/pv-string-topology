@@ -5,12 +5,11 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest import mock
 
 import pymupdf
 
 import pv_topology.topology.compile as minimal_compile
-import pv_topology.workflow.pipeline as pipeline
+from pv_topology import tools
 from pv_topology.contracts import (
     ARTIFACT_PATHS,
     ARTIFACT_SCHEMA_VERSIONS,
@@ -23,8 +22,10 @@ from pv_topology.workspace import TaskStore, write_json_atomic
 
 
 class ContractVersionTests(unittest.TestCase):
-    def test_task_versions_accept_legacy_and_current_but_not_future(self):
-        self.assertEqual(validate_task_record({"source": "book.pdf"}), 0)
+    def test_task_versions_require_current(self):
+        for data in ({"source": "book.pdf"}, {"schema_version": 0}, {"schema_version": 1}):
+            with self.assertRaisesRegex(ValueError, "schema_version"):
+                validate_task_record(data)
         self.assertEqual(validate_task_record({"schema_version": TASK_SCHEMA_VERSION}), TASK_SCHEMA_VERSION)
         with self.assertRaisesRegex(ValueError, "schema_version 99"):
             validate_task_record({"schema_version": 99})
@@ -119,23 +120,18 @@ class PipelineWorkspaceTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
-        self.workspace = mock.patch.object(pipeline, "WORKSPACE", self.root)
-        self.runs = mock.patch.object(pipeline, "RUNS", self.root / "runs")
-        self.workspace.start()
-        self.runs.start()
+        self.store = tools.TaskStore(self.root)
 
     def tearDown(self):
-        self.runs.stop()
-        self.workspace.stop()
         self.temp.cleanup()
 
-    def test_discover_writes_versioned_artifacts_and_store_reads_legacy_tasks(self):
+    def test_discover_writes_versioned_artifacts_and_store_rejects_unversioned_tasks(self):
         with pymupdf.open() as document:
             document.new_page(width=40, height=40)
             document.save(self.root / "blank.pdf")
-        found = pipeline.discover("blank.pdf")
+        found = tools.discover(self.store, "blank.pdf")
         task_id = found["task_id"]
-        store = pipeline.task_store()
+        store = self.store
         for role in ("task", "discovery", "units", "corrections"):
             data = json.loads(store.artifact_path(task_id, role).read_text(encoding="utf-8"))
             self.assertEqual(data["schema_version"], ARTIFACT_SCHEMA_VERSIONS[role])
@@ -143,7 +139,8 @@ class PipelineWorkspaceTests(unittest.TestCase):
         legacy_id = "a" * 32
         legacy_dir = store.task_directory(legacy_id, create=True)
         (legacy_dir / "task.json").write_text(json.dumps({"source": "old.pdf", "drawing": "old.pdf"}), encoding="utf-8")
-        self.assertEqual(store.read_task(legacy_id)["source"], "old.pdf")
+        with self.assertRaisesRegex(ValueError, "schema_version"):
+            store.read_task(legacy_id)
         future_id = "b" * 32
         future_dir = store.task_directory(future_id, create=True)
         (future_dir / "task.json").write_text(json.dumps({"source": "new.pdf", "schema_version": 99}), encoding="utf-8")
@@ -154,10 +151,10 @@ class PipelineWorkspaceTests(unittest.TestCase):
         with pymupdf.open() as document:
             document.new_page(width=40, height=40)
             document.save(self.root / "blank.pdf")
-        found = pipeline.discover("blank.pdf")
-        result = pipeline.extract(found["task_id"])
-        self.assertEqual(result["schema_version"], TASK_SCHEMA_VERSION)
-        store = pipeline.task_store()
+        found = tools.discover(self.store, "blank.pdf")
+        result = tools.extract(self.store, found["task_id"])
+        self.assertEqual(result["schema_version"], ARTIFACT_SCHEMA_VERSIONS["result"])
+        store = self.store
         for role in ("corrections", "manifest", "topology", "issues", "result"):
             self.assertEqual(store.read_artifact(found["task_id"], role)["schema_version"],
                              ARTIFACT_SCHEMA_VERSIONS[role])

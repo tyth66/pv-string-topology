@@ -77,7 +77,7 @@ def _twelve_module_pdf(path: Path) -> None:
 
 def _unassigned_issue(store, task):
     issues = store.read_artifact(task, "issues")["issues"]
-    matches = [item for item in issues if item["type"] == "unassigned_module"]
+    matches = [item for item in issues if item["type"] == "module_membership_unresolved"]
     assert len(matches) == 1, matches
     return matches[0]
 
@@ -170,7 +170,7 @@ def _compiled_topology_cache_node(task_dir: Path) -> Path:
         except (OSError, ValueError):
             continue
         result = payload.get("result") if isinstance(payload, dict) else None
-        if isinstance(result, dict) and {"summary", "strings", "electrical_topology"} <= set(result):
+        if isinstance(result, dict) and {"summary", "strings", "connection_observations"} <= set(result):
             candidates.append(path)
     assert len(candidates) == 1, (
         f"expected one compiled-topology cache node under {artifacts}, found {candidates}")
@@ -197,8 +197,7 @@ def test_electrical_correction_skips_region_measurement_and_matches_full_recompu
     assert collect_issues.call_count == 1
     assert result["status"] == "completed"
     assert result["region_results"]["P1-R1"]["reused"] is True
-    connection = tools.read_artifact(store, task, "topology")[
-        "electrical_topology"]["string_connections"][0]
+    connection = tools.read_artifact(store, task, "topology")["connection_observations"][0]
     assert (connection["inverter_id"], connection["mppt"], connection["terminal"]) == (
         "INV-A", "MPPT1", "PV1")
     assert (connection["inverter_status"], connection["mppt_status"], connection["terminal_status"]) == (
@@ -213,7 +212,7 @@ def test_unresolved_only_decision_skips_region_measurement_and_matches_full_reco
     store, task, reference = _prepare_task(tmp_path)
     tools.extract(store, task, wiring_config())
     initial_topology = tools.read_artifact(store, task, "topology")
-    stable_fields = ("source", "summary", "modules", "labels", "strings", "electrical_topology")
+    stable_fields = ("source", "summary", "modules", "labels", "strings", "connection_observations")
     before = {field: initial_topology[field] for field in stable_fields}
     issues = tools.read_artifact(store, task, "issues")["issues"]
     assert issues
@@ -350,8 +349,7 @@ def test_access_row_or_table_change_skips_wiring_merge_and_matches_full_recomput
     assert collect_issues.call_count == 1
     assert result["region_results"]["P1-R1"]["reused"] is True
     assert result["region_results"]["P1-R2"]["reused"] is access_reused
-    connection = tools.read_artifact(store, task, "topology")[
-        "electrical_topology"]["string_connections"][0]
+    connection = tools.read_artifact(store, task, "topology")["connection_observations"][0]
     assert (connection["mppt"], connection["terminal"]) == ("MPPT9", "PV9")
 
     expected = _station_artifacts(store, task)

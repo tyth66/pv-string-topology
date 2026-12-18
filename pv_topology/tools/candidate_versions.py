@@ -12,7 +12,7 @@ from pv_topology.workspace import TaskStore
 from pv_topology.workspace.artifacts import ArtifactCache
 from pv_topology.workspace.io import read_json
 
-from .candidates import _candidate_state, _invalidations, _require_stable_config, _stage
+from .candidates import _candidate_state, _require_stable_config, _stage
 from .evidence import _nonoverlay_view_matches, _view_reference_error
 from .trials import selected_observations
 
@@ -47,7 +47,7 @@ def _load_candidate(store: TaskStore, task_id: str, candidate_id: str) -> dict:
             stages[name] = _stage(root, name)
     validated = stages.get("validated")
     status = validated["result"]["status"] if validated else None
-    invalidations = _invalidations(plan, inputs)
+    invalidations = plan.invalidations
     stage = next((name for name in reversed(_STAGES) if name in stages), None)
     digest = fingerprint({"inputs": inputs, "stage": stage, "data": stages.get(stage)}) if stage else None
     return {
@@ -62,7 +62,6 @@ def _load_candidate(store: TaskStore, task_id: str, candidate_id: str) -> dict:
         "invalidations": invalidations,
         "valid": validated is not None and status in _VALID_STATUSES and not invalidations,
         "digest": digest,
-        "modern": inputs.get("schema_version", 1) >= 2,
     }
 
 
@@ -161,7 +160,7 @@ def _competition(store: TaskStore, task_id: str) -> list[dict]:
                 "candidate_id": candidate_id,
                 "digest": data["digest"],
                 "validation_status": data["validation_status"],
-                "schema_version": data["inputs"].get("schema_version", 1),
+                "schema_version": data["inputs"]["schema_version"],
             })
     return sorted(entries, key=lambda item: item["candidate_id"])
 
@@ -224,42 +223,11 @@ def _verify_frozen(frozen: dict, data: dict, selection: dict | None) -> None:
     _verify_selection(selection, data)
 
 
-def _keyed_records(records, key: str, fallback: str | None = None) -> dict[str, dict]:
-    keyed = {}
-    for record in records or []:
-        if not isinstance(record, dict):
-            continue
-        identity = record.get(key)
-        if identity is None and fallback is not None:
-            identity = record.get(fallback)
-        if identity is not None:
-            keyed[str(identity)] = record
-    return keyed
+def _compare_records(left, right, key: str) -> dict:
+    return _compare_maps({row[key]: row for row in left}, {row[key]: row for row in right}, key)
 
 
-def _compare_records(left, right, key: str, fallback: str | None = None) -> dict:
-    identity_key = key if any(isinstance(record, dict) and record.get(key) is not None
-                              for record in [*(left or []), *(right or [])]) else (fallback or key)
-    left_map = _keyed_records(left, identity_key, fallback)
-    right_map = _keyed_records(right, identity_key, fallback)
-    changed = []
-    for identity in sorted(left_map.keys() & right_map.keys()):
-        if left_map[identity] == right_map[identity]:
-            continue
-        fields = {
-            name: {"a": left_map[identity].get(name), "b": right_map[identity].get(name)}
-            for name in sorted(set(left_map[identity]) | set(right_map[identity]))
-            if left_map[identity].get(name) != right_map[identity].get(name)
-        }
-        changed.append({identity_key: identity, "fields": fields})
-    return {
-        "added": [right_map[identity] for identity in sorted(right_map.keys() - left_map.keys())],
-        "removed": [left_map[identity] for identity in sorted(left_map.keys() - right_map.keys())],
-        "changed": changed,
-    }
-
-
-def _compare_maps(left: dict, right: dict) -> dict:
+def _compare_maps(left: dict, right: dict, identity_key: str) -> dict:
     changed = []
     for identity in sorted(left.keys() & right.keys()):
         if left[identity] == right[identity]:
@@ -269,7 +237,7 @@ def _compare_maps(left: dict, right: dict) -> dict:
             for name in sorted(set(left[identity]) | set(right[identity]))
             if left[identity].get(name) != right[identity].get(name)
         }
-        changed.append({"module_id": identity, "fields": fields})
+        changed.append({identity_key: identity, "fields": fields})
     return {
         "added": [right[key] for key in sorted(right.keys() - left.keys())],
         "removed": [left[key] for key in sorted(left.keys() - right.keys())],
@@ -306,6 +274,26 @@ def list_candidates(store: TaskStore, task_id: str) -> dict:
         }
 
 
+def _station_changes(left, right):
+    def records(candidate):
+        station = candidate["plan"].preview_station(candidate["validated"])
+        topology = station.topology
+        relations = topology["relations"]
+        strings = {s["uid"]: s for s in topology["strings"]}
+        return {
+            "strings": [{**r, "string": strings[r["string_uid"]]} for r in relations["series"]],
+            "connections": relations["string_connections"],
+            "modules": topology["modules"],
+            "devices": [d for kind in ("inverters", "mppts", "terminals") for d in topology[kind]],
+            "device_relations": relations["terminal_mppts"] + relations["mppt_inverters"],
+            "issues": station.issues["issues"],
+        }
+
+    a, b = records(left), records(right)
+    return {key: _compare_records(a[key], b[key], "string_uid" if key in ("strings", "connections") else "uid")
+            for key in a}
+
+
 def diff_candidates(store: TaskStore, task_id: str, candidate_a: str, candidate_b: str) -> dict:
     """Compare two candidate snapshots by stable string, module and issue identity."""
     with store.lock(task_id):
@@ -322,8 +310,6 @@ def diff_candidates(store: TaskStore, task_id: str, candidate_a: str, candidate_
         topology_a, issues_a = view(left)
         topology_b, issues_b = view(right)
         summary_a, summary_b = topology_a.get("summary") or {}, topology_b.get("summary") or {}
-        connections_a = (topology_a.get("electrical_topology") or {}).get("string_connections") or []
-        connections_b = (topology_b.get("electrical_topology") or {}).get("string_connections") or []
         selections_a = left["inputs"].get("selections") or {}
         selections_b = right["inputs"].get("selections") or {}
         changed_regions = [
@@ -336,11 +322,17 @@ def diff_candidates(store: TaskStore, task_id: str, candidate_a: str, candidate_
             for key in sorted(set(summary_a) | set(summary_b))
             if summary_a.get(key) != summary_b.get(key)
         }
-        strings = _compare_records(topology_a.get("strings"), topology_b.get("strings"),
-                                   "string_uid", "string_id")
-        connections = _compare_records(connections_a, connections_b, "string_uid", "string_id")
-        modules = _compare_maps(topology_a.get("modules") or {}, topology_b.get("modules") or {})
-        issues = _compare_records(issues_a, issues_b, "issue_id")
+        if "relations" in topology_a and "relations" in topology_b:
+            sections = _station_changes(left, right)
+        else:
+            sections = {
+                "strings": _compare_records(topology_a["strings"], topology_b["strings"], "string_uid"),
+                "connections": _compare_records(topology_a["connection_observations"],
+                                                topology_b["connection_observations"],
+                                                "string_uid"),
+                "modules": _compare_maps(topology_a["modules"], topology_b["modules"], "module_id"),
+                "issues": _compare_records(issues_a, issues_b, "issue_id"),
+            }
         inputs = {
             "revision_changed": left["inputs"].get("revision") != right["inputs"].get("revision"),
             "snapshot_changed": left["inputs"].get("snapshot_digest") != right["inputs"].get("snapshot_digest"),
@@ -353,7 +345,7 @@ def diff_candidates(store: TaskStore, task_id: str, candidate_a: str, candidate_
             or any(inputs.values())
             or summary_diff
             or any(section["added"] or section["removed"] or section["changed"]
-                   for section in (strings, connections, modules, issues))
+                   for section in sections.values())
         )
         return {
             "task_id": task_id,
@@ -365,10 +357,7 @@ def diff_candidates(store: TaskStore, task_id: str, candidate_a: str, candidate_
             "invalidations": {"a": left["invalidations"], "b": right["invalidations"]},
             "inputs": inputs,
             "summary": summary_diff,
-            "strings": strings,
-            "connections": connections,
-            "modules": modules,
-            "issues": issues,
+            **sections,
             "changed": changed,
             "equal": not changed,
         }

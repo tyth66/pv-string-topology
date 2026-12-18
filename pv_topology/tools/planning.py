@@ -4,6 +4,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from pv_topology.contracts.snapshot import StationSnapshot
 from pv_topology.contracts import ARTIFACT_PATHS as ROLES
 from pv_topology.extract.region_extraction import source_ref
 from pv_topology.topology.artifact_targets import artifact_addresses, artifact_key, bind_artifacts, value_digest
@@ -30,6 +31,18 @@ class ExtractionPlan:
     revisions: list[dict] = field(default_factory=list)
     invalidations: list[dict] = field(default_factory=list)
     cache_root: Path | None = None
+    inputs: dict = field(kw_only=True, repr=False)
+    station: StationSnapshot | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def station_id(self):
+        return self.inputs["job_id"]
+
+    def preview_station(self, records):
+        from pv_topology.contracts.station import compile_station
+
+        return compile_station(self.station_id, {**records, "scope": self.ledger, "settings": self.config},
+                               self.inputs, preview=True)
 
 
 PDF_PARAMETER_KEYS = ("module", "cable", "label")
@@ -191,12 +204,14 @@ def _prepare_plan(store, task_id, config, region_ids):
     incoming_revisions = requested.get("revisions", [])
     config = {**previous, **deepcopy(requested)}
     config.pop("revisions", None)
-    contract = store.root / ".contract-v2"
-    if contract.is_file():
-        config["delivery_schema"] = "2.0"
-        config["external_expected"] = read_json(contract)["expected"]
-    elif "external_expected" in requested:
+    inputs = store.station_inputs(task_id, task)
+    if "delivery_schema" in config:
+        raise ValueError("The station contract is fixed. Remove delivery_schema from extraction settings.")
+    if "external_expected" in requested:
         raise ValueError("External expected is supplied by the job, not extraction parameters.")
+    config.pop("external_expected", None)
+    if inputs["expected"] is not None:
+        config["external_expected"] = inputs["expected"]
     if "glyph_chars" in requested:
         if not isinstance(config["glyph_chars"], dict):
             raise ValueError("config.glyph_chars must be an object keyed by region_id.")
@@ -272,4 +287,4 @@ def _prepare_plan(store, task_id, config, region_ids):
         config["reviewed_outlines"] = {**previous.get("reviewed_outlines", {}),
                                        **_review_outlines(directory, regions, reviews)}
     return ExtractionPlan(task_id, task, config, mode, ledger, regions, pending, duplicates, changes,
-                          revisions=revisions, invalidations=invalidations, cache_root=directory)
+                          revisions=revisions, invalidations=invalidations, cache_root=directory, inputs=inputs)

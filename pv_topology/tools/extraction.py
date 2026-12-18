@@ -64,6 +64,9 @@ def publish(store: TaskStore, plan: ExtractionPlan, artifacts: dict, staging: Pa
                 target.replace(backup)
                 rollback.callback(backup.replace, target)
         rollback.pop_all()
+    store.stations.pop(plan.task_id, None)
+    if plan.station is not None:
+        store.stations[plan.task_id] = store.station_revision(plan.task_id), plan.station
     return files[ARTIFACT_PATHS["result"]]
 
 

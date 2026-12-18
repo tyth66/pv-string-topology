@@ -29,6 +29,8 @@ class RegionObservations(NamedTuple):
 def task_cache_roots(task_directory):
     directory = Path(task_directory)
     roots = [directory]
+    if (directory / "first_measurement").is_dir():
+        roots.append(directory / "first_measurement")
     trials = directory / "trials"
     if trials.is_dir():
         roots.extend(sorted(

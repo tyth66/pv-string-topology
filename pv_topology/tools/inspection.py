@@ -4,6 +4,7 @@ from collections import Counter, defaultdict
 import json
 from pathlib import Path
 
+from pv_topology.contracts.geometry import as_bbox
 from pv_topology.extract.calibration import candidates
 from pv_topology.extract.access.pdf_tables import (
     RASTER_ACCESS_FRACTION, native_access_search, raster_region_fraction,
@@ -309,6 +310,41 @@ def _pdf_access_calibration(unit, drawing, unit_id, bounds, offset, limit, fragm
     }
 
 
+def _bbox_iou(left: list[float], right: list[float]) -> float:
+    x0, y0 = max(left[0], right[0]), max(left[1], right[1])
+    x1, y1 = min(left[2], right[2]), min(left[3], right[3])
+    if x0 >= x1 or y0 >= y1:
+        return 0.0
+    inter = (x1 - x0) * (y1 - y0)
+    area = ((left[2] - left[0]) * (left[3] - left[1])
+            + (right[2] - right[0]) * (right[3] - right[1]) - inter)
+    return inter / area if area > 0 else 0.0
+
+def cad_frame_candidates(unit: dict) -> list[dict]:
+    signals = unit.get("signals") or {}
+    module_layer = signals.get("module_layer")
+    frames = []
+    for frame in signals.get("frame_candidates") or []:
+        if not isinstance(frame, dict):
+            continue
+        bbox = as_bbox(frame.get("bbox"))
+        count = frame.get("component_like") or 0
+        if bbox is None or frame.get("layer") == module_layer or count <= 0:
+            continue
+        frames.append({**frame, "bbox": bbox, "component_like": count})
+    if not frames:
+        return []
+    peak = max(frame["component_like"] for frame in frames)
+    eligible = [frame for frame in frames if frame["component_like"] >= max(20, peak * 0.5)]
+    kept = []
+    for frame in eligible:
+        if any(_bbox_iou(frame["bbox"], other["bbox"]) >= 0.95 for other in kept):
+            continue
+        kept.append(frame)
+    kept.sort(key=lambda frame: -frame["component_like"])
+    return kept[:8]
+
+
 def calibrate_region(store: TaskStore, task_id: str, unit_id: str, bounds=None, mode=None,
                      offset=0, limit=50, fragment=0) -> dict:
     """Measure wiring candidates or native PDF access-table parameters before classification."""
@@ -327,4 +363,7 @@ def calibrate_region(store: TaskStore, task_id: str, unit_id: str, bounds=None, 
         choices = candidates(drawing, region)
         ref = source_ref(region)
         ref.pop("region_id")
-        return {"source_ref": ref, **record_page(choices, offset, limit, fragment)}
+        reply = {"source_ref": ref, **record_page(choices, offset, limit, fragment)}
+        if unit["kind"] == "layout" and bounds is None:
+            reply["frame_candidates"] = cad_frame_candidates(unit)
+        return reply

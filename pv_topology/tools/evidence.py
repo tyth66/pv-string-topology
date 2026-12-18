@@ -3,6 +3,8 @@
 import json
 from math import isfinite
 
+from shapely import box, union_all
+
 from pv_topology.workflow.units import view_matches_unit
 
 
@@ -48,7 +50,7 @@ def _nonoverlay_view_matches(ledger, reference):
     return (unit_id is not None and reference.get("bbox") is not None
             and reference.get("coordinate_frame") is not None and any(
         view_matches_unit(ledger, view, unit_id)
-        and view.get("overlay") is False and _source_matches(view, reference)
+        and view.get("overlay") is False and not view.get("overview") and _source_matches(view, reference)
         for view in _view_records(ledger)))
 
 
@@ -132,6 +134,15 @@ def _validate_evidence(ledger, item, issue=None):
                                   and _same_original_area(reference, issue_reference))
         if locatable and (issue_unit is None or not related):
             raise ValueError(f"checked_refs needs a view of the issue source: {issue_reference}")
+        if (issue or {}).get("reason") == "plan_table_agree_trace_differs" or (issue or {}).get("type") in {
+                                         "original_path_review", "original_path_ambiguous",
+                                         "original_path_boundary", "unexplained_wiring",
+                                         "original_label_review", "unexplained_access", "cross_page_review", "duplicate_view_review"}:
+            for source in issue.get("source_refs") or [issue_reference]:
+                uid = _issue_unit(ledger, source)
+                areas = [box(*ref["bbox"]) for ref in item["checked_refs"] if _reference_unit(ledger, ref) == uid]
+                if not areas or not union_all(areas).buffer(1e-6).covers(box(*source["bbox"])):
+                    raise ValueError(f"checked_refs must cover the complete original evidence area: {source}")
         if (issue or {}).get("type") == "module_membership_unresolved":
             for source in issue["source_refs"]:
                 if not any(_reference_unit(ledger, ref) == _issue_unit(ledger, source)

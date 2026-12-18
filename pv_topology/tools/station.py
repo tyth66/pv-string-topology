@@ -114,7 +114,7 @@ def merge_wiring(plan: ExtractionPlan, observations: RegionObservations, *,
         return _merge_wiring_uncached(plan, observations)
     dependencies = _wiring_dependencies(plan, observations)
     wired = cache.compute("station.merge_wiring", dependencies,
-                          lambda: _build_wiring(dependencies), version=3)
+                          lambda: _build_wiring(dependencies), version=4)
     wired = deepcopy(wired)
     problems = deepcopy(observations.problems) + deepcopy(wired["problems"])
     references = deepcopy(observations.references)
@@ -197,11 +197,8 @@ def _build_electrical(dependencies: dict) -> dict:
 
 
 def _contract_manifest(plan, assembly):
-    if plan.config.get("delivery_schema") != "2.0":
-        return assembly
     manifest = assembly["manifest"]
     source = manifest["source"]
-    source["delivery_schema"] = "2.0"
     for field in ("device_inventory", "registration_controls"):
         if plan.config.get(field):
             source[field] = plan.config[field]
@@ -243,5 +240,25 @@ def compile_topology(manifest: dict, *, cache: ArtifactCache | None = None) -> d
     dependencies = {"manifest": deepcopy(manifest)}
     compiled = cache.compute("station.compile", dependencies,
                              lambda: compile_manifest(deepcopy(dependencies["manifest"]), cache=cache),
-                             version=3)
+                             version=5)
     return deepcopy(compiled)
+
+
+def station_page(store, task_id, page=1, size=10, *, string_uid=None):
+    """Read the selected station, rebuilding the task-local model after recovery."""
+    from .planning import prepare_plan
+
+    with store.lock(task_id):
+        current = store.stations.get(task_id)
+        revision = store.station_revision(task_id)
+        if current is None or current[0] != revision:
+            plan = prepare_plan(store, task_id)
+            records = {role: store.read_artifact(task_id, role)
+                       for role in ("topology", "manifest", "issues", "result")}
+            snapshot = plan.preview_station(records)
+            store.stations[task_id] = revision, snapshot
+        else:
+            snapshot = current[1]
+        if string_uid is not None:
+            return deepcopy(snapshot.strings(page, size, string_uid=string_uid))
+        return deepcopy({"report": snapshot.report, **snapshot.strings(page, size)})

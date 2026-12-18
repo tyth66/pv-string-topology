@@ -14,7 +14,7 @@ from pv_topology import tools
 from pv_topology.interfaces import mcp_server
 from pv_topology.topology import corrections
 from pv_topology.topology.compile import compile_manifest
-from pv_topology.workflow import pipeline
+from pv_topology.workspace import TaskStore
 
 
 def _reference(bbox, seqnos, **extra):
@@ -522,8 +522,7 @@ def _two_route_config():
 
 
 def _workspace(tmp_path, monkeypatch, fixture=_two_route_pdf):
-    monkeypatch.setattr(pipeline, "WORKSPACE", tmp_path)
-    monkeypatch.setattr(pipeline, "RUNS", tmp_path / "runs")
+    monkeypatch.setattr(mcp_server, "STORE", TaskStore(tmp_path))
     source = tmp_path / "array.pdf"
     fixture(source)
     return tools.TaskStore(tmp_path), source
@@ -707,9 +706,8 @@ def test_real_pdf_reorder_rejected_and_inferred_direction_kept(tmp_path, monkeyp
                  "basis": "Positive and negative blocks read on the original"}
     assert tools.extract(store, task, {"corrections": [direction]})["status"] == "completed"
     string = store.read_artifact(task, "topology")["strings"][0]
-    assert (string["status"], string["ordered_module_ids"], string["direction_basis"]) == (
-        "inferred", order, "verified_polarity")
-    assert string["direction_evidence"]["source_ref"] == meta["source_ref"]
+    assert (string["status"], string["ordered_module_ids"]) == ("inferred", order)
+    assert "direction_basis" not in string and "direction_evidence" not in string
     assert all(string["evidence_status"][field] == "inferred" for field in ("membership", "order", "edges"))
 
     saved = store.read_artifact(task, "corrections")

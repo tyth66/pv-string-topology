@@ -6,6 +6,7 @@ import hashlib
 from pathlib import Path
 
 from pv_topology.contracts import ARTIFACT_PATHS as ROLES
+from pv_topology.contracts.snapshot import relation_metrics
 from pv_topology.extract.discovery import cad_rectangles
 from pv_topology.topology.checks import collect_issues
 from pv_topology.topology.corrections import review_issues
@@ -13,7 +14,9 @@ from pv_topology.workflow.glyph_evidence import glyph_review_summary
 from pv_topology.workflow.units import _drawing_document, pending_review, scan_without_outlines
 from pv_topology.workspace.artifacts import ArtifactCache
 
+from .cross_page import consolidate_access_checks
 from .planning import ExtractionPlan
+from .reverse import reverse_check
 
 
 def _label_candidates(manifest, references):
@@ -347,48 +350,51 @@ def _reviewed_connections(topology, issues):
     deferred = {(item["string_id"], item["type"].removeprefix("inferred_"))
                 for item in issues if item["status"] == "unresolved"
                 and item["type"] in {"inferred_inverter", "inferred_mppt", "inferred_terminal"}}
-    if not deferred:
+    disputed = {(sid, field) for item in issues if item["type"] == "cross_page_review"
+                for sid in item["string_ids"] for field in item["disputed_fields"]}
+    confirmed = {item["string_id"]: item for item in issues
+                 if item["type"] == "cross_page_review" and item.get("confirmed_mppt")}
+    if not deferred and not disputed and not confirmed:
         return topology
-    electrical = topology["electrical_topology"]
-    connections = [dict(row) for row in electrical["string_connections"]]
+    connections = [dict(row) for row in topology["connection_observations"]]
     strings = [{**item, "evidence_status": dict(item["evidence_status"])} for item in topology["strings"]]
     evidence = {item["string_id"]: item["evidence_status"] for item in strings}
     for row in connections:
+        if row["string_id"] in confirmed:
+            proof = confirmed[row["string_id"]]
+            row.update(mppt=proof["confirmed_mppt"], mppt_status="confirmed", mppt_basis="cross_page_agreement",
+                       mppt_source_ref=proof["mppt_source_ref"])
+            evidence[row["string_id"]]["mppt"] = "confirmed"
         for field in ("inverter", "mppt", "terminal"):
-            if (row["string_id"], field) in deferred and row[field + "_status"] == "inferred":
-                key = "inverter_id" if field == "inverter" else field
+            pair = row["string_id"], field
+            key = "inverter_id" if field == "inverter" else field
+            if row[key] is not None and (pair in disputed or pair in deferred and row[field + "_status"] == "inferred"):
+                if pair in disputed:
+                    row[field + "_basis"] = "cross_page_review"
                 row[field + "_candidate"] = row[key]
                 row[key] = None
                 row[field + "_status"] = "unresolved"
                 evidence[row["string_id"]][key] = "unresolved"
-    inverters = {row["inverter_id"] for row in connections if row["inverter_id"]}
-    pairs = {(row["inverter_id"], row["mppt"]) for row in connections}
-    electrical = {
-        **electrical, "string_connections": connections,
-        "inverters": [item for item in electrical["inverters"] if item["inverter_id"] in inverters],
-        "mppts": [item for item in electrical["mppts"] if (item["inverter_id"], item["mppt"]) in pairs],
-    }
     summary = {**topology["summary"],
                "strings_with_inverter": sum(row["inverter_id"] is not None for row in connections),
                "strings_with_mppt": sum(row["mppt"] is not None for row in connections)}
-    return {**topology, "strings": strings, "electrical_topology": electrical, "summary": summary}
+    return {**topology, "strings": strings, "connection_observations": connections, "summary": summary}
 
 
 def _review_contract(plan, manifest, topology, issues):
-    from pv_topology.contracts.bundle import project_snapshot, required_reviews
-    from pv_topology.contracts.drawing import Drawing
+    from pv_topology.contracts.station import required_reviews
+    from pv_topology.contracts.drawing import uid
 
-    drawing = Drawing(plan.task_id, None, plan.ledger, manifest)
-    snapshot = project_snapshot(plan.task_id, {"topology": topology, "manifest": manifest,
-                                "issues": issues, "settings": plan.config}, {}, drawing, True)
-    units = {unit["uid"]: key for key, unit in drawing.units.items()}
+    records = {"topology": topology, "manifest": manifest, "issues": issues}
+    snapshot = plan.preview_station(records)
+    units = {uid("unit", unit["unit_id"]): unit for unit in plan.ledger["units"]}
+    observations = {row["uid"]: row for row in snapshot.evidence["evidence"]}
     extra = []
-    for item in required_reviews(snapshot["issues"]["issues"], topology):
-        references = [drawing.evidence[key] for key in item["evidence_uids"]]
+    for item in required_reviews(snapshot.issues["issues"], topology):
+        references = [observations[key] for key in item["evidence_uids"]]
         evidence = next((ref for ref in references if item["field"] in ref["description"]), references[0])
-        key = units[evidence["unit_uid"]]
-        unit = next(u for u in plan.ledger["units"] if u["unit_id"] == key)
-        ref = {**unit["source_ref"], "unit_id": key, "bbox": evidence["bbox"],
+        unit = units[evidence["unit_uid"]]
+        ref = {**unit["source_ref"], "unit_id": unit["unit_id"], "bbox": evidence["bbox"],
                "coordinate_frame": "pdf_display_pt" if "page" in unit["source_ref"] else "drawing_xy"}
         extra.append({"type": item["type"], "contract_issue_uid": item["uid"],
                       "target_uid": item["target_uid"], "field": item["field"],
@@ -399,9 +405,9 @@ def _review_contract(plan, manifest, topology, issues):
         for key in ("open", "unresolved"):
             issues[key] += additional[key]
         if additional["unresolved"]:
-            snapshot = project_snapshot(plan.task_id, {"topology": topology, "manifest": manifest,
-                                        "issues": issues, "settings": plan.config}, {}, drawing, True)
-    business = snapshot["topology"]
+            snapshot = plan.preview_station(records)
+    plan.station = snapshot
+    business = snapshot.topology
     return {**topology, "relations": business["relations"],
             "devices": {k: business[k] for k in ("inverters", "mppts", "terminals")}}
 
@@ -413,7 +419,7 @@ def _validation_result(plan, assembly, topology, checks, issues, candidates, uni
     manifest, merge = assembly["manifest"], assembly["merge"]
     results, problems = assembly["results"], assembly["problems"]
     topology = _reviewed_connections(topology, issues["issues"])
-    if config.get("delivery_schema") == "2.0" and not pending and not problems and not any(
+    if not pending and not problems and not any(
             i["type"] in {"duplicate_module_ownership", "path_gap", "duplicate_member_in_route"}
             for i in issues["issues"]):
         topology = _review_contract(plan, manifest, topology, issues)
@@ -427,7 +433,13 @@ def _validation_result(plan, assembly, topology, checks, issues, candidates, uni
         status = "needs_correction"
     else:
         status = "completed_with_unresolved" if issues["unresolved"] else "completed"
-    relations = topology["electrical_topology"]["string_connections"]
+    if "relations" in topology:
+        metrics, states = relation_metrics(topology["relations"])
+        topology["summary"] = {**topology["summary"], **metrics}
+    else:
+        relations = topology["connection_observations"]
+        states = {name: dict(Counter(row[f"{name}_status"] for row in relations))
+                  for name in ("inverter", "mppt", "terminal")}
     reviews = {region_id: record["glyph_review"] for region_id, record in results.items()
                if record.get("glyph_review")}
     public_results = {region_id: {key: value for key, value in record.items() if key != "glyph_review"}
@@ -439,8 +451,7 @@ def _validation_result(plan, assembly, topology, checks, issues, candidates, uni
               "unit_results": units, "region_results": public_results,
               "topology_summary": topology["summary"],
               "module_check": _module_check(topology, config, checks, not pending and not problems),
-              "relations": {name: dict(Counter(row[f"{name}_status"] for row in relations))
-                            for name in ("inverter", "mppt", "terminal")},
+              "relations": states,
               "label_candidates": sum(len(items) for items in candidates.values()),
               "open_issues": issues["open"], "unresolved_issues": issues["unresolved"], "artifacts": ROLES}
     review = glyph_review_summary(reviews)
@@ -451,17 +462,13 @@ def _validation_result(plan, assembly, topology, checks, issues, candidates, uni
     return {"manifest": manifest, "topology": topology, "issues": issues, "labels": candidates, "result": result}
 
 
-def _membership_reviews(checks, config, topology):
-    if config.get("delivery_schema") == "2.0":
-        expected = config.get("external_expected")
-        actual = topology["summary"]["string_count"]
-        if expected is not None and expected != actual and config.get("declared_totals", {}).get("string_count") != expected:
-            checks.append({"type": "declared_total_mismatch", "field": "string_count", "expected": expected,
-                           "observed": actual, "source_ref": next((s["source_ref"] for s in topology["strings"]), None),
-                           "description": "External expected count differs from confirmed strings. Review full booklet."})
-        for item in checks:
-            if item.get("type") == "unassigned_module":
-                item["type"] = "module_membership_unresolved"
+def _check_external_count(checks, config, topology):
+    expected = config.get("external_expected")
+    actual = topology["summary"]["string_count"]
+    if expected is not None and expected != actual and config.get("declared_totals", {}).get("string_count") != expected:
+        checks.append({"type": "declared_total_mismatch", "field": "string_count", "expected": expected,
+                       "observed": actual, "source_ref": next((s["source_ref"] for s in topology["strings"]), None),
+                       "description": "External expected count differs from confirmed strings. Review full booklet."})
 
 
 def _validate_station_uncached(plan: ExtractionPlan, assembly: dict, topology: dict) -> dict:
@@ -480,6 +487,8 @@ def _validate_station_uncached(plan: ExtractionPlan, assembly: dict, topology: d
     drawings.setdefault("main", task["drawing"])
     checks.extend(_coverage(ledger, pending, config, topology, units, drawings))
     checks.extend(_station_assignment_issues(ledger, topology))
+    checks.extend(assembly["reverse_issues"])
+    checks = consolidate_access_checks(checks, topology)
     if not pending and not problems and not topology["strings"] and not topology["modules"]:
         checks.append({"type": "empty_scope", "description": "No wiring or string observations. Check scope."})
     candidates = _label_candidates(manifest, references)
@@ -487,7 +496,7 @@ def _validate_station_uncached(plan: ExtractionPlan, assembly: dict, topology: d
     for issue in checks:
         if issue.get("type") == "missing_label" and issue.get("route_id") in crops:
             issue["source_ref"] = {**(issue.get("source_ref") or {}), "bbox": crops[issue["route_id"]]}
-    _membership_reviews(checks, config, topology)
+    _check_external_count(checks, config, topology)
     issues = review_issues(checks, changes, references)
     return _validation_result(plan, assembly, topology, checks, issues, candidates, units)
 
@@ -537,6 +546,8 @@ def _validate_station_cached(plan: ExtractionPlan, assembly: dict, topology: dic
     coverage_checks = deepcopy(coverage_checks)
     checks = raw_checks + coverage_checks
     checks.extend(_station_assignment_issues(ledger, topology))
+    checks.extend(assembly["reverse_issues"])
+    checks = consolidate_access_checks(checks, topology)
     if not pending and not problems and not topology["strings"] and not topology["modules"]:
         checks.append({"type": "empty_scope", "description": "No wiring or string observations. Check scope."})
     label_dependencies = _label_dependencies(manifest, references)
@@ -549,7 +560,7 @@ def _validate_station_cached(plan: ExtractionPlan, assembly: dict, topology: dic
             issue["source_ref"] = {**(issue.get("source_ref") or {}), "bbox": crops[issue["route_id"]]}
     unresolved_changes = [deepcopy(change) for change in plan.changes
                           if change["type"] == "unresolved"]
-    _membership_reviews(checks, config, topology)
+    _check_external_count(checks, config, topology)
     issue_dependencies = {"checks": deepcopy(checks), "changes": unresolved_changes,
                           "references": _issue_references(checks, references)}
     issues = cache.compute(
@@ -565,6 +576,19 @@ def _validate_station_cached(plan: ExtractionPlan, assembly: dict, topology: dic
 def validate_station(plan: ExtractionPlan, assembly: dict, topology: dict, *,
                      cache: ArtifactCache | None = None) -> dict:
     """Check a compiled candidate against every page, layout and declared total."""
+    plan.station = None
+    paths, outcomes = [], {}
+    issues, report = reverse_check(plan, topology, cache, paths=paths, outcomes=outcomes,
+                                   access_rows=assembly["manifest"].get("access_rows", []))
+    topology = {**topology, "original_paths": paths, "strings": [
+        {**row, "reverse_status": outcomes[row["string_uid"]]} for row in topology["strings"]
+    ]}
+    assembly = {**assembly, "reverse_issues": issues}
     if cache is None:
-        return _validate_station_uncached(plan, assembly, topology)
-    return _validate_station_cached(plan, assembly, topology, cache)
+        artifacts = _validate_station_uncached(plan, assembly, topology)
+    else:
+        artifacts = _validate_station_cached(plan, assembly, topology, cache)
+    artifacts["result"]["reverse_check"] = report
+    if plan.station is not None:
+        plan.station.report["reverse_check"] = report
+    return artifacts

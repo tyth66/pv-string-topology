@@ -361,3 +361,41 @@ def test_candidate_rechecks_proposed_artifacts_after_compilation(tmp_path):
     assert valid in versions.list_candidates(store, task)["valid_candidate_ids"]
     tools.commit_candidate(store, task, valid, rationale="one string", evidence_refs=[ref])
     assert not tools.prepare_plan(store, task).invalidations
+
+
+def test_registered_station_input_change_invalidates_candidate(tmp_path):
+    from hashlib import sha256
+    from pv_topology.workspace.store import bind_station
+
+    store, task, reference = _booklet(tmp_path)
+    source = tmp_path / "array.pdf"
+    inputs = {
+        "created_at": "2026-12-18T00:00:00Z", "expected": 1,
+        "files": {"main.pdf": dict(object_key="drawing", size=source.stat().st_size,
+                                   sha256=sha256(source.read_bytes()).hexdigest(), content_type="application/pdf")},
+    }
+    bind_station(tmp_path, "job", inputs)
+    config = wiring_config()
+    trial = tools.trial_regions(store, task, ["P1-R1"], config)["trial_id"]
+    candidate = tools.merge_regions(store, task, {"P1-R1": trial}, config)["candidate_id"]
+    tools.match_candidate(store, task, candidate)
+    bind_station(tmp_path, "job", {**inputs, "expected": 2})
+    with pytest.raises(ValueError, match="Stale candidate"):
+        tools.compile_candidate(store, task, candidate)
+
+
+def test_candidate_diff_uses_uid_devices_and_parent_relations(tmp_path):
+    store, task, ref = _booklet(tmp_path)
+    config = {**wiring_config()}
+    tools.extract(store, task, config)
+    route = store.read_artifact(task, "topology")["strings"][0]["route_id"]
+    trial = tools.trial_regions(store, task, ["P1-R1"], config)["trial_id"]
+    candidates = [_build_candidate(store, task, {
+        **config, "corrections": [_correction(route, ref, mppt, "PV1")],
+    }, trial) for mppt in ("MPPT1", "MPPT2")]
+    diff = versions.diff_candidates(store, task, *candidates)
+    assert diff["devices"]["added"] and diff["device_relations"]["added"]
+    mppt = diff["connections"]["changed"][0]["fields"]["mppt"]
+    assert mppt["a"]["target_uid"] != mppt["b"]["target_uid"]
+    assert not any(diff["modules"].values())
+    assert not any(diff["strings"].values())

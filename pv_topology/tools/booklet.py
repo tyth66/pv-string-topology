@@ -1,5 +1,6 @@
 """Booklet discovery, original views and evidence-backed unit decisions."""
 
+from datetime import datetime, timezone
 import json
 import re
 import shutil
@@ -8,6 +9,7 @@ from math import isfinite
 from pathlib import Path
 
 from pv_topology.contracts import ARTIFACT_PATHS as ROLES
+from pv_topology.contracts.geometry import same_bbox
 from pv_topology.extract.calibration import pdf_overlap_review
 from pv_topology.extract.discovery import cad_candidates, pdf_candidates
 from pv_topology.extract.region_extraction import source_ref
@@ -58,6 +60,7 @@ def discover(store: TaskStore, source: str | Path, reference_sources: dict | Non
         output.mkdir(parents=True, exist_ok=True)
         drawing = _convert_dwg(original, output) if original.suffix.lower() == ".dwg" else original
         sources[name] = {"source": str(original), "drawing": str(drawing), "sha256": source_info(original)["sha256"]}
+        sources[name]["size"] = original.stat().st_size
         if drawing != original:
             sources[name]["drawing_sha256"] = source_info(drawing)["sha256"]
         if drawing.suffix.lower() == ".pdf":
@@ -72,7 +75,7 @@ def discover(store: TaskStore, source: str | Path, reference_sources: dict | Non
                 unit["unit_id"] = f"ref{index}-{unit['unit_id']}"
             units.append(unit)
     inventory = {**inventories.pop("main"), "references": inventories}
-    task = {**sources["main"], "sources": sources, "references": {key: str(path) for key, path in references.items()}}
+    task = {"created_at": datetime.now(timezone.utc).isoformat(), **sources["main"], "sources": sources, "references": {key: str(path) for key, path in references.items()}}
     store.write_artifact(task_id, "task", task)
     store.write_artifact(task_id, "discovery", inventory)
     store.write_artifact(task_id, "units", {"units": units, "decisions": {}})
@@ -86,10 +89,21 @@ def _classification_state(ledger):
                       sort_keys=True, ensure_ascii=False)
 
 
-def classify_units(store: TaskStore, task_id: str, decisions: dict) -> dict:
+def classify_units(store: TaskStore, task_id: str, decisions: dict, *, groups=None) -> dict:
     """Apply incremental unit decisions, invalidating results when effective coverage changes."""
     with store.lock(task_id):
-        return _classify_units(task_id, decisions, store)
+        shared = {}
+        for group in groups or []:
+            ids = group.get("unit_ids")
+            if not isinstance(ids, list) or not ids or not all(isinstance(key, str) for key in ids):
+                raise ValueError("Each group needs a list of unit_ids")
+            if not isinstance(group.get("decision"), dict):
+                raise ValueError("Each group needs one shared decision object")
+            for key in ids:
+                if key in shared:
+                    raise ValueError(f"Repeated group assignment for {key}")
+                shared[key] = group["decision"]
+        return _classify_units(task_id, {**shared, **decisions}, store)
 
 
 def _classify_units(task_id, decisions, store):
@@ -122,8 +136,12 @@ def _classify_units(task_id, decisions, store):
             unit_id = unit["unit_id"]
             source = unit["source_ref"]
             decision = ledger["decisions"][unit_id]
-            if unit["kind"] != "page" or source["source_id"] != "main" or decision.get("regions"):
+            if unit["kind"] != "page" or source["source_id"] != "main" or decision.get("duplicate_of"):
                 continue
+            if decision.get("regions"):
+                wiring = [r for r in regions if r["unit_id"] == unit_id and r["role"] == "wiring"]
+                if not wiring or any(not same_bbox(r["bounds"], unit["signals"]["bounds"]) for r in wiring):
+                    continue
             if unit_id in selected:
                 pages[unit_id] = source["page"]
             elif (decision["decision"] == "reference" and not decision.get("duplicate_of")
@@ -158,7 +176,8 @@ def view_unit(store: TaskStore, task_id: str, unit_id: str, bbox=None, scale=2.0
     """Render the original and record only the returned view as evidence."""
     with store.lock(task_id):
         record = render_unit(store, task_id, unit_id, bbox, scale, overlay)
-        record_view(store.task_directory(task_id), record["unit_id"], record["source_ref"], bbox is None, overlay)
+        record_view(store.task_directory(task_id), record["unit_id"], record["source_ref"], bbox is None, overlay,
+                    overview=record["meta"].get("scale", 1) < 1)
         return record["data"], record["meta"]
 
 
@@ -208,6 +227,6 @@ def render_unit(store: TaskStore, task_id: str, unit_id: str, bbox=None, scale=2
 
 
 def read_artifact(store: TaskStore, task_id: str, role: str):
-    """Load a saved booklet artifact, including pre-versioned task data."""
+    """Load a saved booklet artifact."""
     with store.lock(task_id):
         return store.read_artifact(task_id, role)

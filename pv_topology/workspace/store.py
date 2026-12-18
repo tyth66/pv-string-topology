@@ -56,12 +56,41 @@ def _task_lock(directory: Path) -> Iterator[None]:
             os.close(descriptor)
 
 
+DRAWING_MEDIA = {".pdf": "application/pdf", ".dwg": "image/vnd.dwg", ".dxf": "image/vnd.dxf"}
+
+
+_STATION_INPUTS = ".station-inputs.json"
+
+
+def station_inputs(job_id, inputs):
+    return {"job_id": job_id, "expected": inputs["expected"], "project": inputs.get("project"),
+            "files": inputs["files"], "created_at": inputs["created_at"]}
+
+
+def bind_station(root, job_id, inputs):
+    write_json_atomic(root / _STATION_INPUTS, station_inputs(job_id, inputs))
+
+
 class TaskStore:
     """Explicit access to one workspace root and its task directories."""
 
     def __init__(self, root: str | Path, *, runs: str | Path | None = None) -> None:
         self.root = Path(root).resolve()
+        self.stations = {}
         self.runs = Path(runs).resolve() if runs is not None else self.root / "runs"
+
+    def station_inputs(self, task_id, task):
+        path = self.root / _STATION_INPUTS
+        if path.is_file():
+            return read_json(path)
+        files = {}
+        for key, info in task["sources"].items():
+            source = Path(info["source"])
+            suffix = source.suffix.lower()
+            name = key + suffix
+            files[name] = dict(filename=source.name, object_key=name, sha256=info["sha256"],
+                               content_type=DRAWING_MEDIA[suffix], size=info["size"])
+        return station_inputs(task_id, {"files": files, "expected": None, "created_at": task["created_at"]})
 
     def new_task_id(self) -> str:
         return uuid4().hex
@@ -113,5 +142,15 @@ class TaskStore:
         with _task_lock(self.task_directory(task_id)):
             yield
 
+    def station_revision(self, task_id):
+        directory = self.task_directory(task_id)
+        paths = [self.artifact_path(task_id, role) for role in ("topology", "manifest", "issues", "result", "units")]
+        contract = self.root / _STATION_INPUTS
+        if contract.is_file():
+            paths.append(contract)
+        stats = [p.stat() for p in [*paths, directory / "settings.json"]]
+        return tuple((st.st_ino, st.st_ctime_ns, st.st_size) for st in stats)
+
     def invalidate_results(self, task_id: str) -> None:
         invalidate_result_files(self.task_directory(task_id))
+        self.stations.pop(task_id, None)

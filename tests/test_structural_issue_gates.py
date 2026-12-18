@@ -12,12 +12,11 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pv_agent.delivery import _check_strings, inspect_delivery
 from pv_topology import tools
 from pv_topology.contracts import NON_DEFERRABLE_ISSUE_TYPES, issue_can_defer
-from pv_topology.extract.region_extraction import fingerprint
 from pv_topology.interfaces import mcp_server
 from pv_topology.topology.checks import collect_issues
 from pv_topology.topology.compile import compile_manifest
 from pv_topology.topology.corrections import review_issues, update_changes
-from pv_topology.workflow import pipeline
+from pv_topology.workspace import TaskStore
 from pv_topology.workflow.issues import expand_group_decisions
 from test_minimal_compile import duplicate_manifest
 from test_minimal_pipeline import wiring_config
@@ -42,8 +41,7 @@ def _files(directory):
 
 
 def _setup_three_module_case(tmp_path, monkeypatch):
-    monkeypatch.setattr(pipeline, "WORKSPACE", tmp_path)
-    monkeypatch.setattr(pipeline, "RUNS", tmp_path / "runs")
+    monkeypatch.setattr(mcp_server, "STORE", TaskStore(tmp_path))
     source = tmp_path / "three.pdf"
     _three_module_pdf(source)
     found = mcp_server.discover(str(source))
@@ -58,13 +56,13 @@ def _setup_three_module_case(tmp_path, monkeypatch):
     return tools.TaskStore(tmp_path, runs=tmp_path / "runs"), task, reference, result
 
 
-def test_unassigned_module_is_non_deferrable_and_blocks_delivery(tmp_path, monkeypatch):
+def test_unassigned_module_requires_source_review_before_delivery(tmp_path, monkeypatch):
     store, task, reference, initial = _setup_three_module_case(tmp_path, monkeypatch)
     assert initial["status"] == "needs_correction"
     issues_doc = tools.read_artifact(store, task, "issues")
     issues = issues_doc["issues"]
-    unassigned = next(item for item in issues if item["type"] == "unassigned_module")
-    assert unassigned["can_defer"] is False
+    unassigned = next(item for item in issues if item["type"] == "module_membership_unresolved")
+    assert unassigned["can_defer"] is True
     assert unassigned["status"] == "open"
     assert len(unassigned["module_ids"]) == 1
     topology = tools.read_artifact(store, task, "topology")
@@ -72,7 +70,7 @@ def test_unassigned_module_is_non_deferrable_and_blocks_delivery(tmp_path, monke
     assert topology["summary"]["module_count"] == 3
     assert topology["summary"]["assigned_module_count"] == 2
     groups = {group["group"]: group for group in initial["issue_groups"]["groups"]}
-    assert groups["unassigned_module"]["open"] == 1
+    assert groups["module_membership_unresolved"]["open"] == 1
 
     missing = [item for item in issues
                if item["type"] in {"missing_inverter", "missing_mppt", "missing_terminal"}]
@@ -81,23 +79,9 @@ def test_unassigned_module_is_non_deferrable_and_blocks_delivery(tmp_path, monke
 
     before = _files(store.task_directory(task))
     single = {"type": "unresolved", "issue_id": unassigned["issue_id"],
-              "reason": "checked original drawing", "checked_refs": [reference]}
-    with pytest.raises(ToolError, match="Only an existing evidence question can be closed as unresolved"):
-        mcp_server.extract(task, {"corrections": [single]})
-    assert _files(store.task_directory(task)) == before
-
-    group = {"type": "unresolved_group", "group": "unassigned_module",
-             "reason": "checked original drawing", "checked_refs": [reference]}
-    with pytest.raises(ToolError, match="Only an existing evidence question can be closed as unresolved"):
-        mcp_server.extract(task, {"corrections": [group]})
-    assert _files(store.task_directory(task)) == before
-
-    legacy = {key: value for key, value in unassigned.items() if key not in {"issue_id", "status"}}
-    legacy["can_defer"] = True
-    legacy_id = f"{unassigned.get('region_id') or 'book'}-{fingerprint(legacy)[:16]}"
-    assert legacy_id != unassigned["issue_id"]
-    with pytest.raises(ToolError, match="Only an existing evidence question can be closed as unresolved"):
-        mcp_server.extract(task, {"corrections": [{**single, "issue_id": legacy_id}]})
+              "reason": "No connecting line on the full drawing", "checked_refs": [reference]}
+    with pytest.raises(ToolError):
+        mcp_server.extract(task, {"corrections": [{**single, "checked_refs": []}]})
     assert _files(store.task_directory(task)) == before
 
     for kind in ("missing_inverter", "missing_mppt", "missing_terminal"):
@@ -112,19 +96,27 @@ def test_unassigned_module_is_non_deferrable_and_blocks_delivery(tmp_path, monke
     for kind in ("missing_inverter", "missing_mppt", "missing_terminal"):
         assert updated[kind]["status"] == "unresolved"
         assert updated[kind]["can_defer"] is True
-    assert updated["unassigned_module"]["status"] == "open"
-    assert updated["unassigned_module"]["can_defer"] is False
+    assert updated["module_membership_unresolved"]["status"] == "open"
+    assert updated["module_membership_unresolved"]["can_defer"] is True
 
     review = inspect_delivery(store, task, 1, "checked the unassigned module", PROVENANCE)
     assert review.delivery is None
     kinds = [problem["type"] for problem in review.problems]
-    assert kinds.count("unassigned_module") == 1
+    assert kinds.count("module_membership_unresolved") == 1
     assert kinds.count("unassigned_modules") == 1
     assert not {"missing_inverter", "missing_mppt", "missing_terminal"} & set(kinds)
-    open_problem = next(problem for problem in review.problems if problem["type"] == "unassigned_module")
+    open_problem = next(problem for problem in review.problems if problem["type"] == "module_membership_unresolved")
     assert open_problem["detail"] == "open issue blocks delivery"
     gate_problem = next(problem for problem in review.problems if problem["type"] == "unassigned_modules")
     assert gate_problem["count"] == 1
+
+
+    result = mcp_server.extract(task, {"corrections": [single]})
+    assert result["status"] == "completed_with_unresolved"
+    accepted = inspect_delivery(store, task, 1, "checked all original evidence", PROVENANCE)
+    assert not accepted.problems, accepted.problems
+    assert accepted.delivery.snapshot.report["summary"]["assigned_module_count"] == 2
+    assert len(accepted.delivery.snapshot.topology["modules"]) == 3
 
 
 def test_duplicate_module_ownership_is_non_deferrable_and_matches_gate():
@@ -149,7 +141,7 @@ def test_duplicate_module_ownership_is_non_deferrable_and_matches_gate():
     with pytest.raises(ValueError, match="Only an existing evidence question can be closed as unresolved"):
         update_changes([], expanded, reviewed["issues"])
 
-    connections = topology["electrical_topology"]["string_connections"]
+    connections = topology["connection_observations"]
     relations = {}
     for name in ("inverter", "mppt", "terminal"):
         counts = {state: sum(row[f"{name}_status"] == state for row in connections)
@@ -165,10 +157,10 @@ def test_duplicate_module_ownership_is_non_deferrable_and_matches_gate():
 
 
 def test_non_deferrable_contract_stays_limited_to_structural_ownership():
-    for kind in ("unassigned_module", "duplicate_module_ownership"):
+    for kind in ("station_unassigned", "duplicate_module_ownership"):
         assert kind in NON_DEFERRABLE_ISSUE_TYPES
         assert issue_can_defer(kind) is False
-    for kind in ("count_mismatch", "declared_total_mismatch", "missing_inverter", "missing_mppt",
+    for kind in ("module_membership_unresolved", "count_mismatch", "declared_total_mismatch", "missing_inverter", "missing_mppt",
                  "missing_terminal", "duplicate_member_in_route", "membership_only"):
         assert kind not in NON_DEFERRABLE_ISSUE_TYPES
         assert issue_can_defer(kind) is True
