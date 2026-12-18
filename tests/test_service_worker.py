@@ -73,6 +73,15 @@ class FakeRedis:
 
 
 class FakeRepository:
+    def recovery_point(self, job_id):
+        return None
+
+    def commit_recovery(self, job_id, attempt, previous, digest):
+        return True
+
+    def cleanup_complete(self, job_id, version):
+        self.job["progress"].pop("cleanup_pending")
+
     def __init__(self, job: dict | None, events: list[str] | None = None) -> None:
         self.job = deepcopy(job)
         self.events = events if events is not None else []
@@ -152,7 +161,7 @@ class FakeStorage:
         self.checkpoint = object()
         self.closed = 0
 
-    def restore(self, job_id, inputs, root):
+    def restore(self, job_id, inputs, root, *, recovery_digest):
         self.events.append("restore")
         self.restore_calls.append((job_id, deepcopy(inputs), root))
         if self.on_restore is not None:
@@ -160,7 +169,7 @@ class FakeStorage:
         if self.restore_error is not None:
             raise self.restore_error
 
-    def save_work(self, job_id, root, *, preview_task_id=None, preview_revision=None):
+    def save_work(self, job_id, root, *, preview_task_id=None, recovery_writer):
         self.events.append("save")
         lock_value = self.redis.values.get(worker.lock_key(job_id))
         attempt = getattr(self.repository, "current_attempt", None)
@@ -175,29 +184,16 @@ class FakeStorage:
         }
         if preview_task_id is not None:
             call["preview_task_id"] = preview_task_id
-            call["preview_revision"] = preview_revision
+        recovery_writer("a" * 64)
         self.save_calls.append(call)
         if preview_task_id is None:
             return None
-        version = f"preview-{preview_revision if preview_revision is not None else 0}"
-        return {
-            "schema_version": 1,
-            "job_id": job_id,
-            "task_id": preview_task_id,
-            "version": version,
-            "workspace_version": version,
-            "workspace_revision": preview_revision,
-            "preview_sha256": "a" * 64,
-            "result_object": f"jobs/{job_id}/previews/{version}/{'a' * 64}.json",
-            "result_size": 1024,
-            "content_type": "application/json",
-            "filename": f"{job_id}-preview.json",
-            "string_count": 1,
-            "module_count": 2,
-            "connection_count": 1,
-            "chunk_count": 1,
-            "provisional": True,
-        }
+        number = sum("preview_task_id" in item for item in self.save_calls)
+        return {"schema_version": "2.0", "job_id": job_id, "preview": True,
+                "version": f"preview-{number}", "sha256": "a" * 64}
+
+    def cleanup_delivery(self, job_id, index):
+        assert self.repository.get(job_id)["index"] == index
 
     def checkpointer(self):
         self.events.append("checkpointer")
@@ -208,7 +204,7 @@ class FakeStorage:
         self.publish_calls.append((job_id, delivery))
         if self.on_publish is not None:
             self.on_publish(job_id, delivery)
-        return {"version": delivery.version, "objects": ["topology.json"]}
+        return {"version": delivery.version, "status": delivery.status, "schema_version": "2.0"}
 
     def close(self):
         self.events.append("close")
@@ -329,9 +325,9 @@ def test_successful_delivery_publishes_validated_version_under_lock(tmp_path):
         "checkpointer": storage.checkpoint,
     }
     assert seen["settings"] is settings
-    assert root.is_dir()
+    assert not root.exists()
     assert repository.job["status"] == "completed"
-    assert repository.job["index"] == {"version": "version-7", "objects": ["topology.json"]}
+    assert repository.job["index"]["version"] == "version-7"
     assert len(storage.publish_calls) == 1
     assert repository.finish_calls[-1][1] == "completed"
     assert repository.finish_calls[-1][3] == repository.job["index"]
@@ -417,9 +413,14 @@ def test_terminal_progress_preserves_compact_fields_for_valid_preview(tmp_path, 
 
     assert result["status"] == ("completed" if outcome == "completed" else "incomplete")
     final = repository.job["progress"]
-    assert final["preview"]["available"] is True
-    assert {key: final[key] for key in compact} == compact
-    assert repository.finish_calls[-1][2] == final
+    if outcome == "completed":
+        assert final["preview"]["available"] is False
+        assert "index" not in final["preview"]
+        assert repository.finish_calls[-1][2]["cleanup_pending"]
+    else:
+        assert final["preview"]["available"] is True
+        assert {key: final[key] for key in compact} == compact
+        assert repository.finish_calls[-1][2] == final
     if outcome == "timeout":
         assert any(item.get("type") == "task_timeout" for item in final["problems"])
 
@@ -596,7 +597,7 @@ def test_progress_retains_valid_preview_details_on_retry_not_invalidated_state(t
     assert observed["preview"]["available"] is True
     assert observed["preview"]["first_version"] == first_preview["first_version"]
     assert observed["preview"]["first_available_at"] == first_preview["first_available_at"]
-    assert repository.job["progress"]["preview"] == observed["preview"]
+    assert repository.job["progress"]["preview"]["available"] is False
 
     invalid_job = make_job("job-progress-invalid-preview")
     invalid_job["progress"] = {
@@ -1057,7 +1058,7 @@ def test_execute_job_with_real_repository_attempt_guards(tmp_path):
     assert stored is not None
     assert result["status"] == "completed"
     assert stored["status"] == "completed"
-    assert stored["index"] == {"version": "version-real", "objects": ["topology.json"]}
+    assert stored["index"]["version"] == "version-real"
     assert stored["attempt"] == storage.save_calls[0]["attempt"]
     assert storage.save_calls[-1]["lock_value"]
 
@@ -1098,7 +1099,6 @@ def test_preview_capture_uses_runtime_settings_copy_and_preserves_pointer(tmp_pa
     )
     assert settings.job_started_at is None
     assert storage.save_calls[0]["preview_task_id"] == task_id
-    assert storage.save_calls[0]["preview_revision"] == 1
     assert storage.save_calls[0]["attempt"] == repository.job["attempt"]
     captured = seen["captured"]
     assert captured["available"] is True
@@ -1106,10 +1106,10 @@ def test_preview_capture_uses_runtime_settings_copy_and_preserves_pointer(tmp_pa
     assert captured["first_version"] == "preview-1"
     assert captured["index"]["version"] == "preview-1"
     final = repository.job["progress"]["preview"]
-    assert final["available"] is True
+    assert final["available"] is False
     assert final["first_available_at"] == captured["first_available_at"]
     assert final["first_version"] == captured["first_version"]
-    assert final["version"] == "preview-1"
+    assert "index" not in final
     assert "preview_task_id" not in repository.job["progress"]
     assert "preview_invalidated" not in repository.job["progress"]
 
@@ -1150,49 +1150,9 @@ def test_preview_invalidation_and_recapture_preserve_first_available_time(tmp_pa
     assert recaptured["available"] is True
     assert recaptured["first_available_at"] == first_available_at
     assert recaptured["first_version"] == first_version
-    assert recaptured["version"] == "preview-3"
-    assert [
-        call["preview_revision"] for call in storage.save_calls if "preview_task_id" in call
-    ] == [1, 3]
+    assert recaptured["version"] == "preview-2"
     assert repository.job["progress"]["preview"]["first_available_at"] == first_available_at
     assert repository.job["progress"]["preview"]["first_version"] == first_version
-
-
-def test_legacy_preview_without_first_version_does_not_backfill_later_version(tmp_path):
-    job_id = "job-preview-legacy-first-version"
-    task_id = "4" * 32
-    legacy_first = "2026-01-01T00:00:00+00:00"
-    job = make_job(job_id)
-    job["progress"] = {
-        "preview": {
-            "available": False,
-            "first_available_at": legacy_first,
-            "attempt": "older-attempt",
-        }
-    }
-    settings = Settings(work_root=tmp_path / "work")
-    redis_client = FakeRedis()
-    repository = FakeRepository(job)
-    storage = FakeStorage(redis_client, repository)
-    observed: dict = {}
-
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
-        progress("running", {"workspace_revision": 2, "preview_task_id": task_id})
-        observed.update(deepcopy(repository.job["progress"]))
-        return SimpleNamespace(problems=[], delivery=None)
-
-    result = worker.execute_job(
-        job_id,
-        dependencies=make_dependencies(settings, redis_client, repository, storage, runtime),
-    )
-
-    assert result["status"] == "incomplete"
-    assert observed["preview"]["version"] == "preview-2"
-    assert observed["preview"]["first_available_at"] == legacy_first
-    assert "first_version" not in observed["preview"]
-    final = repository.job["progress"]["preview"]
-    assert final["first_available_at"] == legacy_first
-    assert "first_version" not in final
 
 
 @pytest.mark.parametrize("mode", ["cancelled", "superseded", "superseded_during_save"])
@@ -1279,7 +1239,7 @@ def test_retry_claim_and_terminal_failure_preserve_preview(tmp_path):
     )
 
     assert result["status"] == "completed"
-    assert repository.job["progress"]["preview"] == first_preview
+    assert repository.job["progress"]["preview"]["available"] is False
     assert repository.job["progress"]["preview"]["first_version"] == "preview-1"
     assert second_storage.save_calls and not any(
         "preview_task_id" in call for call in second_storage.save_calls
@@ -1633,3 +1593,17 @@ def test_real_redis_lease_and_cache_keys():
         client.delete(worker.lock_key(job_id))
         client.delete(worker.cache_key(job_id, attempt))
         client.close()
+
+
+def test_service_default_runtime_defers_freeze_until_publish(monkeypatch):
+    import pv_agent.runtime as runtime_module
+
+    calls = []
+
+    def fake_run_booklet(*args, **kwargs):
+        calls.append((args, kwargs))
+        return "review"
+
+    monkeypatch.setattr(runtime_module, "run_booklet", fake_run_booklet)
+    assert worker._load_runtime("root", "main.pdf") == "review"
+    assert calls == [(("root", "main.pdf"), {"freeze_after_delivery": False})]

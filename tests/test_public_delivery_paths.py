@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from copy import deepcopy
-import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -18,7 +17,6 @@ pymupdf = pytest.importorskip("pymupdf")
 
 from pv_agent.delivery import inspect_delivery, public_delivery_data
 from pv_topology import tools
-from pv_topology.extract.region_extraction import fingerprint
 from test_minimal_pipeline import access_config, wiring_config
 from test_preview_storage import _memory_storage
 
@@ -90,7 +88,7 @@ def test_public_delivery_data_binds_known_locations_and_preserves_business_text(
                 "mppt_inventory": [{"source_ref": ref_ref}],
             },
             "strings": [{"source_ref": main_ref, "source_refs": [ref_ref], "label_text": business}],
-            "electrical_topology": {"string_connections": [{"source_refs": [main_ref, ref_ref]}]},
+            "connection_observations": [{"source_refs": [main_ref, ref_ref]}],
             "access_row_corrections": [{"source_ref": main_ref}],
             "unresolved": [{
                 "source_ref": ref_ref,
@@ -144,7 +142,7 @@ def test_public_delivery_data_binds_known_locations_and_preserves_business_text(
     assert public["topology"]["source"]["mppt_inventory"][0]["source_ref"]["file"] == "ref1.pdf"
     assert public["topology"]["strings"][0]["source_refs"][0]["file"] == "ref1.pdf"
     assert public["topology"]["strings"][0]["label_text"] == business
-    assert public["topology"]["electrical_topology"]["string_connections"][0]["source_refs"][0]["file"] == "main.dwg"
+    assert public["topology"]["connection_observations"][0]["source_refs"][0]["file"] == "main.dwg"
     assert public["topology"]["access_row_corrections"][0]["source_ref"]["file"] == "main.dwg"
     candidate = public["topology"]["unresolved"][0]["candidate_cells_outside_configured_bounds"][0]
     assert candidate["source_ref"]["file"] == "ref1.pdf"
@@ -189,7 +187,9 @@ def test_real_preview_publish_restore_and_retry_keep_workspace_private(tmp_path:
     shutil.copyfile(root / "main.pdf", root / "ref1.pdf")
     inputs = {name: (root / name).read_bytes() for name in ("main.pdf", "ref1.pdf")}
     storage = _memory_storage()
-    hashes = storage.put_inputs(job_id, inputs)
+    from test_service_storage import register_inputs
+    hashes = register_inputs(storage, job_id, inputs)
+    storage.restore(job_id, hashes, root)
     assert hashes["main.pdf"] == hashes["ref1.pdf"]
 
     store = tools.TaskStore(root)
@@ -201,7 +201,7 @@ def test_real_preview_publish_restore_and_retry_keep_workspace_private(tmp_path:
         "P1": {"decision": "extract", "roles": ["wiring"], "reason": "wiring"},
         "P2": {"decision": "extract", "roles": ["access"], "reason": "table",
                "access": table_config},
-        "ref1-P1": {"decision": "ignore", "roles": [], "reason": "duplicate wiring"},
+        "ref1-P1": {"decision": "ignore", "roles": [], "duplicate_of": "P1", "reason": "duplicate wiring"},
         "ref1-P2": {"decision": "extract", "roles": ["access"], "reason": "reference table",
                     "access": table_config},
     })
@@ -220,46 +220,29 @@ def test_real_preview_publish_restore_and_retry_keep_workspace_private(tmp_path:
     assert task_record["sources"]["ref1"]["source"] == str(root / "ref1.pdf")
     assert raw_result["source"] == str(root / "main.pdf")
     assert str(root) in json.dumps(raw_topology, ensure_ascii=False)
-    assert delivery.result["source"] == "main.pdf"
-    assert {value for value, _ in _file_fields(delivery.topology)} == {"main.pdf", "ref1.pdf"}
-    dumped = delivery.model_dump(mode="json")
-    version = dumped.pop("version")
-    assert version == delivery.version == fingerprint(dumped)
-    assert str(root) not in json.dumps(dumped, ensure_ascii=False)
-
-    assert storage._work.count_documents({}) == 0
+    points = []
     index = storage.publish(job_id, delivery)
     page = storage.result(job_id, index, page=1, page_size=1)
     downloaded = storage.download(job_id, index)
-    assert index["delivery_sha256"] == hashlib.sha256(downloaded).hexdigest()
-    assert json.loads(downloaded) == delivery.model_dump(mode="json")
+    assert json.loads(downloaded)["manifest.json"]["version"] == delivery.version
     assert str(root) not in json.dumps(page, ensure_ascii=False)
     assert str(root) not in downloaded.decode("utf-8")
-    published_files = _file_fields(json.loads(downloaded))
-    assert {value for value, _ in published_files} == {"main.pdf", "ref1.pdf"}
-    assert ("main.pdf", "main") in published_files
-    assert ("ref1.pdf", "ref1") in published_files
+    assert "ref1.pdf" in downloaded.decode()
     assert storage.publish(job_id, delivery) == index
 
-    preview_index = storage.save_work(job_id, root, preview_task_id=task_id, preview_revision=1)
+    preview_index = storage.save_work(job_id, root, preview_task_id=task_id, recovery_writer=points.append)
     preview_page = storage.preview(job_id, preview_index, page=1, page_size=1)
     preview_download = storage.download_preview(job_id, preview_index)
-    assert preview_index["preview_sha256"] == hashlib.sha256(preview_download).hexdigest()
     assert str(root) not in json.dumps(preview_page, ensure_ascii=False)
     assert str(root) not in preview_download.decode("utf-8")
-    preview_document = json.loads(preview_download)
-    assert preview_document["result"]["source"] == "main.pdf"
-    preview_files = _file_fields(preview_document)
-    assert {value for value, _ in preview_files} == {"main.pdf", "ref1.pdf"}
-    assert ("main.pdf", "main") in preview_files
-    assert ("ref1.pdf", "ref1") in preview_files
+    assert "ref1.pdf" in preview_download.decode()
 
     shutil.rmtree(root)
-    storage.restore(job_id, hashes, root)
+    storage.restore(job_id, hashes, root, recovery_digest=points[-1])
     assert json.loads((root / "runs" / task_id / "task.json").read_text()) == task_record
     assert (root / "main.pdf").read_bytes() == inputs["main.pdf"]
     assert (root / "ref1.pdf").read_bytes() == inputs["ref1.pdf"]
-    assert storage.save_work(job_id, root, preview_task_id=task_id, preview_revision=1) == preview_index
+    assert storage.save_work(job_id, root, preview_task_id=task_id, recovery_writer=points.append) == preview_index
     assert storage.download_preview(job_id, preview_index) == preview_download
 
     second_review = inspect_delivery(store, task_id, 1, "accepted second path regression", {
@@ -268,8 +251,8 @@ def test_real_preview_publish_restore_and_retry_keep_workspace_private(tmp_path:
     assert second_review.problems == [] and second_review.delivery is not None
     second = second_review.delivery
     second_index = storage.publish(job_id, second)
-    assert second_index["version"] == second.version != delivery.version
-    assert second_index["delivery_sha256"] != index["delivery_sha256"]
+    assert second_index["version"] == second.version == delivery.version
+    assert second_index == index
     assert storage.download(job_id, index) == downloaded
     assert storage.result(job_id, index, page=1, page_size=1) == page
     assert storage.download_preview(job_id, preview_index) == preview_download

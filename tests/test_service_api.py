@@ -60,7 +60,8 @@ class FakeStorage:
         self.preview_calls: list[tuple] = []
         self.preview_download_calls: list[tuple] = []
 
-    def put_inputs(self, job_id: str, files: dict[str, bytes]) -> dict[str, str]:
+    def put_inputs(self, job_id: str, files: dict[str, bytes], *, contract) -> dict[str, str]:
+        assert contract["schema_version"] == "2.0"
         self.inputs[job_id] = {name: bytes(data) for name, data in files.items()}
         return {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
 
@@ -331,21 +332,23 @@ def test_api_upload_status_results_download_and_ownership(tmp_path):
         )
         assert response.status_code == 202
         created = response.json()
-        job_id = created["id"]
+        job_id = created["job_id"]
         assert response.headers["location"] == f"/jobs/{job_id}"
-        assert created["owner"] == "alice"
+        assert {"owner", "inputs", "index"}.isdisjoint(created)
+        stored = repo.get(job_id, owner="alice")
+        assert stored["owner"] == "alice"
         assert created["project"] == "station-143"
         assert created["status"] == "queued"
         assert created["expected"] == 2
-        assert created["progress"] == {}
-        assert created["index"] is None
-        assert set(created["inputs"]) == {"main.pdf", "ref1.dxf", "ref2.dwg"}
+        assert created["execution_status"] == "queued"
+        assert created["version"] is None
+        assert set(stored["inputs"]) == {"main.pdf", "ref1.dxf", "ref2.dwg"}
         assert storage.inputs[job_id] == {
             "main.pdf": source_bytes,
             "ref1.dxf": b"0\nEOF\n",
             "ref2.dwg": b"AC1015",
         }
-        assert created["inputs"] == {
+        assert stored["inputs"] == {
             name: hashlib.sha256(data).hexdigest() for name, data in storage.inputs[job_id].items()
         }
         assert queue.jobs == [job_id]
@@ -373,10 +376,11 @@ def test_api_upload_status_results_download_and_ownership(tmp_path):
 
         claimed = repo.claim(job_id, "attempt-1")
         assert claimed["status"] == "running"
-        assert repo.progress(job_id, "attempt-1", "validating", {"pages_done": 5})
+        assert repo.progress(job_id, "attempt-1", "validating", {"classified_units": 5})
         running = client.get(f"/jobs/{job_id}", headers=ALICE_HEADERS).json()
         assert running["status"] == "validating"
-        assert running["progress"] == {"pages_done": 5}
+        assert running["progress"]["classified_units"] == 5
+        assert {"inputs", "index", "owner"}.isdisjoint(running)
 
         index = {
             "version": "v1",
@@ -386,7 +390,7 @@ def test_api_upload_status_results_download_and_ownership(tmp_path):
         }
         storage.rows[job_id] = [{"string_id": "S1"}, {"string_id": "S2"}]
         storage.download_payloads[job_id] = b'{"strings":2}'
-        assert repo.finish(job_id, "attempt-1", "completed", {"pages_done": 5}, index=index)
+        assert repo.finish(job_id, "attempt-1", "completed", {"classified_units": 5}, index=index)
 
         page = client.get(
             f"/jobs/{job_id}/results",
@@ -452,7 +456,7 @@ def test_api_enforces_upload_reference_and_page_size_limits(tmp_path):
             expected=None,
         )
         assert created.status_code == 202
-        job_id = created.json()["id"]
+        job_id = created.json()["job_id"]
         assert queue.jobs == [job_id]
 
         limited = client.get(
@@ -500,12 +504,12 @@ def test_api_cancel_blocks_worker_publish_and_enqueue_failure_is_reported(tmp_pa
     app = create_app(settings, repository=repo, storage=storage, enqueue=queue)
 
     with TestClient(app) as client:
-        job_id = _upload(client).json()["id"]
+        job_id = _upload(client).json()["job_id"]
         assert repo.claim(job_id, "attempt-cancel") is not None
         cancelled = client.post(f"/jobs/{job_id}/cancel", headers=ALICE_HEADERS)
         assert cancelled.status_code == 200
         assert cancelled.json()["status"] == "cancelled"
-        assert cancelled.json()["index"] is None
+        assert cancelled.json()["version"] is None
         assert not repo.progress(job_id, "attempt-cancel", "validating", {"late": True})
         assert not repo.finish(job_id, "attempt-cancel", "completed", {}, index={"version": "v1"})
         assert client.get(f"/jobs/{job_id}/results", headers=ALICE_HEADERS).status_code == 409
@@ -514,7 +518,7 @@ def test_api_cancel_blocks_worker_publish_and_enqueue_failure_is_reported(tmp_pa
         assert again.status_code == 200
         assert again.json()["status"] == "cancelled"
 
-        queued_id = _upload(client).json()["id"]
+        queued_id = _upload(client).json()["job_id"]
         queued_cancel = client.post(f"/jobs/{queued_id}/cancel", headers=ALICE_HEADERS)
         assert queued_cancel.status_code == 200
         assert repo.claim(queued_id, "attempt-late") is None
@@ -546,7 +550,7 @@ def test_api_preview_status_paging_download_and_invalidation(tmp_path):
         created_response = _upload(client)
         assert created_response.status_code == 202
         created = created_response.json()
-        job_id = created["id"]
+        job_id = created["job_id"]
         assert created["preview_available"] is False
         assert created["preview_first_available_at"] is None
         assert created["preview_first_version"] is None
@@ -555,17 +559,15 @@ def test_api_preview_status_paging_download_and_invalidation(tmp_path):
         assert repo.claim(job_id, "attempt-preview") is not None
         first_available_at = "2026-01-01T00:00:00+00:00"
         preview_index = {
-            "schema_version": 1,
+            "schema_version": "2.0",
             "job_id": job_id,
             "task_id": "a" * 32,
             "version": "workspace-v1",
-            "workspace_version": "workspace-v1",
-            "preview_sha256": "b" * 64,
-            "result_object": f"jobs/{job_id}/previews/workspace-v1/{'b' * 64}.json",
-            "result_size": 256,
+            "sha256": "b" * 64,
+            "object_key": f"jobs/{job_id}/previews/workspace-v1/manifest.json",
             "content_type": "application/json",
             "filename": f"{job_id}-preview.json",
-            "provisional": True,
+            "preview": True,
         }
         assert repo.progress(
             job_id,
@@ -602,15 +604,15 @@ def test_api_preview_status_paging_download_and_invalidation(tmp_path):
             }
 
         storage.preview_payloads[job_id] = {
-            "schema_version": 1,
+            "schema_version": "2.0",
             "job_id": job_id,
             "version": "workspace-v1",
-            "provisional": True,
-            "records": [{"string_id": "S1"}],
+            "preview": True,
+            "items": [{"string_id": "S1"}],
         }
         full = client.get(f"/jobs/{job_id}/preview", headers=ALICE_HEADERS)
         assert full.status_code == 200
-        assert full.json()["provisional"] is True
+        assert full.json()["preview"] is True
         assert storage.preview_calls[-1] == (job_id, preview_index, None, None)
 
         paged = client.get(
@@ -630,10 +632,10 @@ def test_api_preview_status_paging_download_and_invalidation(tmp_path):
         assert "between 1 and 2" in too_large.json()["detail"]
         assert len(storage.preview_calls) == 2
 
-        storage.preview_download_payloads[job_id] = b'{"provisional":true}'
+        storage.preview_download_payloads[job_id] = b'{"preview":true}'
         download = client.get(f"/jobs/{job_id}/preview/download", headers=ALICE_HEADERS)
         assert download.status_code == 200
-        assert download.content == b'{"provisional":true}'
+        assert download.content == b'{"preview":true}'
         assert download.headers["content-type"].startswith("application/json")
         assert f'filename="{job_id}-preview.json"' in download.headers["content-disposition"]
         assert storage.preview_download_calls[-1] == (job_id, preview_index)
@@ -678,7 +680,7 @@ def test_api_preview_status_paging_download_and_invalidation(tmp_path):
         preview_index_v2 = {
             **preview_index,
             "version": "workspace-v2",
-            "workspace_version": "workspace-v2",
+            "object_key": f"jobs/{job_id}/previews/workspace-v2/manifest.json",
         }
         assert repo.progress(
             job_id,
@@ -701,48 +703,17 @@ def test_api_preview_status_paging_download_and_invalidation(tmp_path):
         assert current["preview_first_version"] == "workspace-v1"
         assert current["preview_first_available_at"] == first_available_at
         storage.preview_payloads[job_id] = {
-            "schema_version": 1,
+            "schema_version": "2.0",
             "job_id": job_id,
             "version": "workspace-v2",
-            "provisional": True,
-            "records": [{"string_id": "S2"}],
+            "preview": True,
+            "items": [{"string_id": "S2"}],
         }
         latest = client.get(f"/jobs/{job_id}/preview", headers=ALICE_HEADERS)
         assert latest.status_code == 200
         assert latest.json()["version"] == "workspace-v2"
         assert storage.preview_calls[-1] == (job_id, preview_index_v2, None, None)
         assert client.get(f"/jobs/{job_id}/preview", headers=BOB_HEADERS).status_code == 404
-
-
-def test_job_view_does_not_infer_first_version_for_legacy_preview(tmp_path):
-    settings = _settings(tmp_path)
-    repo = Repository(settings)
-    storage = FakeStorage()
-    app = create_app(settings, repository=repo, storage=storage, enqueue=FakeQueue())
-
-    with TestClient(app) as client:
-        job_id = _upload(client).json()["id"]
-        assert repo.claim(job_id, "attempt-preview") is not None
-        first_available_at = "2026-01-01T00:00:00+00:00"
-        preview_index = {"version": "workspace-v1"}
-        assert repo.progress(
-            job_id,
-            "attempt-preview",
-            "running",
-            {
-                "preview": {
-                    "available": True,
-                    "first_available_at": first_available_at,
-                    "version": "workspace-v1",
-                    "index": preview_index,
-                }
-            },
-        )
-
-        job = client.get(f"/jobs/{job_id}", headers=ALICE_HEADERS).json()
-        assert job["preview_version"] == "workspace-v1"
-        assert job["preview_first_available_at"] == first_available_at
-        assert job["preview_first_version"] is None
 
 
 def test_api_preview_maps_storage_errors(tmp_path):
@@ -752,13 +723,13 @@ def test_api_preview_maps_storage_errors(tmp_path):
     app = create_app(settings, repository=repo, storage=storage, enqueue=FakeQueue())
 
     with TestClient(app, raise_server_exceptions=False) as client:
-        job_id = _upload(client).json()["id"]
+        job_id = _upload(client).json()["job_id"]
         assert repo.claim(job_id, "attempt-preview") is not None
         index = {
-            "schema_version": 1,
+            "schema_version": "2.0",
             "job_id": job_id,
             "version": "workspace-v1",
-            "preview_sha256": "b" * 64,
+            "sha256": "b" * 64,
         }
         assert repo.progress(
             job_id,
@@ -768,7 +739,7 @@ def test_api_preview_maps_storage_errors(tmp_path):
         )
 
         for error, expected_status in (
-            (FileNotFoundError("missing"), 404),
+            (FileNotFoundError("missing"), 502),
             (ValueError("bad page"), 400),
             (RuntimeError("storage down"), 502),
         ):

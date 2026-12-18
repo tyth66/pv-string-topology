@@ -2,11 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
-import hashlib
 import json
-import os
-from pathlib import Path
 import secrets
 import shutil
 import subprocess
@@ -27,7 +23,6 @@ pytest.importorskip("pymongo")
 pytest.importorskip("minio")
 pytest.importorskip("langgraph.checkpoint.mongodb")
 pytest.importorskip("deepagents")
-pytest.importorskip("fastmcp")
 pytest.importorskip("jsonschema")
 pytest.importorskip("langchain_core")
 pytest.importorskip("opentelemetry")
@@ -36,12 +31,10 @@ pytest.importorskip("httpx")
 pytest.importorskip("multipart")
 pymupdf = pytest.importorskip("pymupdf")
 
-from celery.signals import task_postrun, task_prerun
 from fastapi.testclient import TestClient
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
-from langgraph.checkpoint.mongodb import MongoDBSaver
 from minio import Minio
 from pymongo import MongoClient
 from redis import Redis
@@ -510,665 +503,62 @@ def _observing_progress(
     return observe, observed
 
 
-def _assert_preview_snapshot(
-    live: dict[str, Any],
-    *,
-    job_id: str,
-    working_status: str,
-    open_issues: int,
-    unresolved_issues: int,
-    record_issue_count: int,
-    expected_connection: dict[str, Any],
-) -> dict[str, Any]:
-    assert live["job"]["status"] == 200
-    job = live["job"]["json"]
-    assert job["status"] == "running"
-    assert job["index"] is None
-    assert job["preview_available"] is True
-    first_available_at = job["preview_first_available_at"]
-    assert isinstance(first_available_at, str) and first_available_at
-    assert datetime.fromisoformat(first_available_at).utcoffset() is not None
-    assert job["preview_version"] == job["progress"]["preview"]["version"]
-
-    for key in ("results", "download"):
-        assert live[key]["status"] == 409
-        assert live[key]["json"]["detail"] == {
-            "message": "Result is not published",
-            "status": "running",
-        }
-
-    assert live["preview"]["status"] == 200, live["preview"]["json"]
-    preview = live["preview"]["json"]
-    assert preview["provisional"] is True
-    assert preview["job_id"] == job_id
-    assert len(preview["task_id"]) == 32
-    assert preview["version"] == job["preview_version"]
-    assert preview["workspace_version"] == preview["version"]
-    assert preview["workspace_revision"] >= 1
-    assert preview["status"] == preview["working_status"] == working_status
-    assert preview["summary"]["module_count"] == 2
-    assert preview["summary"]["string_count"] == 1
-    assert preview["summary"]["series_edge_count"] == 1
-    assert preview["total"] == 1
-    assert preview["page"] == 1 and preview["page_size"] == 10 and preview["pages"] == 1
-    assert preview["has_more"] is False
-    assert preview["result"]["open_issue_count"] == open_issues
-    assert preview["result"]["unresolved_issue_count"] == unresolved_issues
-    assert preview["issues"]["open"] == open_issues
-    assert preview["issues"]["unresolved"] == unresolved_issues
-    assert preview["gaps"]["open_count"] == open_issues
-    assert preview["gaps"]["unresolved_count"] == unresolved_issues
-    assert len(preview["records"]) == 1
-    assert preview["items"] == preview["records"]
-    record = preview["records"][0]
-    assert record["ordinal"] == 0
-    assert record["string_id"] == "Q1-01"
-    for key, value in expected_connection.items():
-        assert record["connection"][key] == value
-    assert len(record["string"]["member_ids"]) == 2
-    assert len(record["string"]["edges"]) == 1
-    assert len(record["issues"]) == record_issue_count
-    assert len(record["evidence"]["modules"]) == 2
-    assert {item["module_id"] for item in record["evidence"]["modules"]} == set(
-        record["string"]["member_ids"]
-    )
-    assert record["evidence"]["source_refs"]
-    assert all(isinstance(item, dict) and item for item in record["evidence"]["source_refs"])
-    assert any(
-        item.get("unit_id") == "P1" and "bbox" in item
-        for item in record["evidence"]["source_refs"]
-    )
-
-    download = live["preview_download"]
-    assert download["status"] == 200
-    assert hashlib.sha256(download["content"]).hexdigest() == preview["preview_sha256"]
-    assert len(download["content"]) == job["progress"]["preview"]["index"]["result_size"]
-    assert download["headers"]["content-type"].startswith("application/json")
-    assert f'filename="{job_id}-preview.json"' in download["headers"]["content-disposition"]
-    downloaded = download["json"]
-    assert downloaded["schema_version"] == 1
-    assert downloaded["provisional"] is True
-    assert downloaded["job_id"] == job_id
-    assert downloaded["task_id"] == preview["task_id"]
-    assert downloaded["version"] == preview["version"]
-    assert downloaded["workspace_version"] == preview["version"]
-    assert downloaded["workspace_revision"] == preview["workspace_revision"]
-    assert downloaded["status"] == downloaded["working_status"] == working_status
-    assert downloaded["summary"]["module_count"] == 2
-    assert downloaded["summary"]["string_count"] == 1
-    assert downloaded["summary"]["series_edge_count"] == 1
-    assert downloaded["result"]["open_issues"] == open_issues
-    assert downloaded["result"]["unresolved_issues"] == unresolved_issues
-    assert len(downloaded["issues"]["issues"]) == open_issues + unresolved_issues
-    assert downloaded["topology"]["summary"]["string_count"] == 1
-    downloaded_connection = downloaded["topology"]["electrical_topology"]["string_connections"][0]
-    for key, value in expected_connection.items():
-        assert downloaded_connection[key] == value
-    assert downloaded["selection"]["tool"] == "extract"
-    assert {"result", "topology", "issues", "selection"} <= set(downloaded["artifacts"])
-    assert all(len(value) == 64 for value in downloaded["artifacts"].values())
-    return preview
-
-
-def test_upload_runs_through_celery_and_real_agent_to_published_version(
-    isolated_services: dict[str, Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    for name in [key for key in os.environ if key.startswith("PV_")]:
-        monkeypatch.delenv(name, raising=False)
+@pytest.mark.parametrize("unresolved", [False, True])
+def test_default_upload_runs_celery_and_shared_model_to_immutable_bundle(isolated_services, monkeypatch, unresolved):
+    from pv_topology.contracts.bundle import read_bundle
 
     token = f"integration-token-{uuid4().hex}"
     settings = _service_settings(isolated_services, token)
-    headers = {"Authorization": f"Bearer {token}"}
-    seen: dict[str, Any] = {}
-    api_context: dict[str, Any] = {}
+
+    seen = {}
 
     async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
-        seen.update({
-            "root": Path(root),
-            "source": source,
-            "references": dict(references),
-            "settings": agent_settings,
-            "expected": expected,
-            "thread_id": thread_id,
-            "checkpointer": checkpointer,
-            "progress": progress,
-        })
-        observe, observed = _observing_progress(progress, api_context, thread_id, headers)
-        seen["preview_observations"] = observed
-        model = ScriptedBookletModel(responses=_booklet_responses())
-        review = await run_booklet(
-            root,
-            source,
-            references,
-            agent_settings,
-            expected,
-            thread_id,
-            checkpointer,
-            observe,
-            model=model,
-        )
-        seen["model_calls"] = model.index
-        return review
+        observe, seen["live"] = _observing_progress(progress, {"client": client}, thread_id, {})
+        model = DeferUnresolvedBookletModel() if unresolved else ScriptedBookletModel(responses=_booklet_responses())
+        return await run_booklet(root, source, references, agent_settings, expected, thread_id,
+                                 checkpointer, observe, model=model, freeze_after_delivery=False)
 
     _install_worker(monkeypatch, settings, runtime)
-
-    celery_events: list[tuple[str, list[Any], str | None]] = []
-
-    def on_prerun(task=None, args=None, kwargs=None, **extra: Any) -> None:
-        if task is not None and task.name == worker.TASK_NAME:
-            celery_events.append(("start", list(args or []), None))
-
-    def on_postrun(task=None, args=None, kwargs=None, state=None, **extra: Any) -> None:
-        if task is not None and task.name == worker.TASK_NAME:
-            celery_events.append(("done", list(args or []), state))
-
-    api_repo = Repository(settings)
-    api_storage = Storage(settings)
-    app = create_app(settings, repository=api_repo, storage=api_storage)
-    main_pdf = _wiring_pdf_bytes()
-    reference_pdf = _access_table_pdf_bytes()
-    task_prerun.connect(on_prerun, weak=False)
-    task_postrun.connect(on_postrun, weak=False)
+    repo = Repository(settings)
+    storage = Storage(settings)
+    app = create_app(settings, repository=repo, storage=storage)
+    files = [("source", ("drawing.pdf", _wiring_pdf_bytes(), "application/pdf")),
+             ("references", ("access-table.pdf", _access_table_pdf_bytes(), "application/pdf"))]
+    if unresolved:
+        files.pop()
+    data = {"project": "integration", "expected": "1"}
+    old = {"Accept": "application/json;version=1.0"}
     try:
-        with TestClient(app) as client:
-            api_context["client"] = client
-            response = client.post(
-                "/jobs",
-                headers=headers,
-                data={"project": "station-143", "expected": "1"},
-                files=[
-                    ("source", ("drawing.pdf", main_pdf, "application/pdf")),
-                    ("references", ("access-table.pdf", reference_pdf, "application/pdf")),
-                ],
-            )
+        with TestClient(app, headers={"Authorization": f"Bearer {token}"}) as client:
+            assert client.post("/jobs", headers=old, data=data, files=files).status_code == 406
+            response = client.post("/jobs", data=data, files=files)
             assert response.status_code == 202, response.text
-            created = response.json()
-            job_id = created["id"]
-
-            before = seen["preview_observations"]["before_preview"]
-            assert before is not None
-            assert before["job"]["status"] == 200
-            before_job = before["job"]["json"]
-            assert before_job["status"] == "running"
-            assert before_job["preview_available"] is False
-            assert before_job["preview_first_available_at"] is None
-            assert before_job["preview_version"] is None
-            for key in ("preview", "preview_download"):
-                assert before[key]["status"] == 409
-                assert before[key]["json"]["detail"] == {
-                    "message": "Preview is not available",
-                    "status": "running",
-                }
-
-            live_previews = seen["preview_observations"]["previews"]
-            assert len(live_previews) == 1
-            preview = _assert_preview_snapshot(
-                live_previews[0],
-                job_id=job_id,
-                working_status="completed",
-                open_issues=0,
-                unresolved_issues=0,
-                record_issue_count=0,
-                expected_connection={
-                    "string_id": "Q1-01",
-                    "inverter_id": "Q1",
-                    "mppt": "MPPT1",
-                    "terminal": "1",
-                    "inverter_status": "confirmed",
-                    "mppt_status": "confirmed",
-                    "terminal_status": "confirmed",
-                },
-            )
-            first_available_at = live_previews[0]["job"]["json"]["preview_first_available_at"]
-
-            assert created["status"] == "completed"
-            assert created["owner"] == "integration"
-            assert created["project"] == "station-143"
-            assert created["expected"] == 1
-            assert created["preview_available"] is True
-            assert created["preview_first_available_at"] == first_available_at
-            assert created["preview_version"] == preview["version"]
-            assert created["inputs"] == {
-                "main.pdf": hashlib.sha256(main_pdf).hexdigest(),
-                "ref1.pdf": hashlib.sha256(reference_pdf).hexdigest(),
-            }
-            assert celery_events == [
-                ("start", [job_id], None),
-                ("done", [job_id], "SUCCESS"),
-            ]
-
-            assert seen["source"] == "main.pdf"
-            assert seen["references"] == {"ref1": "ref1.pdf"}
-            runtime_settings = seen["settings"]
-            assert runtime_settings is not settings
-            assert isinstance(runtime_settings.job_started_at, (int, float))
-            assert runtime_settings.model_copy(update={"job_started_at": None}) == settings
-            assert seen["expected"] == 1
-            assert seen["thread_id"] == job_id
-            assert seen["root"] == (settings.work_root / job_id).resolve()
-            assert isinstance(seen["checkpointer"], MongoDBSaver)
-            assert callable(seen["progress"])
-            assert seen["model_calls"] == 5
-
-            job_response = client.get(f"/jobs/{job_id}", headers=headers)
-            assert job_response.status_code == 200
-            job = job_response.json()
-            assert job["status"] == "completed"
-            assert job["index"] is not None
-            assert job["preview_available"] is True
-            assert job["preview_first_available_at"] == first_available_at
-            assert job["preview_version"] == preview["version"]
-            assert job["attempt"]
-            assert job["progress"]["problems"] == []
-            assert job["progress"]["decision"] == "validated synthetic booklet"
-            index = job["index"]
-            version = index["version"]
-
-            results_response = client.get(f"/jobs/{job_id}/results", headers=headers, params={"page": 1, "page_size": 10})
-            assert results_response.status_code == 200, results_response.text
-            results = results_response.json()
-            assert results["job_id"] == job_id
-            assert results["version"] == version
-            assert results["delivery_sha256"] == index["delivery_sha256"]
-            assert results["status"] == "completed"
-            assert results["decision"] == "validated synthetic booklet"
-            assert results["total"] == 1
-            assert results["summary"]["module_count"] == 2
-            assert results["summary"]["string_count"] == 1
-            assert results["summary"]["series_edge_count"] == 1
-            assert results["result"]["open_issue_count"] == 0
-            assert results["result"]["unresolved_issue_count"] == 0
-            assert len(results["records"]) == 1
-            record = results["records"][0]
-            assert record["string_id"] == "Q1-01"
-            assert len(record["string"]["member_ids"]) == 2
-            assert len(record["string"]["edges"]) == 1
-            assert record["connection"]["inverter_id"] == "Q1"
-            assert record["connection"]["mppt"] == "MPPT1"
-            assert record["connection"]["terminal"] == "1"
-            assert record["connection"]["inverter_status"] == "confirmed"
-            assert record["connection"]["mppt_status"] == "confirmed"
-            assert record["connection"]["terminal_status"] == "confirmed"
-            assert len(record["evidence"]["modules"]) == 2
-            assert record["evidence"]["source_refs"]
-
-            download_response = client.get(f"/jobs/{job_id}/download", headers=headers)
-            assert download_response.status_code == 200, download_response.text
-            assert hashlib.sha256(download_response.content).hexdigest() == index["delivery_sha256"]
-            assert len(download_response.content) == index["result_size"]
-            downloaded = json.loads(download_response.content)
-            assert downloaded["version"] == version
-            assert downloaded["status"] == "completed"
-            assert downloaded["topology"]["summary"]["string_count"] == 1
-            assert downloaded["topology"]["electrical_topology"]["string_connections"][0]["mppt"] == "MPPT1"
-            assert downloaded["provenance"]["tool"] == "extract"
-            assert downloaded["provenance"]["model"] == settings.vlm_model
-
-            preview_response = client.get(
-                f"/jobs/{job_id}/preview", headers=headers, params={"page": 1, "page_size": 10}
-            )
-            assert preview_response.status_code == 200
-            published_preview = preview_response.json()
-            assert published_preview["provisional"] is True
-            assert published_preview["version"] == preview["version"]
-            assert published_preview["preview_sha256"] == preview["preview_sha256"]
-            assert published_preview["records"] == preview["records"]
-            preview_download = client.get(f"/jobs/{job_id}/preview/download", headers=headers)
-            assert preview_download.status_code == 200
-            assert preview_download.content == live_previews[0]["preview_download"]["content"]
-
-        root = settings.work_root / job_id
-        assert (root / "main.pdf").read_bytes() == main_pdf
-        assert (root / "ref1.pdf").read_bytes() == reference_pdf
-        assert (root / "booklet.json").is_file()
-        assert (root / "selection.json").is_file()
-        accepted = json.loads((root / "accepted.json").read_text(encoding="utf-8"))
-        assert accepted == downloaded
-
-        actions = [
-            json.loads(line)
-            for line in (root / "actions.jsonl").read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
-        lead_actions = [item for item in actions if item.get("role") == "lead"]
-        assert [item["tool"] for item in lead_actions] == [
-            "view_unit",
-            "view_unit",
-            "classify_units",
-            "extract",
-            "request_delivery",
-        ]
-        assert [item["args"]["unit_id"] for item in lead_actions[:2]] == ["P1", "ref1-P1"]
-        assert lead_actions[-1]["problems"] == 0
-        assert lead_actions[-1]["decision"] == "validated synthetic booklet"
-        runtime_start = next(item for item in actions if item.get("tool") == "run_start")
-        runtime_end = next(item for item in actions if item.get("tool") == "run_end")
-        skills_loaded = next(item for item in actions if item.get("tool") == "skills_loaded")
-        assert runtime_start["checkpointer"] == "MongoDBSaver"
-        assert runtime_end["status"] == "delivered"
-        assert runtime_end["delivery"] == version
-        assert runtime_end["problems"] == 0
-        assert skills_loaded["count"] == 1
-        assert skills_loaded["warnings"] == 0
-
-        database = isolated_services["mongo"][isolated_services["mongodb_database"]]
-        preview_meta = database["preview_versions"].find_one(
-            {"job_id": job_id, "version": preview["version"]}
-        )
-        assert preview_meta is not None
-        assert preview_meta["preview_sha256"] == preview["preview_sha256"]
-        assert preview_meta["string_count"] == 1
-        assert preview_meta["module_count"] == 2
-        published_meta = database["published_versions"].find_one({"job_id": job_id, "version": version})
-        assert published_meta is not None
-        assert published_meta["status"] == "completed"
-        assert published_meta["string_count"] == 1
-        assert published_meta["module_count"] == 2
-        string_rows = list(database["published_strings"].find({"job_id": job_id, "version": version}))
-        assert len(string_rows) == 1
-        assert string_rows[0]["string_id"] == "Q1-01"
-        assert string_rows[0]["body"]["connection"]["terminal"] == "1"
-        assert database["checkpoints"].count_documents({"thread_id": job_id}) > 0
-        assert database["checkpoint_writes"].count_documents({"thread_id": job_id}) > 0
-        work_doc = database["service_work"].find_one({"_id": job_id})
-        assert work_doc is not None
-        assert {"main.pdf", "ref1.pdf"} <= set(work_doc["files"])
-        assert database["service_artifacts"].count_documents({"job_id": job_id}) > 0
-
-        stored = isolated_services["minio"].get_object(
-            isolated_services["minio_bucket"], index["result_object"]
-        )
-        try:
-            stored_bytes = stored.read()
-        finally:
-            close = getattr(stored, "close", None)
-            if close:
-                close()
-            release = getattr(stored, "release_conn", None)
-            if release:
-                release()
-        assert stored_bytes == download_response.content
-
-        redis = isolated_services["redis"]
-        assert redis.get(worker.lock_key(job_id)) is None
-        cached = json.loads(redis.get(worker.cache_key(job_id, job["attempt"])))
-        assert cached["job_id"] == job_id
-        assert cached["attempt"] == job["attempt"]
-        assert cached["status"] == "validating"
-
-        persisted = api_repo.get(job_id, owner="integration")
-        assert persisted is not None
-        assert persisted["status"] == "completed"
-        assert persisted["index"] == index
+            job = response.json()
+            assert job["status"] == ("completed_with_unresolved" if unresolved else "completed"), job
+            job_id = job["job_id"]
+            assert client.get(f"/jobs/{job_id}/download", headers=old).status_code == 406
+            assert client.get(f"/jobs/{job_id}", headers=old).status_code == 406
+            result = client.get(f"/jobs/{job_id}/results").json()
+            assert result["version"] == job["version"]
+            bundle = client.get(f"/jobs/{job_id}/download").json()
+            assert bundle["manifest.json"]["version"] == job["version"]
+            snapshot = read_bundle(bundle)
+            assert snapshot.strings(1, 1)["items"] == result["items"]
+            assert snapshot.report["summary"]["series_edge_count"] == 1
+            assert not (settings.work_root / job_id).exists()
+            assert repo.recovery_point(job_id) is None
+            assert "published_versions" not in storage._db.list_collection_names()
+            if unresolved:
+                assert len(bundle["issues.json"]["issues"]) >= 3
+            assert seen["live"]["before_preview"]["preview"]["status"] == 409
+            assert seen["live"]["previews"]
+            for live in seen["live"]["previews"]:
+                assert live["download"]["status"] == live["results"]["status"] == 409
+                preview = read_bundle(live["preview_download"]["json"], preview=True)
+                assert preview.strings(1, 10)["items"] == live["preview"]["json"]["items"]
+                assert live["job"]["json"]["preview_version"] == live["preview"]["json"]["version"]
+            assert client.get(f"/jobs/{job_id}/preview").status_code == 409
+            assert isolated_services["redis"].get(worker.lock_key(job_id)) is None
     finally:
-        task_prerun.disconnect(on_prerun)
-        task_postrun.disconnect(on_postrun)
-        api_storage.close()
-        api_repo.engine.dispose()
-
-
-def test_positive_unresolved_issue_count_publishes_and_queries(
-    isolated_services: dict[str, Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    for name in [key for key in os.environ if key.startswith("PV_")]:
-        monkeypatch.delenv(name, raising=False)
-
-    token = f"integration-token-{uuid4().hex}"
-    settings = _service_settings(isolated_services, token)
-    headers = {"Authorization": f"Bearer {token}"}
-    seen: dict[str, Any] = {}
-    api_context: dict[str, Any] = {}
-
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
-        seen.update({
-            "root": Path(root),
-            "source": source,
-            "references": dict(references),
-            "settings": agent_settings,
-            "expected": expected,
-            "thread_id": thread_id,
-            "checkpointer": checkpointer,
-            "progress": progress,
-        })
-        observe, observed = _observing_progress(progress, api_context, thread_id, headers)
-        seen["preview_observations"] = observed
-        model = DeferUnresolvedBookletModel()
-        review = await run_booklet(
-            root,
-            source,
-            references,
-            agent_settings,
-            expected,
-            thread_id,
-            checkpointer,
-            observe,
-            model=model,
-        )
-        seen["model_calls"] = model.index
-        return review
-
-    _install_worker(monkeypatch, settings, runtime)
-    celery_events: list[tuple[str, list[Any], str | None]] = []
-
-    def on_prerun(task=None, args=None, kwargs=None, **extra: Any) -> None:
-        if task is not None and task.name == worker.TASK_NAME:
-            celery_events.append(("start", list(args or []), None))
-
-    def on_postrun(task=None, args=None, kwargs=None, state=None, **extra: Any) -> None:
-        if task is not None and task.name == worker.TASK_NAME:
-            celery_events.append(("done", list(args or []), state))
-
-    api_repo = Repository(settings)
-    api_storage = Storage(settings)
-    app = create_app(settings, repository=api_repo, storage=api_storage)
-    main_pdf = _wiring_pdf_bytes()
-    task_prerun.connect(on_prerun, weak=False)
-    task_postrun.connect(on_postrun, weak=False)
-    try:
-        with TestClient(app) as client:
-            api_context["client"] = client
-            response = client.post(
-                "/jobs",
-                headers=headers,
-                data={"project": "station-143", "expected": "1"},
-                files=[("source", ("drawing.pdf", main_pdf, "application/pdf"))],
-            )
-            assert response.status_code == 202, response.text
-            created = response.json()
-            job_id = created["id"]
-
-            before = seen["preview_observations"]["before_preview"]
-            assert before is not None
-            assert before["job"]["json"]["status"] == "running"
-            assert before["job"]["json"]["preview_available"] is False
-            assert before["preview"]["status"] == 409
-            assert before["preview_download"]["status"] == 409
-
-            live_previews = seen["preview_observations"]["previews"]
-            assert len(live_previews) == 2
-            first_preview = _assert_preview_snapshot(
-                live_previews[0],
-                job_id=job_id,
-                working_status="needs_correction",
-                open_issues=3,
-                unresolved_issues=0,
-                record_issue_count=3,
-                expected_connection={
-                    "string_id": "Q1-01",
-                    "inverter_id": None,
-                    "mppt": None,
-                    "terminal": None,
-                    "inverter_status": "unresolved",
-                    "mppt_status": "unresolved",
-                    "terminal_status": "unresolved",
-                },
-            )
-            second_preview = _assert_preview_snapshot(
-                live_previews[1],
-                job_id=job_id,
-                working_status="completed_with_unresolved",
-                open_issues=0,
-                unresolved_issues=3,
-                record_issue_count=3,
-                expected_connection={
-                    "string_id": "Q1-01",
-                    "inverter_id": None,
-                    "mppt": None,
-                    "terminal": None,
-                    "inverter_status": "unresolved",
-                    "mppt_status": "unresolved",
-                    "terminal_status": "unresolved",
-                },
-            )
-            first_available_at = live_previews[0]["job"]["json"]["preview_first_available_at"]
-            assert live_previews[1]["job"]["json"]["preview_first_available_at"] == first_available_at
-            assert second_preview["version"] != first_preview["version"]
-            assert second_preview["preview_sha256"] != first_preview["preview_sha256"]
-            first_downloaded = live_previews[0]["preview_download"]["json"]
-            second_downloaded = live_previews[1]["preview_download"]["json"]
-            assert first_downloaded["issues"]["open"] == 3
-            assert first_downloaded["issues"]["unresolved"] == 0
-            assert all(item["status"] == "open" for item in first_downloaded["issues"]["issues"])
-            assert second_downloaded["issues"]["open"] == 0
-            assert second_downloaded["issues"]["unresolved"] == 3
-            assert all(
-                item["status"] == "unresolved" for item in second_downloaded["issues"]["issues"]
-            )
-
-            assert created["status"] == "completed_with_unresolved"
-            assert created["owner"] == "integration"
-            assert created["preview_available"] is True
-            assert created["preview_first_available_at"] == first_available_at
-            assert created["preview_version"] == second_preview["version"]
-            assert created["inputs"] == {"main.pdf": hashlib.sha256(main_pdf).hexdigest()}
-            assert celery_events == [
-                ("start", [job_id], None),
-                ("done", [job_id], "SUCCESS"),
-            ]
-            assert seen["source"] == "main.pdf"
-            assert seen["references"] == {}
-            assert seen["thread_id"] == job_id
-            assert isinstance(seen["checkpointer"], MongoDBSaver)
-            assert seen["model_calls"] == 6
-
-            job_response = client.get(f"/jobs/{job_id}", headers=headers)
-            assert job_response.status_code == 200
-            job = job_response.json()
-            assert job["status"] == "completed_with_unresolved"
-            assert job["index"] is not None
-            assert job["preview_available"] is True
-            assert job["preview_first_available_at"] == first_available_at
-            assert job["preview_version"] == second_preview["version"]
-            assert job["progress"]["problems"] == []
-            assert job["progress"]["decision"] == "checked the three unresolved fields"
-            index = job["index"]
-            version = index["version"]
-
-            results_response = client.get(
-                f"/jobs/{job_id}/results", headers=headers, params={"page": 1, "page_size": 10}
-            )
-            assert results_response.status_code == 200, results_response.text
-            results = results_response.json()
-            assert results["status"] == "completed_with_unresolved"
-            assert results["version"] == version
-            assert results["summary"]["module_count"] == 2
-            assert results["summary"]["string_count"] == 1
-            assert results["summary"]["series_edge_count"] == 1
-            assert results["result"]["open_issue_count"] == 0
-            assert results["result"]["unresolved_issue_count"] == 3
-            assert results["issues"]["open"] == 0
-            assert results["issues"]["unresolved"] == 3
-            assert len(results["issues"]["page_unresolved"]) == 3
-            assert len(results["records"]) == 1
-            record = results["records"][0]
-            assert record["string_id"] == "Q1-01"
-            assert len(record["string"]["member_ids"]) == 2
-            assert len(record["string"]["edges"]) == 1
-            assert len(record["issues"]) == 3
-            assert len(record["unresolved"]) == 3
-            assert record["connection"]["inverter_id"] is None
-            assert record["connection"]["mppt"] is None
-            assert record["connection"]["terminal"] is None
-            assert record["connection"]["inverter_status"] == "unresolved"
-            assert record["connection"]["mppt_status"] == "unresolved"
-            assert record["connection"]["terminal_status"] == "unresolved"
-            assert len(record["evidence"]["modules"]) == 2
-
-            download_response = client.get(f"/jobs/{job_id}/download", headers=headers)
-            assert download_response.status_code == 200, download_response.text
-            assert hashlib.sha256(download_response.content).hexdigest() == index["delivery_sha256"]
-            downloaded = json.loads(download_response.content)
-            assert downloaded["status"] == "completed_with_unresolved"
-            assert downloaded["result"]["open_issues"] == 0
-            assert downloaded["result"]["unresolved_issues"] == 3
-            assert downloaded["topology"]["summary"]["module_count"] == 2
-            assert downloaded["topology"]["summary"]["string_count"] == 1
-            assert downloaded["topology"]["summary"]["series_edge_count"] == 1
-            assert len(downloaded["topology"]["unresolved"]) == 3
-            assert all(item["status"] == "unresolved" for item in downloaded["topology"]["unresolved"])
-
-            preview_response = client.get(
-                f"/jobs/{job_id}/preview", headers=headers, params={"page": 1, "page_size": 10}
-            )
-            assert preview_response.status_code == 200
-            published_preview = preview_response.json()
-            assert published_preview["provisional"] is True
-            assert published_preview["version"] == second_preview["version"]
-            assert published_preview["working_status"] == "completed_with_unresolved"
-            assert published_preview["result"]["open_issue_count"] == 0
-            assert published_preview["result"]["unresolved_issue_count"] == 3
-            assert published_preview["issues"]["open"] == 0
-            assert published_preview["issues"]["unresolved"] == 3
-
-        root = settings.work_root / job_id
-        accepted = json.loads((root / "accepted.json").read_text(encoding="utf-8"))
-        assert accepted == downloaded
-        actions = [
-            json.loads(line)
-            for line in (root / "actions.jsonl").read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
-        lead_actions = [item for item in actions if item.get("role") == "lead"]
-        assert [item["tool"] for item in lead_actions] == [
-            "view_unit",
-            "classify_units",
-            "extract",
-            "read_artifact",
-            "extract",
-            "request_delivery",
-        ]
-        corrected = next(item for item in lead_actions if item["tool"] == "extract" and item.get("args", {}).get("config"))
-        assert len(corrected["args"]["config"]["corrections"]) == 3
-        assert all(item["type"] == "unresolved" for item in corrected["args"]["config"]["corrections"])
-        assert lead_actions[-1]["problems"] == 0
-        runtime_end = next(item for item in actions if item.get("tool") == "run_end")
-        assert runtime_end["status"] == "delivered"
-        assert runtime_end["delivery"] == version
-        assert runtime_end["problems"] == 0
-
-        database = isolated_services["mongo"][isolated_services["mongodb_database"]]
-        preview_meta = database["preview_versions"].find_one(
-            {"job_id": job_id, "version": second_preview["version"]}
-        )
-        assert preview_meta is not None
-        assert preview_meta["preview_sha256"] == second_preview["preview_sha256"]
-        published_meta = database["published_versions"].find_one({"job_id": job_id, "version": version})
-        assert published_meta is not None
-        assert published_meta["status"] == "completed_with_unresolved"
-        assert published_meta["string_count"] == 1
-        assert published_meta["module_count"] == 2
-        string_rows = list(database["published_strings"].find({"job_id": job_id, "version": version}))
-        assert len(string_rows) == 1
-        assert len(string_rows[0]["body"]["unresolved"]) == 3
-
-        redis = isolated_services["redis"]
-        assert redis.get(worker.lock_key(job_id)) is None
-        persisted = api_repo.get(job_id, owner="integration")
-        assert persisted is not None
-        assert persisted["status"] == "completed_with_unresolved"
-        assert persisted["index"] == index
-    finally:
-        task_prerun.disconnect(on_prerun)
-        task_postrun.disconnect(on_postrun)
-        api_storage.close()
-        api_repo.engine.dispose()
+        storage.close()
+        repo.engine.dispose()

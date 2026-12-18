@@ -139,6 +139,7 @@ def _current_user(request: Request) -> str:
     for username, expected in tokens.items():
         expected_token = expected.get_secret_value() if hasattr(expected, "get_secret_value") else str(expected)
         if expected_token and secrets.compare_digest(token, expected_token):
+            _require_contract(request)
             return str(username)
     raise _unauthorized()
 
@@ -177,51 +178,47 @@ def _preview_info(
     return available, first_available_at, preview_first_version, dict(index) if index else None
 
 
-def _v2(request: Request) -> bool:
+def _require_contract(request: Request) -> None:
     from email.message import Message
 
     versions = set()
+    versioned = False
     for media in request.headers.get("accept", "").split(","):
         item = Message()
         item["Content-Type"] = media
         if item.get_content_type() == "application/json" and item.get_param("version"):
+            versioned = True
             if item.get_param("q") not in {"0", "0.0", "0.00", "0.000"}:
                 versions.add(item.get_param("version"))
-    if versions and not versions.intersection({"1", "1.0", "2.0"}):
+    if versioned and "2.0" not in versions:
         raise HTTPException(status_code=406, detail="Unsupported topology contract version")
-    return "2.0" in versions
 
 
-def _requested_index(request: Request, index: dict) -> dict:
-    if _v2(request) and index.get("schema_version") != "2.0":
-        raise HTTPException(status_code=409, detail="This job has no contract 2.0 snapshot")
-    return index
-
-
-def _job_view(job: Mapping[str, Any], request: Request | None = None) -> dict[str, Any]:
-    response = dict(job)
+def _job_view(job: Mapping[str, Any]) -> dict[str, Any]:
     available, first_available_at, first_version, index = _preview_info(job)
-    response["preview_available"] = available
-    response["preview_first_available_at"] = first_available_at
-    response["preview_first_version"] = first_version
-    response["preview_version"] = index.get("version") if index is not None else None
-    if request and _v2(request):
-        progress = job["progress"]
-        published = job.get("index") or {}
-        snapshot = published or index or {}
-        coverage = snapshot.get("coverage", {})
-        return {
-            "job_id": job["id"], "version": published.get("version"),
-            **{k: response[k] for k in ("project", "status", "expected", "created_at", "updated_at",
-                "preview_available", "preview_first_available_at", "preview_first_version", "preview_version")},
-            "progress": {
-                "total_units": coverage.get("total_units", progress.get("total_units", 0)),
-                "classified_units": coverage.get("classified_units", progress.get("classified_units", 0)),
-                "open_issues": snapshot.get("open_issues", progress.get("open_issues", 0)),
-                "detail": progress.get("detail"),
-            },
-        }
-    return response
+    progress = job["progress"]
+    published = job.get("index") or {}
+    snapshot = published or index or {}
+    phase = job["status"] if job["status"] in {"recovering", "validating", "correcting"} else progress.get("phase")
+    execution = "running" if job["status"] in {"recovering", "validating", "correcting"} else job["status"]
+    coverage = snapshot.get("coverage", {})
+    return {
+        "job_id": job["id"], "version": published.get("version"),
+        "execution_status": execution, "phase": phase,
+        "manifest_sha256": published.get("sha256"),
+        "preview_manifest_sha256": index.get("sha256") if index else None,
+        **{k: job[k] for k in ("project", "status", "expected", "created_at", "updated_at")},
+        "preview_available": available,
+        "preview_first_available_at": first_available_at,
+        "preview_first_version": first_version,
+        "preview_version": index["version"] if index else None,
+        "progress": {
+            "total_units": coverage.get("total_units", progress.get("total_units", 0)),
+            "classified_units": coverage.get("classified_units", progress.get("classified_units", 0)),
+            "open_issues": snapshot.get("open_issues", progress.get("open_issues", 0)),
+            "detail": progress.get("error") if execution == "failed" else progress.get("detail"),
+        },
+    }
 
 
 def _preview_index(job: Mapping[str, Any]) -> dict[str, Any]:
@@ -274,7 +271,7 @@ def _download_metadata(job_id: str, index: Mapping[str, Any]) -> tuple[str, str]
     filename = "".join(ch for ch in filename if ch.isprintable() and ch not in '\\"/').strip()
     if not filename or filename in {".", ".."}:
         filename = fallback
-    declared_type = index.get("content_type") or index.get("media_type")
+    declared_type = index.get("content_type")
     media_type = declared_type if isinstance(declared_type, str) and "/" in declared_type else None
     if media_type is None:
         media_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
@@ -369,17 +366,15 @@ def create_app(
         job_id = uuid.uuid4().hex
 
         try:
-            options = {}
-            if _v2(request):
-                from datetime import datetime, timezone
+            from datetime import datetime, timezone
 
-                options["contract"] = {
-                    "schema_version": "2.0", "project": project_name, "expected": expected,
-                    "created_at": datetime.now(timezone.utc).isoformat(),
-                    "filenames": {name: Path(upload.filename.replace(chr(92), "/")).name
-                                  for name, upload in zip(files, [source, *reference_files])},
-                }
-            hashes = await run_in_threadpool(file_store.put_inputs, job_id, files, **options)
+            contract = {
+                "schema_version": "2.0", "project": project_name, "expected": expected,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "filenames": {name: Path(upload.filename.replace(chr(92), "/")).name
+                              for name, upload in zip(files, [source, *reference_files])},
+            }
+            hashes = await run_in_threadpool(file_store.put_inputs, job_id, files, contract=contract)
         except HTTPException:
             raise
         except ValueError as exc:
@@ -425,22 +420,21 @@ def create_app(
             raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Job could not be read")
         return JSONResponse(
             status_code=status.HTTP_202_ACCEPTED,
-            content=jsonable_encoder(_job_view(job, request)),
+            content=jsonable_encoder(_job_view(job)),
             headers={"Location": f"/jobs/{job_id}"},
         )
 
     @app.get("/jobs/{job_id}")
     def get_job(job_id: str, request: Request, owner: str = Depends(_current_user)) -> dict[str, Any]:
-        return _job_view(_owned_job(request, owner, job_id), request)
+        return _job_view(_owned_job(request, owner, job_id))
 
     @app.post("/jobs/{job_id}/cancel")
     def cancel_job(job_id: str, request: Request, owner: str = Depends(_current_user)) -> dict[str, Any]:
         services = _services(request)
         repo = services.repository_instance()
         job = _owned_job(request, owner, job_id)
-        _v2(request)
         if job.get("status") == "cancelled":
-            return _job_view(job, request)
+            return _job_view(job)
         if job.get("status") in TERMINAL_STATUSES:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -451,7 +445,7 @@ def create_app(
         if current is None or current.get("owner") != owner:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
         if changed or current.get("status") == "cancelled":
-            return _job_view(current, request)
+            return _job_view(current)
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={"message": "Job could not be cancelled", "status": current.get("status")},
@@ -473,15 +467,11 @@ def create_app(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"page_size must be between 1 and {settings.max_page_size}",
             )
-        index = _requested_index(request, _published_index(job))
+        index = _published_index(job)
         try:
             return services.storage_instance().result(job_id, index, page=page, page_size=page_size)
         except HTTPException:
             raise
-        except FileNotFoundError as exc:
-            if index.get("schema_version") == "2.0":
-                raise _result_unavailable() from exc
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Published result is missing") from exc
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid result request") from exc
         except Exception as exc:
@@ -503,17 +493,13 @@ def create_app(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"page_size must be between 1 and {settings.max_page_size}",
             )
-        index = _requested_index(request, _preview_index(job))
+        index = _preview_index(job)
         try:
             return services.storage_instance().preview(
                 job_id, index, page=page, page_size=page_size
             )
         except HTTPException:
             raise
-        except FileNotFoundError as exc:
-            if index.get("schema_version") == "2.0":
-                raise _preview_unavailable() from exc
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Preview is missing") from exc
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid preview request") from exc
         except Exception as exc:
@@ -524,15 +510,11 @@ def create_app(
         job_id: str, request: Request, owner: str = Depends(_current_user)
     ) -> Response:
         job = _owned_job(request, owner, job_id)
-        index = _requested_index(request, _preview_index(job))
+        index = _preview_index(job)
         try:
             data = _services(request).storage_instance().download_preview(job_id, index)
         except HTTPException:
             raise
-        except FileNotFoundError as exc:
-            if index.get("schema_version") == "2.0":
-                raise _preview_unavailable() from exc
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Preview is missing") from exc
         except Exception as exc:
             raise _preview_unavailable() from exc
         if not isinstance(data, (bytes, bytearray)):
@@ -547,15 +529,11 @@ def create_app(
     @app.get("/jobs/{job_id}/download")
     def download_result(job_id: str, request: Request, owner: str = Depends(_current_user)) -> Response:
         job = _owned_job(request, owner, job_id)
-        index = _requested_index(request, _published_index(job))
+        index = _published_index(job)
         try:
             data = _services(request).storage_instance().download(job_id, index)
         except HTTPException:
             raise
-        except FileNotFoundError as exc:
-            if index.get("schema_version") == "2.0":
-                raise _result_unavailable() from exc
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Published result is missing") from exc
         except Exception as exc:
             raise _result_unavailable() from exc
         if not isinstance(data, (bytes, bytearray)):

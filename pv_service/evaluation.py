@@ -2,15 +2,12 @@
 
 Missing or invalid truth never produces accuracy metrics; parsed downloads
 still report truth-free ``prediction_status`` counts. Formal downloads must
-match the completed job and its published index (including optional digest and
-size) before they can be scored or timed. ``preview.first_available_at`` and
+match the completed job, version and manifest digest before they can be scored or timed. ``preview.first_available_at`` and
 ``preview.first_version`` keep the service's preserved first-preview metadata
 separate from ``preview.version``, the current version scored from the complete
 download. Known disagreements among the job pointer, preview page, complete
 preview download, and first version set ``version_mismatch``, score only the
-complete download, and exclude the sample from first-preview aggregates. Older
-services that omit the first-version field stay compatible unless known
-versions conflict.
+complete download, and exclude the sample from first-preview aggregates.
 """
 
 from __future__ import annotations
@@ -34,6 +31,8 @@ from urllib.parse import quote
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from pv_topology.contracts.bundle import read_bundle
+from pv_topology.contracts.drawing import encode
 from pv_topology.evaluation.benchmark import aggregate_metrics
 from pv_topology.evaluation.topology_eval import evaluate_topology, prediction_status
 
@@ -98,31 +97,44 @@ class EvaluationManifest(_Strict):
 
 
 class JobView(_Response):
-    id: str
+    job_id: str
+    version: str | None
+    manifest_sha256: str | None
+    preview_manifest_sha256: str | None
     status: JobStatus
     created_at: str
     preview_available: bool
     preview_first_available_at: str | None
     preview_version: str | None
-    preview_first_version: str | None = None
+    preview_first_version: str | None
     progress: dict[str, Any]
-    index: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def _preview_identity(self):
+        if self.preview_available and not (
+            self.preview_first_version and self.preview_version and self.preview_manifest_sha256
+        ):
+            raise ValueError("Missing preview identity")
+        return self
 
 
 class PreviewPage(_Response):
-    page: int = Field(ge=1)
-    page_size: int = Field(ge=1)
+    schema_version: Literal["2.0"]
+    preview: Literal[True]
+    job_id: str
+    page: Literal[1]
+    page_size: Literal[1]
     total: int = Field(ge=0)
-    pages: int = Field(ge=0)
-    has_more: bool
     version: str
-    topology: dict[str, Any]
+    items: list[dict[str, Any]]
 
 
 class DownloadDocument(_Response):
     version: str
     status: str
-    provisional: bool = False
+    preview: bool
+    job_id: str
+    manifest_sha256: str
     topology: dict[str, Any]
 
 
@@ -263,8 +275,17 @@ def _prepare_cases(manifest: EvaluationManifest, base: Path, groups: Sequence[st
 
 def _decode(model: type[_ModelT], response: httpx.Response, label: str) -> _ModelT:
     try:
-        return model.model_validate(response.json())
-    except ValueError as exc:
+        data = response.json()
+        if model is DownloadDocument:
+            preview = label.endswith("/preview/download")
+            snapshot = read_bundle(data, preview=preview)
+            manifest = data["manifest.json"]
+            data = dict(version=manifest["version"], job_id=manifest["job_id"],
+                        manifest_sha256=hashlib.sha256(encode(manifest)).hexdigest(),
+                        status=snapshot.report["status"], preview=preview,
+                        topology=snapshot.topology)
+        return model.model_validate(data)
+    except (ValueError, TypeError, KeyError, IndexError) as exc:
         raise EvaluationError(f"{label} returned invalid JSON or an invalid document") from exc
 
 
@@ -294,77 +315,23 @@ def _get_document(
         return None, 200, str(exc)
 
 
-def _validate_page(page: PreviewPage) -> None:
-    if (page.page, page.page_size, page.pages, page.has_more) != (1, 1, page.total, page.total > 1):
-        raise EvaluationError("GET /preview returned inconsistent pagination")
-    electrical = page.topology.get("electrical_topology")
-    if (
-        not isinstance(page.topology.get("modules"), dict)
-        or not isinstance(page.topology.get("strings"), list)
-        or not isinstance(electrical, dict)
-        or not isinstance(electrical.get("string_connections"), list)
-    ):
-        raise EvaluationError("GET /preview page topology is invalid")
-
-
-def _prediction_topology(document: DownloadDocument, label: str) -> dict[str, Any]:
-    topology = document.topology
-    modules = topology.get("modules")
-    strings = topology.get("strings")
-    electrical = topology.get("electrical_topology")
-    if not isinstance(modules, dict) or any(not isinstance(item, dict) for item in modules.values()):
-        raise EvaluationError(f"{label} topology.modules must be an object of module records")
-    if not isinstance(strings, list) or any(
-        not isinstance(item, dict)
-        or not isinstance(item.get("string_id"), str)
-        or not isinstance(item.get("member_ids"), list)
-        or not all(isinstance(member, str) for member in item["member_ids"])
-        for item in strings
-    ):
-        raise EvaluationError(f"{label} topology.strings entries need string_id and member_ids")
-    if not isinstance(electrical, dict) or not isinstance(electrical.get("string_connections"), list):
-        raise EvaluationError(f"{label} topology.electrical_topology.string_connections must be a list")
-    if any(not isinstance(row, dict) or not isinstance(row.get("string_id"), str) for row in electrical["string_connections"]):
-        raise EvaluationError(f"{label} string_connections entries need string_id")
-    return topology
-
-
 def _delivery_consistency_error(
-    job: JobView, job_id: str, document: DownloadDocument, content: bytes,
+    job: JobView, job_id: str, document: DownloadDocument,
 ) -> str | None:
-    if job.id != job_id:
+    if job.job_id != job_id:
         return "completed job ID does not match the submitted job"
     if job.status not in SUCCESS_STATUSES:
         return "job is not a completed delivery"
-    if document.provisional:
+    if document.preview:
         return "download is a provisional preview"
     if document.status not in SUCCESS_STATUSES:
         return "download status is not a completed delivery"
     if document.status != job.status:
         return "download status does not match job status"
-    index = job.index
-    if not isinstance(index, Mapping) or not index:
-        return "job has no published index"
-    index_job_id = index.get("job_id")
-    if index_job_id is not None and index_job_id != job_id:
-        return "published index does not belong to the completed job"
-    index_version = _nonempty_text(index.get("version"))
-    if index_version is None:
-        return "published index has no version"
-    if _nonempty_text(document.version) != index_version:
-        return "download version does not match the published index"
-    expected_sha = index.get("delivery_sha256")
-    if expected_sha is not None:
-        if not isinstance(expected_sha, str) or not expected_sha:
-            return "published index has an invalid delivery digest"
-        if hashlib.sha256(content).hexdigest() != expected_sha.lower():
-            return "download content digest does not match the published index"
-    expected_size = index.get("result_size")
-    if expected_size is not None:
-        if isinstance(expected_size, bool) or not isinstance(expected_size, int) or expected_size < 0:
-            return "published index has an invalid result size"
-        if len(content) != expected_size:
-            return "download content size does not match the published index"
+    if not job.version or document.version != job.version:
+        return "download version does not match the published version"
+    if document.job_id != job_id or document.manifest_sha256 != job.manifest_sha256:
+        return "download identity or manifest digest does not match job"
     return None
 
 
@@ -769,10 +736,8 @@ def _poll_preview(
         if status != 409:
             preview.update(metrics_status="download_error", error=error)
         return status != 409
-    try:
-        _validate_page(page)
-    except EvaluationError as exc:
-        preview["error"] = str(exc)
+    if page.job_id != job.job_id or len(page.items) != min(1, page.total):
+        preview.update(metrics_status="download_error", error="Invalid preview identity or pagination")
         return True
     page_version = _nonempty_text(page.version)
     if page_version is not None:
@@ -789,11 +754,12 @@ def _poll_preview(
             return False
         preview.update(metrics_status="download_error", error=error)
         return True
-    try:
-        topology = _prediction_topology(document, f"GET {download_path}")
-    except EvaluationError as exc:
-        preview.update(metrics_status="invalid_prediction", metrics_error=str(exc))
+    if document.job_id != job.job_id or (
+        document.version == job.preview_version and job.preview_manifest_sha256 != document.manifest_sha256
+    ):
+        preview.update(metrics_status="invalid_prediction", metrics_error="Preview identity or digest mismatch")
         return True
+    topology = document.topology
     document_version = _nonempty_text(document.version)
     if document_version is not None:
         known_versions.add(document_version)
@@ -836,15 +802,11 @@ def _download_delivery(
     except EvaluationError as exc:
         delivery.update(metrics_status="download_error", error=str(exc))
         return
-    consistency_error = _delivery_consistency_error(job, job_id, document, response.content)
+    consistency_error = _delivery_consistency_error(job, job_id, document)
     if consistency_error is not None:
         delivery.update(metrics_status="delivery_inconsistent", error=consistency_error)
         return
-    try:
-        topology = _prediction_topology(document, f"GET {download_path}")
-    except EvaluationError as exc:
-        delivery.update(metrics_status="invalid_prediction", metrics_error=str(exc))
-        return
+    topology = document.topology
     statuses = prediction_status(topology)
     score_status, metrics, score_error = _score(topology, case, module_tolerance, token)
     delivery.update(
@@ -883,13 +845,14 @@ def _evaluate_case(
     started = clock()
     result = _base_result(case)
     headers = {"Authorization": f"Bearer {token}"} if token else {}
+    headers["Accept"] = "application/json;version=2.0"
     created, failure_status, failure_error = _submit(client, case, headers, token)
     if created is None:
         result.update(status=failure_status, error=failure_error)
         _attach_actions(result, case, None, actions_dir, pricing)
         return result
 
-    job_id = created.id
+    job_id = created.job_id
     job_path = f"/jobs/{quote(job_id, safe='')}"
     result.update(job_id=job_id, status=created.status)
     known_versions: set[str] = set()
@@ -915,7 +878,7 @@ def _evaluate_case(
             )
         if job.status in TERMINAL_STATUSES:
             if job.status not in SUCCESS_STATUSES:
-                detail = job.progress.get("error")
+                detail = job.progress.get("detail")
                 result["error"] = (
                     _safe_text(detail, token) if isinstance(detail, str) and detail
                     else f"job ended with status {job.status}"

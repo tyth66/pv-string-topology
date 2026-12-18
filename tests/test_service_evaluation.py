@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _station_prediction import station_prediction
 
 httpx = pytest.importorskip("httpx")
 pytest.importorskip("pydantic")
@@ -58,21 +59,7 @@ SECRET_TRUTH = {
         }
     ],
 }
-PREDICTION = {
-    "modules": {
-        "M1": {"module_id": "M1", "center": [10.0, 10.0]},
-        "M2": {"module_id": "M2", "center": [20.0, 10.0]},
-    },
-    "strings": [
-        {"string_id": "P1", "member_ids": ["M1", "M2"], "edges": [["M1", "M2"]]},
-    ],
-    "electrical_topology": {
-        "string_connections": [
-            {"string_id": "P1", "inverter_id": "INV1", "mppt": 1, "terminal": 1,
-             "inverter_status": "confirmed", "mppt_status": "confirmed", "terminal_status": "confirmed"},
-        ],
-    },
-}
+PREDICTION = station_prediction({"M1": 10, "M2": 20}, [("P1", ["M1", "M2"], "INV1", 1, 1)], y=10)
 TRUTH_TWO = {
     "modules": [
         {"id": "T1", "center": [10.0, 10.0]},
@@ -98,25 +85,9 @@ TRUTH_TWO = {
         },
     ],
 }
-PREDICTION_TWO = {
-    "modules": {
-        "M1": {"module_id": "M1", "center": [10.0, 10.0]},
-        "M2": {"module_id": "M2", "center": [20.0, 10.0]},
-        "M3": {"module_id": "M3", "center": [30.0, 10.0]},
-    },
-    "strings": [
-        {"string_id": "P1", "member_ids": ["M1", "M2"], "edges": [["M1", "M2"]]},
-        {"string_id": "P2", "member_ids": ["M3"], "edges": []},
-    ],
-    "electrical_topology": {
-        "string_connections": [
-            {"string_id": "P1", "inverter_id": "INV1", "mppt": 1, "terminal": 1,
-             "inverter_status": "confirmed", "mppt_status": "confirmed", "terminal_status": "confirmed"},
-            {"string_id": "P2", "inverter_id": "INV1", "mppt": 2, "terminal": 1,
-             "inverter_status": "confirmed", "mppt_status": "confirmed", "terminal_status": "confirmed"},
-        ],
-    },
-}
+PREDICTION_TWO = station_prediction({"M1": 10, "M2": 20, "M3": 30}, [
+    ("P1", ["M1", "M2"], "INV1", 1, 1), ("P2", ["M3"], "INV1", 2, 1),
+], y=10)
 
 
 def _prediction_status(strings: int, edges: int, **fields: dict[str, int]) -> dict[str, Any]:
@@ -171,8 +142,7 @@ def _job(status: str = "running", *, available: bool = False, first: str | None 
          error: str | None = None, index: dict[str, Any] | None = None,
          job_id: str = JOB_ID) -> dict[str, Any]:
     return {
-        "id": job_id,
-        "owner": "evaluator",
+        "job_id": job_id,
         "project": "station-143",
         "status": status,
         "created_at": CREATED_AT,
@@ -180,48 +150,33 @@ def _job(status: str = "running", *, available: bool = False, first: str | None 
         "preview_available": available,
         "preview_first_available_at": first,
         "preview_version": version,
-        "preview_first_version": first_version,
-        "progress": {"error": error} if error is not None else {},
-        "index": index,
+        "preview_first_version": first_version or version,
+        "progress": {"detail": error},
+        "version": (index or {}).get("version"),
+        "manifest_sha256": (index or {}).get("manifest_sha256"),
+        "preview_manifest_sha256": _hash({"job_id": job_id, "version": version}),
+
     }
 
 
 def _page(version: str = "pv-1", topology: dict[str, Any] = PREDICTION) -> dict[str, Any]:
     strings = topology["strings"]
-    connections = topology["electrical_topology"]["string_connections"]
-    records = [
-        {"ordinal": 0, "string_id": strings[0]["string_id"], "string": strings[0], "connection": connections[0]},
-    ]
-    return {
-        "schema_version": 1,
-        "job_id": JOB_ID,
-        "version": version,
-        "provisional": True,
-        "status": "completed",
-        "working_status": "completed",
-        "page": 1,
-        "page_size": 1,
-        "total": len(strings),
-        "pages": len(strings),
-        "has_more": len(strings) > 1,
-        "records": records,
-        "items": records,
-        "topology": {
-            "modules": PREDICTION["modules"],
-            "strings": [strings[0]],
-            "electrical_topology": {"string_connections": [connections[0]]},
-        },
-    }
+    return {"schema_version": "2.0", "job_id": JOB_ID, "version": version, "preview": True,
+            "page": 1, "page_size": 1, "total": len(strings), "items": strings[:1]}
 
 
 def _download(version: str, status: str, topology: dict[str, Any] = PREDICTION) -> dict[str, Any]:
-    return {
-        "schema_version": 1,
-        "version": version,
-        "status": status,
-        "provisional": version.startswith("pv-"),
-        "topology": topology,
-    }
+    return {"manifest.json": {"job_id": JOB_ID, "version": version},
+            "report.json": {"status": status}, "topology.json": topology}
+
+
+def _scoring_snapshot(bundle, *, preview):
+    # Isolate timing and scoring fixtures from snapshot construction. The ASGI test uses read_bundle.
+    from types import SimpleNamespace
+
+    if "relations" not in bundle["topology.json"]:
+        raise ValueError("Invalid modules")
+    return SimpleNamespace(topology=bundle["topology.json"], report=bundle["report.json"])
 
 
 def _json_bytes(value: Any) -> bytes:
@@ -229,14 +184,7 @@ def _json_bytes(value: Any) -> bytes:
 
 
 def _delivery_index(version: str, document: dict[str, Any], *, job_id: str = JOB_ID) -> dict[str, Any]:
-    content = _json_bytes(document)
-    return {
-        "schema_version": 1,
-        "job_id": job_id,
-        "version": version,
-        "delivery_sha256": hashlib.sha256(content).hexdigest(),
-        "result_size": len(content),
-    }
+    return {"version": version, "manifest_sha256": _hash(document["manifest.json"])}
 
 
 def _hash(value: Any) -> str:
@@ -311,9 +259,11 @@ def _run(stub: _Stub, manifest: dict[str, Any], tmp_path: Path, **kwargs: Any) -
     client = httpx.Client(base_url="http://test", transport=httpx.MockTransport(stub))
     try:
         kwargs.setdefault("poll_interval", 0.0)
-        return evaluation.run_evaluation(
-            manifest, client=client, token=TOKEN, manifest_dir=tmp_path, **kwargs,
-        )
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(evaluation, "read_bundle", _scoring_snapshot)
+            return evaluation.run_evaluation(
+                manifest, client=client, token=TOKEN, manifest_dir=tmp_path, **kwargs,
+            )
     finally:
         client.close()
 
@@ -329,7 +279,7 @@ def _success_stub(
     default_delivery = _download("d-1", "completed", topology)
     delivery_document = default_delivery if delivery is None else delivery
     index_document = delivery_document if isinstance(delivery_document, dict) else default_delivery
-    delivery_index = _delivery_index(index_document["version"], index_document)
+    delivery_index = _delivery_index(index_document["manifest.json"]["version"], index_document)
     return _Stub(
         jobs=[_job("completed", available=True, first=first, version="pv-1", first_version="pv-1",
                    index=delivery_index)],
@@ -411,7 +361,7 @@ def test_run_freezes_all_truth_before_http_and_never_sends_it(tmp_path: Path) ->
         assert item["preview"]["page_status"] == 200
         assert item["preview"]["download_status"] == 200
         assert item["preview"]["version"] == "pv-1"
-        assert item["preview"]["first_version"] is None
+        assert item["preview"]["first_version"] == "pv-1"
         assert item["preview"]["first_available_at"] == FIRST_PREVIEW_AT
         assert item["preview"]["version_mismatch"] is False
         assert item["preview"]["prediction_status"] == CONFIRMED_STATUS
@@ -487,15 +437,15 @@ def test_missing_or_invalid_truth_never_reports_accuracy(
 def test_no_truth_reports_prediction_field_states_without_accuracy(tmp_path: Path) -> None:
     _write_inputs(tmp_path)
     topology = json.loads(json.dumps(PREDICTION))
-    topology["electrical_topology"]["string_connections"][0].update(
-        mppt_status="inferred", terminal_status="unresolved"
-    )
+    link = topology["relations"]["string_connections"][0]
+    link["mppt"] = dict(status="unresolved", target_uid=None)
+    link["terminal"] = dict(status="unresolved", target_uid=None)
     report = _run(_success_stub(topology=topology), {"booklets": [_booklet(tmp_path, truth=None)]}, tmp_path)
 
     expected = _prediction_status(
         1, 1,
         inverter_id={"confirmed": 1, "inferred": 0, "unresolved": 0},
-        mppt={"confirmed": 0, "inferred": 1, "unresolved": 0},
+        mppt={"confirmed": 0, "inferred": 0, "unresolved": 1},
         terminal={"confirmed": 0, "inferred": 0, "unresolved": 1},
     )
     item = report["results"][0]
@@ -632,47 +582,14 @@ def test_matching_first_version_is_scored_and_timed_as_first_preview(tmp_path: P
     assert timing["count"] == 1 and timing["mean"] == 120.0
 
 
-def test_legacy_service_without_first_version_is_compatible_unless_known_versions_conflict(
-    tmp_path: Path,
-) -> None:
+def test_missing_first_version_rejects_incomplete_status(tmp_path):
     _write_inputs(tmp_path)
-    _write_json(tmp_path / "truth.json", TRUTH)
-    delivery_one = _download("d-1", "completed", PREDICTION)
-    legacy_job = _job("completed", available=True, first=FIRST_PREVIEW_AT, version="pv-1",
-                      index=_delivery_index("d-1", delivery_one))
-    legacy_job.pop("preview_first_version")
-    legacy = _Stub(
-        jobs=[legacy_job],
-        pages=[_page("pv-1", PREDICTION)],
-        previews=[_download("pv-1", "completed", PREDICTION)],
-        deliveries=[delivery_one],
-    )
-    report = _run(legacy, {"booklets": [_booklet(tmp_path)]}, tmp_path)
-    item = report["results"][0]
-    assert item["preview"]["first_version"] is None
-    assert item["preview"]["version_mismatch"] is False
-    assert report["preview_scored"] == 1
-    assert report["timing"]["first_preview_seconds"]["count"] == 1
-
-    delivery_two = _download("d-2", "completed", PREDICTION)
-    first_legacy_job = _job("running", available=True, first=FIRST_PREVIEW_AT, version="pv-1")
-    second_legacy_job = _job("completed", available=True, first=FIRST_PREVIEW_AT, version="pv-2",
-                             index=_delivery_index("d-2", delivery_two))
-    first_legacy_job.pop("preview_first_version")
-    second_legacy_job.pop("preview_first_version")
-    conflicting = _Stub(
-        jobs=[first_legacy_job, second_legacy_job],
-        pages=[409, _page("pv-2", PREDICTION)],
-        previews=[_download("pv-2", "completed", PREDICTION)],
-        deliveries=[delivery_two],
-    )
-    conflict_report = _run(conflicting, {"booklets": [_booklet(tmp_path)]}, tmp_path)
-    conflict_item = conflict_report["results"][0]
-    assert conflict_item["preview"]["first_version"] is None
-    assert conflict_item["preview"]["version"] == "pv-2"
-    assert conflict_item["preview"]["version_mismatch"] is True
-    assert conflict_report["preview_scored"] == 0
-    assert conflict_report["timing"]["first_preview_seconds"]["count"] == 0
+    job = _job("running", available=True, first=FIRST_PREVIEW_AT, version="pv-1")
+    job.pop("preview_first_version")
+    report = _run(_Stub(jobs=[job]), {"booklets": [_booklet(tmp_path)]}, tmp_path)
+    assert report["results"][0]["status"] == "status_error"
+    assert report["preview_scored"] == 0
+    assert report["timing"]["first_preview_seconds"]["count"] == 0
 
 
 def test_later_preview_change_after_first_preview_capture_does_not_retroactively_mismatch(
@@ -908,7 +825,7 @@ def test_preview_download_409_is_retried_until_full_preview_is_readable(tmp_path
     assert report["preview_scored"] == 1 and report["scored"] == 1
 
 
-_BAD_TOPOLOGY = {"modules": [], "strings": [], "electrical_topology": {"string_connections": []}}
+_BAD_TOPOLOGY = {"modules": [], "strings": [], "connection_observations": []}
 
 
 @pytest.mark.parametrize("target", ["preview", "delivery"])
@@ -933,16 +850,16 @@ def test_invalid_download_topology_is_not_scored(tmp_path: Path, target: str) ->
 
     item = report["results"][0]
     if target == "preview":
-        assert item["preview"]["metrics_status"] == "invalid_prediction"
-        assert "topology.modules" in item["preview"]["metrics_error"]
+        assert item["preview"]["metrics_status"] == "download_error"
+        assert "invalid document" in item["preview"]["error"]
         assert item["preview"]["metrics"] is None
         assert item["delivery"]["metrics_status"] == "scored"
         assert report["preview_scored"] == 0 and report["scored"] == 1
         assert report["valid_deliveries"] == 1
     else:
         assert item["preview"]["metrics_status"] == "scored"
-        assert item["delivery"]["metrics_status"] == "invalid_prediction"
-        assert "topology.modules" in item["delivery"]["metrics_error"]
+        assert item["delivery"]["metrics_status"] == "download_error"
+        assert "invalid document" in item["delivery"]["error"]
         assert item["delivery"]["metrics"] is None
         assert item["delivery"]["seconds"] is None
         assert report["preview_scored"] == 1 and report["scored"] == 0
@@ -971,15 +888,13 @@ def test_official_download_404_and_409_are_not_scored(tmp_path: Path, status: in
 @pytest.mark.parametrize(
     ("case", "error_fragment"),
     [
-        ("provisional", "provisional"),
         ("download_version", "version"),
         ("download_status", "status"),
         ("job_id", "job ID"),
-        ("index_job_id", "index"),
-        ("missing_index", "published index"),
+        ("manifest_job_id", "identity"),
+        ("missing_index", "version"),
         ("missing_index_version", "version"),
         ("digest", "digest"),
-        ("size", "size"),
     ],
 )
 def test_inconsistent_official_delivery_is_not_scored_or_timed(
@@ -990,27 +905,22 @@ def test_inconsistent_official_delivery_is_not_scored_or_timed(
     document = _download("d-1", "completed")
     index: dict[str, Any] | None = _delivery_index("d-1", document)
     job_id = JOB_ID
-    if case == "provisional":
-        document["provisional"] = True
-        index = _delivery_index("d-1", document)
-    elif case == "download_version":
+    if case == "download_version":
         index = {**index, "version": "d-2"}
     elif case == "download_status":
-        document["status"] = "completed_with_unresolved"
+        document["report.json"]["status"] = "completed_with_unresolved"
         index = _delivery_index("d-1", document)
     elif case == "job_id":
         job_id = "job-2"
         index = _delivery_index("d-1", document, job_id=job_id)
-    elif case == "index_job_id":
-        index = {**index, "job_id": "job-2"}
+    elif case == "manifest_job_id":
+        document["manifest.json"]["job_id"] = "job-2"
     elif case == "missing_index":
         index = None
     elif case == "missing_index_version":
         index = {key: value for key, value in index.items() if key != "version"}
     elif case == "digest":
-        index = {**index, "delivery_sha256": "0" * 64}
-    elif case == "size":
-        index = {**index, "result_size": int(index["result_size"]) + 1}
+        index = {**index, "manifest_sha256": "0" * 64}
     stub = _Stub(
         jobs=[_job("completed", available=True, first=FIRST_PREVIEW_AT, version="pv-1",
                    first_version="pv-1", index=index, job_id=job_id)],
@@ -1033,13 +943,13 @@ def test_inconsistent_official_delivery_is_not_scored_or_timed(
     assert report["scored"] == 0 and report["unscored"] == 1
     assert report["metrics"] is None
     assert report["timing"]["delivery_seconds"]["count"] == 0
-    assert report["preview_scored"] == 1
+    assert report["preview_scored"] == (0 if case == "job_id" else 1)
 
 
 def test_inconsistent_delivery_without_truth_is_not_timed(tmp_path: Path) -> None:
     _write_inputs(tmp_path)
     document = _download("d-1", "completed")
-    document["provisional"] = True
+    document["manifest.json"]["job_id"] = "job-2"
     index = _delivery_index("d-1", document)
     stub = _Stub(
         jobs=[_job("completed", available=True, first=FIRST_PREVIEW_AT, version="pv-1",
@@ -1059,7 +969,7 @@ def test_inconsistent_delivery_without_truth_is_not_timed(tmp_path: Path) -> Non
     assert report["timing"]["delivery_seconds"]["count"] == 0
 
 
-def test_minimal_published_index_without_digest_and_size_still_scores(tmp_path: Path) -> None:
+def test_missing_manifest_digest_prevents_scoring(tmp_path: Path) -> None:
     _write_inputs(tmp_path)
     _write_json(tmp_path / "truth.json", TRUTH)
     delivery = _download("d-1", "completed")
@@ -1073,11 +983,11 @@ def test_minimal_published_index_without_digest_and_size_still_scores(tmp_path: 
     report = _run(stub, {"booklets": [_booklet(tmp_path)]}, tmp_path)
 
     item = report["results"][0]
-    assert item["delivery"]["metrics_status"] == "scored"
-    assert item["delivery"]["valid"] is True
-    assert report["valid_deliveries"] == 1
-    assert report["delivery_consistency_failures"] == 0
-    assert report["timing"]["delivery_seconds"]["count"] == 1
+    assert item["delivery"]["metrics_status"] == "delivery_inconsistent"
+    assert not item["delivery"]["valid"]
+    assert report["valid_deliveries"] == 0
+    assert report["delivery_consistency_failures"] == 1
+    assert report["timing"]["delivery_seconds"]["count"] == 0
 
 
 def test_evaluation_timeout_is_recorded_without_scoring(tmp_path: Path) -> None:
@@ -1174,6 +1084,7 @@ def test_delivery_timing_stops_at_http_download_before_local_scoring(
         return stub(request)
 
     monkeypatch.setattr(evaluation, "_score", slow_score)
+    monkeypatch.setattr(evaluation, "read_bundle", _scoring_snapshot)
     client = httpx.Client(base_url="http://test", transport=httpx.MockTransport(transport))
     try:
         report = evaluation.run_evaluation(
@@ -1709,15 +1620,45 @@ class _FakeQueue:
 
 
 class _ApiStorage:
-    def __init__(self) -> None:
+    def __init__(self, root) -> None:
+        from test_electrical_batch import _two_route_task
+        self.task = _two_route_task(root)
         self.inputs: dict[str, dict[str, bytes]] = {}
         self.preview_calls: list[tuple[int | None, int | None]] = []
         self.preview_downloads: list[str] = []
         self.delivery_downloads: list[str] = []
 
-    def put_inputs(self, job_id: str, files: dict[str, bytes]) -> dict[str, str]:
+    def put_inputs(self, job_id, files, *, contract):
+        from pv_topology import tools
+        from pv_topology.contracts.bundle import build_bundle
+        from pv_topology.contracts.station import compile_station
+        from test_electrical_batch import _batch
+
         self.inputs[job_id] = dict(files)
+        store, task, ref, routes = self.task
+        assert files["main.pdf"] == (store.root / "book.pdf").read_bytes()
+        tools.extract(store, task, {"corrections": [_batch(ref, routes)]})
+        data = {key: store.read_artifact(task, key) for key in ("topology", "manifest", "issues", "result")}
+        contract = {**contract, "files": {"main.pdf": dict(
+            filename=contract["filenames"]["main.pdf"], object_key="main.pdf",
+            size=len(files["main.pdf"]), content_type="application/pdf",
+            sha256=hashlib.sha256(files["main.pdf"]).hexdigest())}}
+        data.update(scope=store.read_artifact(task, "units"), settings={},
+                    input_hashes={"main": contract["files"]["main.pdf"]["sha256"]},
+                    status=data["result"]["status"])
+        self.bundles = {}
+        for preview in (True, False):
+            snapshot = compile_station(job_id, data, contract, preview=preview)
+            self.bundles[preview] = build_bundle(job_id, snapshot, contract["created_at"])
+        self.snapshot = snapshot
         return {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+
+    def index(self, preview):
+        from pv_topology.contracts.drawing import encode
+
+        manifest = self.bundles[preview]["manifest.json"]
+        return {"schema_version": "2.0", "version": manifest["version"], "content_type": "application/json",
+                "sha256": hashlib.sha256(encode(manifest)).hexdigest()}
 
     def delete_inputs(self, job_id: str) -> None:
         self.inputs.pop(job_id, None)
@@ -1727,58 +1668,16 @@ class _ApiStorage:
         self.preview_calls.append((page, page_size))
         page = 1 if page is None else page
         page_size = 50 if page_size is None else page_size
-        topology = PREDICTION_TWO
-        total = len(topology["strings"])
-        pages = (total + page_size - 1) // page_size
-        start = (page - 1) * page_size
-        strings = topology["strings"][start:start + page_size]
-        string_ids = {item["string_id"] for item in strings}
-        module_ids = {member for item in strings for member in item["member_ids"]}
-        records = [
-            {
-                "ordinal": start + offset,
-                "string_id": item["string_id"],
-                "string": item,
-                "connection": next(
-                    row for row in topology["electrical_topology"]["string_connections"]
-                    if row["string_id"] == item["string_id"]
-                ),
-            }
-            for offset, item in enumerate(strings)
-        ]
-        return {
-            "schema_version": 1,
-            "job_id": job_id,
-            "version": index["version"],
-            "provisional": True,
-            "status": "completed",
-            "working_status": "completed",
-            "page": page,
-            "page_size": page_size,
-            "total": total,
-            "pages": pages,
-            "has_more": page < pages,
-            "records": records,
-            "items": records,
-            "topology": {
-                "modules": {key: value for key, value in topology["modules"].items() if key in module_ids},
-                "strings": strings,
-                "electrical_topology": {
-                    "string_connections": [
-                        row for row in topology["electrical_topology"]["string_connections"]
-                        if row["string_id"] in string_ids
-                    ],
-                },
-            },
-        }
+        return {"schema_version": "2.0", "job_id": job_id, "version": index["version"], "preview": True,
+                **self.snapshot.strings(page, page_size)}
 
     def download_preview(self, job_id: str, index: dict[str, Any]) -> bytes:
         self.preview_downloads.append(job_id)
-        return json.dumps(_download("pv-1", "completed", PREDICTION_TWO)).encode("utf-8")
+        return _json_bytes(self.bundles[True])
 
     def download(self, job_id: str, index: dict[str, Any]) -> bytes:
         self.delivery_downloads.append(job_id)
-        return _json_bytes(_download("d-1", "completed", PREDICTION_TWO))
+        return _json_bytes(self.bundles[False])
 
 
 def test_asgi_api_lifecycle_with_testclient_and_paginated_preview(tmp_path: Path) -> None:
@@ -1793,8 +1692,10 @@ def test_asgi_api_lifecycle_with_testclient_and_paginated_preview(tmp_path: Path
     from pv_service.database import Repository
     from pv_service.settings import ServiceSettings
 
-    _write_inputs(tmp_path)
-    _write_json(tmp_path / "truth.json", TRUTH_TWO)
+    truth = {"modules": [{"id": str(i), "center": center} for i, center in
+                         enumerate([[42, 45], [70, 45], [42, 75], [70, 75]])],
+             "strings": [{"id": "Q1-01", "module_ids": ["0", "1"]},
+                         {"id": "Q1-02", "module_ids": ["2", "3"]}]}
     settings = ServiceSettings(
         _env_file=None,
         database_url=f"sqlite:///{tmp_path / 'service.db'}",
@@ -1809,10 +1710,10 @@ def test_asgi_api_lifecycle_with_testclient_and_paginated_preview(tmp_path: Path
         api_tokens={"evaluator": TOKEN},
     )
     repo = Repository(settings)
-    storage = _ApiStorage()
+    storage = _ApiStorage(tmp_path)
     queue = _FakeQueue()
     app = create_app(settings, repository=repo, storage=storage, enqueue=queue)
-    manifest = {"booklets": [_booklet(tmp_path, name="asgi-book")]}
+    manifest = {"booklets": [_booklet(tmp_path, name="asgi-book", source="book.pdf", references=[], truth=truth)]}
 
     with TestClient(app) as client:
         state: dict[str, Any] = {"phase": 0}
@@ -1828,28 +1729,19 @@ def test_asgi_api_lifecycle_with_testclient_and_paginated_preview(tmp_path: Path
                 assert job is not None
                 first = (datetime.fromisoformat(job["created_at"]) + timedelta(seconds=90)).isoformat()
                 assert repo.claim(job_id, "attempt-1")
-                preview_index = {
-                    "version": "pv-1",
-                    "filename": f"{job_id}-preview.json",
-                    "content_type": "application/json",
-                }
+                preview_index = storage.index(True)
                 preview_state = {
-                    "available": True, "first_available_at": first, "version": "pv-1", "index": preview_index,
+                    "available": True, "first_available_at": first, "first_version": preview_index["version"],
+                    "version": preview_index["version"], "index": preview_index,
                 }
                 assert repo.progress(job_id, "attempt-1", "running", {"preview": preview_state})
                 state["preview"] = preview_state
                 state["phase"] = 1
             elif state["phase"] == 1:
-                delivery_index = {
-                    **_delivery_index(
-                        "d-1", _download("d-1", "completed", PREDICTION_TWO), job_id=job_id,
-                    ),
-                    "filename": f"{job_id}-d-1.json",
-                    "content_type": "application/json",
-                }
+                delivery_index = storage.index(False)
                 assert repo.finish(
                     job_id, "attempt-1", "completed",
-                    {"version": "d-1", "preview": state["preview"]}, index=delivery_index,
+                    {"version": storage.index(False)["version"], "preview": state["preview"]}, index=delivery_index,
                 )
                 state["phase"] = 2
 
@@ -1858,7 +1750,8 @@ def test_asgi_api_lifecycle_with_testclient_and_paginated_preview(tmp_path: Path
             poll_interval=1.0, timeout_seconds=30.0, sleep=advance,
         )
 
-    expected_metrics = evaluate_topology(PREDICTION_TWO, TRUTH_TWO)
+    expected_metrics = evaluate_topology(storage.snapshot.topology, truth)
+    assert expected_metrics["strings"]["member_exact"] == 2
     assert state["phase"] == 2
     assert report["booklets"] == 1 and report["finished"] == 1
     assert report["scored"] == 1 and report["preview_scored"] == 1
@@ -1869,12 +1762,12 @@ def test_asgi_api_lifecycle_with_testclient_and_paginated_preview(tmp_path: Path
     assert item["preview"]["available"] is True
     assert item["preview"]["page_status"] == 200
     assert item["preview"]["download_status"] == 200
-    assert item["preview"]["version"] == "pv-1"
+    assert item["preview"]["version"] == storage.index(True)["version"]
     assert item["preview"]["seconds"] == 90.0
     assert item["preview"]["timing_source"] == "server_timestamps"
     assert item["preview"]["metrics"] == expected_metrics
     assert item["delivery"]["status"] == "completed"
-    assert item["delivery"]["version"] == "d-1"
+    assert item["delivery"]["version"] == storage.index(False)["version"]
     assert item["delivery"]["download_status"] == 200
     assert item["delivery"]["metrics"] == expected_metrics
     assert item["delivery"]["valid"] is True

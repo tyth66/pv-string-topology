@@ -66,6 +66,20 @@ class ProjectPermission(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
 
 
+class RecoveryPoint(Base):
+    __tablename__ = "job_recovery_points"
+
+    job_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    digest: Mapped[str] = mapped_column(String(64), nullable=False)
+
+
+class CallBudget(Base):
+    __tablename__ = "job_call_budgets"
+
+    job_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    role_calls: Mapped[dict] = mapped_column(JSON, nullable=False)
+
+
 class Job(Base):
     __tablename__ = "jobs"
 
@@ -241,6 +255,42 @@ class Repository:
                 job = session.get(Job, job_id)
                 return self._job_dict(job) if job is not None else None
 
+    def recovery_point(self, job_id):
+        with self._guard(), Session(self.engine) as session:
+            return session.scalar(select(RecoveryPoint.digest).where(RecoveryPoint.job_id == job_id))
+
+    def commit_recovery(self, job_id, attempt, previous, digest):
+        with self._guard(), Session(self.engine) as session, session.begin():
+            job = session.get(Job, job_id, with_for_update=True)
+            if not job or job.attempt != attempt or job.status in TERMINAL_STATUSES:
+                return False
+            point = session.get(RecoveryPoint, job_id, with_for_update=True)
+            if (point.digest if point else None) != previous:
+                return False
+            if point:
+                point.digest = digest
+            else:
+                session.add(RecoveryPoint(job_id=job_id, digest=digest))
+            return True
+
+    def call_budget(self, job_id, attempt, previous, *, role=None, counter=None):
+        """Reconcile a restored snapshot or atomically reserve the next call."""
+        with self._guard(), Session(self.engine) as session, session.begin():
+            job = session.get(Job, job_id, with_for_update=True)
+            if not job or job.attempt != attempt or job.status in TERMINAL_STATUSES:
+                return None
+            ledger = session.get(CallBudget, job_id, with_for_update=True)
+            if ledger is None:
+                ledger = CallBudget(job_id=job_id, role_calls=previous)
+                session.add(ledger)
+            calls = {key: dict(values) for key, values in ledger.role_calls.items()}
+            if role is not None:
+                if calls != previous:
+                    raise RuntimeError("Concurrent task budget reservation")
+                calls[role][counter] += 1
+                ledger.role_calls = calls
+            return calls
+
     def abort_enqueue(self, job_id: str, owner: str, reason: str = "enqueue_failed") -> bool:
         """Fail only a never-claimed queued job after a broker publish error."""
         with self._guard(), Session(self.engine) as session:
@@ -285,6 +335,9 @@ class Repository:
             job = session.get(Job, job_id, with_for_update=True)
             if job and job.result_index and job.result_index["version"] == version:
                 job.progress = {**job.progress, "cleanup_pending": False}
+                point = session.get(RecoveryPoint, job_id)
+                if point:
+                    session.delete(point)
 
     def finish(
         self,
