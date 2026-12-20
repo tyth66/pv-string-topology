@@ -33,10 +33,14 @@ from .original_text import cad_text, check_access, check_label, pdf_text
 from .reference_views import registered_captions, repeated_wiring
 
 
-def _chains(groups, *, joints=None):
+def _chains(groups, *, joints=None, blocked=()):
     for segments in groups.values():
         ends = [(path[0], path[-1]) for path, _ in segments]
-        for points, indices in endpoint_chains(ends, 0):
+
+        def joinable(i, j):
+            return ends[i // 2][i % 2] not in blocked
+
+        for points, indices in endpoint_chains(ends, 0, joinable=joinable if blocked else None):
             widths = [segments[i][1] for i in indices]
             if points and joints is not None:
                 points = (join_strips([segments[i][0] for i in indices], 0)
@@ -50,7 +54,7 @@ def _chains(groups, *, joints=None):
                     yield LineString(segments[i][0])
 
 
-def _polyline_joints(turns, strokes, rectangles):
+def _polyline_joints(turns, strokes, rectangles, *, restrict=None):
     """Require one shared terminal cell with no third stroke at the junction."""
     opposite = defaultdict(list)
     for group in turns.values():
@@ -58,6 +62,8 @@ def _polyline_joints(turns, strokes, rectangles):
             opposite[path[0]].append(path[-1])
             opposite[path[-1]].append(path[0])
     shared = {pt for pt, ends in opposite.items() if len(ends) == 2}
+    if restrict is not None:
+        shared.intersection_update(restrict)
     shared.difference_update(pt for group in strokes.values() for pair, _ in group for pt in pair)
     if not shared:
         return set()
@@ -137,6 +143,7 @@ def _pdf_shapes(page, paths, *, bands=None, symbol_ink=()):
     matrix = page.rotation_matrix
     borders = defaultdict(set)
     axes, turns = defaultdict(list), defaultdict(list)
+    packed_ends, stroke_layers = set(), {}
     footprints, fills = {}, defaultdict(list)
     strips = list(triangle_strips(paths, footprints=footprints))
     layers = {mark["seqno"]: mark["layer"] for mark in paths if mark["type"] == "f"}
@@ -167,7 +174,7 @@ def _pdf_shapes(page, paths, *, bands=None, symbol_ink=()):
                 bands.append(dict(kind="annotation_leader", seqnos=[path["seqno"]], bbox=list(path["rect"] * matrix)))
             continue
         strokes = borders[path["color"], path["width"]]
-        points = []
+        parts, points = [], []
         for item in path["items"]:
             if item[0] in ("re", "qu"):
                 rect = (item[1] if item[0] == "re" else item[1].rect) * matrix
@@ -181,20 +188,31 @@ def _pdf_shapes(page, paths, *, bands=None, symbol_ink=()):
             if a[0] == b[0] or a[1] == b[1]:
                 strokes.add(tuple(sorted((a, b))))
             if points and a != points[-1]:
-                lines.append(LineString(points))
+                parts.append(points)
                 points = []
             if not points:
                 points.append(a)
             points.append(b)
         if points and not path["closePath"]:
-            if len(points) == 2 and path["dashes"] in ("[] 0", None):
-                axes["stroke", path["color"]].append((points, path["width"]))
-            elif (points[0] != points[-1] and path["dashes"] in ("[] 0", None)
+            parts.append(points)
+        for part in parts:
+            if len(part) == 2 and not path["closePath"] and path["dashes"] in ("[] 0", None):
+                axes[path["color"]].append((part, path["width"]))
+                if len(parts) > 1:
+                    packed_ends.update(part)
+                for point in part:
+                    if stroke_layers.setdefault(point, path["layer"]) != path["layer"]:
+                        stroke_layers[point] = None
+            elif (part is points and part[0] != part[-1] and path["dashes"] in ("[] 0", None)
                   and all(item[0] == "l" for item in path["items"])):
-                turns[path["color"], path["layer"]].append((points, path["width"]))
+                turns[path["color"], path["layer"]].append((part, path["width"]))
             else:
-                lines.append(LineString(points))
-    lines.extend(_chains(axes))
+                lines.append(LineString(part))
+    if packed_ends:
+        # Within a packed PDF path, each straight run needs a physical joint on the same layer.
+        shared = _polyline_joints(axes, turns, rectangles, restrict=packed_ends)
+        packed_ends -= {pt for pt in shared if stroke_layers[pt] is not None}
+    lines.extend(_chains(axes, blocked=packed_ends))
     for segments in fills.values():
         lines.extend(_filled_chains(segments))
     lines.extend(_ribbon_lines(paths, matrix))
@@ -318,7 +336,7 @@ def _original_observations(plan, cache):
             else:
                 build = lambda: _observe(path, [unit])[uid]
             observed[uid] = cache.compute("validation.original_paths", deps, build,
-                                          version=24 if ref.get("layout") else 34)
+                                          version=24 if ref.get("layout") else 35)
     return observed
 
 

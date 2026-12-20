@@ -39,6 +39,28 @@ def filled_strip(a, b, width=1, color="0 0 0"):
     return f"q {color} rg {p} m {q} l {r} l {p} l f {p} m {r} l {s} l {p} l f Q"
 
 
+@pytest.mark.parametrize("variant", ["join", "branch", "gap", "color", "width", "layer", "dashed", "outside"])
+@pytest.mark.parametrize("swap", [False, True])
+def test_disconnected_subpaths_can_meet_a_separate_stroke_in_one_module(variant, swap):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=120, height=100)
+        page.draw_line((0, 0), (1, 1))
+        x = 70 if variant == "outside" else 60
+        runs = [f"20 20 m {x} 20 l", "20 80 m 60 80 l"]
+        first = " ".join(runs[::-1] if swap else runs) + " S"
+        turn = f"{60.1 if variant == 'gap' else x} 20 m 60 40 l S"
+        commands = ["15 15 10 10 re S 35 15 10 10 re S 55 15 10 10 re S 55 35 10 10 re S",
+                    first, {"dashed": "[1 2] 0 d", "color": "1 0 0 RG", "width": "2 w"}.get(variant, ""), turn]
+        if variant == "branch":
+            commands.append("60 20 m 90 20 l S")
+        doc.update_stream(page.get_contents()[0], "\n".join(commands).encode())
+        marks = page.get_drawings()
+        if variant == "layer":
+            marks[-1]["layer"] = "different"
+        paths = _paths(*_pdf_shapes(page, marks))
+        assert any(len(r["outlines"]) == 4 for r in paths) == (variant == "join")
+
+
 @pytest.mark.parametrize("rotation", [0, 270])
 def test_overlapping_triangle_ink_bridges_quantized_corner_only(rotation):
     first = filled_strip((20, 20), (60, 20))
