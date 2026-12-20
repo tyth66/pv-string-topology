@@ -68,8 +68,41 @@ def _cell_marks(bounds, marks):
     return result
 
 
-def _line_marks(bounds, marks, layers):
+def _crosshair(bounds, marks, layers, short):
     x, y, u, v = bounds
+    if (x == u) == (y == v):
+        return
+    size = max(u - x, v - y)
+    if size > 1.1 * short:
+        return
+    cx, cy = (x + u) / 2, (y + v) / 2
+    for mark in marks:
+        if (mark["type"] != "s" or len(mark["items"]) != 2
+                or not all(item[0] == "l" for item in mark["items"])):
+            continue
+        arms = [(*map(min, zip(a, b)), *map(max, zip(a, b))) for _, a, b in mark["items"]]
+        if tuple(bounds) not in arms:
+            continue
+        arms.remove(tuple(bounds))
+        a, b, c, d = arms[0]
+        if ((x == u and b != d) or (y == v and a != c)
+                or abs(max(c - a, d - b) - size) > .12 * size
+                or max(abs((a+c)/2 - cx), abs((b+d)/2 - cy)) > .05 * size):
+            continue
+        for dot in marks:
+            if (dot["type"] != "s" or dot["stroke"] != mark["stroke"] or len(dot["items"]) < 24
+                    or layers[dot["seqno"]] != layers[mark["seqno"]]):
+                continue
+            a, b, c, d = dot["bbox_pt"]
+            if (.2 * size <= min(c-a, d-b) <= max(c-a, d-b) <= .6 * size
+                    and max(abs((a+c)/2 - cx), abs((b+d)/2 - cy)) <= .08 * size):
+                return [mark["seqno"], dot["seqno"]]
+
+
+def _line_marks(bounds, marks, layers, short):
+    x, y, u, v = bounds
+    if evidence := _crosshair(bounds, marks, layers, short):
+        return "crosshair", evidence
     for mark in marks:
         seq = mark["seqno"]
         layer = layers[seq].upper()
@@ -200,11 +233,12 @@ def mark_auxiliary(routes, original, drawings, rail_pairs):
             continue
         bounds = route["bbox"]
         marks_at_line = nearby(bounds, 0.1)
-        if proof := _line_marks(bounds, marks_at_line, layers):
+        row = route["outlines"]
+        short = min(min(u - x, v - y) for x, y, u, v in row)
+        if proof := _line_marks(bounds, marks_at_line, layers, short):
             kind, seqnos = proof
             route["auxiliary"] = dict(kind=kind, seqnos=seqnos)
             continue
-        row = route["outlines"]
         cells = [cell(tuple(b)) for b in row]
         for kind in cells[0]:
             if not all(kind in c for c in cells):

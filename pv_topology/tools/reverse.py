@@ -24,7 +24,7 @@ from .cad_details import detail_marks
 from .cad_devices import cad_inverters, observe_devices
 from .cad_paths import cad_auxiliary_locations, mark_cad_paths
 from .cross_page import check_cross_page, printed_rows
-from .line_outlines import annotation_leader, outlined_bands
+from .line_outlines import annotation_leader, outlined_bands, structural_lines
 from .system_links import note_devices, pdf_devices, symbol_devices
 from .path_geometry import adjacent_labels, label_binding, local_sequences
 from .original_text import cad_text, check_access, check_label, pdf_text
@@ -104,8 +104,12 @@ def _pdf_shapes(page, paths, *, bands=None, symbol_ink=()):
     excluded = {tuple(round(x, 2) for x in symbol[k]) for symbol in symbols for k in ("bbox", "inset")}
     if bands is not None:
         bands.extend(dict(symbol, kind="hatched_symbol") for symbol in symbols)
+    structure = list(structural_lines(paths, matrix))
+    if bands is not None:
+        bands.extend(structure)
+    structural_ink = {seq for item in structure for seq in item["seqnos"]}
     for index, path in enumerate(paths):
-        if path["type"] != "s" or path["seqno"] in symbol_ink:
+        if path["type"] != "s" or path["seqno"] in symbol_ink or path["seqno"] in structural_ink:
             continue
         if annotation_leader(paths, index):
             if bands is not None:
@@ -248,7 +252,7 @@ def _original_observations(plan, cache):
             else:
                 build = lambda: _observe(path, [unit])[uid]
             observed[uid] = cache.compute("validation.original_paths", deps, build,
-                                          version=21 if ref.get("layout") else 24)
+                                          version=21 if ref.get("layout") else 25)
     return observed
 
 

@@ -141,6 +141,33 @@ def test_cross_hatched_symbol_requires_nested_frame_and_cutout():
     assert (20.5, 40.5, 39.5, 79.5) not in rects
 
 
+@pytest.mark.parametrize("with_columns", [True, False])
+def test_structure_requires_column_supported_beams_and_leaves_electrical_strokes(with_columns):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=160, height=140)
+        beam, column, visible, wiring = [doc.add_ocg(s) for s in ("S_BEAM", "COLUMN", "可见线", "PV-WIRE")]
+        corners = [(20, 20), (100, 20), (100, 90), (20, 90)]
+        for x, y in corners:
+            if with_columns:
+                page.draw_rect((x-2, y-2, x+2, y+2), oc=column)
+        for a, b in pairwise(corners + [corners[0]]):
+            page.draw_line(a, b, oc=beam)
+        page.draw_line((15, 110), (115, 110), oc=beam)
+        page.draw_polyline([(20, 30), (35, 80), (45, 90)], oc=visible)
+        page.draw_polyline([(20, 32), (35, 82), (45, 90)], oc=visible)
+        page.draw_polyline([(20, 25), (60, 45), (80, 90)], oc=visible)
+        page.draw_polyline([(20, 35), (50, 80), (65, 90)], oc=wiring)
+        page.draw_polyline([(20, 40), (50, 80), (60, 85)], oc=visible)
+        bands = []
+        _, lines = _pdf_shapes(page, page.get_drawings(), bands=bands)
+        assert sorted(b["kind"] for b in bands) == (["structural_beam"] * 4 + ["structural_brace"] * 2
+                                                   if with_columns else [])
+        assert any(line.bounds == (15, 110, 115, 110) for line in lines)
+        assert any(line.bounds == (20, 25, 80, 90) for line in lines)
+        assert any(line.bounds == (20, 35, 65, 90) for line in lines)
+        assert any(line.bounds == (20, 40, 60, 85) for line in lines)
+
+
 def test_leader_needs_marker_and_aligned_glyphs_on_its_own_layer():
     from pv_topology.tools.line_outlines import annotation_leader
 

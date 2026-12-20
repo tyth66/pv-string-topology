@@ -8,6 +8,33 @@ from pv_topology.tools.reverse import _observe
 from test_original_acceptance import booklet, wiring_config
 
 
+@pytest.mark.parametrize("mark", ["complete", "empty", "off_center", "long_wire", "oversized", "other_layer"])
+def test_crosshair_requires_original_dot_and_two_short_centered_arms(tmp_path, mark):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=120, height=100)
+        for y in (30, 50):
+            page.draw_rect((35, y, 75, y + 20), width=.3)
+        drawing = page.new_shape()
+        radius = 15 if mark == "oversized" else 10
+        drawing.draw_line((55 - radius, 50), (55 + radius, 50))
+        drawing.draw_line((55, 20 if mark == "long_wire" else 50 - radius), (55, 50 + radius))
+        drawing.finish(closePath=False)
+        drawing.commit()
+        if mark != "empty":
+            dot = page.new_shape()
+            for i in range(25):
+                x = (44 if mark == "off_center" else 52) + i / 4
+                dot.draw_line((x, 47), (x + .1, 53))
+            dot.finish(closePath=False, oc=doc.add_ocg("OTHER") if mark == "other_layer" else 0)
+            dot.commit()
+        doc.save(tmp_path / "cross.pdf")
+    unit = dict(unit_id="P1", source_ref=dict(page=1))
+    routes = _observe(tmp_path / "cross.pdf", [unit])["P1"]["paths"]
+    assert routes
+    tagged = [p for p in routes if p.get("auxiliary", {}).get("kind") == "crosshair"]
+    assert len(tagged) == int(mark == "complete")
+
+
 def test_table_grid_is_not_an_omitted_wiring_diagram(tmp_path):
     with pymupdf.open() as doc:
         page = doc.new_page(width=220, height=200)

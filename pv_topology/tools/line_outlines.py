@@ -2,6 +2,94 @@
 
 from collections import defaultdict
 from math import dist
+import re
+
+from shapely import LineString, MultiPoint, Point, STRtree, box
+
+
+def structural_lines(drawings, matrix):
+    """Identify the connected beam grid supported by column footprints on the original sheet."""
+    columns, beams, braces = defaultdict(list), defaultdict(list), defaultdict(list)
+    for mark in drawings:
+        if not mark["layer"] or not mark["items"] or mark["type"] not in ("s", "fs"):
+            continue
+        layer = mark["layer"].upper()
+        tokens = set(re.split(r"[^A-Z]+", layer))
+        items = mark["items"]
+        color = mark["color"]
+        if "柱" in layer or tokens & {"COLU", "COLUMN"}:
+            rect = mark["rect"]
+            if (rect.width and rect.height and max(rect.width, rect.height) <= 3 * min(rect.width, rect.height)
+                    and (items[0][0] in ("re", "qu") or (mark["type"] == "fs" and len(items) == 24))):
+                columns[color].append(mark)
+        if mark["type"] != "s" or any(op[0] != "l" for op in items):
+            continue
+        style = color, mark["width"]
+        if len(items) == 1 and ("梁" in layer or tokens & {"BEAM", "GIRDER"}):
+            beams[style].append(mark)
+        elif (len(items) == 2 and items[0][2] == items[1][1]
+              and layer in {"可见线", "VISIBLE", "BRACE", "支撑"}):
+            braces[style].append(mark)
+
+    for style, strokes in beams.items():
+        color, width = style
+        supports = columns[color]
+        if len(supports) < 3:
+            continue
+        seats = STRtree([box(*c["rect"]) for c in supports])
+        lines = [LineString(s["items"][0][1:]) for s in strokes]
+        tree = STRtree(lines)
+        neighbours, contacts = defaultdict(set), defaultdict(set)
+        at_column = defaultdict(set)
+        for i, line in enumerate(lines):
+            ends = [Point(p) for p in line.coords]
+            links = [set(tree.query(pt, predicate="dwithin", distance=width)) - {i} for pt in ends]
+            columns_at = [seats.query(pt, predicate="dwithin", distance=width) for pt in ends]
+            if any(not group and not cols.size for group, cols in zip(links, columns_at)):
+                continue
+            neighbours[i].update(*links)
+            contacts[i].update(*columns_at)
+            for column in contacts[i]:
+                at_column[column].add(i)
+        # Incident beams need not touch one another inside a column footprint.
+        for i, linked in neighbours.items():
+            for j in linked:
+                if j in neighbours:
+                    neighbours[j].add(i)
+        remaining = set(neighbours)
+        while remaining:
+            group, stack = set(), [remaining.pop()]
+            while stack:
+                i = stack.pop()
+                group.add(i)
+                adjacent = neighbours[i].copy()
+                for column in contacts[i]:
+                    adjacent.update(at_column[column])
+                adjacent.intersection_update(remaining)
+                remaining.difference_update(adjacent)
+                stack.extend(adjacent)
+            hits = set().union(*(contacts[i] for i in group))
+            if len(hits) < 3 or not MultiPoint([seats.geometries[i].centroid for i in hits]).convex_hull.area:
+                continue
+            proof = [supports[i]["seqno"] for i in sorted(hits)]
+            for i in sorted(group):
+                stroke = strokes[i]
+                yield dict(kind="structural_beam", seqnos=[stroke["seqno"]],
+                           bbox=list(stroke["rect"] * matrix), column_seqnos=proof)
+            connected = []
+            for brace in braces[style]:
+                ends = brace["items"][0][1], brace["items"][1][2]
+                if all(group.intersection(tree.query(Point(pt), predicate="dwithin", distance=width)) for pt in ends):
+                    vector = tuple(b[j] - a[j] for _, a, b in brace["items"] for j in (0, 1))
+                    connected.append((brace, vector))
+            # A visible-line layer can also carry wires. Require a second, translated support.
+            for brace, vector in connected:
+                tolerance = .1 * max(map(abs, vector))
+                peer = next((p for p, v in connected if p["layer"] == brace["layer"] and p["rect"] != brace["rect"]
+                             and dist(v, vector) <= tolerance), None)
+                if peer:
+                    yield dict(kind="structural_brace", seqnos=[brace["seqno"]],
+                               bbox=list(brace["rect"] * matrix), column_seqnos=proof, peer_seqno=peer["seqno"])
 
 
 def _legend_swatches(drawings, matrix):
