@@ -264,7 +264,7 @@ def test_cad_wiring_cache_invalidates_old_unstructured_binding_only(tmp_path):
     access_layout_geometry = {key: value for key, value in access_layout.items()
                               if key not in ("physical_id", "transform", "reason")}
     assert region_settings(drawing, access_layout, {}, "digest")[0] == fingerprint(
-        ["digest", access_layout_geometry, {"semantic_profile": DEFAULT_PROFILE.as_dict()}, "access-table-source-v5"])
+        ["digest", access_layout_geometry, {"semantic_profile": DEFAULT_PROFILE.as_dict()}, "access-table-source-v6"])
 
 
 @pytest.mark.parametrize("version", [7, 9, 10, 11, 12])

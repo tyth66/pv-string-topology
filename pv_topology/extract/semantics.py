@@ -202,6 +202,8 @@ def string_id_for(text: str, group: str | None = None, profile: SemanticProfile 
 
 def is_device_value(text: str, profile: SemanticProfile | None = None) -> bool:
     value = normalize("NFKC", str(text)).strip()
+    if is_named_mppt_value(value, profile) or cad_mppt(value, profile) is not None:
+        return False
     return bool(re.fullmatch(r"(?i)(?:\d+#?)?[a-z]{1,8}[-_# ]?\d{1,4}", value)) and header_field(value, profile) is None
 
 

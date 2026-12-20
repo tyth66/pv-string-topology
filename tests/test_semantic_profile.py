@@ -3,7 +3,7 @@ import pymupdf
 
 from pv_topology.extract.access.dxf_tables import extract_tables
 from pv_topology.extract.discovery import pdf_candidates
-from pv_topology.extract.semantics import SemanticProfile
+from pv_topology.extract.semantics import SemanticProfile, is_device_value
 from pv_topology.tools.cad_access import observe_grids
 
 
@@ -19,6 +19,14 @@ def _table_document():
     layout.add_text("INV1-01", dxfattribs={"layer": "grid", "insert": (14, 15)})
     layout.add_text("12 modules per string", dxfattribs={"layer": "counts", "insert": (18, 15)})
     return layout
+
+
+def test_port_names_are_not_promoted_to_inverter_values():
+    assert is_device_value("INV1")
+    assert not is_device_value("MPPT1")
+    assert not is_device_value("PORT2")
+    profile = SemanticProfile.from_mapping({"cad_mppt_patterns": [r"(?ix)^tracker\s*([0-9]+)$"]})
+    assert not is_device_value("Tracker1", profile)
 
 
 def test_non_default_cad_vocabulary_is_a_profile_change():

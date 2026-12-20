@@ -158,7 +158,7 @@ def test_region_settings_use_current_keys_and_add_drawing_digest_when_distinct(t
     access_layout_geometry = {key: value for key, value in access_layout.items()
                               if key not in ("physical_id", "transform", "reason")}
     assert region_settings(cad, access_layout, {}, "digest")[0] == fingerprint(
-        ["digest", access_layout_geometry, {"semantic_profile": DEFAULT_PROFILE.as_dict()}, "access-table-source-v5"])
+        ["digest", access_layout_geometry, {"semantic_profile": DEFAULT_PROFILE.as_dict()}, "access-table-source-v6"])
 
     converted = tmp_path / "converted.pdf"
     converted.write_bytes(b"first")

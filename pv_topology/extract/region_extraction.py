@@ -587,7 +587,7 @@ def region_settings(drawing, region, config, digest, *, drawing_digest=None):
                 settings["glyph_chars"] = {region["region_id"]: glyph_chars[region["region_id"]]}
     geometry = {key: value for key, value in region.items() if key not in ("physical_id", "transform", "reason")}
     if region["role"] == "access" and "page" not in region:
-        cache_scope = "access-table-source-v5"
+        cache_scope = "access-table-source-v6"
     elif region["role"] == "wiring":
         cache_scope = ("pdf-regional-calibration-v13" if drawing.suffix.lower() == ".pdf"
                        else "cad-regional-calibration-v9")
