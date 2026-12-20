@@ -96,6 +96,12 @@ class PdfLineworkTests(unittest.TestCase):
         retained = [s for r in result["candidates"] + result["unresolved"] for s in r["seqnos"]]
         self.assertCountEqual(retained, [3, 4])
 
+    def test_unresolved_filled_path_keeps_local_geometry_bounds(self):
+        paths = [path(1, "fs", strip((10, 10), (20, 10)) + strip((20, 10), (10, 10)))]
+        result = recover(paths, "filled-stroked-ribbons", ribbon_join_tolerance=.25)
+        issue, = result["unresolved"]
+        self.assertEqual(issue["bbox_pt"], [10.0, 9.5, 20.0, 10.5])
+
     def prepared_return_leg(self, panel_boxes, points):
         paths = [{"seqno": i, "type": "s", "items": [["re", rect]], "bbox_pt": rect,
                   "stroke": [0, 0, 0], "fill": None} for i, rect in enumerate(panel_boxes, 1)]

@@ -290,6 +290,9 @@ def prepare_region(page, source, region, x_offset, atlas, glyph_tolerance, multi
     axes = extract({"source": source, "coordinate_frame": "pdf_display_pt", "pages": [page]},
                    argparse.Namespace(bounds=bounds, **cable))
     for issue in axes["unresolved"]:
+        source_ref = dict(issue)
+        if "bbox" not in source_ref and source_ref.get("bbox_pt") is not None:
+            source_ref["bbox"] = list(source_ref["bbox_pt"])
         if issue.get("reason") == "clipped_by_bounds":
             issues.append({
                 "reason": "clipped_by_bounds",
@@ -298,10 +301,10 @@ def prepare_region(page, source, region, x_offset, atlas, glyph_tolerance, multi
                     f"{[round(value, 1) for value in bounds]} and is clipped; its bbox_pt "
                     f"{[round(value, 1) for value in issue['bbox_pt']]} extends past them. "
                     "Widen the region to cover that bbox and re-extract."),
-                "source_ref": issue,
+                "source_ref": source_ref,
             })
         else:
-            issues.append({"description": f"Page {number} cable axis requires review.", "source_ref": issue})
+            issues.append({"description": f"Page {number} cable axis requires review.", "source_ref": source_ref})
     if not axes["candidates"]:
         issues.append({"description": f"Page {number} has no cable candidates in the calibrated crop.",
                        "source_ref": {"page": number}})
@@ -334,6 +337,9 @@ def prepare_region(page, source, region, x_offset, atlas, glyph_tolerance, multi
                "seqnos": candidate["seqnos"], "coordinate_frame": "pdf_display_pt"}
         if "path_items" in candidate:
             ref["path_items"] = candidate["path_items"]
+        if candidate.get("points_pt"):
+            xs, ys = zip(*candidate["points_pt"])
+            ref["bbox"] = [min(xs), min(ys), max(xs), max(ys)]
         if not hits:
             issues.append({"description": f"Page {number} cable axis has no component interior crossings.",
                            "source_ref": ref, "points_pt": candidate["points_pt"]})

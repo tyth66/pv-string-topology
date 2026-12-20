@@ -243,6 +243,14 @@ def triangle_chains(strips, width_range, min_span, join_tolerance):
             yield fill, seqnos if path else sorted(seqnos), path, "self_intersection" if path else "endpoint_branch_or_loop"
 
 
+def _seqno_bbox(paths, seqnos):
+    boxes = [path["bbox_pt"] for path in paths if path["seqno"] in seqnos]
+    if not boxes:
+        return None
+    return [min(item[0] for item in boxes), min(item[1] for item in boxes),
+            max(item[2] for item in boxes), max(item[3] for item in boxes)]
+
+
 def triangle_width_bands(page, bounds, cable):
     """Build bounded trial ranges from repeated, measurable strips of the calibrated colors."""
     fills = [tuple(fill) for fill in cable["fill"]]
@@ -321,7 +329,7 @@ def stroke_axes(page, args):
                 continue
             line = LineString(points)
             if line.is_ring or not line.is_simple:
-                unresolved.append({**item, "reason": "closed_or_self_intersecting_stroke"})
+                unresolved.append({**item, "reason": "closed_or_self_intersecting_stroke", "bbox_pt": [a, b, c, d]})
                 continue
             axis = tuple(tuple(round(value, 3) for value in point) for point in points)
             _, refs = groups[color, round(width, 3)].setdefault(min(axis, axis[::-1]), (points, []))
@@ -337,7 +345,8 @@ def stroke_axes(page, args):
             if points and LineString(points).is_simple:
                 candidates.append({**item, "points_pt": points})
             else:
-                unresolved.append({**item, "reason": "ambiguous_stroke_connection"})
+                unresolved.append({**item, "reason": "ambiguous_stroke_connection",
+                                   "bbox_pt": _seqno_bbox(page["paths"], item["seqnos"])})
     return candidates, unresolved
 
 
@@ -380,7 +389,8 @@ def extract(data, args):
     for fill, seqnos, points, reason in recover(paths, args):
         item = {"page": page["page"], "seqnos": seqnos, "fill": fill}
         if points is None or len(set(points)) < 2 or not LineString(points).is_simple:
-            unresolved.append({**item, "reason": reason if points is None else "self_intersection"})
+            unresolved.append({**item, "reason": reason if points is None else "self_intersection",
+                               "bbox_pt": _seqno_bbox(paths, seqnos)})
         else:
             candidates.append({**item, "points_pt": points})
     return {
