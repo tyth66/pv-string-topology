@@ -281,10 +281,45 @@ def _hard_issue_signatures(artifacts):
     return result
 
 
-def _connections_preserved(before, after, allowed):
-    """Route-order repairs must not alter electrical assignment at all."""
-    if before != after:
-        return "string electrical connection changed"
+def _connections_preserved(before, after, compensated):
+    """A completed path may unlock its own printed legend on an already linked inverter."""
+    original, revised = _connection_signature(before), _connection_signature(after)
+    if original == revised:
+        return None
+    error = "string electrical connection changed"
+    if not compensated or original.keys() != revised.keys():
+        return error
+    old_rows = {s["string_uid"]: s for s in before["strings"]}
+    new_rows = {s["string_uid"]: s for s in after["strings"]}
+    old_links = {row["string_uid"]: row for row in before["connection_observations"]}
+    links = {row["string_uid"]: row for row in after["connection_observations"]}
+    for key, old in original.items():
+        new = revised[key]
+        if old == new:
+            continue
+        if (key not in compensated or old_links[key]["inverter_basis"] != "inverter_unresolved"
+                or old["mppt"] != new["mppt"] or old["terminal"] != new["terminal"]
+                or old["inverter"] != dict(status="unresolved", target_uid=None, observed_code=None, candidates=[])):
+            return error
+        previous, string, link = old_rows[key], new_rows[key], links[key]
+        parent = new["inverter"]
+        code = parent["observed_code"]
+        proof = link.get("inverter_source_ref")
+        if (parent["status"] != "confirmed" or not parent["target_uid"] or parent["candidates"]
+                or link["inverter_basis"] != "wiring_label_legend" or not code or code != link["inverter_id"]
+                or not proof or not proof.get("seqnos") or proof["unit_id"] != string["source_ref"]["unit_id"]
+                or code != string["group_id"] or code != previous["group_id"]
+                or string["label_text"] != previous["label_text"] or string["source_ref"] != previous["source_ref"]
+                or string["membership_reverse_status"] != "supported" or string["label_binding_status"] != "supported"):
+            return error
+        paths = [item["observed_order"] for item in before["unresolved"]
+                 if item["type"] == "original_path_membership" and item["string_id"] == string["string_id"]]
+        if len(paths) != 1 or not set(previous["member_ids"]) < set(paths[0]) == set(string["member_ids"]):
+            return error
+        if not any(peer["inverter_basis"] == "wiring_label_legend" and peer["inverter_id"] == code
+                   and peer.get("inverter_source_ref") == proof and original[peer["string_uid"]]["inverter"] == parent
+                   for peer in before["connection_observations"]):
+            return error
     return None
 
 
@@ -821,13 +856,15 @@ def admissible(base, candidate, candidate_spec, *, base_topology=None):
     if not station_topology_complete(candidate_topology):
         return False, "candidate station relations incomplete", before, after
     allowed = _allowed_strings(base, candidate_spec)
-    splice_allowed, label_allowed, access_allowed = set(), set(), set()
+    splice_allowed, label_allowed, access_allowed, compensated = set(), set(), set(), set()
     for component in components:
         if not isinstance(component, dict):
             continue
         component_allowed = _allowed_strings(base, {"targets": component.get("targets") or []})
         if component.get("rule") in (ROUTE_SPLICE_RULE, MODULE_COMPENSATION_RULE):
             splice_allowed |= component_allowed
+            if component.get("rule") == MODULE_COMPENSATION_RULE:
+                compensated |= component_allowed
         elif component.get("rule") in (LABEL_REMATCH_RULE, CAD_LABEL_RULE):
             label_allowed |= component_allowed
         elif component.get("rule") == ACCESS_COLUMN_RULE:
@@ -873,8 +910,7 @@ def admissible(base, candidate, candidate_spec, *, base_topology=None):
         if rule == CAD_LABEL_RULE:
             connection_problem = _grid_connection_problem(base, candidate, baseline_topology, candidate_topology, allowed)
         else:
-            connection_problem = _connections_preserved(
-                _connection_signature(baseline_topology), _connection_signature(candidate_topology), allowed)
+            connection_problem = _connections_preserved(baseline_topology, candidate_topology, compensated)
         if connection_problem:
             return False, connection_problem, before, after
     series_allowed = set(allowed) - access_allowed if has_access else set(allowed)
@@ -1403,8 +1439,11 @@ def attempt_key(plan, candidate):
         "corrections": candidate.get("corrections"),
     }
     # Retry old policy failures without changing repair IDs or overriding explicit rejections.
-    if any(c["rule"] == LOCAL_MEMBERSHIP_RULE for c in candidate.get("components") or [candidate]):
+    rules = {c["rule"] for c in candidate.get("components") or [candidate]}
+    if LOCAL_MEMBERSHIP_RULE in rules:
         payload["membership_acceptance"] = 2
+    if MODULE_COMPENSATION_RULE in rules:
+        payload["compensation_acceptance"] = 2
     return "at_" + digest(payload)[:24]
 
 

@@ -64,3 +64,70 @@ def test_inverter_assignment_requires_printed_key_leaders_and_verified_path(case
         assert link["inverter_id"] == "PV8" and issues[0]["type"] == "original_access_conflict"
     else:
         assert link["inverter_id"] is None
+
+
+def test_legend_inverter_identity_uses_the_key_and_code_across_newly_verified_strings():
+    from pv_topology.contracts.devices import build_devices
+    from pv_topology.contracts.drawing import Drawing
+
+    ref = dict(unit_id="P1", page=1, bbox=[10, 10, 20, 20])
+    legend = dict(ref, bbox=[1, 2, 3, 4], seqnos=[5, 6])
+    scope = dict(units=[dict(unit_id="P1", source_ref=ref, signals={"bounds": [0, 0, 100, 100]})], decisions={})
+
+    def devices(first):
+        manifest = {"source": {}}
+        drawing = Drawing("job", None, scope, manifest)
+        work = dict(connection_observations=[], system_inverters=[
+            dict(inverter_id=code, source_refs=[label, legend], legend_strings=[code + "S1"])
+            for code, label in (("A", first), ("B", dict(ref, bbox=[50, 50, 60, 60])))])
+        result, _ = build_devices(work, manifest, {}, drawing, lambda *args: None, {})
+        return {device["code"]: device["uid"] for device in result["inverters"]}
+
+    original = devices(ref)
+    assert original["A"] != original["B"]
+    assert original == devices(dict(ref, bbox=[30, 30, 40, 40]))
+
+
+@pytest.mark.parametrize("variant", ["supported", "no_target", "unknown_label", "changed_legend", "no_peer",
+                                      "other_group", "other_port", "old_candidate", "other_members", "other_parent"])
+def test_only_original_compensation_can_confirm_the_existing_legend_inverter(variant):
+    from copy import deepcopy
+    from pv_topology.workflow.repair import _connections_preserved
+
+    legend = dict(unit_id="P1", page=1, bbox=[1, 2, 3, 4], seqnos=[5, 6])
+    connection = dict(status="confirmed", target_uid="inv", observed_code="A", candidates=[])
+    empty = dict(status="unresolved", target_uid=None, observed_code=None, candidates=[])
+    peer = dict(string_uid="anchor", inverter_basis="wiring_label_legend", inverter_id="A",
+                inverter_source_ref=legend, inverter_status="confirmed")
+    row = dict(string_uid="target", string_id="AS3", group_id="A", label_text="A S3",
+               member_ids=["m1", "m2"], source_ref=dict(unit_id="P1", bbox=[10, 10, 20, 20]))
+    base = dict(
+        strings=[row], connection_observations=[peer, dict(string_uid="target", inverter_basis="inverter_unresolved")],
+        relations=dict(string_connections=[dict(string_uid="anchor", inverter=connection),
+                                           dict(string_uid="target", inverter=empty)]),
+        unresolved=[dict(type="original_path_membership", string_id="AS3", observed_order=["m1", "m2", "m3"])],
+    )
+    revised = deepcopy(base)
+    revised["strings"][0].update(member_ids=["m1", "m2", "m3"], membership_reverse_status="supported",
+                                  label_binding_status="supported")
+    revised["connection_observations"][1] = deepcopy(dict(peer, string_uid="target"))
+    new_link = revised["relations"]["string_connections"][1]
+    new_link["inverter"] = deepcopy(connection)
+    if variant == "unknown_label":
+        revised["strings"][0]["label_binding_status"] = "insufficient"
+    elif variant == "changed_legend":
+        revised["connection_observations"][1]["inverter_source_ref"]["seqnos"] = [8, 9]
+    elif variant == "no_peer":
+        peer["inverter_basis"] = "access_table"
+    elif variant == "other_group":
+        revised["strings"][0]["group_id"] = "B"
+    elif variant == "other_port":
+        new_link["mppt"] = dict(connection, target_uid="M")
+    elif variant == "old_candidate":
+        empty["candidates"] = ["inv2"]
+    elif variant == "other_members":
+        revised["strings"][0]["member_ids"] = ["m1", "m2", "m4"]
+    elif variant == "other_parent":
+        new_link["inverter"]["target_uid"] = "inv2"
+    allowed = set() if variant == "no_target" else {"target"}
+    assert (_connections_preserved(base, revised, allowed) is None) == (variant == "supported")

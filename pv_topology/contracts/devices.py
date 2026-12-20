@@ -123,8 +123,12 @@ def build_devices(work, manifest, strings, drawing, issue, reviews):
     note_tracks = set()
     capacity_refs = {}
     for row in work.get("system_inverters", []):
+        anchor = row["source_refs"][0]
+        if "legend_strings" in row:
+            # The first verified string can change when a missing member is recovered.
+            anchor = {**row["source_refs"][1], "inverter_id": row["inverter_id"]}
         for ref in row["source_refs"]:
-            add((row["inverter_id"],), ref, anchor=row["source_refs"][0])
+            add((row["inverter_id"],), ref, anchor=anchor)
         if "rating_kw" in row:
             symbol, caption = row["source_refs"]
             device = inventory[(row["inverter_id"],)]
