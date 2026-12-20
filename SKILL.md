@@ -1,36 +1,37 @@
 ---
 name: pv-string-topology
-description: 用 pv_topology MCP 逐页或逐布局查看 PDF、DXF 或 DWG，提取逆变器、MPPT、组串和组件关系，按原图证据自主核查、修正并交付整册拓扑。
+description: 用 pv_topology MCP 调查 PDF、DXF 或 DWG，提取逆变器、MPPT、组串和组件关系，按原图证据自主核查、修正并交付整册拓扑。
 ---
 
 # 光伏电气拓扑提取
 
-一册图纸用一个任务，由一个多模态模型自主看图、判断用途和关系并安排顺序，`pv_topology` MCP 负责测量、试提取、合并、检查和保存。交付一份整站拓扑，覆盖每页、每布局和相关图框，逐串给出成员、顺序、相邻边、正负和电气关联。只以本册原图、指定参考图和本任务结果为依据，已确认、推断、未决分开记录，计算失败单独报告。
+一册图纸用一个任务，程序先按图纸信号分类，智能体调查剩余疑点并核对电气关系，`pv_topology` MCP 负责测量、试提取、合并、检查和保存。交付一份整站拓扑，覆盖每页、每布局和相关图框，逐串给出组件成员和设备接入关系。只以本册原图、指定参考图和本任务结果为依据，已确认、推断、未决分开记录，计算失败单独报告。
 
 ## 专业模式的自主调用
 
-工具列表含 `trial_regions` 时，可以先看整册原图、提出不同划分，再选择需要的测量。让独立核查者只看本次原图和中立图元，主智能体核对证据并负责正式提交。图面线缆与文字数量冲突时保留可见连接，把数量矛盾记为问题。
+收到待查清单时只检查其中的单元，清单为空且没有提取结果时调用 `extract`。已有结果时按 `review.focus` 核实疑点，修订后再复算。让独立核查者只看本次原图和中立图元，主智能体核对证据并负责正式提交。图面线缆与文字数量冲突时保留可见连接，把数量矛盾记为问题。
 
 - `query_primitives(task_id, unit_id, kind, bounds, layers)` 按 `text` 或 `geometry` 读原图。`calibrate_region(task_id, unit_id, bounds, mode)` 从原图测量候选参数。两者均可在分类前调用。整页实看记录由 `view_unit` 产生。
 - `plan_regions(task_id, config)` 预览分类、重复项和区域。用相同配置调用 `trial_regions(task_id, region_ids, config)`，按任意顺序试提取接线图和接入表。保留每次的 `trial_id`。用 `read_trial(task_id, trial_id, region_id, section)` 看 `calibration`、`routes`、`modules`、`labels`、`rows` 或 `unresolved`。描边字形可用 `trial_glyphs(task_id, trial_id, region_id, page)` 核读图集，再带 `config.glyph_map` 重试接线区域。
 - `merge_regions(task_id, selections, config)` 中的 `selections` 为每个区域选择一个试验，例如 `{"P1-R1":"<接线试验 ID>","P2-R1":"<表格试验 ID>"}`。用返回的 `candidate_id` 调用 `match_access`、`compile_topology`、`validate_topology`。即使只提取接线，仍由 `match_access` 应用电气修正。
 - 随时用 `read_candidate` 检查当前阶段已有的路线、表行、逐串拓扑和问题。列表跟随 `next_offset`，超大记录在同一偏移跟随 `next_fragment` 并拼接 `json_fragment`。逐串清单和单串详情用 `page`。证据变化时重新选择或合并试验，完成整册覆盖和候选校验后由主智能体调用 `commit_candidate`。核对返回的实际状态，逐项处理开放问题。
+- `extract` 返回 `review` 和 `automatic_repairs`。先看 `review.groups_ready`，用 `review_evidence(task_id, groups, mode="original", page=1)` 批量查看关联原图、候选关系和证据位置；`comparison` 模式只用于解释提取结果，不能作为未决依据。低分辨率瓦片标记为概览，不能用于正式复核。原始图集返回的 `review_ref` 可用于 `unresolved_group`，也可以省略 `review_ref`，由程序自动累计本任务当前问题版本下已查看的原始图集；未覆盖的位置会被拒绝。完整复核组可用 `read_artifact(task_id, role="review_groups", page=N)` 分页读取。程序自动采用唯一且无退化的确定性修复；不认可时在后续 `extract` 提交 `config.auto_repair={"reject":[{"repair_id":"...","reason":"..."}]}` 否决，或用 `{"disable":true}` 关闭本次自动修复。
 
 ## 五个整册工具
 
 - `discover(source, reference_sources, label_pattern)` 绑定原图，返回 `task_id`、精简 `inventory` 和 `units[]`（`unit_id` 与精简 `signals`，CAD 另有 `source_ref`、`suggested`）用于安排查看；完整单元或原始页/布局用 `read_artifact(role="units"|"discovery", unit_id=...)` 或 `page=N` 读取。
-- `view_unit(task_id, unit_id, bbox, scale, overlay)` 返回原图 PNG 和 `source_ref`。整页或布局用不带 `bbox` 的视图，局部裁剪只补细节；`unit_id` 可传最多 8 个整页 ID，批量返回各幅独立原图，逐张判定，只有成功返回图片的页记为已看。
+- `view_unit(task_id, unit_id, bbox, scale, overlay)` 返回原图 PNG 和 `source_ref`。整页或布局用不带 `bbox` 的视图，局部裁剪用清单或问题给出的范围；`unit_id` 可传最多 8 个整页 ID，批量返回各幅独立原图，逐张判定，只有成功返回图片的页记为已看。
 - `classify_units(task_id, units)` 保存每页、布局和区域的用途与范围，返回 `classified` 和按原因分组的 `pending_review`。
 - `extract(task_id, config)` 测量并试提取，融合全部区域后检查整站，返回按根因分组的 `issue_groups`；分类未完成时也返回 `pending_review`。
 - `read_artifact(task_id, role, region_id, string_id, page, group, unit_id)` 读取已保存产物、单个问题组或分段清单，role 取 `task`、`discovery`、`units`、`corrections`、`manifest`、`labels`、`issues`、`topology`、`result`、`glyphs`、`skill`。大 `manifest` 不带 `string_id` 时返回摘要，单串详情必须再用 `string_id` 读取。超限单串详情按返回的 `pages`/`next_page` 用同一 `string_id` 加 `page=N` 继续翻页。超限 `discovery` 记录按返回的 `pages`/`next_page` 用 `unit_id=<单元>` 加 `page=N` 翻页，合并各页 `record`（`record_slices` 的 `field/start/end/total` 标明切片列表，按页拼接即可还原；单独 `page=N` 仍指定第 N 个单元）。盲代理用 `read_artifact(role="skill")` 取本 Skill 正文。
 
-大册优先按相近尺寸批量看整页，先完成整册原图覆盖，再集中核对长接入表和修正。每批看图后即可提交该批，或把已看多批一次提交 `classify_units`；每页只记一处已见事实。`read_artifact(role="units")` 的 `views` 只反映成功返回图片的实看记录，批量中未返回的页要单张补看，最终用 `classified`、`units` 和 `pending_review` 核对覆盖。无新证据不重复相同调用。放大 PDF 局部时按整页预览的 `bbox`、`scale` 用 `x = bbox[0] + px / scale`、`y = bbox[1] + py / scale` 换算，证据位置复用返回的 `source_ref`。
+只批量查看要求整幅核验的待查单元。每批看图后即可提交该批，或把已看多批一次提交 `classify_units`；每页只记一处已见事实。`read_artifact(role="units")` 的 `views` 只反映成功返回图片的实看记录，批量中未返回的页要单张补看，最终用 `classified`、`units` 和 `pending_review` 核对覆盖。无新证据不重复相同调用。放大 PDF 局部时按整页预览的 `bbox`、`scale` 用 `x = bbox[0] + px / scale`、`y = bbox[1] + py / scale` 换算，证据位置复用返回的 `source_ref`。
 
 ## 覆盖与分类
 
-每页、每布局和相关图框都要有决定。`decision` 取 `extract`、`reference`、`ignore`，`roles` 取 `wiring`、`access`、`system`、`drawing`、`notes`。整页单一用途时自动采用整幅边界，混合页用 `regions` 划分，每个区域给出单数 `role`、`region_id` 和 `bounds=[xmin,ymin,xmax,ymax]`（顺序同 `view_unit` 的 `bbox`，缺省整幅，`bbox` 不是区域字段），接入区域把表格规格放在嵌套 `access`。`reason` 每种用途只写一个可见事实，串标、圆形端点或线槽不能证明接入设备，建筑名、图号、设备编号要另附同页放大原图。
+每页、每布局和相关图框都要有决定。程序已分类的单元无需重复提交。`decision` 取 `extract`、`reference`、`ignore`，`roles` 取 `wiring`、`access`、`system`、`drawing`、`notes`。整页单一用途时自动采用整幅边界，混合页用 `regions` 划分，每个区域给出单数 `role`、`region_id` 和 `bounds=[xmin,ymin,xmax,ymax]`（顺序同 `view_unit` 的 `bbox`，缺省整幅，`bbox` 不是区域字段），接入区域把表格规格放在嵌套 `access`。`reason` 每种用途只写一个可见事实，串标、圆形端点或线槽不能证明接入设备，建筑名、图号、设备编号要另附同页放大原图。
 
-已保存的 `decision` 在整页实看后才生效，空布局也要实看。`pending_review` 按原因列出应做动作——`unclassified` 尚未分类、`unviewed` 未看整页、`stale_view` 需对这些 ID 重发 `classify_units`、`missing_reason` 缺 `reason`、`scan_without_outlines` 需给接线区域 `raster_wiring` 或收窄 `bounds`。默认整页预览过大被拒时调低 `scale`。
+程序分类不产生实看记录。清单中已定位接线的编号区若为图例，非叠加原图完整覆盖指定 `bbox` 且 `scale >= 1` 即可保留整页接线。其他手动分类和改判须实看整幅。`pending_review` 按原因列出应做动作——`unclassified` 尚未分类、`unviewed` 未看整页、`stale_view` 需对这些 ID 重发 `classify_units`、`missing_reason` 缺 `reason`、`scan_without_outlines` 需给接线区域 `raster_wiring` 或收窄 `bounds`。默认整页预览过大被拒时调低 `scale`。
 
 重发相同分类不清空结果；分类、覆盖或证据变化时旧结果失效（`result_invalidated`），先 `extract` 重算再按新 `issue_groups` 修正。
 
@@ -50,7 +51,7 @@ description: 用 pv_topology MCP 逐页或逐布局查看 PDF、DXF 或 DWG，�
 
 `extract(task_id)` 按区域轮廓、线色、宽度、图层和文字自动选参数并试算，检查 `coverage`、`region_results`、`relations`、`merge`、`module_check`，继续处理 `pending_units` 并保留已成功区域。候选不唯一时按原图给出具名参数组，`config.parameters` 是组名到参数对象的映射（PDF、CAD、扫描件各有专用键），组名必须已定义，只有一组时自动选用，`{"parameters": {}}` 恢复自动测量。显式参数组整组替换：补 `terminal_blocks` 等字段时一并保留已用的 `label_layer`、`wire_layer`、`label`。配置改变几何或串标身份后，先重读 `topology` 并按旧键清理或重提修正，再确认关联，避免合并单元误判。
 
-逐串以成功保存的 `topology` 为主清单。用 `read_artifact(role="topology", page=N)` 分段覆盖全部 `string_id`、成员数、边数、极性依据和设备状态，已打印的紧凑行可直接引用；需核对具体成员、顺序、相邻边、端子或证据时，再按 `string_id` 读单串 `topology`/`manifest`（含 `access_rows`）与 `source_refs[].terminal_handles`，不重复回读相同明细。`direction_basis=verified_polarity` 表示原图端子对已确认正负，`inferred_polarity` 表示有依据的推断，其余为未知；`canonical` 只是几何顺序，折线方向不是电气方向，只有成员时不生成相邻边。`summary.polarity_review` 列出极性未知的串数与区域，仅供回查补证。CAD 极性未定前先查源图块名、核对端点，有可靠正负块时按 `parameters[<组>].terminal_blocks` 以 `[正, 负]` 提交。串两端极性不同于逆变器直流输入端 `terminal`。
+按复核组查阅已保存的 `topology`。以 `membership_reverse_status` 核对原图是否支持完整成员集合，以 `reverse_status` 查看走线证据。成员反核通过且仅缺串联顺序或极性时无需查图，也不补造相邻边。跨串、漏件或原图明确矛盾仍需核查。只在有疑点时按 `string_id` 查单串和原图位置。串两端极性与逆变器直流输入端 `terminal` 分开记录。
 
 有整站材料表或设计汇总时首次提取前放大核实。`config.declared_totals.source_ref` 必须是包含可读总量文字的原图非叠加视图，`module_count` 取该视图的实际文字值；不能用轮廓数、目录、自报汇总或另一张表替代。无可信原文时留空。`module_check` 对照 `design`、`inventory`、`assigned`、`string_total`。若总量冲突，回查原始文字和接入表计数层，不能把声明值反写成接入表合计。数量一致仍须逐串核对。`outline_review` 出现时逐处放大原图，用 `config.outline_reviews` 按区域提交确认排除的 `seqnos` 和 `reason`，全部保留给空列表，不按设计总量删减。
 
@@ -64,7 +65,7 @@ description: 用 pv_topology MCP 逐页或逐布局查看 PDF、DXF 或 DWG，�
 - `access.source_ref` 复用覆盖完整表块的非叠加 `view_unit` 结果，原样传回；单行 `source_ref` 可更精确，`bbox` 须在区域 `bounds` 内。
 - `count` 用 JSON 整数。无串号空位保留原行（`string_id=null`），`reserved=true` 仅表示原图明确备用，其余默认或显式 `blank=true`（用途未知），`count=0` 与 `null`/省略分别保留“印 0”和“留空”（例 `["A","M1","T1",null,0]`）。按原表序号/总行数核对全量，合并单元格逐列对齐，一路 MPPT 可含多串。
 - 同一页各真实表块用独立 `region_id`，不同块共存，同 `region_id` 重提整块替换。视觉转录误读按原图用 `access_row` 改正并记为确认；原表错印保留原文，跨图可确定的关系显式 `status=inferred`（`access_row` 保留 `original` 并向下传递，或 `electrical` 只改关联），写明非空 `basis` 并可附实看 `source_ref`，不得记为确认。工具保留 `candidates`、`claims`、`candidate_group_ids`。
-- CAD 表先视读完整网格；缺行核对选区，空白行保留原行、含义未知，不据此断言原图明确备用。表内无端口列时 `terminal` 留未知，核实整组依据后用 `unresolved_group` 关闭，不补造端口。
+- CAD 表先视读完整网格；缺行核对选区，空白行保留原行、含义未知，不据此断言原图明确备用。表内无端口列时 `terminal` 留未知，仅对仍有复核项的组核实原图后用 `unresolved_group` 关闭，不补造端口。
 
 ```json
 {"P2": {"decision": "extract", "reason": "右侧直流配置表", "roles": ["access"], "regions": [
@@ -76,6 +77,8 @@ description: 用 pv_topology MCP 逐页或逐布局查看 PDF、DXF 或 DWG，�
 ```
 
 ## 问题分组、清单与修正
+
+不同逆变器可以复用原串号，按 `string_uid` 区分路径，同机重号须核查。标记 `terminal_unmarked` 的端子保留未知，无需逐串补提未决。缺少 MPPT 依据时按设备复核组看图，不按编号顺序推断接入。
 
 先看 `reverse_check` 和 `issue_groups`，按单元合并查看异常坐标。漏表先查表头和范围，跳接同时核对缺证边与未解释原图边。原图明确矛盾时修订并重算。保留未决时，非叠加原图须覆盖所涉区域和跨页两端，只把完整顺序或 `confirmed_segments` 内的相邻边计为已确认。
 
@@ -108,4 +111,4 @@ description: 用 pv_topology MCP 逐页或逐布局查看 PDF、DXF 或 DWG，�
 
 ## 交付
 
-状态取 `needs_classification`（仍有 `pending_units`）、`needs_correction`（`open_issues > 0`）、`completed`、`completed_with_unresolved` 或 `failed`（原图变更或区域计算失败，优先于其他状态，其他区域结果保留）。说明和简报只引用成功保存的 `topology` 与 `result` 摘要，中间态不得写成已生效关系。交付一份本册整站拓扑，说明覆盖和排除范围、逐串成员和顺序、已确认与推断的设备关系、未决位置及原因；提取中断时只报已返回的结果和待核位置，未返回表位时不报表内端口关系。
+状态取 `needs_classification`（仍有 `pending_units`）、`needs_correction`（`open_issues > 0`）、`completed`、`completed_with_unresolved` 或 `failed`（原图变更或区域计算失败，优先于其他状态，其他区域结果保留）。说明和简报只引用成功保存的 `topology` 与 `result` 摘要，中间态不得写成已生效关系。交付一份本册整站拓扑，说明覆盖和排除范围、逐串成员、已确认与推断的设备关系、未决位置及原因；提取中断时只报已返回的结果和待核位置，未返回表位时不报表内端口关系。
