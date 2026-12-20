@@ -64,6 +64,22 @@ def _return_bend(line, sequence, short):
     return True
 
 
+def _terminal_rows(line, sequence, short):
+    """A final straight leg through three cell centres can remain measurable despite a distant crossing."""
+    for end, step in ((0, 1), (-1, -1)):
+        x, y = line.coords[end][:2]
+        a, b = line.coords[end + step][:2]
+        row = [sequence[end + i * step] for i in range(3)]
+        left, top, right, bottom = row[0].bounds
+        if hypot((left + right) / 2 - x, (top + bottom) / 2 - y) > .2 * short:
+            continue
+        offsets = [h.offset for h in row]
+        if (max(offsets) <= .2 and max(offsets) - min(offsets) <= .05
+                and abs(row[2].station - row[0].station) <= hypot(a - x, b - y) + .05 * short
+                and all(abs(u.station - v.station) > .75 * short for u, v in pairwise(row))):
+            yield row[0].bounds
+
+
 def local_sequences(outlines, tree, short):
     """Resolve crossings within one size class using only source geometry."""
     hits = defaultdict(list)
@@ -80,6 +96,7 @@ def local_sequences(outlines, tree, short):
         return all(b.station - a.station > .75 * short for a, b in pairwise(sequence))
 
     centered = defaultdict(dict)
+    terminals = defaultdict(set)
     edges = set()
     for index, sequence in hits.items():
         sequence.sort()
@@ -95,6 +112,9 @@ def local_sequences(outlines, tree, short):
                     if tip:
                         sequence[end] = tip
         sequence[:] = [h for h in sequence if not h.shallow]
+        if len(sequence) >= 3:
+            for bounds in _terminal_rows(tree.geometries[index], sequence, short):
+                terminals[bounds].add(index)
         if len(sequence) >= 2 and spaced(sequence) and all(h.offset <= _CENTER_BAND for h in sequence):
             for hit in sequence:
                 centered[hit.bounds][index] = hit.offset
@@ -116,8 +136,15 @@ def local_sequences(outlines, tree, short):
             continue
         # A diagonal transfer can clip another string between two centred hits.
         # Remove only interior crossings, then check spacing on the resulting run.
-        if alternatives and sequence[0].offset <= .1 and sequence[-1].offset <= .1:
-            direct = [h for h in sequence if h.bounds not in alternatives or h.offset <= .3]
+        if sequence[0].offset <= .1 and sequence[-1].offset <= .1:
+            grazes = {h.bounds for h in sequence if h.bounds in alternatives and h.offset > .3}
+            for prev, hit, nxt in zip(sequence, sequence[1:], sequence[2:]):
+                if hit.offset <= .5 or len(terminals[hit.bounds] | centered[hit.bounds].keys()) != 1:
+                    continue
+                if (max(prev.offset, nxt.offset) <= .1 and
+                        all(abs(prev.bounds[i] - nxt.bounds[i]) > short / 2 for i in (0, 1))):
+                    grazes.add(hit.bounds)
+            direct = [h for h in sequence if h.bounds not in grazes]
             if all(h.offset <= .1 for h in direct):
                 sequence = direct
         if spaced(sequence) or _return_bend(tree.geometries[index], sequence, short):

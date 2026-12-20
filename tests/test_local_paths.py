@@ -167,6 +167,21 @@ def test_diagonal_graze_does_not_invalidate_the_entire_run_on_spacing():
     assert [list(start), list(end)] in [p["outlines"] for p in paths]
 
 
+@pytest.mark.parametrize("case", ["aligned", "reversed", "short", "offset", "branch", "non_terminal"])
+def test_diagonal_crossing_an_offset_tip_needs_one_aligned_terminal_run(case):
+    start, end = (-10, -5, 10, 5), (20, 25, 40, 35)
+    boxes = [start, end, *[(-10, y - 5, 10, y + 5) for y in (10, 20, 30, 40)]]
+    transfer = LineString([(0, 0), (30, 30)])
+    x = -3 if case == "offset" else -1.5
+    run = [(x, 5 if case == "non_terminal" else 10), (x, 20 if case == "short" else 40)]
+    wires = [transfer, LineString(run[::-1] if case == "reversed" else run)]
+    if case == "branch":
+        wires.append(LineString([(1.5, 10), (1.5, 30)]))
+    paths = _paths(boxes, wires)
+    found = [list(start), list(end)] in [p["outlines"] for p in paths]
+    assert found is (case in ("aligned", "reversed"))
+
+
 @pytest.mark.parametrize("rotate", [False, True])
 def test_offset_return_bends_keep_both_disjoint_module_rows(rotate):
     boxes = [module(x, y) for y in (0, 21) for x in (0, 10, 20, 30)]
