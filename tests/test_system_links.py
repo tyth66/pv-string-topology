@@ -124,6 +124,15 @@ def test_no_cross_file_or_duplicate_system_identity():
     obs["sys"]["native_devices"].append(heading)
     assert not list(system_views(plan, obs))
 
+    obs["sys"]["native_devices"].pop()
+    units.append(dict(unit_id="overview", source_ref=dict(source_id="A", page=3)))
+    plan.ledger["decisions"]["overview"] = dict(roles=["system"])
+    obs["overview"] = dict(native_devices=[dict(heading, tracks=[])])
+    view, = system_views(plan, obs)
+    assert view["reference"] == "sys"
+    obs["overview"]["native_devices"][0] = heading
+    assert not list(system_views(plan, obs))
+
 
 def test_stroke_note_requires_connecting_words_and_a_matching_inverter():
     from pv_topology.extract.pdf.connection_notes import connection_notes

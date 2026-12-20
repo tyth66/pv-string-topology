@@ -319,6 +319,9 @@ def _reference_pdf_unit(**signals):
 
 def test_pdf_scope_autoclassifies_explicit_reference_and_system_pages():
     task = {"sources": {}}
+    for title in ("设计说明", "design notes"):
+        notes = _reference_pdf_unit(reference_title_hints=[title], raster_fraction=1, system_tokens=28)
+        assert _pdf_scope(notes, task)["roles"] == ["notes"]
     assert _pdf_scope(_reference_pdf_unit(
         reference_title_hints=["一次主接线图"], wiring_review=True), task) == {
             "decision": "reference", "roles": ["system"], "reason": "参考图标题 一次主接线图"}

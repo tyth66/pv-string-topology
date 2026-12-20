@@ -86,16 +86,19 @@ def system_views(plan, observed):
         roles = set(decision.get("roles", [])) & {"wiring", "system"}
         if uid in plan.pending or decision.get("duplicate_of") or len(roles) != 1:
             continue
-        for device in observed[uid].get("native_devices", []):
+        devices = observed[uid].get("native_devices", [])
+        # A capacity schedule can repeat every inverter ID without depicting any MPPT connections.
+        if "system" in roles and not any(d["tracks"] for d in devices):
+            continue
+        for device in devices:
             views[unit["source_ref"]["source_id"], device["code"]][next(iter(roles))].append((uid, device))
     for (source, code), pages in sorted(views.items()):
         if len(pages["wiring"]) != 1 or len(pages["system"]) != 1:
             continue
         wire, device = pages["wiring"][0]
         system, parent = pages["system"][0]
-        if any(d["tracks"] for d in observed[system]["native_devices"]):
-            yield dict(inverter_id=code, source_id=source, wiring=wire, reference=system,
-                       boxes=[device["bbox"], parent["bbox"]], tracks=parent["tracks"])
+        yield dict(inverter_id=code, source_id=source, wiring=wire, reference=system,
+                   boxes=[device["bbox"], parent["bbox"]], tracks=parent["tracks"])
 
 
 def note_devices(plan, observed, views, issues):

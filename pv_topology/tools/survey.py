@@ -106,6 +106,10 @@ def _pdf_scope(unit, task):
             if found and found["summary"]["status"] in {"parsed", "parsed_with_gaps"}:
                 return dict(decision="extract", roles=["access"], access=found["access"],
                             reason=("原生文字" if s["word_count"] else "矢量轮廓") + f'接入表解析到 {found["summary"]["rows"]} 行')
+    reference = s.get("reference_title_hints")
+    if (reference and not s.get("title_hints") and not access_titles
+            and all(title.casefold() in {"设计说明", "design notes"} for title in reference)):
+        return dict(decision="reference", roles=["notes"], reason="设计说明标题 " + "、".join(reference))
     if (not s["module_like"] and not s["array_like"] and s.get("system_tokens", 0) >= 10
             and not s.get("title_hints")):
         return dict(decision="reference", roles=["system"], reason="无组件阵列的系统图")
