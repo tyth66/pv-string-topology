@@ -49,6 +49,8 @@ description: 用 pv_topology MCP 调查 PDF、DXF 或 DWG，提取逆变器、MP
 
 ## 提取与逐串还原
 
+扫描接线页有单组横向符号、左侧串号和右侧 MPPT 括号时，优先使用程序测量的参数。用 `calibrate_region` 缩小至单组即可尝试局部测量。扫描示意图只记录可见符号，禁止将省略画法当作完整组件清单。
+
 `extract(task_id)` 按区域轮廓、线色、宽度、图层和文字自动选参数并试算，检查 `coverage`、`region_results`、`relations`、`merge`、`module_check`，继续处理 `pending_units` 并保留已成功区域。候选不唯一时按原图给出具名参数组，`config.parameters` 是组名到参数对象的映射（PDF、CAD、扫描件各有专用键），组名必须已定义，只有一组时自动选用，`{"parameters": {}}` 恢复自动测量。显式参数组整组替换：补 `terminal_blocks` 等字段时一并保留已用的 `label_layer`、`wire_layer`、`label`。配置改变几何或串标身份后，先重读 `topology` 并按旧键清理或重提修正，再确认关联，避免合并单元误判。
 
 按复核组查阅已保存的 `topology`。以 `membership_reverse_status` 核对原图是否支持完整成员集合，以 `reverse_status` 查看走线证据。成员反核通过且仅缺串联顺序或极性时无需查图，也不补造相邻边。跨串、漏件或原图明确矛盾仍需核查。只在有疑点时按 `string_id` 查单串和原图位置。串两端极性与逆变器直流输入端 `terminal` 分开记录。

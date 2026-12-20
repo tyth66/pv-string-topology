@@ -22,17 +22,18 @@ def runs(on):
 
 
 class ScanCrop:
-    def __init__(self, page, bounds):
-        pixmap = page.get_pixmap(matrix=pymupdf.Matrix(SCALE, SCALE), clip=pymupdf.Rect(bounds),
+    def __init__(self, page, bounds, scale=SCALE):
+        self.scale = scale
+        pixmap = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=pymupdf.Rect(bounds),
                                  colorspace=pymupdf.csGRAY, alpha=False, annots=False)
         self.origin = pixmap.x, pixmap.y
         self.gray = np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(pixmap.height, pixmap.width)
 
     def pixel_box(self, bounds):
-        return tuple(round(value * SCALE) - self.origin[i % 2] for i, value in enumerate(bounds))
+        return tuple(round(value * self.scale) - self.origin[i % 2] for i, value in enumerate(bounds))
 
     def display_box(self, bounds):
-        return [(value + self.origin[i % 2]) / SCALE for i, value in enumerate(bounds)]
+        return [(value + self.origin[i % 2]) / self.scale for i, value in enumerate(bounds)]
 
     def display_points(self, points):
         return [self.display_box(point) for point in points]
@@ -324,8 +325,13 @@ def trace_row(scan, ink, label, modules, brackets, region):
 
 
 def prepare_raster_wiring(page, region, labels, atlas, glyph_tolerance):
-    scan = ScanCrop(page, region["bounds_pt"])
     config = region["raster_wiring"]
+    area = region["bounds_pt"]
+    if region.get("raster_evidence"):
+        # The bracket detector samples ink beyond its vertical search column.
+        ports = pymupdf.Rect(config["port_bounds_pt"]) + (0, 0, config["port_arm_min_pt"], 0)
+        area = (pymupdf.Rect(region["label"]["raster_outline_bounds_pt"]) | ports) & pymupdf.Rect(area)
+    scan = ScanCrop(page, area)
     ink = scan.gray < config["ink_threshold"]
     contours = component_contours(scan, ink, config)
     modules = [bounds for bounds, _ in contours]

@@ -113,7 +113,12 @@ def _pdf_scope(unit, task):
         role = "system" if s.get("system_tokens", 0) >= 2 else "drawing"
         return dict(decision="reference", roles=[role], reason="参考图标题 " + "、".join(s["reference_title_hints"]))
     if s["raster_fraction"] >= LARGE_RASTER_FRACTION:
-        if not s["word_count"] and not s["label_count"] and not s.get("title_hints") and s["raster_fraction"] >= .9:
+        if s.get("raster_candidate") and not (s["access_headings"] or s.get("access_title_hints")):
+            evidence = s["raster_candidate"]["raster_evidence"]
+            return dict(decision="extract", roles=["wiring"],
+                        reason=f'扫描图已读出 {evidence["rows"]} 个串号，其中 {evidence["traced"]} 行可追踪至 MPPT 端口')
+        if (s["module_like"] and not s["word_count"] and not s["label_count"]
+                and not s.get("title_hints") and s["raster_fraction"] >= .9):
             return dict(decision="reference", roles=["drawing"], reason="无组串编号的栅格总平面图")
         return dict(reason="扫描内容")
     if s.get("directory_page") and not (s["label_count"] or s["array_like"] >= 8 or s["access_headings"] or s["mppt_tokens"]):

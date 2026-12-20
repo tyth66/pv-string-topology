@@ -57,7 +57,8 @@ def _pdf_wiring_scope(pages):
         outlines = sum(item["count"] for item in page["outline_signatures"])
         lines = page["linework_signatures"]
         title = page["topology_title_hints"]
-        if outlines and (title or (lines and page["string_label_count"] and not page["reference_title_hints"])):
+        if page.get("raster_candidate") or (outlines and (
+                title or (lines and page["string_label_count"] and not page["reference_title_hints"]))):
             primary.add(page["page"])
         elif (page["reference_title_hints"] or page["access_title_hints"]) and not title:
             continue
@@ -115,6 +116,7 @@ def pdf_candidates(source, out, semantics=None):
     from shapely.geometry import box
     from shapely.ops import unary_union
     from pv_topology.extract.pdf.linework import ribbon_axes
+    from pv_topology.extract.pdf.raster_calibration import measure_raster_wiring
     from pv_topology.extract.pdf.string_legend import string_legend
     from pv_topology.extract.access.outline_words import outline_access_words
     from pv_topology.extract.sources import pdf_page
@@ -224,6 +226,10 @@ def pdf_candidates(source, out, semantics=None):
                                                     for (color, width), count in stroke_counts.most_common(8)]})
 
             record = pages[-1]
+            if (raster_coverage >= .9 and not has_array and not directory_page
+                    and not (reference_titles or access_titles or headings)):
+                if candidate := measure_raster_wiring(page, record["bounds_pt"], semantics):
+                    record["raster_candidate"] = candidate
             if titles and not access_titles and not ports and not ({"terminal", "mppt", "count"} & heading_hits.keys()):
                 info = [{"text": w[4], "bbox_pt": list(pymupdf.Rect(w[:4]) * page.rotation_matrix),
                          "line": w[5:7]} for w in words]

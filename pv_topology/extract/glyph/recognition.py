@@ -123,11 +123,46 @@ def _read_short(masks):
     return token if SHORT_LABEL.fullmatch(token) else None
 
 
+@lru_cache(maxsize=1)
+def _scan_templates():
+    # Engineering lettering often uses a single stroke instead of filled font outlines.
+    strokes = []
+    for char in digits + ascii_uppercase:
+        ink = np.zeros((120, 120), np.uint8)
+        cv2.putText(ink, char, (8, 90), cv2.FONT_HERSHEY_SIMPLEX, 3, 1, 4)
+        strokes.append(_normalize(ink))
+    return np.concatenate((_templates(), [strokes]))
+
+
+@lru_cache(maxsize=2048)
+def read_scan_char(bits):
+    if not bits:
+        return "?"
+    ink = np.unpackbits(np.frombuffer(bits.to_bytes(160, "big"), np.uint8)).reshape(40, 32)
+    scores = np.mean((_scan_templates() - _normalize(ink)) ** 2, axis=(2, 3)).min(axis=0)
+    alphabet = digits + ascii_uppercase
+    best, other, third = scores.argsort()[:3]
+    if scores[best] > .105:
+        return "?"
+    if scores[other] - scores[best] < .012:
+        if {alphabet[best], alphabet[other]} == {"0", "O"} and scores[third] - scores[best] >= .012:
+            return "0"
+        return "?"
+    return alphabet[best]
+
+
 def atlas_readings(regions, atlas):
     masks = {entry["id"]: entry["bits"] for entry in atlas}
     readings = {}
     for region in regions:
         config = region["calibration"]["label"]
+        if region["calibration"].get("raster_evidence"):
+            tokens = region["labels"] + [r for port in region["raster_wiring"]["ports"] for r in port["readings"]]
+            for key in {key for token in tokens for key in token["glyphs"]}:
+                char = read_scan_char(masks.get(key))
+                if char != "?":
+                    readings.setdefault(key, set()).add(char)
+            continue
         if config.get("style") == "fragmented_three_dashes":
             read = read_code
         elif short_dash_config(config):

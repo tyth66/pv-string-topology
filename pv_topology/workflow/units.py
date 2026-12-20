@@ -228,7 +228,11 @@ def _pdf_unit(page):
                   or (array_like >= 8 and linework >= 50 and page.get("string_label_count", 0) >= 2))
     if wiring:
         roles.insert(0, "wiring")
-        reasons.insert(0, f"{array_like or module_like} module-like outlines with {linework} cable paths")
+        if page.get("raster_candidate"):
+            evidence = page["raster_candidate"]["raster_evidence"]
+            reasons.insert(0, f'{evidence["traced"]}/{evidence["rows"]} scanned rows traced to MPPT brackets')
+        else:
+            reasons.insert(0, f"{array_like or module_like} module-like outlines with {linework} cable paths")
     if "wiring" not in roles and "access" not in roles:
         if mppt >= 2 or system >= 2:
             roles.append("system")
@@ -245,7 +249,7 @@ def _pdf_unit(page):
                "word_count": words, "raster_fraction": raster, "title_hints": titles,
                **{key: page[key] for key in ("wiring_primary", "directory_page", "reference_title_hints",
                                             "access_title_hints", "heading_bounds", "vector_title",
-                                            "string_legend") if page.get(key)},
+                                            "string_legend", "raster_candidate") if page.get(key)},
                **({"wiring_review": True} if page.get("wiring_review") else {}),
                "visual_hash": page.get("visual_hash")}
     return {"unit_id": f"P{page['page']}", "kind": "page", "source_ref": {"page": page["page"]},
@@ -691,7 +695,7 @@ def classify_units(directory, decisions):
                     access_clue_units.add(unit_id)
         for role in roles:
             selected[role].append(unit_id)
-        if "wiring" in roles and scan_without_outlines(unit):
+        if "wiring" in roles and scan_without_outlines(unit) and not unit["signals"].get("raster_candidate"):
             scan_review.append(unit_id)
     summary = {"units": len(ledger["units"]), "decisions": len(stored),
                "classified": len(ledger["units"]) - counts["pending"],
@@ -899,6 +903,9 @@ def _plan_region(unit, decision, entry, counters, registry):
     if bounds is None:
         bounds = (unit.get("signals") or {}).get("bounds")
     region["bounds"] = _bounds(bounds, f"unit {unit_id} region {region_id}")
+    signals = unit.get("signals") or {}
+    if role == "wiring" and signals.get("raster_candidate") and region["bounds"] == signals["bounds"]:
+        region["raster_candidate"] = signals["raster_candidate"]
     fields = ("parameters", "labels", "physical_id", "transform", "mode") if role == "wiring" else ("access",)
     for key in (*fields, "duplicate_of", "reason"):
         value = entry.get(key)
@@ -1039,7 +1046,9 @@ def plan_regions(ledger, config):
                 name = parameter_group_name(region, config)
                 if name:
                     region["parameters"] = name
+                    region.pop("raster_candidate", None)
                 if (scan_without_outlines(unit) and region["bounds"] == unit["signals"]["bounds"]
+                        and not region.get("raster_candidate")
                         and not (name and config["parameters"][name].get("raster_wiring"))):
                     if unit_id not in pending:
                         pending.append(unit_id)

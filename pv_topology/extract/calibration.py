@@ -153,12 +153,24 @@ def pdf_overlap_review(drawing, pages):
 def _pdf_candidates(drawing, region):
     from pv_topology.extract.sources import load_pdf_page
 
+    if region.get("raster_candidate"):
+        return [region["raster_candidate"]]
     number = region.get("page") or 1
     page = load_pdf_page(drawing, number, detailed=True)
     bounds = [float(value) for value in
               (region.get("bounds_pt") or region.get("bounds") or page["display_bbox_pt"])]
     modules = _pdf_modules(page["paths"], bounds)
     if not modules:
+        if page["image_resource_count"] and bounds != page["display_bbox_pt"]:
+            import pymupdf
+            from pv_topology.extract.access.pdf_tables import raster_region_fraction
+            from pv_topology.extract.pdf.raster_calibration import measure_raster_wiring
+
+            with pymupdf.open(drawing) as document:
+                original = document[number - 1]
+                if raster_region_fraction(original, bounds) >= .9:
+                    if candidate := measure_raster_wiring(original, bounds):
+                        return [candidate]
         return []
     outlines = module_outlines(page["paths"], _module_config(modules[0]), bounds)
     index = STRtree([Polygon(corners) for corners, _, _ in outlines])

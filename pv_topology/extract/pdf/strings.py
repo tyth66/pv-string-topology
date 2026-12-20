@@ -535,7 +535,7 @@ def prepare(source_path, config, output, *, quiet=False):
                 page = {**page, "raster_outline_paths": raster_outline_paths(document[number - 1], crop)}
             if "raster_wiring" in region:
                 regions.append(prepare_raster_region(document[number - 1], page, region, page_offset, atlas,
-                                                     config["glyph_distance"]))
+                                                     config.get("glyph_distance", .1)))
             else:
                 regions.append(prepare_region(page, source, region, page_offset, atlas, config.get("glyph_distance", .25),
                                               duplicates[number] > 1))

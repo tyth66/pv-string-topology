@@ -2,8 +2,126 @@
 import unittest
 
 import pymupdf
+import pytest
 
+from pv_topology import tools
 from pv_topology.extract.pdf.raster_wiring import ScanCrop, component_contours
+from pv_topology.tools.survey import initialize_survey
+
+
+def _scan_book(path, *, scale=1, fault=None, inset=0):
+    with pymupdf.open() as source, pymupdf.open() as doc:
+        rows = 3 if fault == "local_break" else 2
+        height = 43 + rows * 56
+        page = source.new_page(width=330, height=height)
+        for i in range(1, rows + 1):
+            y = 49 + (i - 1) * 56
+            if fault != "no_labels":
+                text = {"duplicate_id": "S01", "table": f"Q{i}"}.get(fault, f"S{i:02}")
+                page.insert_text((18, y + 4), text, fontsize=12)
+            for x in (58, 102, 146):
+                page.draw_rect((x, y - 6, x + 26, y + 6), width=.7)
+                if x != 146 and not (fault in ("break", "local_break") and x == 102 and i == 1):
+                    page.draw_line((x + 26, y), (x + 44, y), width=.8)
+            page.draw_line((172, y), (225, y), width=.8)
+            if fault == "two_tracks":
+                page.draw_line((172, y + 3), (225, y + 3), width=.8)
+            if fault != "no_port":
+                page.draw_polyline([(233, y - 15), (225, y - 15), (225, y + 15), (233, y + 15)], width=.8)
+                text = {"duplicate_port": "MPPT1", "no_mppt": f"TERM{i}"}.get(fault, f"MPPT{i}")
+                page.insert_text((239, y + 4), text, fontsize=12)
+        raw = page.get_pixmap(matrix=pymupdf.Matrix(4, 4), colorspace=pymupdf.csGRAY)
+        target = doc.new_page(width=330 * scale + 2 * inset, height=height * scale + 2 * inset)
+        target.insert_image(target.rect + (inset, inset, -inset, -inset), pixmap=raw)
+        doc.save(path)
+
+
+@pytest.mark.parametrize("scale", [1, 1.5])
+def test_scan_infers_visible_members_and_ports_without_claiming_completion(tmp_path, scale):
+    _scan_book(tmp_path / "scan.pdf", scale=scale)
+    store = tools.TaskStore(tmp_path)
+    task = tools.discover(store, "scan.pdf")["task_id"]
+    initialize_survey(store, task)
+    result = tools.extract(store, task)
+    assert result["status"] == "needs_correction" and not result["pending_units"]
+    assert not store.read_artifact(task, "units").get("views")
+    region = result["region_results"]["P1-R1"]
+    assert (region["modules"], region["routes"]) == (6, 2)
+    manifest = store.read_artifact(task, "manifest")
+    members = {m["module_id"]: m["source_ref"]["bbox"] for m in manifest["inventory"]["modules"]}
+    assert all(r["status"] == "partial" for r in manifest["routes"])
+    topology = store.read_artifact(task, "topology")
+    assert all(row["evidence_status"]["membership"] == "unresolved" for row in topology["strings"])
+    for i, y in enumerate((49, 105), 1):
+        label, = [l for l in manifest["labels"] if l["label_text"] == f"S{i:02}"]
+        route, = [r for r in manifest["routes"] if r["string_id"] == label["string_id"]]
+        assert len(route["member_ids"]) == 3
+        assert all(members[m][1] < y * scale < members[m][3] for m in route["member_ids"])
+        assert label["electrical_assignment"]["mppt"] == f"MPPT{i}"
+    assert tools.extract(store, task)["region_results"]["P1-R1"]["reused"]
+
+
+def test_broken_scan_row_retains_original_gap_without_assigning_its_members(tmp_path):
+    _scan_book(tmp_path / "scan.pdf", fault="local_break")
+    store = tools.TaskStore(tmp_path)
+    task = tools.discover(store, "scan.pdf")["task_id"]
+    initialize_survey(store, task)
+    result = tools.extract(store, task)
+    assert result["status"] == "needs_correction"
+    manifest = store.read_artifact(task, "manifest")
+    broken, = [i for i in manifest["unresolved"] if i.get("reason") == "pdf_raster_broken"]
+    assert broken["string_id"].startswith("S01@")
+    assert any(span["gaps"] for span in broken["candidate_spans"])
+    assert len(manifest["routes"]) == 2
+    assert all(set(broken["candidate_module_ids"]).isdisjoint(r["member_ids"]) for r in manifest["routes"])
+    assert all("electrical_assignment" not in label for label in manifest["labels"] if label["label_text"] == "S01")
+
+
+def test_explicit_scan_parameters_take_priority_after_page_review(tmp_path):
+    _scan_book(tmp_path / "scan.pdf")
+    store = tools.TaskStore(tmp_path)
+    task = tools.discover(store, "scan.pdf")["task_id"]
+    measured, = tools.calibrate_region(store, task, "P1")["records"]
+    tools.view_unit(store, task, "P1")
+    decision = {"decision": "extract", "roles": ["wiring"], "reason": "two visible rows"}
+    summary = tools.classify_units(store, task, {"P1": decision})
+    assert not summary.get("scan_review")
+    assert tools.extract(store, task)["region_results"]["P1-R1"]["routes"] == 2
+    measured.pop("raster_evidence")
+    measured["raster_wiring"]["component_bounds_pt"][3] = 70
+    result = tools.extract(store, task, {"parameters": {"top": measured}})
+    assert result["region_results"]["P1-R1"]["modules"] == 3
+    assert not result["region_results"]["P1-R1"]["reused"]
+
+
+def test_local_scan_can_be_measured_in_display_coordinates(tmp_path):
+    _scan_book(tmp_path / "scan.pdf", inset=70)
+    store = tools.TaskStore(tmp_path)
+    task = tools.discover(store, "scan.pdf")["task_id"]
+    bounds = [70, 70, 400, 225]
+    assert not tools.calibrate_region(store, task, "P1")["records"]
+    measured, = tools.calibrate_region(store, task, "P1", bounds)["records"]
+    assert measured["raster_evidence"] == {"rows": 2, "traced": 2, "brackets": 2, "visible_symbols": 6}
+    tools.view_unit(store, task, "P1")
+    tools.classify_units(store, task, {"P1": {"decision": "extract", "roles": ["wiring"],
+                                            "reason": "only the inset contains scanned wiring",
+                                            "regions": [{"role": "wiring", "bounds": bounds}]}})
+    result = tools.extract(store, task)
+    assert result["region_results"]["P1-R1"]["routes"] == 2
+    manifest = store.read_artifact(task, "manifest")
+    assert all(m["source_ref"]["bbox"][0] > 120 for m in manifest["inventory"]["modules"])
+
+
+@pytest.mark.parametrize("fault", ["break", "no_port", "no_labels", "two_tracks", "duplicate_id",
+                                   "duplicate_port", "no_mppt", "table"])
+def test_weak_full_page_scan_remains_in_review(tmp_path, fault):
+    _scan_book(tmp_path / "scan.pdf", fault=fault)
+    store = tools.TaskStore(tmp_path)
+    task = tools.discover(store, "scan.pdf")["task_id"]
+    initialize_survey(store, task)
+    result = tools.extract(store, task)
+    assert result["status"] == "needs_classification" and result["pending_units"] == ["P1"]
+    assert not result["region_results"]
 
 
 BOUNDS = [0, 0, 90, 70]
