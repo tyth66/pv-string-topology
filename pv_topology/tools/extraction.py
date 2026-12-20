@@ -8,15 +8,19 @@ from pv_topology.contracts import ARTIFACT_PATHS, stamp_artifact
 from pv_topology.extract.access.region import apply_region_access
 from pv_topology.workspace import TaskStore
 from pv_topology.workspace.artifacts import ArtifactCache
+from pv_topology.workflow import review as review_workflow
 
 from .planning import ExtractionPlan, prepare_plan, reconcile_revisions, saved_settings
 from .regions import run_regions, task_cache_roots
+from .repairs import empty_summary, prepare_rejections, run_auto_repairs
+from .review import review_focus
 from .station import compile_topology, match_access, merge_wiring
 from .validation import validate_station
 
 
 def publish(store: TaskStore, plan: ExtractionPlan, artifacts: dict, staging: Path, *,
-            selection: dict | None = None, clear_selection: bool = False) -> dict:
+            selection: dict | None = None, clear_selection: bool = False,
+            extra_files: dict[str, object] | None = None) -> dict:
     """Install a complete station under the task lock, rolling back failed replacements."""
     directory = store.task_directory(plan.task_id)
     from .candidate_versions import require_unfrozen
@@ -31,6 +35,8 @@ def publish(store: TaskStore, plan: ExtractionPlan, artifacts: dict, staging: Pa
         files["candidates/selection.json"] = selection
     for role, data in artifacts.items():
         files[ARTIFACT_PATHS[role]] = stamp_artifact(role, data)
+    if extra_files:
+        files.update(extra_files)
     for relative, data in files.items():
         store.write_json(staging / relative, data)
 
@@ -64,6 +70,8 @@ def publish(store: TaskStore, plan: ExtractionPlan, artifacts: dict, staging: Pa
                 target.replace(backup)
                 rollback.callback(backup.replace, target)
         rollback.pop_all()
+    if not extra_files or "result/review_groups.json" not in extra_files:
+        (directory / "result" / "review_groups.json").unlink(missing_ok=True)
     store.stations.pop(plan.task_id, None)
     if plan.station is not None:
         store.stations[plan.task_id] = store.station_revision(plan.task_id), plan.station
@@ -72,13 +80,35 @@ def publish(store: TaskStore, plan: ExtractionPlan, artifacts: dict, staging: Pa
 
 def extract(store: TaskStore, task_id: str, config: dict | None = None, *,
             join=apply_region_access, use_cache=True) -> dict:
-    """Measure every planned region and publish the station in a single call."""
+    """Measure every planned region, run deterministic repairs, and publish the station."""
+    repair_control = {}
+    if isinstance(config, dict) and "auto_repair" in config:
+        repair_control = config["auto_repair"]
+        config = {key: value for key, value in config.items() if key != "auto_repair"}
+    if repair_control is None:
+        repair_control = {}
+    if not isinstance(repair_control, dict):
+        raise ValueError("auto_repair must be an object")
+    unknown = sorted(set(repair_control) - {"reject", "disable", "enabled"})
+    if unknown:
+        raise ValueError(f"Unsupported auto_repair fields: {unknown}")
+    if "disable" in repair_control and not isinstance(repair_control["disable"], bool):
+        raise ValueError("auto_repair.disable must be a boolean")
+    if "enabled" in repair_control and not isinstance(repair_control["enabled"], bool):
+        raise ValueError("auto_repair.enabled must be a boolean")
+    disabled = repair_control.get("disable") is True or repair_control.get("enabled") is False
+    rejections = repair_control.get("reject", [])
+    if not isinstance(rejections, list):
+        raise ValueError("auto_repair.reject must be a list")
     with store.lock(task_id):
         directory = store.task_directory(task_id)
         from .candidate_versions import require_unfrozen
 
         require_unfrozen(directory)
-        plan = prepare_plan(store, task_id, config)
+        excluded_repairs, repair_state = set(), None
+        if rejections:
+            excluded_repairs, repair_state = prepare_rejections(directory, task_id, rejections)
+        plan = prepare_plan(store, task_id, config, excluded_repair_ids=excluded_repairs)
         with TemporaryDirectory(dir=directory) as work:
             staging = Path(work)
             cache = ArtifactCache(directory, staging=staging) if use_cache else None
@@ -95,6 +125,24 @@ def extract(store: TaskStore, task_id: str, config: dict | None = None, *,
                 artifacts = validate_station(plan, connected, topology, cache=cache)
                 if not reconcile_revisions(plan, artifacts, records):
                     break
-            result = publish(store, plan, artifacts, staging, clear_selection=True)
+            repair_summary = empty_summary("auto repair disabled" if disabled else None)
+            if not disabled:
+                plan, artifacts, repair_summary, repair_state = run_auto_repairs(
+                    store, task_id, directory, plan, observations, artifacts,
+                    state=repair_state, cache=cache)
+            review_doc = review_workflow.build_review_groups(artifacts["issues"])
+            review_doc["task_id"] = task_id
+            review = review_workflow.review_summary(review_doc)
+            if review["open_issues"]:
+                review["focus"] = review_focus(review_doc, artifacts["issues"], plan.ledger,
+                                               artifacts["result"]["region_results"])
+            extra_files = {"result/review_groups.json": review_doc}
+            if repair_state is not None and (repair_state.get("repairs") or repair_state.get("attempts")):
+                extra_files["repairs/state.json"] = repair_state
+            result = publish(store, plan, artifacts, staging, clear_selection=True, extra_files=extra_files)
+            payload = {**result, "review": review,
+                       "automatic_repairs": repair_summary}
             invalidations = getattr(plan, "invalidations", None)
-            return {**result, "invalidations": invalidations} if invalidations else result
+            if invalidations:
+                payload["invalidations"] = invalidations
+            return payload

@@ -4,70 +4,124 @@ from collections import Counter, defaultdict
 import re
 from unicodedata import normalize
 
-from pv_topology.extract.glyph.recognition import PLAN_LABEL
+from pv_topology.extract.discovery import PV_LABEL
+from pv_topology.extract.glyph.recognition import COUNTED_LABEL, PLAN_LABEL, SHORT_LABEL
+from pv_topology.extract.pdf.string_legend import COMPOUND_CODE, string_legend
+from pv_topology.extract.semantics import cad_access_header, cad_count, header_field
+from pv_topology.extract.semantics import is_count_value, is_device_value, is_mppt_value
+from pv_topology.extract.semantics import is_string_label, is_terminal_value, resolve_profile, string_id_for
 
 
 _LABEL = re.compile(r"([^()（）\s]+)[（(]([0-9]+)[）)]")
-_ACCESS_VALUE = re.compile(r"(?:MPPT\s*|[A-Za-z0-9]+-)?[0-9]+", re.I)
+def _compound_labels(words, sample):
+    # Reassemble the original printed run independently of the forward assignment.
+    for i, word in enumerate(words):
+        if not word["text"].startswith("N"):
+            continue
+        parts = [word]
+        for token in words[i + 1:i + 3]:
+            if token["line"] != word["line"] or token["text"].startswith("N"):
+                break
+            parts.append(token)
+        ink = "".join(p["text"] for p in parts)
+        if not (match := COMPOUND_CODE.fullmatch(ink)):
+            continue
+        bounds = [op(p["bbox_pt"][j] for p in parts) for j, op in enumerate((min, min, max, max))]
+        if bounds != sample:
+            count = int(match["count"]) if match["count"] else None
+            yield dict(code=match[1], count=count, bbox=bounds, text=ink, inverter=match["group"])
 
 
-def pdf_text(page):
-    import pymupdf
+def pdf_text(page, semantics=None):
+    from pv_topology.extract.access.pdf_tables import access_page
 
+    semantics = resolve_profile(semantics)
     labels, values, headings = [], [], []
-    for *bounds, word, _, _, _ in page.get_text("words"):
-        word = normalize("NFKC", word)
-        bbox = list(pymupdf.Rect(bounds) * page.rotation_matrix)
+    words = access_page(page)["words"]
+    legend = string_legend(words)
+    if legend:
+        labels.extend(_compound_labels(words, legend["example"]))
+    for entry in words:
+        word = normalize("NFKC", entry["text"])
+        bbox = entry["bbox_pt"]
+        if legend and re.fullmatch(r"(?:N\d+)?ZC\d+\(\d+\)", word):
+            continue
         if match := _LABEL.fullmatch(word):
             labels.append(dict(code=match[1], count=int(match[2]), bbox=bbox))
-        elif word in ("逆变器编号", "MPPT编号", "组串编号", "组串块数", "MPPT端子编号"):
+        elif header_field(word, semantics) is not None:
             headings.append(dict(text=word, bbox=bbox))
-        elif _ACCESS_VALUE.fullmatch(word) or re.fullmatch("[A-Z]{2}[0-9]{2}", word):
+        elif (is_mppt_value(word, semantics) or is_terminal_value(word, semantics)
+              or is_count_value(word, semantics) or is_device_value(word, semantics)
+              or is_string_label(word, semantics)):
             values.append(dict(text=word, bbox=bbox))
-    return dict(labels=labels, headings=headings, values=values)
+    return dict(labels=labels, headings=headings, values=values, **({"string_legend": legend} if legend else {}))
 
 
-def cad_text(layout):
+def cad_text(layout, semantics=None):
+    from ezdxf import bbox as dxf_bbox
+
+    semantics = resolve_profile(semantics)
     labels, values = [], []
     for entity in layout.query("TEXT MTEXT"):
         text = normalize("NFKC", entity.plain_text().strip())
         x, y = entity.dxf.insert.x, entity.dxf.insert.y
         height = entity.dxf.height if entity.dxftype() == "TEXT" else entity.dxf.char_height
         bbox = [x, y, x + height, y + height]
-        if match := _LABEL.fullmatch(text):
-            labels.append(dict(code=match[1], count=int(match[2]), bbox=bbox))
-        elif _ACCESS_VALUE.fullmatch(text):
+        match = _LABEL.fullmatch(text)
+        if match or PV_LABEL.fullmatch(text):
+            extent = dxf_bbox.extents([entity])
+            if not extent.has_data:
+                continue
+            bbox = [extent.extmin.x, extent.extmin.y, extent.extmax.x, extent.extmax.y]
+            labels.append(dict(code=match[1] if match else text, count=int(match[2]) if match else None,
+                               handle=entity.dxf.handle, bbox=bbox))
+        elif (is_mppt_value(text, semantics) or is_terminal_value(text, semantics)
+              or is_count_value(text, semantics) or cad_count(text, semantics) is not None
+              or is_device_value(text, semantics) or is_string_label(text, semantics)
+              or cad_access_header(text, semantics) is not None):
             values.append(dict(text=text, handle=entity.dxf.handle, bbox=bbox))
     return dict(labels=labels, headings=[], values=values)
 
 
-def check_label(string, matches, issues):
+def check_label(string, matches, issues, semantics=None):
+    semantics = resolve_profile(semantics)
     if len(matches) != 1:
         return "unverified"
     label, = matches
-    printed = _LABEL.fullmatch(normalize("NFKC", string["label_text"].strip()))
-    plan = PLAN_LABEL.fullmatch(normalize("NFKC", string["label_text"].strip()))
+    text = normalize("NFKC", string["label_text"].strip())
+    if label.get("inverter"):
+        text = "".join(text.split())
+    printed = COUNTED_LABEL.fullmatch(text) or _LABEL.fullmatch(text)
+    plan = PLAN_LABEL.fullmatch(text)
+    semantic_code = string_id_for(label["code"], string.get("group_id"), semantics)
+    short = label["count"] is None and (SHORT_LABEL.fullmatch(label["code"]) or PV_LABEL.fullmatch(label["code"])
+                                         or label.get("inverter") or semantic_code is not None
+                                         or is_string_label(label["code"], semantics))
     declared = string.get("declared_module_count")
-    if ((printed and (printed[1] != label["code"] or int(printed[2]) != label["count"]))
-            or (plan and (string.get("original_code", string["string_id"]) != label["code"]
-                          or plan[1] != label["code"] or int(plan[3]) != label["count"]
+    if ((short or printed or plan) and string.get("original_code", string["string_id"]) != label["code"]
+            or (short and text != label["code"])
+            or (label.get("text") and COUNTED_LABEL.fullmatch(label["text"]) and text != label["text"])
+            or (printed and (printed[1] != label["code"] or int(printed[2]) != label["count"]))
+            or (plan and (plan[1] != label["code"] or int(plan[3]) != label["count"]
                           or (label.get("mppt") and "MPPT" + plan[2] != label["mppt"])))
-            or (declared is not None and declared != label["count"])):
+            or (not short and label.get("count") is not None and declared is not None
+                and declared != label["count"])):
         issues.append(dict(type="original_label_review", string_id=string["string_id"],
                            source_ref={**string["source_ref"], "bbox": label["bbox"]},
                            observed_label=label.get("text", label["code"]), observed_count=label["count"],
                            label_text=string["label_text"], declared_count=declared,
                            description="Recheck the original printed code and count at the label position."))
         return "review"
-    return "matched" if printed or plan else "unverified"
+    return "matched" if printed or plan or short else "unverified"
 
 
-def _string_bands(data):
+def _string_bands(data, semantics=None):
+    semantics = resolve_profile(semantics)
     # Read only occupied string cells. Empty columns and spare terminal numbers are not strings.
-    if not any(h["text"] == "MPPT编号" for h in data["headings"]):
+    if not any(header_field(h["text"], semantics) == "mppt" for h in data["headings"]):
         return
     for heading in data["headings"]:
-        if heading["text"] != "组串编号":
+        if header_field(heading["text"], semantics) != "string":
             continue
         _, top, right, bottom = heading["bbox"]
         cells = [v for v in data["values"] if v["bbox"][0] >= right
@@ -78,6 +132,7 @@ def _string_bands(data):
 
 
 def check_access(plan, topology, observed, access_rows, issues):
+    semantics = resolve_profile(getattr(plan, "config", {}).get("semantic_profile"))
     cells = {}
     handles = {}
     for uid, data in observed.items():
@@ -95,6 +150,8 @@ def check_access(plan, topology, observed, access_rows, issues):
         if ref.get("bbox"):
             unit, bounds = ref.get("unit_id"), tuple(ref["bbox"])
             raw = cells.get((unit, bounds))
+            if "layout" in ref and len(ref.get("entity_handles", [])) == 1:
+                raw = handles.get((unit, ref["entity_handles"][0]))
             if raw is not None and "string_id" not in (row.get("corrected") or {}):
                 code = str(row["string_id"])
                 if raw not in (code, code.rsplit("-", 1)[-1]):
@@ -111,7 +168,7 @@ def check_access(plan, topology, observed, access_rows, issues):
         if uid in plan.pending:
             continue
         primary = plan.ledger["decisions"].get(uid, {}).get("duplicate_of")
-        for band in _string_bands(observed[uid]):
+        for band in _string_bands(observed[uid], semantics):
             unexplained = [v for v in band if tuple(v["bbox"]) not in claimed[uid]
                            and not (primary and tuple(v["bbox"]) in claimed[primary]
                                     and cells.get((primary, tuple(v["bbox"]))) == v["text"])]
@@ -126,6 +183,18 @@ def check_access(plan, topology, observed, access_rows, issues):
                                description="Printed string numbers outside the measured access rows. Check table scope."))
     declared = {row["string_uid"]: row.get("declared_module_count") for row in topology["strings"]}
     for link in topology["connection_observations"]:
+        title = link.get("inverter_source_ref") or {}
+        if ("layout" in title and link.get("inverter_basis") == "access_table"
+                and len(title.get("entity_handles", [])) == 1):
+            raw = handles.get((title["unit_id"], title["entity_handles"][0]), "")
+            header = cad_access_header(raw, semantics)
+            if header and header[1] == link["inverter_id"]:
+                counts["header_match"] += 1
+            else:
+                counts["conflict"] += 1
+                issues.append(dict(type="original_access_conflict", field="inverter_id", string_id=link["string_id"],
+                                   source_ref=title, observed_value=raw, claimed_value=link["inverter_id"],
+                                   description="逆变器编号与原图接入表标题不一致。"))
         for field in ("mppt", "terminal", "count"):
             value = declared[link["string_uid"]] if field == "count" else link[field]
             if value is None:
@@ -135,6 +204,8 @@ def check_access(plan, topology, observed, access_rows, issues):
             raw = cells.get((uid, tuple(ref.get("bbox") or ())))
             if len(ref.get("entity_handles") or []) == 1:
                 raw = handles.get((uid, ref["entity_handles"][0]))
+            if field == "count" and raw:
+                raw = str(cad_count(raw, semantics) or raw)
             if raw is None:
                 counts["unverified"] += 1
             elif raw.upper().replace(" ", "") == str(value).upper() or (
@@ -146,5 +217,6 @@ def check_access(plan, topology, observed, access_rows, issues):
                                    source_ref=ref, observed_value=raw, claimed_value=value,
                                    description="The source cell differs from the claimed value. Recheck its assignment."))
     return dict(unexplained_access_cells=missing, access_labels_matched=counts["row_match"],
+                access_inverter_headers_matched=counts["header_match"],
                 access_fields_matched=counts["matched"],
                 access_fields_unverified=counts["unverified"], access_conflicts=counts["conflict"])

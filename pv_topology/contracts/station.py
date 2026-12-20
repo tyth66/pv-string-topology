@@ -29,7 +29,7 @@ def required_reviews(issues, topology):
             yield item
 
 
-def _entities(work, drawing, issue):
+def _entities(work, drawing):
     modules = {}
     for mid, row in work["modules"].items():
         ref = row["source_ref"]
@@ -45,11 +45,32 @@ def _entities(work, drawing, issue):
     for row in work["strings"]:
         sid = row["string_id"]
         code = row.get("original_code", sid if row.get("label_text") else None)
-        refs = [drawing.observe(ref, row.get("label_text") or "组串走线") for ref in row["source_refs"]]
+        inferred = row.get("label_status") == "inferred"
+        description = row["label_evidence"] if inferred else row.get("label_text") or "组串走线"
+        refs = [drawing.observe(ref, description) for ref in row["source_refs"]]
         identifier = row["string_uid"]
         strings[sid] = dict(entity(identifier, code, refs), declared_module_count=row.get("declared_module_count"))
-    number(strings.values(), "STR", issue)
+        if inferred:
+            strings[sid].update(label_status="inferred", label_basis=description)
     return modules, strings
+
+
+def _number_strings(strings, connections, checks, issue):
+    # Display codes are unique station-wide. Printed numbers are local to an inverter UID.
+    owners = {c["string_uid"]: c["inverter"]["target_uid"] for c in connections}
+    counts = Counter((owners[s["uid"]], s["original_code"]) for s in strings.values())
+    duplicates = {i["string_id"] for i in checks if i["type"] == "duplicate_label"}
+    conflicts = set()
+    for sid, string in strings.items():
+        key = string["uid"]
+        owner = owners[key]
+        if owner is None:
+            # Unresolved paths retain their original duplicate-label investigation.
+            if sid not in duplicates:
+                conflicts.add(key)
+        elif counts[owner, string["original_code"]] > 1:
+            conflicts.add(key)
+    number(strings.values(), "STR", issue, conflicts=conflicts)
 
 
 def _reviews(data, strings, station, drawing, issue, preview):
@@ -134,8 +155,10 @@ def _series(work, modules, strings, drawing, issue, reviews, unassigned, preview
     series = []
     assigned = set()
     observations = defaultdict(set)
+    member_observations = defaultdict(set)
     for path in work.get("original_paths", []):
         evidence = drawing.observe(path["source_ref"], "原图连续线路依次穿过组件轮廓")
+        member_observations[frozenset(m for edge in path["edges"] for m in edge)].add(evidence)
         for a, b in path["edges"]:
             observations[frozenset((modules[a]["uid"], modules[b]["uid"]))].add(evidence)
     duplicates = {
@@ -149,7 +172,10 @@ def _series(work, modules, strings, drawing, issue, reviews, unassigned, preview
         disputed = len(members) != len(row["member_ids"])
         assigned.update(members)
         order = row.get("ordered_module_ids") or []
-        if not preview and not order and (row["string_id"], "order") not in reviews:
+        member_status = row.get("membership_reverse_status")
+        observed = member_observations.get(frozenset(members))
+        verified = member_status == "supported" and bool(observed) and not disputed
+        if not preview and not order and not verified and (row["string_id"], "order") not in reviews:
             raise ValueError("Missing series order review")
         invalid_order = order and (set(order) != set(members) or len(order) != len(members))
         invalid_edges = Counter(map(frozenset, row["edges"])) != Counter(frozenset(p) for p in zip(order, order[1:]))
@@ -179,8 +205,20 @@ def _series(work, modules, strings, drawing, issue, reviews, unassigned, preview
                 raise ValueError("Invalid confirmed series segments")
             segments = []
         gaps = {}
-        if (row["string_id"], "gaps") in reviews:
-            pairs, order_reason, gap_refs = reviews[row["string_id"], "gaps"]
+        membership_refs = refs
+        membership_reason = reason if members else order_reason
+        if verified:
+            membership_refs = refs + sorted(observed)
+            membership_reason = "原图连续走线覆盖相同的完整组件集合"
+        elif member_status:
+            membership_refs = refs + order_refs
+            membership_reason = "原图存在归属争议" if member_status == "ambiguous" else "原图未能独立核实完整组件集合"
+        confirmed = bool(members) and not disputed and (member_status is None or verified)
+        gap_review = reviews.get((row["string_id"], "gaps"))
+        if row.get("order_gaps"):
+            gap_review = (row["order_gaps"], "原图路径成员一致，局部串联顺序不同", membership_refs)
+        if gap_review:
+            pairs, order_reason, gap_refs = gap_review
             order_refs = order_refs + gap_refs
             for a, b in pairs:
                 pair = [modules[a]["uid"], modules[b]["uid"]]
@@ -188,15 +226,19 @@ def _series(work, modules, strings, drawing, issue, reviews, unassigned, preview
             paths = [[m["uid"] for m in items]] if items else segments
             segments = list(_split_segments(paths, gaps))
             order, items, comparable = [], [], False
+        if not confirmed or row.get("reverse_status") == "conflict":
+            paths = [[m["uid"] for m in items]] if items else segments
+            unsupported = {frozenset(edge) for path in paths for edge in zip(path, path[1:])
+                           if frozenset(edge) not in observations}
+            segments = list(_split_segments(paths, unsupported))
+            order, items, comparable = [], [], False
         rel = dict(
             uid=uid("series", string["uid"]),
             string_uid=string["uid"],
             module_uids=member_ids,
             ordered_module_uids=[m["uid"] for m in items] or None,
             confirmed_segments=segments,
-            membership=assessment(
-                bool(members) and not disputed, reason if members else order_reason, refs + order_refs, method
-            ),
+            membership=assessment(confirmed, membership_reason, membership_refs, method),
             order=assessment(
                 bool(order), reason if order else order_reason, refs + order_refs, method if order else "reasoned"
             ),
@@ -207,15 +249,19 @@ def _series(work, modules, strings, drawing, issue, reviews, unassigned, preview
             ]
         if "original_paths" in work:
             rel["reverse_status"] = row["reverse_status"]
+            rel["membership_reverse_status"] = member_status
+            rel["label_binding_status"] = row["label_binding_status"]
             rel["edge_observations"] = [
                 {"module_uids": [a, b], "evidence_uids": sorted(observations.get(frozenset((a, b)), ()))}
                 for a, b in series_edges(rel)
             ]
         series.append(rel)
-        if disputed or not members:
-            issue("module_membership_unresolved", rel, "membership", "缺少完整成员依据", refs)
+        if not confirmed:
+            issue("module_membership_unresolved", rel, "membership", membership_reason, membership_refs)
         if not order:
-            issue("series_order_unresolved", rel, "order", rel["order"]["basis"], refs + order_refs)
+            gap = issue("series_order_unresolved", rel, "order", rel["order"]["basis"], refs + order_refs)
+            if verified and (row["status"] == "membership_only" or row.get("order_gaps")):
+                gap["status"] = "unresolved"
         elif not comparable:
             issue("registration_unresolved", rel, "numbering_origin", "端点缺少公共显示坐标系", refs)
         if not comparable:
@@ -327,8 +373,10 @@ def compile_station(job_id, data, inputs, *, preview) -> StationSnapshot:
         item["evidence_uids"] = sorted(set(item["evidence_uids"]) | set(refs or target["evidence_uids"]))
         return item
 
-    modules, strings = _entities(work, drawing, issue)
+    modules, strings = _entities(work, drawing)
     reviews, contract_reviews, unassigned, reviewed_refs = _reviews(data, strings, station, drawing, issue, preview)
+    devices, relations = build_devices(work, data["manifest"], strings, drawing, issue, reviews)
+    _number_strings(strings, relations["string_connections"], data["issues"]["issues"], issue)
     series, assigned_count, claims = _series(work, modules, strings, drawing, issue, reviews, unassigned, preview)
     frames = {m["geometry"]["coordinate_frame_uid"] for m in modules.values()}
     if len(frames) > 1:
@@ -342,7 +390,6 @@ def compile_station(job_id, data, inputs, *, preview) -> StationSnapshot:
                     reason,
                     [drawing.observe({"unit_id": key}, drawing.units[key]["reason"])],
                 )
-    devices, relations = build_devices(work, data["manifest"], strings, drawing, issue, reviews)
     relations["series"] = series
     counts = _counts(data, inputs, drawing, station, strings, modules, issues, claims, preview)
     coverage = Counter(u["decision"] for u in drawing.units.values())

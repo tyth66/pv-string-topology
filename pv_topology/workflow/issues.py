@@ -14,6 +14,7 @@ REVERSE_LOCATOR_TYPES = (
     "original_path_review", "original_path_ambiguous", "original_order_conflict", "original_path_boundary",
     "original_geometry_conflict", "unexplained_wiring", "unexplained_access", "duplicate_wiring_mismatch",
     "original_label_review", "original_access_conflict", "cross_page_review", "duplicate_view_review",
+    "original_path_membership", "original_label_binding_conflict",
 )
 ISSUES_LOCATOR_TYPES = ("access_row_missing", "access_row_unmatched", "missing_label", *REVERSE_LOCATOR_TYPES)
 ISSUES_LOCATOR_FIELDS = (

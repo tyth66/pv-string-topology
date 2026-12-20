@@ -1,6 +1,6 @@
 """Whole-book coverage, electrical checks and issue review."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 from copy import deepcopy
 import hashlib
 from pathlib import Path
@@ -14,9 +14,11 @@ from pv_topology.workflow.glyph_evidence import glyph_review_summary
 from pv_topology.workflow.units import _drawing_document, pending_review, scan_without_outlines
 from pv_topology.workspace.artifacts import ArtifactCache
 
+from .cad_access import assigned_grids
 from .cross_page import consolidate_access_checks
 from .planning import ExtractionPlan
 from .reverse import reverse_check
+from .system_links import apply_system_links
 
 
 def _label_candidates(manifest, references):
@@ -381,22 +383,133 @@ def _reviewed_connections(topology, issues):
     return {**topology, "strings": strings, "connection_observations": connections, "summary": summary}
 
 
-def _review_contract(plan, manifest, topology, issues):
+def _cad_access_locations(manifest):
+    # Native handles are local to a drawing. Repeated MPPT codes alone do not identify a table.
+    cells = {}
+    for row in manifest.get("access_rows", []):
+        header = row.get("block_source_ref") or {}
+        if not header.get("entity_handles") or not header.get("unit_id"):
+            continue
+        table = {"access_group": row["group_id"], "table_handle": header["entity_handles"][0]}
+        cells[header["unit_id"], tuple(header["entity_handles"])] = table
+        mppt = row.get("mppt_source_ref") or {}
+        if mppt.get("entity_handles") and "mppt" not in (row.get("corrected") or {}):
+            cells[mppt["unit_id"], tuple(mppt["entity_handles"])] = {**table, "mppt": row["mppt"]}
+    return cells
+
+
+def _scope_reviews(plan, manifest, work, issues, station, *, access_columns=0):
+    """Reconcile provisional review requests with the actual station device identities."""
+    links = {link["string_uid"]: link for link in station["relations"]["string_connections"]}
+    rows = {r["string_id"]: r for r in work["connection_observations"]}
+    owners = {sid: links[r["string_uid"]]["inverter"]["target_uid"] for sid, r in rows.items()}
+    system_units = {d["source_refs"][0]["unit_id"] for d in work.get("system_inverters", [])
+                    if "rating_kw" not in d}
+    labels = defaultdict(list)
+    for s in work["strings"]:
+        labels[s["source_ref"]["unit_id"], s.get("original_code", s["string_id"])].append(s["string_id"])
+    tables = manifest.get("access_rows") or []
+    cad_without_ports = {key for grid in work.get("cad_grids", []) for key in grid["bound_strings"]} if all(
+        not row["terminal"] and not row.get("terminal_source_ref")
+        and not any(c["field"] == "terminal" for c in row.get("candidates", [])) for row in tables) else set()
+    no_ports = (not access_columns and not station["terminals"]
+                and not any(i["type"] == "unexplained_access" or i.get("candidate_terminals")
+                            or "terminal" in i.get("disputed_fields", ()) for i in issues["issues"])
+                and not any(r["terminal"] or r.get("terminal_candidate") or r.get("terminal_candidates")
+                            or r.get("candidate_terminals") or r.get("terminal_source_ref") for r in rows.values()))
+    no_tables = (not tables and not any(r["role"] == "access" for r in plan.regions)
+                 and not any("access" in d.get("roles", ()) for d in plan.ledger["decisions"].values()))
+    retained = []
+    unmarked = set()
+    for item in issues["issues"]:
+        if item["type"] == "repeated_string":
+            # Once every parent is known, local collisions are checked by the station compiler.
+            if all(owners.get(c["string_id"]) for c in item["candidates"]):
+                continue
+        if item["type"] == "duplicate_label":
+            paths = labels[item["source_ref"]["unit_id"], item["original_string_id"]]
+            if len(paths) > 1 and item["string_id"] in paths and all(owners[sid] for sid in paths):
+                continue
+        if item["type"] == "missing_terminal" and no_ports and item["status"] == "open":
+            sid = item["string_id"]
+            row = rows[sid]
+            link = links[row["string_uid"]]
+            known_parent = owners[sid] and link["mppt"]["target_uid"]
+            if not link["terminal"]["candidates"] and (
+                (no_tables and row["terminal_basis"] == "access_assignment"
+                 and (row["source_ref"]["unit_id"] in system_units or known_parent))
+                or (row["string_uid"] in cad_without_ports and known_parent and row["terminal_basis"] == "access_table_cell_missing"
+                    and row.get("inverter_source_ref") and row.get("mppt_source_ref"))
+            ):
+                unmarked.add(sid)
+                continue
+        if item["type"] == "missing_mppt" and no_ports and not station["mppts"]:
+            sid = item["string_id"]
+            row = rows[sid]
+            if (owners[sid] and row["inverter_basis"] == "cross_page_inverter_legend"
+                    and row["mppt_basis"] == "access_assignment" and not item.get("candidate_mppts")):
+                item = dict(item, inverter_uid=owners[sid], inverter_source_ref=row["inverter_source_ref"])
+        retained.append(item)
+    if len(retained) == len(issues["issues"]):
+        issues["issues"] = retained
+        return work
+    opened = sum(i["status"] == "open" for i in retained)
+    issues.update(issues=retained, open=opened, unresolved=len(retained) - opened)
+    return dict(work, connection_observations=[
+        dict(row, terminal_unmarked=True) if sid in unmarked else row for sid, row in rows.items()
+    ])
+
+
+def _review_contract(plan, manifest, topology, issues, *, access_columns=0):
     from pv_topology.contracts.station import required_reviews
     from pv_topology.contracts.drawing import uid
 
     records = {"topology": topology, "manifest": manifest, "issues": issues}
     snapshot = plan.preview_station(records)
+    scoped = _scope_reviews(plan, manifest, topology, issues, snapshot.topology, access_columns=access_columns)
+    if scoped is not topology:
+        topology = records["topology"] = scoped
+        snapshot = plan.preview_station(records)
     units = {uid("unit", unit["unit_id"]): unit for unit in plan.ledger["units"]}
     observations = {row["uid"]: row for row in snapshot.evidence["evidence"]}
+    cells = _cad_access_locations(manifest)
+    connections = {uid("connection", row["string_uid"]): row for row in topology["connection_observations"]}
+    string_codes = {s["uid"]: s["original_code"] for s in snapshot.topology["strings"]}
+    string_owners = {c["string_uid"]: c["inverter"]["target_uid"]
+                     for c in snapshot.topology["relations"]["string_connections"]}
+    inverter_uids = {device["uid"] for device in snapshot.topology["inverters"]}
+
+    def location_of(ref):
+        key = units[ref["unit_uid"]]["unit_id"], tuple(ref.get("entity_handles", []))
+        return cells.get(key, {})
+
     extra = []
     for item in required_reviews(snapshot.issues["issues"], topology):
         references = [observations[key] for key in item["evidence_uids"]]
         evidence = next((ref for ref in references if item["field"] in ref["description"]), references[0])
+        connection = connections.get(item["target_uid"])
+        if connection and item["field"] == "mppt":
+            anchor = connection.get("mppt_source_ref") or {}
+            if anchor.get("entity_handles"):
+                evidence = next((r for r in references if r.get("entity_handles") == anchor["entity_handles"]
+                                 and units[r["unit_uid"]]["unit_id"] == anchor["unit_id"]), evidence)
+        elif item["target_uid"] in inverter_uids:
+            evidence = next((r for r in references if location_of(r) and not location_of(r).get("mppt")), evidence)
         unit = units[evidence["unit_uid"]]
         ref = {**unit["source_ref"], "unit_id": unit["unit_id"], "bbox": evidence["bbox"],
                "coordinate_frame": "pdf_display_pt" if "page" in unit["source_ref"] else "drawing_xy"}
-        extra.append({"type": item["type"], "contract_issue_uid": item["uid"],
+        location = location_of(evidence)
+        if item["type"] == "code_conflict" and item["target_uid"] in string_codes:
+            key = item["target_uid"]
+            row = connections[uid("connection", key)]
+            ref = row["source_ref"]
+            location = {k: row[k] for k in ("string_id", "region_id", "route_id", "inverter_id")}
+            location.update(inverter_uid=string_owners[key], observed_string_id=string_codes[key])
+        elif location:
+            ref["entity_handles"] = evidence["entity_handles"]
+            if connection:
+                location = {**location, "observed_string_id": connection["string_id"]}
+        extra.append({**location, "type": item["type"], "contract_issue_uid": item["uid"],
                       "target_uid": item["target_uid"], "field": item["field"],
                       "description": item["reason"], "source_ref": ref})
     if extra:
@@ -412,6 +525,11 @@ def _review_contract(plan, manifest, topology, issues):
             "devices": {k: business[k] for k in ("inverters", "mppts", "terminals")}}
 
 
+def comparison_topology(plan, manifest, topology, issues):
+    """Compile devices and relations for candidate comparison without saving task artifacts."""
+    return _review_contract(plan, manifest, topology, issues)
+
+
 def _validation_result(plan, assembly, topology, checks, issues, candidates, units):
     task_id, task, mode = plan.task_id, plan.task, plan.mode
     config, ledger, pending = plan.config, plan.ledger, plan.pending
@@ -422,7 +540,7 @@ def _validation_result(plan, assembly, topology, checks, issues, candidates, uni
     if not pending and not problems and not any(
             i["type"] in {"duplicate_module_ownership", "path_gap", "duplicate_member_in_route"}
             for i in issues["issues"]):
-        topology = _review_contract(plan, manifest, topology, issues)
+        topology = _review_contract(plan, manifest, topology, issues, access_columns=assembly["access_columns"])
     topology = {**topology, "unresolved": issues["issues"]}
     if any(record["status"] == "failed" for record in results.values()) or any(
             item["type"] == "source_changed" for item in problems):
@@ -432,7 +550,9 @@ def _validation_result(plan, assembly, topology, checks, issues, candidates, uni
     elif issues["open"]:
         status = "needs_correction"
     else:
-        status = "completed_with_unresolved" if issues["unresolved"] else "completed"
+        unknown = any(r.get("terminal_unmarked") for r in topology["connection_observations"])
+        incomplete = any(s["order"]["status"] == "unresolved" for s in topology["relations"]["series"])
+        status = "completed_with_unresolved" if issues["unresolved"] or unknown or incomplete else "completed"
     if "relations" in topology:
         metrics, states = relation_metrics(topology["relations"])
         topology["summary"] = {**topology["summary"], **metrics}
@@ -577,13 +697,42 @@ def validate_station(plan: ExtractionPlan, assembly: dict, topology: dict, *,
                      cache: ArtifactCache | None = None) -> dict:
     """Check a compiled candidate against every page, layout and declared total."""
     plan.station = None
-    paths, outcomes = [], {}
-    issues, report = reverse_check(plan, topology, cache, paths=paths, outcomes=outcomes,
-                                   access_rows=assembly["manifest"].get("access_rows", []))
+    paths, outcomes, verified_labels, devices = [], {}, set(), []
+    # Only independent drawing measurements are shared with the background survey.
+    observations = ArtifactCache(plan.trial_observation_root) if plan.trial_observation_root else cache
+    issues, report = reverse_check(plan, topology, observations, paths=paths, outcomes=outcomes,
+                                   access_rows=assembly["manifest"].get("access_rows", []),
+                                   verified_labels=verified_labels, devices=devices)
     topology = {**topology, "original_paths": paths, "strings": [
-        {**row, "reverse_status": outcomes[row["string_uid"]]} for row in topology["strings"]
+        {**row, **outcomes[row["string_uid"]]} for row in topology["strings"]
     ]}
-    assembly = {**assembly, "reverse_issues": issues}
+    grids = report.get("cad_grids", [])
+    if grids and not plan.pending:
+        topology["cad_grids"] = assigned_grids(grids, topology, assembly["manifest"]["access_rows"])
+    topology = apply_system_links(plan, topology, assembly["manifest"], report["cross_page"].get("group_markers", []),
+                                  verified_labels, issues, devices)
+    for row in topology["strings"]:
+        if row["membership_reverse_status"] != "supported" or row["reverse_status"] != "supported":
+            evidence = dict(row["evidence_status"], order="unresolved", edges="unresolved")
+            if row["membership_reverse_status"] != "supported":
+                evidence["membership"] = "unresolved"
+            row["evidence_status"] = evidence
+    if topology.get("system_inverters"):
+        links = topology["connection_observations"]
+        report["cross_page"]["system_links"] = dict(
+            inverters=len(topology["system_inverters"]),
+            mppts=sum(len(d.get("tracks", [])) for d in topology["system_inverters"]),
+            linked=sum(r["inverter_basis"] in ("wiring_note", "cross_page_inverter_legend", "wiring_symbol",
+                                               "cad_inverter_configuration") for r in links),
+            symbol_linked=sum(r["inverter_basis"] == "wiring_symbol" for r in links),
+            partition_linked=sum("partition" in r and r["inverter_status"] == "confirmed" for r in links),
+            system_anchor_linked=sum("system_anchors" in r.get("partition", {}) and r["inverter_status"] == "confirmed"
+                                     for r in links),
+            isolated_label_paths=sum(len(i["string_ids"]) for i in issues if i.get("reason") == "system_label_counts"),
+            interchangeable_pairs=len({(r["source_ref"]["unit_id"], tuple(r["partition"]["inverters"]))
+                                       for r in links if "inverter_choices" in r.get("partition", {})}),
+            ambiguous=sum(bool(r.get("system_candidates")) for r in links))
+    assembly = {**assembly, "reverse_issues": issues, "access_columns": report["cross_page"].get("columns", 0)}
     if cache is None:
         artifacts = _validate_station_uncached(plan, assembly, topology)
     else:

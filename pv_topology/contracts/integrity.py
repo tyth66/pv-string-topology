@@ -98,6 +98,10 @@ def validate_references(bodies):
                 and all(len(segment) > 1 for segment in segments),
                 "Invalid series segments",
             )
+        if "membership_reverse_status" in series:
+            require((series["membership"]["status"] == "confirmed")
+                    == (series["membership_reverse_status"] == "supported"),
+                    "Reverse check disagrees with membership")
         if "reverse_status" in series:
             require(verification is not None and "edge_observations" in series,
                     "Reverse check is missing from the delivery")
@@ -127,6 +131,20 @@ def validate_references(bodies):
                 require((series["uid"], name) in gaps, "Unexplained series gap")
 
     if verification is not None:
+        # Earlier 2.0 deliveries recorded only the adjacency check.
+        membership = Counter(row["membership_reverse_status"] for row in relations["series"]
+                             if "membership_reverse_status" in row)
+        if membership or "membership_supported" in verification:
+            require(sum(membership.values()) == len(strings)
+                    and membership == Counter({k: verification.get("membership_" + k, -1)
+                                               for k in ("supported", "ambiguous", "insufficient")}),
+                    "Reverse check does not cover membership")
+        bindings = Counter(row["label_binding_status"] for row in relations["series"] if "label_binding_status" in row)
+        if bindings or "label_bindings_supported" in verification:
+            require(sum(bindings.values()) == len(strings) and not bindings["conflict"]
+                    and bindings == Counter({k: verification.get("label_bindings_" + k, -1)
+                                             for k in ("supported", "conflict", "insufficient")}),
+                    "Reverse check does not cover label bindings")
         outcomes = Counter(row.get("reverse_status") for row in relations["series"])
         require(all("edge_observations" in row for row in relations["series"])
                 and verification["strings"] == len(strings)

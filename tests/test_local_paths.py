@@ -1,0 +1,158 @@
+"""Original cable observations use source geometry without any draft ownership."""
+
+from itertools import pairwise
+
+import pymupdf
+import pytest
+from shapely.geometry import LineString
+
+from pv_topology.tools.reverse import _paths, _pdf_shapes
+
+
+def ribbon(points, width=2, color="0 0 0"):
+    # PDF hairline stroke plus fill, with two triangles for each leg.
+    commands = [f"q 0 w {color} rg"]
+    for (x, y), (u, v) in pairwise(points):
+        dx, dy = (0, width / 2) if y == v else (width / 2, 0)
+        a, b = f"{x-dx} {y-dy}", f"{x+dx} {y+dy}"
+        c, d = f"{u+dx} {v+dy}", f"{u-dx} {v-dy}"
+        commands.append(f"{a} m {b} l {c} l {a} l {c} l {d} l {a} l")
+    return " ".join(commands + ["B Q"])
+
+
+def pdf_shapes(commands, rotation=0):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=120, height=100)
+        page.draw_line((0, 0), (1, 1))
+        doc.update_stream(page.get_contents()[0], "\n".join(commands).encode())
+        page.set_rotation(rotation)
+        return _pdf_shapes(page, page.get_drawings())
+
+
+@pytest.mark.parametrize("rotation", [0, 90, 270])
+def test_ribbon_joins_unique_seam_preserving_turns_and_deduplicates_reverse(rotation):
+    first = [(20, 20), (60, 20), (60, 50)]
+    second = [(20, 50), (59.6, 50)]
+    rects, lines = pdf_shapes([
+        "15 15 10 10 re S 55 15 10 10 re S 55 45 10 10 re S 15 45 10 10 re S",
+        ribbon(first), ribbon(first[::-1]), ribbon(second),
+    ], rotation)
+    line, = lines
+    assert len(line.coords) == 4
+    path, = _paths(rects, lines)
+    expected = [list(r) for r in dict.fromkeys(rects)]
+    assert path["outlines"] in (expected, expected[::-1])
+
+
+@pytest.mark.parametrize("others", [
+    [ribbon([(60, 20), (60, 50)]), ribbon([(60, 20), (100, 20)])],
+    [ribbon([(60, 20), (60, 50), (20, 50), (20, 20)])],
+    [ribbon([(60, 20), (60, 50)], color="1 0 0")],
+    [ribbon([(60, 20), (60, 50)], width=4)],
+    [ribbon([(61.2, 20), (61.2, 50)])],
+    [ribbon([(40, 10), (40, 50)])],
+])
+def test_ribbon_branch_loop_style_change_gap_and_interior_crossing_stay_separate(others):
+    _, lines = pdf_shapes([ribbon([(20, 20), (60, 20)]), *others])
+    assert len(lines) == 1 + len(others)
+
+
+def module(x, y):
+    return (x - 5, y - 10, x + 5, y + 10)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_clipped_terminals_use_tangent_with_a_measured_neighbor(reverse):
+    boxes = [module(x, 0) for x in (0, 10, 20)]
+    points = [(3.7, .5, 0), (16.3, .5, 0)]
+    line = LineString(points[::-1] if reverse else points)
+    path, = _paths(boxes, [line])
+    assert path["outlines"] == [list(r) for r in (boxes[::-1] if reverse else boxes)]
+    assert path["bbox"] == list(line.bounds)
+
+
+@pytest.mark.parametrize("points", [
+    [(4.7, 0), (20, 0)],  # grazes the boundary
+    [(3.6, 1.6), (10, 0), (20, 0)],  # tangent points away from centre
+    [(3.7, 0), (5, 0), (10, 2), (20, 2)],  # neighbour is off-axis
+])
+def test_weak_tip_does_not_extend_the_route(points):
+    boxes = [module(x, 0) for x in (0, 10, 20)]
+    path, = _paths(boxes, [LineString(points)])
+    assert path["outlines"] == [list(r) for r in boxes[1:]]
+
+
+def test_short_text_stroke_cannot_supply_its_own_endpoint_evidence():
+    assert not _paths([module(0, 0), module(10, 0)], [LineString([(3.7, 0), (10, 0)])])
+
+
+def test_crossing_resolved_only_with_unique_centered_evidence():
+    left, right = module(0, 0), module(30, 0)
+    middle, below, above = module(10, 6), module(10, 30), module(10, -20)
+    boxes = [left, middle, right, below, above]
+    horizontal = LineString([(0, 0), (30, 0)])
+    vertical = LineString([(10, 6), (10, 30)])
+    assert _paths(boxes, [horizontal])[0]["outlines"] == [list(left), list(middle), list(right)]
+    assert [list(left), list(right)] in [r["outlines"] for r in _paths(boxes, [vertical, horizontal])]
+    competing = LineString([(10, 6), (10, -20)])
+    paths = _paths(boxes, [horizontal, vertical, competing])
+    assert [list(left), list(middle), list(right)] in [r["outlines"] for r in paths]
+    assert len(paths) == 3
+
+
+def test_off_axis_transit_does_not_link_rows_but_centered_branch_remains():
+    boxes = [module(x, y) for y in (0, 25) for x in (0, 10, 20)]
+    rows = [LineString([(0, y), (20, y)]) for y in (0, 25)]
+    assert len(_paths(boxes, rows + [LineString([(13, 0), (13, 25)])])) == 2
+    for x in (10, 10.5):
+        assert len(_paths(boxes, rows + [LineString([(x, 0), (x, 25)])])) == 3
+
+
+def test_diagonal_graze_does_not_invalidate_the_entire_run_on_spacing():
+    start, end = (-10, -5, 10, 5), (20, 25, 40, 35)
+    boxes = [start, end, (-10, 5, 10, 15), (-32, 5, -12, 15)]
+    transfer = LineString([(0, 0), (30, 30)])
+    assert not _paths(boxes, [transfer])
+    paths = _paths(boxes, [transfer, LineString([(0, 10), (-22, 10)])])
+    assert [list(start), list(end)] in [p["outlines"] for p in paths]
+
+
+@pytest.mark.parametrize("rotate", [False, True])
+def test_offset_return_bends_keep_both_disjoint_module_rows(rotate):
+    boxes = [module(x, y) for y in (0, 21) for x in (0, 10, 20, 30)]
+    points = [(0, 3), (27, 3), (27, 24), (0, 24.03)]
+    if rotate:
+        boxes = [(y, x, v, u) for x, y, u, v in boxes]
+        points = [(y, x) for x, y in points]
+    path, = _paths(boxes, [LineString(points)])
+    assert path["outlines"] == list(map(list, boxes[:4] + boxes[4:][::-1]))
+    assert not _paths(boxes + [tuple(x + .1 for x in boxes[3])], [LineString(points)])
+
+
+def test_cross_hatched_symbol_requires_nested_frame_and_cutout():
+    commands = ["20 20 20 40 re S", "20 20 20 40 re S"]
+    commands += [f"21 {y} m 39 {y + 18} l S" for y in range(21, 32)]
+    commands += [f"21 {y} m 39 {y - 18} l S" for y in range(40, 51)]
+    commands += ["20.5 20.5 19 39 re S"]
+    assert (20, 40, 40, 80) in pdf_shapes(commands)[0]
+    commands += ["23 24 14 14 re B"]
+    rects, _ = pdf_shapes(commands)
+    assert (20, 40, 40, 80) not in rects
+    assert (20.5, 40.5, 39.5, 79.5) not in rects
+
+
+def test_leader_needs_marker_and_aligned_glyphs_on_its_own_layer():
+    from pv_topology.tools.line_outlines import annotation_leader
+
+    color = (0, 1, 0)
+    dot = dict(layer="notes", type="fs", fill=color, rect=pymupdf.Rect(92, 9, 93, 10))
+    line = dict(layer="notes", type="s", color=color, width=1, rect=pymupdf.Rect(10, 10, 90, 14),
+                items=[("l", pymupdf.Point(90, 10), pymupdf.Point(10, 14))])
+    glyphs = [dict(layer="notes", type="f", items=[None]*12,
+                   rect=pymupdf.Rect(x, 6, x+7, 14 - (x-10)/20)) for x in range(12, 84, 10)]
+    paths = [dot]*4 + [line] + glyphs
+    assert annotation_leader(paths, 4)
+    assert not annotation_leader(paths[1:], 3)
+    assert not annotation_leader(paths[:8], 4)
+    glyphs[1]["layer"] = "wiring"
+    assert not annotation_leader(paths, 4)

@@ -1,6 +1,8 @@
 import json
 from unittest.mock import patch
 
+import pytest
+
 from pv_topology.extract.region_extraction import extract_region, fingerprint, region_settings
 from pv_topology.extract.cad.strings import match_routes
 from pv_topology.topology.compile import compile_manifest
@@ -236,7 +238,7 @@ def test_cad_wiring_cache_invalidates_old_unstructured_binding_only(tmp_path):
                                cache_root=tmp_path / "cache", use_cache=True)
         assert first["reused"] is False
         assert first["key"] == fingerprint(["digest", geometry, {"options": None},
-                                            "cad-regional-calibration-v8"])
+                                            "cad-regional-calibration-v9"])
         assert select.call_count == 1
         second = extract_region(tmp_path / "cache", drawing, region, {}, "digest",
                                 cache_root=tmp_path / "cache", use_cache=True)
@@ -251,20 +253,21 @@ def test_cad_wiring_cache_invalidates_old_unstructured_binding_only(tmp_path):
                     if key not in ("physical_id", "transform", "reason")}
     assert region_settings(pdf, pdf_wiring, {"calibration": {}, "glyph_map": {}}, "digest")[0] == fingerprint(
         ["digest", pdf_geometry, {"options": None, "calibration": {}, "glyph_map": {}},
-         "pdf-regional-calibration-v9"])
+         "pdf-regional-calibration-v12"])
     access_page = {**pdf_wiring, "role": "access"}
     access_geometry = {key: value for key, value in access_page.items()
                        if key not in ("physical_id", "transform", "reason")}
     assert region_settings(pdf, access_page, {}, "digest")[0] == fingerprint(
-        ["digest", access_geometry, {}, "regional-calibration-v8"])
+        ["digest", access_geometry, {}, "pdf-access-table-v9"])
     access_layout = {**region, "role": "access"}
     access_layout_geometry = {key: value for key, value in access_layout.items()
                               if key not in ("physical_id", "transform", "reason")}
     assert region_settings(drawing, access_layout, {}, "digest")[0] == fingerprint(
-        ["digest", access_layout_geometry, {}, "access-table-source-v3"])
+        ["digest", access_layout_geometry, {}, "access-table-source-v5"])
 
 
-def test_pdf_wiring_cache_ignores_v7_without_changing_cad_domain(tmp_path):
+@pytest.mark.parametrize("version", [7, 9, 10, 11])
+def test_pdf_wiring_cache_ignores_old_versions_without_changing_cad_domain(tmp_path, version):
     pdf = tmp_path / "book.pdf"
     pdf.write_text("", encoding="utf-8")
     region = {"source_id": "main", "unit_id": "P1", "region_id": "P1", "role": "wiring",
@@ -277,7 +280,7 @@ def test_pdf_wiring_cache_ignores_v7_without_changing_cad_domain(tmp_path):
                 "labels": [], "source": {}, "unresolved": []}
     old = {"status": "done", "parameters": {}, "manifest": manifest,
            "region": region, "glyph_review": {},
-           "key": fingerprint(["digest", geometry, settings, "pdf-regional-calibration-v7"])}
+           "key": fingerprint(["digest", geometry, settings, f"pdf-regional-calibration-v{version}"])}
     cached = tmp_path / "cache" / "regions" / "P1" / "extraction.json"
     cached.parent.mkdir(parents=True)
     cached.write_text(json.dumps(old), encoding="utf-8")
@@ -287,7 +290,7 @@ def test_pdf_wiring_cache_ignores_v7_without_changing_cad_domain(tmp_path):
         first = extract_region(tmp_path / "cache", pdf, region, config, "digest",
                                cache_root=tmp_path / "cache", use_cache=True)
         assert first["reused"] is False
-        assert first["key"] == fingerprint(["digest", geometry, settings, "pdf-regional-calibration-v9"])
+        assert first["key"] == fingerprint(["digest", geometry, settings, "pdf-regional-calibration-v12"])
         assert select.call_count == 1
         second = extract_region(tmp_path / "cache", pdf, region, config, "digest",
                                 cache_root=tmp_path / "cache", use_cache=True)
@@ -295,7 +298,7 @@ def test_pdf_wiring_cache_ignores_v7_without_changing_cad_domain(tmp_path):
         assert select.call_count == 1
     cad = tmp_path / "model.dxf"
     assert region_settings(cad, region, {}, "digest")[0] == fingerprint(
-        ["digest", geometry, {"options": None}, "cad-regional-calibration-v8"])
+        ["digest", geometry, {"options": None}, "cad-regional-calibration-v9"])
 
 
 def test_terminal_conflict_copies_final_connection_status_per_field():

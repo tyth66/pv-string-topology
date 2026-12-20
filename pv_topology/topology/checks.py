@@ -91,6 +91,8 @@ def _string_path_route_issues(sid, label, route):
 def _string_path_sequence_issues(string):
     if not string.get("member_ids") or string.get("ordered_module_ids") is not None:
         return []
+    if string.get("membership_reverse_status") == "supported" and string["status"] == "membership_only":
+        return []
     kind = "membership_only" if string.get("status") == "membership_only" else "missing_sequence"
     return [{"type": kind, "string_id": string["string_id"], "route_id": string.get("route_id"),
              "region_id": string.get("region_id"), "source_ref": string.get("source_ref"),
@@ -232,8 +234,17 @@ def _connection_electrical_issues(row):
                                           f"{row.get(f'{field}_basis')} and needs direct evidence.",
                            "basis": row.get(f"{field}_basis")})
         elif status == "unresolved" and row.get(f"{field}_basis") != "terminal_conflict":
-            issues.append({**base, "type": f"missing_{field}",
-                           "description": f"String {row['string_id']} has no confirmed {field}."})
+            issue = {**base, "type": f"missing_{field}",
+                     "description": f"String {row['string_id']} has no confirmed {field}."}
+            if field != "terminal" and "partition" in row:
+                zone = row["partition"]
+                pairs = "、".join(f"{inv}/{mppt}" for inv, mppt in row["system_candidates"])
+                if "inverter_choices" in zone:
+                    issue["inverter_choices"] = zone["inverter_choices"]
+                issue.update(reason="interchangeable_inverters", source_refs=zone.get("review_refs", [zone["source_ref"]]),
+                             description=f"分区内 {zone['string_count']} 串共 {zone['module_count']} 块，"
+                                         f"多台逆变器串号和组件总数相同，本串候选为 {pairs}。")
+            issues.append(issue)
     return issues
 
 

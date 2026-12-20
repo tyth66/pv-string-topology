@@ -123,6 +123,11 @@ class Drawing:
             if not bounds:
                 boxes = [r["bounds"] for r in scope["regions"] if r["unit_id"] == key and r.get("bounds")]
                 boxes.extend(
+                    r["block_source_ref"]["bbox"]
+                    for r in manifest.get("access_rows", [])
+                    if (r.get("block_source_ref") or {}).get("unit_id") == key and r["block_source_ref"].get("bbox")
+                )
+                boxes.extend(
                     v["source_ref"]["bbox"]
                     for v in scope.get("views", [])
                     if v["unit_id"] == key and v["source_ref"].get("bbox")

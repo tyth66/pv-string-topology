@@ -1,0 +1,113 @@
+"""An unexplained passage can be retired only with independent local drawing evidence."""
+
+import pymupdf
+import pytest
+
+from pv_topology import tools
+from pv_topology.tools.reverse import _observe
+from test_original_acceptance import booklet, wiring_config
+
+
+def test_table_grid_is_not_an_omitted_wiring_diagram(tmp_path):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=220, height=200)
+        for x in (20, 60, 100):
+            page.draw_rect((x, 10, x + 40, 50), color=(0, 1, 1))
+            for y in (20, 30, 40):
+                page.draw_line((x, y), (x + 40, y), color=(0, 1, 1))
+            for y in (13, 23, 33):
+                page.draw_polyline([(x + k, y + k % 2 * 4) for k in range(12)], color=None, fill=(0, 0, 0))
+        for x in (20, 60, 100):
+            page.draw_rect((x, 95, x + 40, 135), color=(0, 1, 1))
+        page.draw_line((20, 115), (140, 115), color=(0, 1, 1))
+        doc.save(tmp_path / "table.pdf")
+    unit = dict(unit_id="P1", source_ref=dict(page=1))
+    paths = _observe(tmp_path / "table.pdf", [unit])["P1"]["paths"]
+    assert any(p["outlines"][0][1] == 10 and p.get("auxiliary", {}).get("kind") == "table_grid" for p in paths)
+    assert any(p["outlines"][0][1] == 95 and "auxiliary" not in p for p in paths)
+
+
+@pytest.mark.parametrize("case", ["reference", "wiring", "partial", "label"])
+def test_local_exclusion_never_hides_a_real_string(tmp_path, monkeypatch, case):
+    from pv_topology.tools import reverse
+
+    store, task, _ = booklet(tmp_path, [("Q1-01", 3)])
+    tools.extract(store, task, wiring_config())
+    plan = tools.prepare_plan(store, task)
+    topology = store.read_artifact(task, "topology")
+    observation = reverse._original_observations(plan, None)
+    (route,) = observation["P1"]["paths"]
+    route["auxiliary"] = dict(kind="table_grid", seqnos=[1, 2, 3])
+    if case != "wiring":
+        plan.ledger["decisions"]["P1"].update(decision="reference", roles=["system"])
+    if case == "label":
+        observation["P1"]["labels"][0]["bbox"] = [35, 41, 40, 45]
+    else:
+        observation["P1"]["labels"] = []
+    if case == "partial":
+        route["outlines"][0] = [1, 40, 21, 50]
+    else:
+        topology.update(modules={}, strings=[], connection_observations=[])
+    monkeypatch.setattr(reverse, "_original_observations", lambda *_: observation)
+    issues, report = reverse.reverse_check(plan, topology)
+    assert any(i["type"] == "unexplained_wiring" for i in issues) == (case != "reference")
+    if case == "reference":
+        assert report["auxiliary_paths"]["by_kind"] == {"table_grid": 1}
+
+
+def test_both_rails_need_clamps_at_edge_and_seam(tmp_path):
+    for count in (3, 4):
+        with pymupdf.open() as doc:
+            page = doc.new_page(width=160, height=100)
+            for y in (10, 40):
+                page.draw_rect((20, y, 90, y + 30))
+            for x in (32, 78):
+                page.draw_line((x, 10), (x, 70))
+            for x, y in [(32, 10), (32, 40), (78, 10), (78, 40)][:count]:
+                page.draw_rect((x - 3, y - 1, x + 3, y + 1))
+            path = tmp_path / f"{count}.pdf"
+            doc.save(path)
+        routes = _observe(path, [dict(unit_id="P1", source_ref=dict(page=1))])["P1"]["paths"]
+        assert len(routes) == 2
+        assert [r["auxiliary"]["kind"] for r in routes if "auxiliary" in r] == ["clamped_rails"] * (
+            2 if count == 4 else 0
+        )
+
+
+def test_narrow_strip_needs_both_hatch_directions_and_distinct_module_size(tmp_path):
+    from shapely import STRtree
+    from pv_topology.tools.auxiliary_paths import auxiliary_locations
+
+    for cross in (False, True):
+        with pymupdf.open() as doc:
+            page = doc.new_page(width=150, height=100)
+            for x in (20, 62):
+                page.draw_rect((x, 40, x + 40, 50))
+                page.draw_rect((x + 0.4, 40.4, x + 39.6, 49.6))
+                for i in range(1, 27, 2):
+                    page.draw_line((x + i, 41), (x + i + 8, 49))
+                    if cross:
+                        page.draw_line((x + i, 49), (x + i + 8, 41))
+            page.draw_line((15, 45), (110, 45), color=(1, 0, 0))
+            path = tmp_path / f"{cross}.pdf"
+            doc.save(path)
+        routes = _observe(path, [dict(unit_id="P1", source_ref=dict(page=1))])["P1"]["paths"]
+        route = next(r for r in routes if r["bbox"] == [15, 45, 110, 45])
+        assert ("auxiliary" in route) == cross
+        if cross:
+            assert route["auxiliary"]["kind"] == "hatched_strip"
+            matched = [([None, None], [20, 40, 102, 50])]
+            for short in (10, 20):
+                excluded = auxiliary_locations([route], matched, [("m", (0, 0, 40, short))], STRtree([]), "extract")
+                assert bool(excluded) == (short == 20)
+
+
+@pytest.mark.parametrize("order", [0, 1])
+def test_a_real_passage_at_the_same_location_still_requires_review(order):
+    from shapely import STRtree
+    from pv_topology.tools.auxiliary_paths import auxiliary_locations
+
+    routes = [{}, {}]
+    routes[order]["auxiliary"] = dict(kind="table_grid", seqnos=[1, 2])
+    matched = [([None, None], [20, 10, 100, 30])] * 2
+    assert not auxiliary_locations(routes, matched, [], STRtree([]), "reference")

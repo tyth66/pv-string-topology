@@ -38,6 +38,18 @@ class IssueCorrectionContractTests(unittest.TestCase):
         self.assertFalse(by_type["unclassified"]["can_defer"])
         self.assertTrue(by_type["missing_label"]["can_defer"])
 
+    def test_capacity_disagreement_can_preserve_both_original_claims(self):
+        issue = {
+            "type": "original_access_conflict",
+            "reason": "inverter_capacity_disagreement",
+            "capacities": [{"inverter_id": "N1", "design_kwp": 10.0, "system_kwp": 12.0}],
+            "source_refs": [{"unit_id": "L1"}, {"unit_id": "L2"}],
+        }
+        self.assertFalse(issue_can_defer(issue["type"]))
+        self.assertTrue(issue_can_defer(issue["type"], issue))
+        reviewed = review_issues([issue], [], {})
+        self.assertTrue(reviewed["issues"][0]["can_defer"])
+
     def test_correction_key_covers_the_registered_correction_types(self):
         self.assertEqual(CORRECTION_TYPES, {"unresolved", "label", "route", "access_row", "electrical",
                                              "continuation"})

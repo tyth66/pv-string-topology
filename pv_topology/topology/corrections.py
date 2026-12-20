@@ -650,6 +650,9 @@ def _label(manifest, route, change):
         label["status"] = "inferred"
         label["basis"] = change["basis"]
         evidence = change["basis"]
+        if proof := change.get("cad_access"):
+            reference = proof["label_ref"]
+            label["match_evidence"] = proof["evidence"]
     elif prior_inferred:
         if change.get("basis"):
             label["basis"] = change["basis"]
@@ -659,9 +662,9 @@ def _label(manifest, route, change):
     label.update(string_id=string_id, group_id=group,
                  label_text=change.get("label_text", label.get("label_text") or string_id),
                  source_ref=reference, evidence=evidence)
-    if not label.get("inverter_claims") and "-" in string_id:
+    if not change.get("cad_access") and not label.get("inverter_claims") and "-" in string_id:
         label["inverter_claims"] = [{"inverter_id": group, "source": "manual_label"}]
-    if "count" in change:
+    if "count" in change and not change.get("cad_access"):
         label.update(expected_count=change["count"], count_claims=[
             {"count": change["count"], "source_ref": reference, "label_text": label["label_text"]}])
     remaining = []
@@ -810,6 +813,17 @@ def correct_rows(tables, changes):
             if field in change and change[field] != original.get(field):
                 row[field] = change[field]
                 corrected[field] = change[field]
+        remapped = {}
+        for field in ("mppt", "terminal", "count"):
+            source_key = f"{field}_source_ref"
+            if source_key in change and isinstance(change[source_key], dict):
+                row[source_key] = deepcopy(change[source_key])
+                if field in corrected:
+                    remapped[field] = deepcopy(change[source_key])
+        if remapped:
+            row["corrected_source_refs"] = remapped
+        else:
+            row.pop("corrected_source_refs", None)
         if corrected:
             row["corrected"] = corrected
             row["basis"] = change["basis"]
@@ -861,7 +875,7 @@ def review_issues(problems, changes, references):
         region_id = item.get("region_id") or reference.get("region_id")
         item.update(type=kind, region_id=region_id, source_ref={**references.get(region_id, {}), **reference})
         item.setdefault("question", item.get("description") or kind)
-        item["can_defer"] = issue_can_defer(kind)
+        item["can_defer"] = issue_can_defer(kind, item)
         issue_id = f"{region_id or 'book'}-{fingerprint(item)[:16]}"
         item["issue_id"] = issue_id
         item["status"] = "open"

@@ -250,13 +250,23 @@ def _attach_access_sources(strings, labels, connections, access_rows):
             continue
         row, string, label = matches[0], strings_by_id[sid], labels[sid]
         corrected = row.get("corrected") or {}
+        block = row.get("block_source_ref") or {}
+        if ("layout" in block and "inverter_id" not in corrected and connection["inverter_basis"] == "access_table"
+                and connection["inverter_id"] == row["inverter_id"] == row.get("group_id")):
+            connection["inverter_source_ref"] = _locator(block, _SOURCE_LOCATOR_FIELDS)
         for field in ("mppt", "terminal"):
-            if (field in corrected or connection.get(field) is None
+            if field in corrected:
+                source_ref = (row.get("corrected_source_refs") or {}).get(field)
+                if not source_ref:
+                    continue
+            else:
+                source_ref = row.get(f"{field}_source_ref")
+            if (connection.get(field) is None
                     or connection.get(field) != row.get(field)
                     or connection.get(f"{field}_status") not in ("confirmed", "inferred")
                     or connection.get(f"{field}_basis") not in _ACCESS_CELL_BASES):
                 continue
-            locator = _locator(row.get(f"{field}_source_ref"), _SOURCE_LOCATOR_FIELDS)
+            locator = _locator(source_ref, _SOURCE_LOCATOR_FIELDS)
             if locator:
                 connection[f"{field}_source_ref"] = locator
         raw_count_ref = row.get("count_source_ref")

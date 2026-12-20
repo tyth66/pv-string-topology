@@ -2,7 +2,10 @@
 
 from collections import Counter, defaultdict
 from itertools import combinations
-import re
+
+from pv_topology.extract.semantics import header_field, is_device_value, is_named_mppt_value
+from pv_topology.extract.semantics import resolve_profile, string_id_for
+from .system_links import system_views
 
 
 def _x(cell):
@@ -13,9 +16,10 @@ def _y(cell):
     return (cell["bbox"][1] + cell["bbox"][3]) / 2
 
 
-def printed_rows(data, drawings, matrix):
+def printed_rows(data, drawings, matrix, semantics=None):
+    semantics = resolve_profile(semantics)
     headers = sorted(data["headings"], key=_y)
-    groups = [h for h in headers if h["text"] == "逆变器编号"]
+    groups = [h for h in headers if header_field(h["text"], semantics) == "inverter"]
     if not groups:
         return
     rules = [path["rect"] * matrix for path in drawings]
@@ -24,25 +28,28 @@ def printed_rows(data, drawings, matrix):
         bottom = _y(groups[n + 1]) if n + 1 < len(groups) else float("inf")
         values = [v for v in data["values"] if _y(group) < _y(v) < bottom]
         names = [v for v in values if group["bbox"][0] < _x(v) < group["bbox"][2]
-                 and re.fullmatch("[A-Z]{2}[0-9]{2}", v["text"])]
+                 and is_device_value(v["text"], semantics)]
         if len(names) != 1:
             continue
         band = [h for h in headers if _y(group) < _y(h) < bottom]
         for i, heading in enumerate(band):
             rows = band[i:i + 4]
-            if [h["text"] for h in rows] != ["MPPT编号", "MPPT端子编号", "组串编号", "组串块数"]:
+            if len(rows) != 4 or [header_field(h["text"], semantics) for h in rows] != [
+                    "mppt", "terminal", "string", "count"]:
                 continue
             tracks, terminals, codes, counts = [
                 [v for v in values if v["bbox"][0] >= h["bbox"][2] and h["bbox"][1] < _y(v) < h["bbox"][3]]
                 for h in rows]
             cuts = sorted((r.x0 + r.x1) / 2 for r in rules if r.y0 < _y(heading) < r.y1)
             for code in codes:
-                if not code["text"].isdecimal():
+                name = names[0]["text"]
+                string_id = string_id_for(code["text"], name, semantics)
+                if string_id is None:
                     continue
                 left = max((x for x in cuts if x < _x(code)), default=None)
                 right = min((x for x in cuts if x > _x(code)), default=None)
                 parents = [v for v in tracks if left is not None and right is not None
-                           and left < _x(v) < right and re.fullmatch("MPPT[0-9]+", v["text"])]
+                           and left < _x(v) < right and is_named_mppt_value(v["text"], semantics)]
                 positions = {}
                 fields = {}
                 for key, cells in (("terminal", terminals), ("count", counts)):
@@ -54,22 +61,27 @@ def printed_rows(data, drawings, matrix):
                 if len(parents) == 1:
                     positions["mppt"] = parents[0]["bbox"]
                     fields["mppt"] = parents[0]["text"]
-                name = names[0]["text"]
-                yield dict(code=name + "-" + code["text"], inverter_id=name, positions=positions, **fields,
+                yield dict(code=string_id, inverter_id=name, positions=positions, **fields,
                            bbox=[left if parents else code["bbox"][0], heading["bbox"][1],
                                  right if parents else code["bbox"][2], rows[-1]["bbox"][3]])
 
 
 def check_cross_page(plan, observed, topology, issues):
     labels, rows = defaultdict(list), defaultdict(list)
+    markers = defaultdict(list)
+    outline_count = 0
     for unit in plan.ledger["units"]:
         uid = unit["unit_id"]
         if uid in plan.pending or plan.ledger["decisions"].get(uid, {}).get("duplicate_of"):
             continue
         data = observed[uid]
+        if not unit.get("signals", {}).get("vector_title", {}).get("matched_wiring_page"):
+            for marker in data.get("group_markers", []):
+                markers[unit["source_ref"]["source_id"], marker["code"]].append((uid, marker))
+        outline_count += sum("text" in label for label in data["labels"])
         for bucket, items in ((labels, data["labels"]), (rows, data.get("printed_rows", []))):
             for item in items:
-                if bucket is labels and "mppt" not in item:
+                if bucket is labels and "text" not in item:
                     continue
                 ref = {**unit["source_ref"], "unit_id": uid, "coordinate_frame": "pdf_display_pt",
                        "bbox": item["bbox"]}
@@ -78,6 +90,31 @@ def check_cross_page(plan, observed, topology, issues):
     for columns in rows.values():
         for row, ref in columns:
             groups[row["inverter_id"]].append(ref)
+    # A repeated device mark supports a group candidate only, never a terminal assignment.
+    marker_matches = []
+    for (source, group), sightings in sorted(markers.items()):
+        if len(sightings) != 2 or sightings[0][0] == sightings[1][0] or group in groups:
+            continue
+        eligible = [views[0][1]["unit_id"] for code, views in labels.items()
+                    if code.startswith(group + "-") and len(views) == 1
+                    and views[0][1].get("source_id") == source and "mppt" not in views[0][0]]
+        if len(set(eligible)) != 1 or eligible[0] not in dict(sightings):
+            continue
+        (wiring, first), (reference, second) = sorted(sightings, key=lambda item: item[0] != eligible[0])
+        pair = dict(group=group, unique_labels=len(eligible), wiring=wiring, reference=reference,
+                    boxes=[first["bbox"], second["bbox"]])
+        decisions = plan.ledger["decisions"]
+        legends = [l for l in observed[wiring].get("inverter_legends", [])
+                   if l["prefix"] == group[0] and l["fill"] == first["fill"] == second["fill"]]
+        if (len(legends) == 1 and "system" in decisions.get(reference, {}).get("roles", [])
+                and "wiring" in decisions.get(wiring, {}).get("roles", [])):
+            pair["legend_bbox"] = legends[0]["bbox"]
+            pair["duplicate_labels"] = sorted(code for code, views in labels.items()
+                                              if code.startswith(group + "-") and len(views) > 1)
+        marker_matches.append(pair)
+    devices = list(system_views(plan, observed))
+    labels = {code: views for code, views in labels.items()
+              if code.split("-")[0] in groups or any("mppt" in v for v, _ in views)}
     stats = Counter()
     overlaps = Counter()
     links = defaultdict(list)
@@ -87,13 +124,17 @@ def check_cross_page(plan, observed, topology, issues):
     reviews = []
     for code, views in labels.items():
         candidates = rows.get(code, [])
-        signatures = {(label["mppt"], label["count"]) for label, _ in views}
+        signatures = {(label["mppt"], label["count"]) for label, _ in views if "mppt" in label}
+        plan_mppt, plan_count = next(((v["mppt"], v["count"]) for v, _ in views if "mppt" in v), (None, None))
         refs = [ref for _, ref in views + candidates]
         pages = sorted({ref["unit_id"] for _, ref in views})
         if len(signatures) == 1:
             overlaps.update(combinations(pages, 2))
         disputed = []
-        if len(signatures) > 1:
+        if not signatures and (len(pages) < len(views) or len(links[code]) > 1):
+            reason = "duplicate_plan_code"
+            disputed = ["mppt", "terminal"]
+        elif len(signatures) > 1:
             reason = "plan_disagreement"
         elif code.split("-")[0] not in groups:
             stats["unverified"] += 1
@@ -125,20 +166,21 @@ def check_cross_page(plan, observed, topology, issues):
                                            claimed_source=ref,
                                            claimed_value=value, description="Connection differs from the printed column."))
                         stats["connection_conflicts"] += 1
-            if any(row[k] != views[0][0][k] for k in ("mppt", "count") if k in row):
+            if any(k in row and value is not None and row[k] != value
+                   for k, value in (("mppt", plan_mppt), ("count", plan_count))):
                 reason = "plan_access_disagreement"
             elif not {"terminal", "mppt", "count"} <= row.keys():
                 reason = "incomplete_access_column"
             else:
                 stats["matched"] += 1
                 continue
-        if len(candidates) > 1:
+        if len(candidates) > 1 and not disputed:
             disputed = ["terminal"]
         if len({v["mppt"] for v, _ in views + candidates if "mppt" in v}) > 1:
             disputed = ["mppt", "terminal"]
         stats[reason] += 1
         reviews.append(dict(type="cross_page_review", reason=reason, string_id=code, source_ref=refs[0],
-                           plan_mppt=views[0][0]["mppt"], plan_count=views[0][0]["count"],
+                           plan_mppt=plan_mppt, plan_count=plan_count,
                            disputed_fields=disputed, string_ids=[link["string_id"] for link in links[code]],
                            source_refs=refs, observed_labels=[v["text"] for v, _ in views],
                            access_candidates=[r for r, _ in candidates],
@@ -146,7 +188,9 @@ def check_cross_page(plan, observed, topology, issues):
     if paired := _paired_columns(reviews, topology, labels, rows):
         stats["paired_code_conflicts"] = paired
     issues.extend(reviews)
-    return dict(outline_labels=sum(map(len, labels.values())), cross_page=dict(
+    return dict(outline_labels=outline_count, cross_page=dict(
+        **({"system_views": devices} if devices else {}),
+        **({"group_markers": marker_matches} if marker_matches else {}),
         codes=len(labels), columns=sum(map(len, rows.values())), repeated_views=sum(len(v) > 1 for v in labels.values()),
         agreeing_views=[dict(units=list(pair), codes=count) for pair, count in overlaps.most_common(8)],
         matched=stats.pop("matched", 0), **stats))

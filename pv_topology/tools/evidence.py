@@ -9,6 +9,10 @@ from pv_topology.workflow.units import view_matches_unit
 
 
 VIEW_REF_FIELDS = ("source_id", "unit_id", "page", "layout", "coordinate_frame", "bbox")
+REVERSE_COVERAGE_ISSUE_TYPES = frozenset({
+    "original_path_review", "original_path_ambiguous", "original_path_boundary", "unexplained_wiring",
+    "original_label_review", "unexplained_access", "cross_page_review", "duplicate_view_review",
+})
 
 
 def _view_records(ledger):
@@ -115,6 +119,11 @@ def _issue_unit(ledger, reference):
     return _reference_unit(ledger, reference)
 
 
+def requires_full_coverage(issue):
+    return (bool(issue.get("table_handle")) or issue.get("reason") == "plan_table_agree_trace_differs"
+            or issue.get("type") in REVERSE_COVERAGE_ISSUE_TYPES)
+
+
 def _validate_evidence(ledger, item, issue=None):
     if item["type"] == "unresolved":
         issue_reference = (issue or {}).get("source_ref") or {}
@@ -134,10 +143,7 @@ def _validate_evidence(ledger, item, issue=None):
                                   and _same_original_area(reference, issue_reference))
         if locatable and (issue_unit is None or not related):
             raise ValueError(f"checked_refs needs a view of the issue source: {issue_reference}")
-        if (issue or {}).get("reason") == "plan_table_agree_trace_differs" or (issue or {}).get("type") in {
-                                         "original_path_review", "original_path_ambiguous",
-                                         "original_path_boundary", "unexplained_wiring",
-                                         "original_label_review", "unexplained_access", "cross_page_review", "duplicate_view_review"}:
+        if requires_full_coverage(issue or {}):
             for source in issue.get("source_refs") or [issue_reference]:
                 uid = _issue_unit(ledger, source)
                 areas = [box(*ref["bbox"]) for ref in item["checked_refs"] if _reference_unit(ledger, ref) == uid]

@@ -9,14 +9,22 @@ from shapely.ops import polygonize
 
 from pv_topology.contracts.drawing import module_polygon
 from pv_topology.extract.linework_chains import endpoint_chains
-from pv_topology.extract.pdf.linework import triangle_strips
-from pv_topology.extract.discovery import cad_rectangles
-from pv_topology.extract.glyph.recognition import original_labels
-from pv_topology.extract.sources import load_dxf_document, pdf_page
-from pv_topology.workflow.units import _module_size
+from pv_topology.extract.pdf.inverter_symbols import inverter_symbols
+from pv_topology.extract.pdf.linework import join_strips, ribbon_axes, triangle_strips
+from pv_topology.extract.discovery import cad_rectangles, module_size_like
+from pv_topology.extract.glyph.recognition import COUNTED_LABEL, original_labels
+from pv_topology.extract.sources import load_dxf_document, pdf_page, source_info
 
+from .auxiliary_paths import auxiliary_locations, mark_auxiliary
+from .cad_access import observe_grids, verified_grids
+from .cad_binding import check_missing_label
+from .cad_details import detail_marks
+from .cad_devices import cad_inverters, observe_devices
+from .cad_paths import cad_auxiliary_locations, mark_cad_paths
 from .cross_page import check_cross_page, printed_rows
-from .line_outlines import outlined_bands
+from .line_outlines import annotation_leader, hatched_symbols, outlined_bands
+from .system_links import note_devices, pdf_devices, symbol_devices
+from .path_geometry import adjacent_labels, label_binding, local_sequences
 from .original_text import cad_text, check_access, check_label, pdf_text
 
 
@@ -31,7 +39,47 @@ def _chains(groups):
                     yield LineString(segments[i][0])
 
 
-def _pdf_shapes(page, paths, *, bands=None):
+def _ribbon_lines(paths, matrix):
+    import pymupdf
+
+    by_fill = defaultdict(dict)
+    for path in paths:
+        if path["type"] != "fs" or path["width"] != 0 or max(path["rect"].width, path["rect"].height) < 3:
+            continue
+        axes = ribbon_axes(path["items"])
+        if not axes:
+            continue
+        widths = [width for _, width in axes]
+        width = max(widths)
+        if width > 1.3 * min(widths):
+            continue
+        points = join_strips([ends for ends, _ in axes], width / 2)
+        if not points:
+            continue
+        line = LineString(points)
+        if line.length <= 3 * width or not line.is_simple or line.is_closed:
+            continue
+        key = tuple((round(x, 3), round(y, 3)) for x, y in points)
+        by_fill[path["fill"]][min(key, key[::-1])] = (width, points)
+
+    for unique in by_fill.values():
+        bands = []
+        for width, points in sorted(unique.values()):
+            if not bands or width > 1.3 * bands[-1][0]:
+                bands.append((width, []))
+            bands[-1][1].append(points)
+        for width, runs in bands:
+            ends = [(run[0], run[-1]) for run in runs]
+            for chain, indices in endpoint_chains(ends, width / 2):
+                parts = [runs[i] for i in indices]
+                joined = join_strips(parts, width / 2) if chain else None
+                if joined and LineString(joined).is_simple:
+                    parts = [joined]
+                for part in parts:
+                    yield LineString([tuple(pymupdf.Point(*point) * matrix) for point in part])
+
+
+def _pdf_shapes(page, paths, *, bands=None, symbol_ink=()):
     rectangles, lines = [], []
     import pymupdf
 
@@ -50,15 +98,23 @@ def _pdf_shapes(page, paths, *, bands=None):
         if axis.length > width * 3 and width * axis.length <= 1.55 * area:
             used.add(seq + 1)
             axes[fill].append((list(axis.coords), width))
-    for path in paths:
-        if path["type"] != "s":
+    symbols = list(hatched_symbols(paths, matrix))
+    excluded = {tuple(round(x, 2) for x in symbol[k]) for symbol in symbols for k in ("bbox", "inset")}
+    if bands is not None:
+        bands.extend(dict(symbol, kind="hatched_symbol") for symbol in symbols)
+    for index, path in enumerate(paths):
+        if path["type"] != "s" or path["seqno"] in symbol_ink:
+            continue
+        if annotation_leader(paths, index):
+            if bands is not None:
+                bands.append(dict(kind="annotation_leader", seqnos=[path["seqno"]], bbox=list(path["rect"] * matrix)))
             continue
         strokes = borders[path["color"], path["width"]]
         points = []
         for item in path["items"]:
             if item[0] in ("re", "qu"):
                 rect = (item[1] if item[0] == "re" else item[1].rect) * matrix
-                if _module_size([rect.width, rect.height]):
+                if module_size_like([rect.width, rect.height]):
                     rectangles.append(tuple(round(v, 2) for v in rect))
                 vertices = [tuple(v) for v in (rect.tl, rect.tr, rect.br, rect.bl, rect.tl)]
                 strokes.update(tuple(sorted(pair)) for pair in zip(vertices, vertices[1:]))
@@ -79,27 +135,43 @@ def _pdf_shapes(page, paths, *, bands=None):
             else:
                 lines.append(LineString(points))
     lines.extend(_chains(axes))
+    lines.extend(_ribbon_lines(paths, matrix))
     for strokes in borders.values():
         segments = sorted({tuple((round(x, 2), round(y, 2)) for x, y in pair) for pair in strokes})
         for face in polygonize(segments):
             x0, y0, x1, y1 = face.bounds
-            if _module_size((x1 - x0, y1 - y0)) and Polygon(face.exterior).area >= .99 * (x1 - x0) * (y1 - y0):
+            if module_size_like((x1 - x0, y1 - y0)) and Polygon(face.exterior).area >= .99 * (x1 - x0) * (y1 - y0):
                 rectangles.append(face.bounds)
-    return rectangles, lines
+    return [r for r in rectangles if r not in excluded], lines
 
 
-def _cad_shapes(layout):
+def _cad_paths(layout, *, bands=None):
     rectangles, _ = cad_rectangles(layout)
+    details = detail_marks(layout, rectangles)
+    ignored = {h for d in details for h in d["handles"]}
+    if bands is not None:
+        bands.extend({**d, "handles": d["handles"][:6], "entities": len(d["handles"])} for d in details)
+    rectangles = [r for r in rectangles if r["handle"] not in ignored]
+    # A repeated first vertex also closes an outline, even without DXF flag 1.
+    borders = {r["handle"] for r in rectangles}
     lines = []
+    polylines = defaultdict(list)
     segments = defaultdict(list)
     for entity in layout:
+        if entity.dxf.handle in ignored:
+            continue
         if entity.dxftype() == "LINE":
             style = entity.dxf.layer, entity.dxf.color, entity.dxf.linetype, entity.dxf.lineweight
             segments[style].append(([entity.dxf.start.xy, entity.dxf.end.xy], 1))
-        elif entity.dxftype() == "LWPOLYLINE" and not entity.closed and len(entity) >= 2:
-            lines.append(LineString(entity.get_points("xy")))
+        elif (entity.dxftype() == "LWPOLYLINE" and not entity.closed and len(entity) >= 2
+              and entity.dxf.handle not in borders):
+            line = LineString([tuple(p)[:2] for p in entity.vertices_in_wcs()])
+            lines.append(line)
+            polylines[tuple(line.coords)].append((entity.dxf.layer, entity.dxf.handle, entity.dxf.color))
     lines.extend(_chains(segments))
-    return [tuple(r["bbox"]) for r in rectangles], lines
+    routes = _paths([r["bbox"] for r in rectangles], lines)
+    mark_cad_paths(layout, rectangles, polylines, routes)
+    return routes
 
 
 def _paths(rectangles, lines):
@@ -114,19 +186,16 @@ def _paths(rectangles, lines):
     for size, outlines in groups.items():
         if len(outlines) < 2 or not size[0]:
             continue
-        hits = defaultdict(list)
-        for outline in outlines:
-            core = outline.buffer(-size[0] * .15)
-            for index in tree.query(core, predicate="intersects"):
-                hits[index].append((lines[index].project(outline.centroid), list(outline.bounds)))
-        for index, sequence in hits.items():
-            sequence.sort()
-            if len(sequence) >= 2 and all(b[0] - a[0] > .75 * size[0] for a, b in zip(sequence, sequence[1:])):
-                paths.append({"bbox": list(lines[index].bounds), "outlines": [b for _, b in sequence]})
+        for index, sequence in local_sequences(outlines, tree, size[0]):
+            paths.append({"bbox": list(lines[index].bounds), "outlines": sequence,
+                          "axis": list(lines[index].coords)})
     return paths
 
 
-def _observe(path, units):
+def _observe(path, units, semantics=None):
+    from pv_topology.extract.semantics import resolve_profile
+
+    semantics = resolve_profile(semantics)
     found = {}
     if path.suffix.lower() == ".pdf":
         import pymupdf
@@ -135,18 +204,130 @@ def _observe(path, units):
             for unit in units:
                 page = doc[unit["source_ref"]["page"] - 1]
                 drawings = page.get_drawings()
-                data = pdf_text(page)
-                data["printed_rows"] = list(printed_rows(data, drawings, page.rotation_matrix))
-                data["labels"].extend(original_labels(pdf_page(page, True, drawings=drawings)))
-                data["bands"] = []
-                data["paths"] = _paths(*_pdf_shapes(page, drawings, bands=data["bands"]))
+                original = pdf_page(page, True, drawings=drawings)
+                data = pdf_text(original, semantics)
+                data["printed_rows"] = list(printed_rows(data, drawings, page.rotation_matrix, semantics))
+                data["labels"].extend(original_labels(original))
+                data.update(pdf_devices(page, original))
+                symbols = list(inverter_symbols(original["paths"]))
+                data["inverter_symbols"] = symbols
+                data["bands"] = [dict(kind="inverter_symbol", **s["symbol_ref"]) for s in symbols]
+                ink = {seq for symbol in symbols for seq in symbol["symbol_ref"]["seqnos"]}
+                data["paths"] = _paths(*_pdf_shapes(page, drawings, bands=data["bands"], symbol_ink=ink))
+                mark_auxiliary(data["paths"], original, drawings, _rail_pairs(data["paths"]))
                 found[unit["unit_id"]] = data
     else:
         doc, _ = load_dxf_document(path)
         for unit in units:
             layout = doc.layout(unit["source_ref"]["layout"])
-            found[unit["unit_id"]] = dict(paths=_paths(*_cad_shapes(layout)), **cad_text(layout))
+            bands = []
+            found[unit["unit_id"]] = dict(paths=_cad_paths(layout, bands=bands), bands=bands,
+                                          cad_grids=observe_grids(layout, semantics), cad_devices=observe_devices(layout),
+                                          **cad_text(layout, semantics))
     return found
+
+
+def _original_observations(plan, cache):
+    semantics = plan.config.get("semantic_profile")
+    custom_semantics = semantics is not None
+    observed = {}
+    for source_id, source in plan.task["sources"].items():
+        units = [u for u in plan.ledger["units"] if u["source_ref"]["source_id"] == source_id]
+        path = Path(source["drawing"])
+        if not cache or not cache.enabled:
+            observed.update(_observe(path, units, semantics) if custom_semantics else _observe(path, units))
+            continue
+        digest = source_info(path)["sha256"]
+        for unit in units:
+            uid = unit["unit_id"]
+            ref = unit["source_ref"]
+            deps = {"drawing": digest, "page": ref.get("page"), "layout": ref.get("layout"),
+                    "semantic_profile": semantics}
+            if custom_semantics:
+                build = lambda: _observe(path, [unit], semantics)[uid]
+            else:
+                build = lambda: _observe(path, [unit])[uid]
+            observed[uid] = cache.compute("validation.original_paths", deps, build,
+                                          version=21 if ref.get("layout") else 24)
+    return observed
+
+
+def _match_paths(routes, objects):
+    shapes = [box(*bounds) for _, bounds in objects]
+    tree = STRtree(shapes)
+    matched = []
+    for route in routes:
+        sequence = []
+        for bounds in route["outlines"]:
+            shape = box(*bounds)
+            matches = {objects[i][0] for i in tree.query(shape.centroid, predicate="within")
+                       if shape.intersection(shapes[i]).area >= .9 * max(shape.area, shapes[i].area)}
+            sequence.append(next(iter(matches)) if len(matches) == 1 else None)
+        left, top, right, bottom = zip(*route["outlines"])
+        matched.append([sequence, [min(left), min(top), max(right), max(bottom)]])
+    return matched
+
+
+def _rail_pairs(routes):
+    by_row = defaultdict(list)
+    for index, route in enumerate(routes):
+        row = tuple(tuple(b) for b in route["outlines"])
+        by_row[min(row, row[::-1])].append((tuple(route["bbox"]), index))
+    pairs = {}
+    for row, lines in by_row.items():
+        if len(lines) != 2:
+            continue
+        (low, i), (high, j) = sorted(lines)
+        # Two parallel lines must straddle every module, in opposite outer thirds.
+        for axis in (0, 1):
+            if (low[axis] == low[axis + 2] and high[axis] == high[axis + 2]
+                    and low[1 - axis::2] == high[1 - axis::2]
+                    and all(a < low[axis] < a + (b - a) / 3 and b - (b - a) / 3 < high[axis] < b
+                            for a, b in (bounds[axis::2] for bounds in row))):
+                pairs[row, low, high] = (i, j)
+    return pairs
+
+
+def _shared_rails(ledger, observed, members):
+    """Identify mounting rails repeated verbatim on both support and earthing drawings."""
+    by_sheet = {}
+    candidates = defaultdict(list)
+    for unit in ledger["units"]:
+        uid = unit["unit_id"]
+        ref = unit["source_ref"]
+        if "page" not in ref:
+            continue
+        source = ref.get("source_id", "main")
+        by_sheet[source, ref["page"]] = uid
+        title = unit["signals"].get("vector_title", {})
+        decision = ledger["decisions"].get(uid, {})
+        if (title.get("matched_wiring_page") and decision.get("origin") == "automatic"
+                and decision["decision"] == "reference" and not members.get(uid) and not observed[uid]["labels"]):
+            candidates[source, title["matched_wiring_page"]].append((uid, title))
+    excluded = {}
+    for sheet, views in candidates.items():
+        if len(views) != 2 or {t["text"] for _, t in views} != {"支架平面布置图", "接地平面布置图"}:
+            continue
+        primary = by_sheet[sheet]
+        modules = members.get(primary, [])
+        if (ledger["decisions"].get(primary, {}).get("decision") != "extract"
+                or any(len(modules) != t["matched_modules"] for _, t in views)):
+            continue
+        (a, _), (b, _) = views
+        first, second = (_rail_pairs(observed[uid]["paths"]) for uid in (a, b))
+        shared = first.keys() & second.keys()
+        boxes = [bounds for row, _, _ in shared for bounds in row]
+        if not shared or len(boxes) != len(modules):
+            continue
+        # Recheck coverage against the actual extraction, not just the discovery count.
+        dx, dy = (min(r[i] for r in boxes) - min(r[i] for _, r in modules) for i in (0, 1))
+        shifted = [(mid, [x + dx, y + dy, u + dx, v + dy]) for mid, (x, y, u, v) in modules]
+        matched, _ = _match_paths([{"outlines": boxes}], shifted)[0]
+        if None in matched or len(set(matched)) != len(modules):
+            continue
+        for uid, pairs in ((a, first), (b, second)):
+            excluded[uid] = {index for key in shared for index in pairs[key]}
+    return excluded
 
 
 def _wiring_signature(observation):
@@ -173,15 +354,16 @@ def _module_boxes(plan, topology, issues):
             height = region.get("page_height_pt", heights.get(primary["unit_id"]))
             polygon = module_polygon(module, region, height)
             xs, ys = zip(*polygon)
-            actual = box(min(xs), min(ys), max(xs), max(ys))
-            if actual.disjoint(box(*primary["bbox"])):
+            actual = [min(xs), min(ys), max(xs), max(ys)]
+            left, top, right, bottom = primary["bbox"]
+            if actual[2] < left or right < actual[0] or actual[3] < top or bottom < actual[1]:
                 issues.append(dict(type="original_geometry_conflict", module_id=key, source_ref=primary,
-                                   projected_bbox=list(actual.bounds),
+                                   projected_bbox=actual,
                                    description="Module geometry is outside its source outline. Recheck the drawing frame."))
                 continue
         for ref in module.get("source_refs") or [primary]:
             if ref.get("bbox"):
-                members[ref.get("unit_id")].append((key, box(*ref["bbox"])))
+                members[ref.get("unit_id")].append((key, ref["bbox"]))
     return members
 
 
@@ -234,36 +416,49 @@ def _order_conflicts(sid, edges, missing, candidates, paths_at):
                        description="Candidate adjacency skips modules on the original path.")
 
 
-def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, access_rows=()):
+def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, access_rows=(),
+                  verified_labels=None, devices=None):
     """Return located conflicts and distinguish supported from unmeasurable edges."""
     issues, supported, seen = [], defaultdict(set), set()
     members = _module_boxes(plan, topology, issues)
-    observed = {}
-    for source_id, source in plan.task["sources"].items():
-        units = [u for u in plan.ledger["units"] if u["source_ref"]["source_id"] == source_id]
-        path = Path(source["drawing"])
-        deps = {"drawing": source.get("drawing_sha256", source["sha256"]),
-                "units": [[u["unit_id"], u["source_ref"]] for u in units]}
-        data = cache.compute("validation.original_paths", deps, lambda: _observe(path, units), version=6) if cache else (
-            _observe(path, units))
-        observed.update(data)
+    observed = _original_observations(plan, cache)
     access = check_access(plan, topology, observed, access_rows, issues)
+    if grids := verified_grids(observed, access_rows, issues):
+        access["cad_grids"] = grids
     bands = {uid: data["bands"] for uid, data in observed.items() if data.get("bands")}
     if bands:
         access["excluded_outlines"] = {
             "count": sum(map(len, bands.values())),
+            "by_kind": dict(Counter(item.get("kind", "band") for items in bands.values() for item in items)),
             "by_unit": {uid: len(items) for uid, items in bands.items()},
             "aligned_only": sum("aligned_outlines" in item for items in bands.values() for item in items),
             "examples": [dict(unit_id=uid, **items[-1]) for uid, items in list(bands.items())[:3]],
         }
     access.update(check_cross_page(plan, observed, topology, issues))
+    if devices is not None:
+        devices.extend(symbol_devices(plan, observed))
+        devices.extend(note_devices(plan, observed, access["cross_page"].get("system_views", []), issues))
     access["access_conflicts"] += access["cross_page"].get("connection_conflicts", 0)
+    rails = _shared_rails(plan.ledger, observed, members)
+    if rails:
+        access["mounting_rails_by_unit"] = {uid: len(indices) for uid, indices in rails.items()}
+    auxiliary, excluded_paths = {}, 0
     paths_by_members = defaultdict(dict)
+    cad_passages = defaultdict(list)
+    member_views = defaultdict(set)
     paths_at = defaultdict(list)
     label_checks = Counter()
+    label_paths = defaultdict(dict)
     labels_by_unit = {key: STRtree([box(*r["bbox"]) for r in data["labels"]]) for key, data in observed.items()}
-    owners = {module: s["string_id"] for s in topology["strings"] for module in s["member_ids"]}
+    labels_by_handle = {(uid, label["handle"]): label for uid, data in observed.items()
+                        for label in data["labels"] if "handle" in label}
+    owners = {}
     ambiguous = set()
+    for string in topology["strings"]:
+        for mid in string["member_ids"]:
+            if mid in owners:
+                ambiguous.update((owners[mid], string["string_id"]))
+            owners[mid] = string["string_id"]
     for unit in plan.ledger["units"]:
         uid = unit["unit_id"]
         decision = plan.ledger["decisions"].get(uid, {})
@@ -283,19 +478,36 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
                                source_ref={**unit["source_ref"], "unit_id": uid, "bbox": unit["signals"]["bounds"]},
                                description="A duplicate wiring view needs a retained primary with measured modules."))
             continue
+        routes = observed[uid]["paths"]
+        if uid in rails:
+            routes = [route for i, route in enumerate(routes) if i not in rails[uid]]
+        if not routes:
+            continue
         objects = members[uid]
-        tree = STRtree([shape for _, shape in objects])
-        for path in observed[uid]["paths"]:
-            sequence = []
-            outlines = [box(*bounds) for bounds in path["outlines"]]
-            for shape in outlines:
-                matches = {objects[i][0] for i in tree.query(shape.centroid, predicate="within")
-                           if shape.intersection(objects[i][1]).area >= .9 * max(shape.area, objects[i][1].area)}
-                sequence.append(next(iter(matches)) if len(matches) == 1 else None)
-            bounds = [min(s.bounds[0] for s in outlines), min(s.bounds[1] for s in outlines),
-                      max(s.bounds[2] for s in outlines), max(s.bounds[3] for s in outlines)]
+        # Ownership and evidence references are recomputed below, even on a geometry hit.
+        matched = cache.compute(
+            "validation.path_matches", {"paths": routes, "modules": objects},
+            lambda: _match_paths(routes, objects),
+        ) if cache else _match_paths(routes, objects)
+        if unit["kind"] == "layout":
+            excluded = cad_auxiliary_locations(routes, matched, labels_by_unit[uid], unit, objects)
+        else:
+            excluded = auxiliary_locations(routes, matched, objects, labels_by_unit[uid], decision.get("decision"))
+        auxiliary.update({(uid, bounds): kind for bounds, kind in excluded.items()})
+        for route, (sequence, bounds) in zip(routes, matched, strict=True):
+            if tuple(bounds) in excluded:
+                excluded_paths += 1
+                continue
             ref = {**unit["source_ref"], "unit_id": uid, "bbox": bounds,
                    "coordinate_frame": "pdf_display_pt" if unit["kind"] == "page" else "drawing_xy"}
+            group = frozenset(sequence)
+            centered = "string_legend" in observed[uid] or (
+                unit["kind"] == "layout" and any(
+                    min(r[2] - r[0], r[3] - r[1]) > 100 for r in route["outlines"]))
+            for anchor, distance, short in adjacent_labels(route, labels_by_unit[uid], use_center=centered):
+                nearby = label_paths[uid, anchor]
+                if group not in nearby or distance < nearby[group][0]:
+                    nearby[group] = distance, short, ref, route["outlines"]
             affected = sorted({owners[m] for m in sequence if m in owners})
             seen.update(m for m in sequence if m)
             if None in sequence:
@@ -306,7 +518,13 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
                                                "Check omitted frames, crops or duplicate views."))
             else:
                 key = min(tuple(sequence), tuple(reversed(sequence)))
-                paths_by_members[frozenset(sequence)][key] = ref
+                if len(set(sequence)) == len(sequence):
+                    paths_by_members[group][key] = ref
+                    member_views[group].add(uid)
+                    if unit["kind"] == "layout":
+                        cad_passages[group].append(route)
+                else:
+                    ambiguous.update(affected)
                 for mid in key:
                     paths_at[mid].append((key, ref))
                 if len(affected) > 1 or any(m not in owners for m in sequence):
@@ -319,8 +537,14 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
                 supported[frozenset(edge)].add(uid)
             if paths is not None and adjacent:
                 paths.append({"source_ref": ref, "edges": adjacent})
+    if auxiliary:
+        access["auxiliary_paths"] = dict(
+            locations=len(auxiliary), paths=excluded_paths,
+            by_kind=dict(Counter(auxiliary.values())),
+            by_unit=dict(Counter(uid for uid, _ in auxiliary)))
     if outcomes is None:
         outcomes = {}
+    membership_counts = Counter()
     multi_view = Counter()
     view_pairs = topology["source"].get("unit_merge", {}).get("view_matches", [])
     missing_edges = 0
@@ -330,17 +554,32 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
         key = string["string_uid"]
         label_ref = string.get("source_ref") or {}
         unit_id = label_ref.get("unit_id")
-        if unit_id in labels_by_unit and label_ref.get("bbox") and string.get("label_text"):
-            anchor = box(*label_ref["bbox"])
-            matches = [observed[unit_id]["labels"][i] for i in labels_by_unit[unit_id].query(anchor)
-                       if anchor.covers(labels_by_unit[unit_id].geometries[i].centroid)]
-            label_checks[check_label(string, matches, issues)] += 1
+        label = None
+        grid_binding = (string.get("label_match_evidence") or {}).get("method") == "cad_access_row"
+        if unit_id in labels_by_unit and string.get("label_text") and not grid_binding:
+            handles = label_ref.get("entity_handles") or []
+            if len(handles) == 1:
+                # Rotated CAD text can have its insertion point outside the displayed label box.
+                entity = labels_by_handle.get((unit_id, handles[0]))
+                matches = [entity] if entity else []
+            elif label_ref.get("bbox"):
+                anchor = box(*label_ref["bbox"])
+                matches = [observed[unit_id]["labels"][i] for i in labels_by_unit[unit_id].query(anchor)
+                           if anchor.covers(labels_by_unit[unit_id].geometries[i].centroid)]
+            else:
+                matches = []
+            status = check_label(string, matches, issues, plan.config.get("semantic_profile"))
+            label_checks[status] += 1
+            if status == "matched":
+                label = matches[0]
         edges = {frozenset(edge) for edge in string["edges"]}
         for segment in string.get("confirmed_segments", []):
             edges.update(_adjacent(segment))
         checked_edges += len(edges)
         missing = edges - supported.keys()
-        if view_pairs and edges:
+        member_ids = frozenset(string["member_ids"])
+        candidates = paths_by_members.get(member_ids, {})
+        if view_pairs:
             by_region = {ref["region_id"]: ref for ref in string["source_refs"]
                          if ref.get("region_id") and ref.get("unit_id")}
             for pair in view_pairs:
@@ -352,46 +591,103 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
                 multi_view["checked"] += 1
                 multi_view["edges"] += len(edges)
                 multi_view["supported_edges"] += len(edges) - len(gaps)
-                if gaps:
+                if not units <= member_views[member_ids]:
                     ambiguous.add(sid)
                     issues.append(dict(type="duplicate_view_review", string_id=sid,
                                        source_ref=refs[0], source_refs=refs, unverified_edges=sorted(gaps),
-                                       description="Some adjacent modules lack independent path evidence in both views."))
+                                       description="Check the complete module set independently on both views."))
                 else:
                     multi_view["supported"] += 1
         missing_edges += len(missing)
-        candidates = paths_by_members[frozenset(string["member_ids"])]
+        if sid in ambiguous or string.get("missing_module_ids") or string.get("conflict_module_ids"):
+            member_status = "ambiguous"
+        elif candidates:
+            member_status = "supported"
+        else:
+            member_status = "insufficient"
+        membership_counts[member_status] += 1
+        binding = "insufficient"
+        if label and member_status == "supported":
+            anchor = tuple(label["bbox"])
+            binding = label_binding({**label_ref, "bbox": list(anchor)}, member_ids,
+                                    label_paths[unit_id, anchor], candidates, sid, issues,
+                                    counted=bool(COUNTED_LABEL.fullmatch(label.get("text", ""))))
+            if binding == "supported" and verified_labels is not None:
+                verified_labels.add(key)
+        result = {"membership_reverse_status": member_status, "label_binding_status": binding}
         conflicts = list(_order_conflicts(sid, edges, missing, candidates, paths_at))
+        membership = None
+        if not candidates and not conflicts and string["member_ids"]:
+            supersets = {}
+            for order, ref in paths_at[string["member_ids"][0]]:
+                observed_ids = frozenset(order)
+                if member_ids < observed_ids and all(owners.get(mid) in (None, sid) for mid in observed_ids - member_ids):
+                    supersets[order] = ref
+            if len(supersets) == 1:
+                order, ref = next(iter(supersets.items()))
+                order_list = list(order)
+                filtered = [mid for mid in order_list if mid in member_ids]
+                ordered_now = list(string.get("ordered_module_ids") or [])
+                if ordered_now and filtered == list(reversed(ordered_now)):
+                    order_list = list(reversed(order_list))
+                    filtered = [mid for mid in order_list if mid in member_ids]
+                if not ordered_now or filtered == ordered_now:
+                    extra = sorted(set(order_list) - member_ids)
+                    membership = dict(
+                        type="original_path_membership", reason="original_path_membership",
+                        string_id=sid, source_ref=ref, observed_order=order_list,
+                        module_ids=extra,
+                        description=f"Original path contains additional component(s) {extra} for string {sid}.")
         if conflicts:
-            outcomes[key] = "conflict"
+            result["reverse_status"] = "conflict"
             issues.extend(conflicts)
+        elif membership is not None:
+            result["reverse_status"] = "ambiguous"
+            issues.append(membership)
         elif edges and len(candidates) > 1:
-            outcomes[key] = "ambiguous"
+            result["reverse_status"] = "ambiguous"
             consensus = set.intersection(*(_adjacent(order) for order in candidates))
-            issues.append(dict(type="original_path_ambiguous", string_id=sid,
-                               source_ref=next(iter(candidates.values())), source_refs=list(candidates.values()),
-                               disputed_edges=sorted(sorted(e) for e in edges - consensus),
-                               observed_orders=[list(order) for order in candidates],
-                               description="Original paths support different orders for the same modules."))
-        elif missing:
-            outcomes[key] = "insufficient"
+            disputed = sorted(sorted(e) for e in edges - consensus)
+            if member_status == "supported":
+                result["order_gaps"] = disputed
+            else:
+                issues.append(dict(type="original_path_ambiguous", string_id=sid,
+                                   source_ref=next(iter(candidates.values())), source_refs=list(candidates.values()),
+                                   disputed_edges=disputed, observed_orders=[list(order) for order in candidates],
+                                   description="Original paths support different orders for the same modules."))
+        elif missing or (edges and member_status == "insufficient"):
+            result["reverse_status"] = "insufficient"
             refs = _edge_refs(topology["modules"], missing) or [string["source_ref"]]
             issues.append(dict(type="original_path_review", string_id=sid,
                                source_ref=refs[0], source_refs=refs,
                                unsupported_edges=sorted(sorted(e) for e in missing),
-                               description="Check unsupported adjacency against original paths or correct the order."))
+                               description="Check which modules belong to this string across the unverified path sections."))
         elif not edges:
-            outcomes[key] = "insufficient"
+            result["reverse_status"] = "insufficient"
         else:
-            outcomes[key] = "ambiguous" if sid in ambiguous else "supported"
+            result["reverse_status"] = "ambiguous" if sid in ambiguous else "supported"
+        outcomes[key] = result
+    if cad_passages or any((s.get("label_match_evidence") or {}).get("method") == "cad_access_row"
+                           for s in topology["strings"]):
+        check_missing_label(plan, topology, observed, access_rows, access, outcomes, cad_passages, issues)
+    if devices is not None and any(d.get("cad_devices", {}).get("tags") for d in observed.values()):
+        devices.extend(cad_inverters(plan, observed, topology, verified_labels, issues))
+        access["access_conflicts"] += sum(i.get("reason") == "inverter_capacity_disagreement" for i in issues)
     if view_pairs:
         access["duplicate_views"] = dict(multi_view)
-    counts = Counter(outcomes.values())
+    bindings = Counter(row["label_binding_status"] for row in outcomes.values())
+    counts = Counter(row["reverse_status"] for row in outcomes.values())
     return issues, dict(**access, strings=len(topology["strings"]), supported=counts["supported"],
+                        membership_supported=membership_counts["supported"],
+                        membership_insufficient=membership_counts["insufficient"],
+                        membership_ambiguous=membership_counts["ambiguous"],
                         conflict=counts["conflict"], insufficient=counts["insufficient"],
                         ambiguous=counts["ambiguous"], checked_edges=checked_edges,
                         unsupported_edges=missing_edges, observed_modules=len(seen),
                         unmatched_modules=len(set(topology["modules"]) - seen),
+                        label_bindings_supported=bindings["supported"],
+                        label_bindings_conflict=bindings["conflict"],
+                        label_bindings_insufficient=bindings["insufficient"],
                         labels_matched=label_checks["matched"], labels_review=label_checks["review"],
                         labels_unverified=len(topology["strings"]) - label_checks["matched"] - label_checks["review"],
                         paths=sum(len(data["paths"]) for data in observed.values()))

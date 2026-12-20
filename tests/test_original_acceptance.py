@@ -104,6 +104,8 @@ def test_reviewed_gap_preserves_only_supported_segments(tmp_path, monkeypatch):
     series, = snapshot.topology["relations"]["series"]
     assert series["ordered_module_uids"] is None and series["order"]["status"] == "unresolved"
     assert [len(s) for s in series["confirmed_segments"]] == [2, 2]
+    assert series["membership"]["status"] == "unresolved"
+    assert series["membership_reverse_status"] == "insufficient"
     assert len(series["unresolved_edges"]) == 1
     assert all(edge["evidence_uids"] for edge in series["edge_observations"])
     assert snapshot.report["reverse_check"]["checked_edges"] == 3
@@ -186,3 +188,152 @@ def test_overlapping_corner_cannot_close_unexplained_path(tmp_path):
     with pytest.raises(ValueError, match="cover"):
         _validate_evidence(ledger, change, issue)
     _validate_evidence(ledger, {**change, "checked_refs": views}, issue)
+
+
+def test_original_cache_rebuilds_only_damaged_page_and_changed_geometry(tmp_path):
+    from unittest.mock import patch
+
+    from pv_topology.tools import reverse
+    from pv_topology.workspace.artifacts import ArtifactCache
+
+    store, task, _ = booklet(tmp_path, [("Q1-01", 3), ("Q1-02", 4)])
+    tools.classify_units(store, task, {"P2": dict(decision="extract", roles=["wiring"], reason="Second array")})
+    tools.extract(store, task, wiring_config())
+    plan = tools.prepare_plan(store, task)
+    work = store.read_artifact(task, "topology")
+    root = store.task_directory(task)
+    cache = ArtifactCache(root)
+    entries = list((root / ".artifacts").glob("validation.original_paths.*.json"))
+    assert len(entries) == 2
+    entries[0].write_text("invalid")
+    with patch.object(reverse, "_observe", wraps=reverse._observe) as observe, \
+            patch.object(reverse, "_match_paths", wraps=reverse._match_paths) as match:
+        reverse_check(plan, work, cache)
+        assert observe.call_count == 1 and len(observe.call_args.args[1]) == 1
+        assert not match.called
+        mid, module = next((mid, m) for mid, m in work["modules"].items() if m["source_ref"]["unit_id"] == "P1")
+        module["polygon"] = [[x, y + 20] for x, y in module["polygon"]]
+        incremental = reverse_check(plan, work, cache)
+        assert observe.call_count == 1 and match.call_count == 1
+        assert any(i["type"] == "original_geometry_conflict" and i["module_id"] == mid for i in incremental[0])
+    assert incremental == reverse_check(plan, work)
+
+
+def test_cached_path_matches_recheck_ownership_and_read_changed_drawing(tmp_path):
+    from unittest.mock import patch
+
+    from pv_topology.tools import reverse
+    from pv_topology.workspace.artifacts import ArtifactCache
+
+    store, task, _ = booklet(tmp_path, [("Q1-01", 4)])
+    tools.extract(store, task, wiring_config())
+    plan = tools.prepare_plan(store, task)
+    work = store.read_artifact(task, "topology")
+    cache = ArtifactCache(store.task_directory(task))
+    row, = work["strings"]
+    a, b, c, d = row["ordered_module_ids"]
+    row.update(member_ids=[a, c, d], ordered_module_ids=[a, c, d], edges=[[a, c], [c, d]])
+    with patch.object(reverse, "_observe", wraps=reverse._observe) as observe, \
+            patch.object(reverse, "_match_paths", wraps=reverse._match_paths) as match:
+        incremental = reverse_check(plan, work, cache)
+        assert not observe.called and not match.called
+        assert {"original_path_boundary", "original_order_conflict"} <= {i["type"] for i in incremental[0]}
+        with pymupdf.open() as document:
+            document.new_page(width=200, height=100)
+            document.save(tmp_path / "book.pdf")
+        changed = reverse_check(plan, work, cache)
+        assert observe.call_count == 1
+        assert changed[1]["observed_modules"] == 0
+    assert changed == reverse_check(plan, work)
+
+
+def test_cad_count_cell_verifies_units_and_detects_contradictions():
+    import ezdxf
+    from types import SimpleNamespace
+    from pv_topology.tools.original_text import cad_text, check_access
+
+    layout = ezdxf.new().modelspace()
+    cell = layout.add_mtext("17 块 / 串")
+    observed = {"L1": cad_text(layout)}
+    string = dict(string_uid="s", declared_module_count=17)
+    link = dict(string_id="S", string_uid="s", mppt=None, terminal=None,
+                count_source_ref={"unit_id": "L1", "entity_handles": [cell.dxf.handle]})
+    topology = dict(strings=[string], connection_observations=[link])
+    plan = SimpleNamespace(ledger={"units": []})
+    issues = []
+    report = check_access(plan, topology, observed, [], issues)
+    assert report["access_fields_matched"] == 1 and not report["access_fields_unverified"]
+    string["declared_module_count"] = 16
+    assert check_access(plan, topology, observed, [], issues)["access_conflicts"] == 1
+    assert issues[0]["field"] == "count"
+
+
+def test_cad_label_uses_actual_entity_even_when_neighbor_is_inside_box(tmp_path, monkeypatch):
+    import ezdxf
+    from pv_topology.tools import reverse
+    from pv_topology.tools.original_text import cad_text
+
+    store, task, _ = booklet(tmp_path, [("Q1-01", 3)])
+    tools.extract(store, task, wiring_config())
+    plan = tools.prepare_plan(store, task)
+    work = store.read_artifact(task, "topology")
+    row, = work["strings"]
+    layout = ezdxf.new().modelspace()
+    actual = layout.add_text("Q1-01（3）", height=1)
+    neighbor = layout.add_text("Q1-02（4）", height=1)
+    neighbor.dxf.insert = (10, 10)
+    row["source_ref"].update(entity_handles=[actual.dxf.handle], bbox=[9, 9, 12, 12])
+    data = dict(paths=[], **cad_text(layout))
+    monkeypatch.setattr(reverse, "_original_observations", lambda plan, cache: {"P1": data})
+    assert reverse_check(plan, work)[1]["labels_matched"] == 1
+    row["source_ref"]["entity_handles"] = [neighbor.dxf.handle]
+    assert reverse_check(plan, work)[1]["labels_review"] == 1
+
+
+def test_exact_members_without_sequence_need_no_order_review(tmp_path):
+    from pv_agent.delivery import inspect_delivery
+    from test_structural_issue_gates import PROVENANCE
+
+    store, task, views = booklet(tmp_path, [("Q1-01", 4)])
+    tools.extract(store, task, wiring_config())
+    row, = store.read_artifact(task, "topology")["strings"]
+    change = dict(type="route", region_id=row["region_id"], route_id=row["route_id"],
+                  member_ids=row["member_ids"][::-1], basis="Original path identifies the group only.")
+    result = tools.extract(store, task, {"corrections": [change]})
+    assert result["reverse_check"]["membership_supported"] == 1
+    assert result["reverse_check"]["checked_edges"] == 0
+    issues = store.read_artifact(task, "issues")["issues"]
+    assert not {"membership_only", "missing_sequence"} & {i["type"] for i in issues}
+    reviews = [dict(type="unresolved", issue_id=i["issue_id"], checked_refs=views,
+                    reason="Device identity unclear in the original.") for i in issues]
+    tools.extract(store, task, {"corrections": reviews})
+    review = inspect_delivery(store, task, 1, "Only the members are known", PROVENANCE)
+    assert not review.problems
+    series, = review.delivery.snapshot.topology["relations"]["series"]
+    assert series["membership"]["status"] == "confirmed"
+    assert series["order"]["status"] == "unresolved"
+    assert not series["ordered_module_uids"] and not series["edge_observations"]
+
+
+def test_competing_orders_preserve_members_only_and_common_edges(tmp_path, monkeypatch):
+    from pv_topology.tools import reverse
+
+    store, task, _ = booklet(tmp_path, [("Q1-01", 4)])
+    observe = reverse._observe
+
+    def alternatives(path, units):
+        data = observe(path, units)
+        route, = data["P1"]["paths"]
+        a, b, c, d = route["outlines"]
+        data["P1"]["paths"].append(dict(route, outlines=[a, c, b, d]))
+        return data
+
+    monkeypatch.setattr(reverse, "_observe", alternatives)
+    result = tools.extract(store, task, wiring_config())
+    assert result["reverse_check"]["ambiguous"] == 1
+    assert result["reverse_check"]["membership_supported"] == 1
+    assert all(i["type"] != "original_path_ambiguous" for i in store.read_artifact(task, "issues")["issues"])
+    series, = store.read_artifact(task, "topology")["relations"]["series"]
+    assert series["membership"]["status"] == "confirmed"
+    assert series["order"]["status"] == "unresolved"
+    assert len(series["edge_observations"]) == 1 and len(series["unresolved_edges"]) == 2

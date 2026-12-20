@@ -30,6 +30,7 @@ def invalidate_result_files(directory: str | Path) -> None:
     directory = Path(directory)
     for role in _RESULT_ROLES:
         (directory / ARTIFACT_PATHS[role]).unlink(missing_ok=True)
+    (directory / "result" / "review_groups.json").unlink(missing_ok=True)
 
 
 @contextmanager

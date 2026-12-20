@@ -223,6 +223,10 @@ def string_records(topology):
             "module_count": len(path["module_uids"]) if path else string.get("module_count"),
             "declared_module_count": string.get("declared_module_count"),
             **({"reverse_status": path["reverse_status"]} if path and "reverse_status" in path else {}),
+            **({"membership_reverse_status": path["membership_reverse_status"]}
+               if path and "membership_reverse_status" in path else {}),
+            **({"label_binding_status": path["label_binding_status"]}
+               if path and "label_binding_status" in path else {}),
             "edge_count": sum(1 for _ in series_edges(path)) if path else len(string.get("edges") or []),
             "direction_basis": string.get("direction_basis"),
             "status": string.get("status"),

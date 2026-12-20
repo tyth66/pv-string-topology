@@ -17,14 +17,15 @@ def entity(identifier, code, refs):
     )
 
 
-def number(rows, prefix, issue):
+def number(rows, prefix, issue, *, conflicts=None):
     counts = Counter(row["code"] for row in rows)
     used = set(counts)
     index = 1
     for row in sorted(rows, key=lambda r: r["uid"]):
         code = row["code"]
         if code and counts[code] > 1:
-            issue("code_conflict", row, "original_code", "同一范围内出现重复编号")
+            if conflicts is None or row["uid"] in conflicts:
+                issue("code_conflict", row, "original_code", "同一范围内出现重复编号")
             row.update(code=None, code_source="generated")
     for row in sorted(rows, key=lambda r: r["uid"]):
         if row["code"]:
@@ -57,6 +58,8 @@ def build_devices(work, manifest, strings, drawing, issue, reviews):
         if path not in inventory:
             if isinstance(anchor, dict):
                 anchor = {k: v for k, v in anchor.items() if k not in {"file", "region_id"}}
+                if anchor.get("entity_handles"):
+                    anchor.pop("bbox", None)
             key = uid(level, anchor) if anchor else uid(level, path)
             if key in identities:
                 key = uid(level, anchor, path)
@@ -117,6 +120,30 @@ def build_devices(work, manifest, strings, drawing, issue, reviews):
             for field in ("name", "model"):
                 if row.get(field):
                     inventory[path][field] = row[field]
+    note_tracks = set()
+    capacity_refs = {}
+    for row in work.get("system_inverters", []):
+        for ref in row["source_refs"]:
+            add((row["inverter_id"],), ref, anchor=row["source_refs"][0])
+        if "rating_kw" in row:
+            symbol, caption = row["source_refs"]
+            device = inventory[(row["inverter_id"],)]
+            x, y, u, v = symbol["bbox"]
+            device["geometry"] = drawing.device_geometry(symbol, [[x, y], [u, y], [u, v], [x, v]])
+            device["evidence_uids"].append(drawing.observe(caption, f"逆变器标注 {row['caption']}"))
+        if "capacity" in row:
+            capacity = row["capacity"]
+            code = row["inverter_id"]
+            capacity_refs[code] = drawing.observe(capacity["source_ref"], f"{code} 汇总表组件数量 {capacity['module_count']}")
+            inventory[(code,)]["evidence_uids"].append(capacity_refs[code])
+        if "cad_polygon" in row:
+            inventory[(row["inverter_id"],)]["geometry"] = drawing.device_geometry(row["source_refs"][0], row["cad_polygon"])
+        for track in row.get("tracks", []):
+            path = (row["inverter_id"], track["code"])
+            note_tracks.add(path)
+            add(path, track["source_ref"], "used", anchor=track["source_ref"])
+            if "system_ref" in track:
+                add(path, track["system_ref"])
     observations = [
         (kind, item)
         for kind, rows in (
@@ -138,7 +165,11 @@ def build_devices(work, manifest, strings, drawing, issue, reviews):
                 path = (groups.get(row["group_id"], (row["group_id"],)),)
                 add(path, row.get("block_source_ref") or ref)
                 continue
-            if not code or row.get(field + "_status", "confirmed") != "confirmed":
+            status = row.get(field + "_status", "confirmed")
+            if (kind == "access" and field in (row.get("access_column_mismatch") or [])
+                    and field not in (row.get("corrected") or {})):
+                status = "unresolved"
+            if not code or status != "confirmed":
                 break
             path += (str(code),)
             usage = row.get("usage_status", "unknown") if field == "terminal" else "unknown"
@@ -188,12 +219,49 @@ def build_devices(work, manifest, strings, drawing, issue, reviews):
                 for path in by_code[level, value]
                 if not parent or path[: len(parent)] == parent
             ]
+            if level != "terminal" and row.get("system_candidates"):
+                # MPPT numbers are local. Never combine one inverter with another inverter's input.
+                depth = LEVELS.index(level) + 1
+                paths = sorted({tuple(pair[:depth]) for pair in row["system_candidates"]})
             matches = [p for p in paths if inventory[p]["original_code"] == code]
             confirmed = row.get(level + "_status") == "confirmed" and len(matches) == 1
             refs = list(string["evidence_uids"])
             if row.get(level + "_source_ref"):
                 refs.append(drawing.observe(row[level + "_source_ref"], f"{level} {code or sorted(codes)}"))
+            if row.get("system_candidates"):
+                for path in paths:
+                    refs.extend(inventory[path]["evidence_uids"])
             basis = row.get(level + "_basis") or "原图未能唯一定位对应设备"
+            if level == "inverter" and basis == "cad_inverter_configuration":
+                basis = "接线图设备框号和组串编号分组一致，设计说明中的逐串块数及组件合计与原图路径相符"
+            if level == "inverter" and basis == "wiring_symbol":
+                zone = row["inverter_zone"]
+                refs.extend(inventory[(code,)]["evidence_uids"])
+                refs.append(drawing.observe(zone["source_ref"], f"同号分区共 {zone['string_count']} 串，"
+                                            f"组件到设备最近距离 {zone['distance_pt']} pt"))
+                basis = "组串完整编号与同区逆变器标注一致，原图走线、组件集合及设备位置相符"
+            if level == "terminal" and row.get("terminal_unmarked"):
+                basis = "已识别设备接入范围，未发现可定位的直流输入端子编号"
+            if level != "terminal" and "partition" in row:
+                zone = row["partition"]
+                refs.extend(capacity_refs[inv] for inv in zone["inverters"])
+                refs.append(drawing.observe(zone["source_ref"], f"接线分区共 {zone['module_count']} 块组件"))
+                for anchor in zone.get("system_anchors", []):
+                    desc = f"系统图 {anchor['inverter_id']} 的 {anchor['code']} 串共 {anchor['module_count']} 块"
+                    refs.append(drawing.observe(anchor["source_ref"], desc))
+                for anchor in zone.get("route_anchors", []):
+                    desc = f"已核对 {anchor['string_id']} 接入 {anchor['inverter_id']}"
+                    refs.append(drawing.observe(anchor["source_ref"], desc))
+                if "route_anchors" in zone:
+                    if not (level == "inverter" and any(a["route_id"] == row["route_id"]
+                                                        for a in zone["route_anchors"])):
+                        basis = "已核对组串确定两个分区与逆变器的一一对应，接入说明确定 MPPT"
+                elif "system_anchors" in zone:
+                    basis = "系统图逐串块数区分同容量分区，接入说明确定 MPPT"
+                elif "conflicting_codes" in zone:
+                    basis = "分区串数与组件总数唯一匹配，本串编号唯一且未涉及重号冲突"
+                elif confirmed:
+                    basis = "接线分区串号与组件数量唯一对应逆变器接入说明"
             method = "observed" if basis == "access_table" else "reasoned"
             if review:
                 refs.extend(review["refs"])
@@ -235,11 +303,21 @@ def build_devices(work, manifest, strings, drawing, issue, reviews):
                 issue("connection_unresolved", link, field, target["basis"], target["evidence_uids"])
     relations = {"string_connections": links, "terminal_mppts": [], "mppt_inverters": []}
     devices = {level + "s": [] for level in LEVELS}
+    blank_cells = {}
+    for grid in work.get("cad_grids", []):
+        for cell in grid["blanks"]:
+            blank_cells[grid["group"], cell["mppt"]] = dict(
+                unit_id=grid["unit_id"], bbox=cell["bbox"], entity_handles=cell["handles"]
+            )
     for path, device in sorted(inventory.items(), key=lambda item: -len(item[0])):
         devices[LEVELS[len(path) - 1] + "s"].append(device)
         if path in usage_conflicts:
             device["usage_status"] = "unknown"
             issue("terminal_assignment_conflict", device, "assignment", usage_conflict_reason)
+        elif device["usage_status"] == "unknown" and path in blank_cells:
+            proof = drawing.observe(blank_cells[path], "已核对原表序号、组串编号栏及块数栏，未印接入记录")
+            device["evidence_uids"].append(proof)
+            issue("device_usage_unmarked", device, "usage_status", "原表此 MPPT 的接入行均为空白，实际占用状态未知")
         elif device["usage_status"] == "unknown":
             issue("device_usage_unknown", device, "usage_status", "图纸缺少明确占用或空闲依据")
         if len(path) > 1:
@@ -263,7 +341,8 @@ def build_devices(work, manifest, strings, drawing, issue, reviews):
                 parent["usage_status"] = "used"
             name = "terminal_mppts" if len(path) == 3 else "mppt_inverters"
             target = dict(
-                **assessment(True, "接入表所属设备栏", device["evidence_uids"] + parent["evidence_uids"]),
+                **assessment(True, "接线图逐串接入说明" if path in note_tracks else "接入表所属设备栏",
+                             device["evidence_uids"] + parent["evidence_uids"]),
                 target_uid=parent["uid"],
                 observed_code=parent["original_code"],
                 candidates=[],

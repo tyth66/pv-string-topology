@@ -8,7 +8,8 @@ NON_DEFERRABLE_ISSUE_TYPES = frozenset({
     "order_inconsistency", "edge_inconsistency", "module_string_mismatch",
     "series_index_mismatch", "station_unassigned",
     "duplicate_module_ownership", "original_order_conflict", "unretained_duplicate", "duplicate_wiring_mismatch",
-    "original_access_conflict", "original_geometry_conflict",
+    "original_access_conflict", "original_geometry_conflict", "access_column_mismatch",
+    "original_path_membership", "original_label_binding_conflict",
 })
 
 ELECTRICAL_ISSUE_FIELDS = {
@@ -25,15 +26,20 @@ HANDLED_ISSUE_TYPES = frozenset({"missing_label", *ELECTRICAL_ISSUE_FIELDS})
 DEFER_AFTER_REVIEW_TYPES = frozenset({"no_labels"})
 ACCESS_REVIEW_TYPES = frozenset({
     "access_row_missing", "access_row_unmatched", "access_table_conflict",
-    "access_table_count_conflict", "shared_access_row",
+    "access_table_count_conflict", "shared_access_row", "access_column_mismatch",
 })
 GENERIC_REVIEW_TYPES = frozenset({"unresolved"})
 IGNORED_ISSUE_TYPES = frozenset({"inferred_polarity"})
 CORRECTION_TYPES = frozenset({"unresolved", "label", "route", "access_row", "electrical", "continuation"})
 
 
-def issue_can_defer(issue_type: str) -> bool:
+def issue_can_defer(issue_type: str, issue: dict | None = None) -> bool:
     """Return whether an evidence question may be closed as unresolved."""
+    if (issue_type == "original_access_conflict" and isinstance(issue, dict)
+            and issue.get("reason") == "inverter_capacity_disagreement"
+            and isinstance(issue.get("capacities"), list) and issue["capacities"]
+            and isinstance(issue.get("source_refs"), list) and issue["source_refs"]):
+        return True
     return issue_type not in NON_DEFERRABLE_ISSUE_TYPES
 
 

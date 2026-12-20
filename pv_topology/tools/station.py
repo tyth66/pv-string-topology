@@ -114,7 +114,7 @@ def merge_wiring(plan: ExtractionPlan, observations: RegionObservations, *,
         return _merge_wiring_uncached(plan, observations)
     dependencies = _wiring_dependencies(plan, observations)
     wired = cache.compute("station.merge_wiring", dependencies,
-                          lambda: _build_wiring(dependencies), version=4)
+                          lambda: _build_wiring(dependencies), version=5)
     wired = deepcopy(wired)
     problems = deepcopy(observations.problems) + deepcopy(wired["problems"])
     references = deepcopy(observations.references)

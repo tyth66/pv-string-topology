@@ -25,6 +25,17 @@ def clamp_bbox(bbox: list[float], outer: list[float]) -> list[float] | None:
     return [x0, y0, x1, y1]
 
 
+def bbox_iou(left: list[float], right: list[float]) -> float:
+    overlap = clamp_bbox(left, right)
+    if not overlap:
+        return 0.0
+    x0, y0, x1, y1 = overlap
+    inter = (x1 - x0) * (y1 - y0)
+    area = ((left[2] - left[0]) * (left[3] - left[1])
+            + (right[2] - right[0]) * (right[3] - right[1]) - inter)
+    return inter / area if area > 0 else 0.0
+
+
 def same_bbox(left: list[float] | None, right: list[float] | None) -> bool:
     return bool(left and right and all(abs(a - b) <= 1e-6 for a, b in zip(left, right)))
 

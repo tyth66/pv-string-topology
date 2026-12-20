@@ -3,12 +3,15 @@
 import json
 import re
 from collections import Counter
+from copy import deepcopy
 from functools import lru_cache
 from math import isfinite
 from pathlib import Path
 
 from pv_topology.topology.compile import read_json, write_json
 from pv_topology.extract.access import merge_access_tiles
+from pv_topology.extract.discovery import module_size_like
+from pv_topology.contracts.geometry import clamp_bbox, same_bbox
 from pv_topology.extract.access.pdf_tables import explicit_access_rows, region_spec
 from pv_topology.contracts.units import UNIT_DECISIONS as DECISIONS, UNIT_ROLES as ROLES
 
@@ -65,14 +68,6 @@ def _validate_labels(labels, roles, label):
         raise ValueError(f"labels for {label} must be a list of {{id, bbox}} on a wiring unit")
 
 
-def _module_size(size):
-    try:
-        short, long = sorted(float(value) for value in size)
-    except (TypeError, ValueError):
-        return False
-    return short >= 3.0 and long >= 4.0 and long / short <= 6.0
-
-
 def _view_priority(roles):
     for index, role in enumerate(("wiring", "access", "system")):
         if role in roles:
@@ -116,6 +111,16 @@ def _viewed(ledger, unit_id):
                for view in ledger.get("views") or [])
 
 
+def _heading_reviewed(ledger, unit_id, decision):
+    bbox = ledger.get("questions", {}).get(unit_id, {}).get("bbox")
+    if (not bbox or decision["decision"] != "extract" or decision["roles"] != ["wiring"]
+            or decision.get("duplicate_of") or decision.get("regions") or decision.get("labels")):
+        return False
+    return any(view_matches_unit(ledger, view, unit_id) and view["overlay"] is False
+               and not view.get("overview") and same_bbox(clamp_bbox(bbox, view["source_ref"]["bbox"]), bbox)
+               for view in ledger.get("views", []))
+
+
 def _evidenced(decision):
     reason = (decision or {}).get("reason")
     return isinstance(reason, str) and bool(reason.strip())
@@ -126,6 +131,7 @@ def _classified(ledger, unit_id, decision):
 
 
 PENDING_ACTIONS = {
+    "heading_review": "view the assigned bbox at scale >= 1 to retain wiring, or view the full unit for other decisions",
     "unclassified": "view the whole page or layout, then classify_units with roles and reason",
     "unviewed": "view the whole page or layout, then classify_units with roles and reason",
     "stale_view": "this page was viewed after its decision was saved; re-send classify_units for these ids",
@@ -143,6 +149,10 @@ def _pending_cause(ledger, unit_id, decision):
         return "unclassified"
     if not _evidenced(decision):
         return "missing_reason"
+    if decision.get("origin") == "automatic":
+        return None
+    if decision.get("origin") == "heading_review" and _heading_reviewed(ledger, unit_id, decision):
+        return None
     if decision.get("viewed") is not True:
         return "stale_view" if _viewed(ledger, unit_id) else "unviewed"
     if not _viewed(ledger, unit_id):
@@ -162,6 +172,8 @@ def pending_review(ledger, pending):
     groups = {}
     for unit_id in pending:
         cause = _pending_cause(ledger, unit_id, decisions.get(unit_id)) or "scan_without_outlines"
+        if cause in {"unclassified", "unviewed"} and ledger.get("questions", {}).get(unit_id, {}).get("bbox"):
+            cause = "heading_review"
         groups.setdefault(cause, []).append(unit_id)
     return {cause: {"ids": ids, "action": PENDING_ACTIONS[cause]} for cause, ids in groups.items()}
 
@@ -187,7 +199,7 @@ def record_view(directory, unit_id, source_ref, full, overlay, *, overview=False
 
 def _pdf_unit(page):
     clusters = page.get("outline_clusters") or page.get("outline_signatures") or []
-    arrays = [item for item in clusters if _module_size(item.get("size_pt") or [])]
+    arrays = [item for item in clusters if module_size_like(item.get("size_pt") or [])]
     array = max(arrays, key=lambda item: item.get("count", 0), default=None)
     module_like = sum(item.get("count", 0) for item in clusters)
     array_like = array.get("count", 0) if array else 0
@@ -210,8 +222,11 @@ def _pdf_unit(page):
     if access_parts:
         roles.append("access")
         reasons.append(", ".join(access_parts))
-    if ((array_like >= 20 and raster < .45) or (titles and array_like >= 8)
-            or (array_like >= 8 and linework >= 50 and page.get("string_label_count", 0) >= 2)):
+    wiring = page.get("wiring_candidate")
+    if wiring is None:
+        wiring = ((array_like >= 20 and raster < .45) or (titles and array_like >= 8)
+                  or (array_like >= 8 and linework >= 50 and page.get("string_label_count", 0) >= 2))
+    if wiring:
         roles.insert(0, "wiring")
         reasons.insert(0, f"{array_like or module_like} module-like outlines with {linework} cable paths")
     if "wiring" not in roles and "access" not in roles:
@@ -228,6 +243,10 @@ def _pdf_unit(page):
                "linework": linework, "stroke_paths": strokes, "label_count": page.get("string_label_count"),
                "access_headings": len(headings), "mppt_tokens": mppt, "system_tokens": page.get("system_tokens"),
                "word_count": words, "raster_fraction": raster, "title_hints": titles,
+               **{key: page[key] for key in ("wiring_primary", "directory_page", "reference_title_hints",
+                                            "access_title_hints", "heading_bounds", "vector_title",
+                                            "string_legend") if page.get(key)},
+               **({"wiring_review": True} if page.get("wiring_review") else {}),
                "visual_hash": page.get("visual_hash")}
     return {"unit_id": f"P{page['page']}", "kind": "page", "source_ref": {"page": page["page"]},
             "signals": signals, "suggested": _suggestion(roles, "; ".join(reasons) or "no signal")}
@@ -264,7 +283,7 @@ def _cad_unit(index, layout):
     if headings >= 2 or (headings and mppt >= 2):
         roles.append("access")
         reasons.append(f"{headings} access headings / {mppt} MPPT tokens")
-    if module_like >= 1 and wires >= 1 and labels >= 1 or module_like >= 50:
+    if layout.get("wiring_frames") or (module_like >= 1 and wires >= 1 and labels >= 1) or module_like >= 50:
         roles.insert(0, "wiring")
         reasons.insert(0, f"{module_like} module outlines, {wires} wires, {labels} labels")
     if not roles:
@@ -274,7 +293,12 @@ def _cad_unit(index, layout):
         elif wires or module_like:
             roles.append("drawing")
             reasons.append("CAD geometry without string labels")
-    signals = {"bounds": None, "module_like": module_like, "array_like": module_like,
+    signals = {"bounds": layout.get("sheet_bounds"), "module_like": module_like, "array_like": module_like,
+               **({"empty_sheet": True} if layout.get("empty_sheet") else {}),
+               **({"paper_view": layout["paper_view"]} if layout.get("paper_view") else {}),
+               **({"repeated_arrays": layout["repeated_arrays"]} if layout.get("repeated_arrays") else {}),
+               **({"wiring_frames": layout["wiring_frames"]} if layout.get("wiring_frames") else {}),
+               **({"wiring_review": True} if layout.get("wiring_review") else {}),
                "linework": wires, "label_count": labels, "access_headings": headings,
                "mppt_tokens": mppt, "module_layer": module_layer, "visual_hash": layout.get("visual_hash"),
                "system_tokens": layout.get("system_tokens"), "insert_blocks": insert_blocks,
@@ -452,6 +476,7 @@ def render_layout(drawing, layout_name, bounds=None, module_layer=None, overlay=
     from ezdxf.colors import aci2rgb
     from matplotlib.collections import LineCollection
 
+    cropped = bounds is not None
     overlay_shapes = _overlay_shapes(overlay)
     document = _drawing_document(drawing)
     layout = document.layout(layout_name)
@@ -465,7 +490,7 @@ def render_layout(drawing, layout_name, bounds=None, module_layer=None, overlay=
             block_refs.append(entity)
         elif kind in ("TEXT", "MTEXT"):
             point = entity.dxf.insert
-            texts.append((point.x, point.y, entity.plain_text().strip()))
+            texts.append((point.x, point.y, entity.plain_text().strip(), entity))
         else:
             _add_geometry(entity, segments)
     block_bounds = {}
@@ -495,7 +520,7 @@ def render_layout(drawing, layout_name, bounds=None, module_layer=None, overlay=
             elif kind in ("TEXT", "MTEXT"):
                 point = _transformed(matrix, entity.dxf.insert)
                 if _intersects([point], clip):
-                    texts.append((point[0], point[1], entity.plain_text().strip()))
+                    texts.append((point[0], point[1], entity.plain_text().strip(), None))
             else:
                 _add_geometry(entity, segments, clip, matrix)
         blocks_expanded += len(model_blocks)
@@ -544,11 +569,23 @@ def render_layout(drawing, layout_name, bounds=None, module_layer=None, overlay=
     font_size = min(8, max(3, 180 / max(x1 - x0, y1 - y0)))
     visible_texts = _visible_texts(texts, bounds)
     rendered_texts = 0
-    for x, y, text in visible_texts:
+    points_per_unit = 72 * min(12 / (x1 - x0), 8 / (y1 - y0))
+    for x, y, text, entity in visible_texts:
         safe_text = text.encode("utf-8", "ignore").decode("utf-8").strip()
         if not safe_text:
             continue
-        axes.text(x, y, safe_text[:40], fontsize=font_size, color="black", fontproperties=font, clip_on=True)
+        size = font_size
+        ha, va = "left", "baseline"
+        if cropped and entity is not None:
+            if entity.dxftype() == "MTEXT":
+                height = entity.dxf.char_height
+                row, col = divmod(entity.dxf.attachment_point - 1, 3)
+                ha = ("left", "center", "right")[col]
+                va = ("top", "center", "bottom")[row]
+            else:
+                height = entity.dxf.height
+            size = max(font_size, min(14, points_per_unit * height * .8))
+        axes.text(x, y, safe_text[:40], fontsize=size, ha=ha, va=va, color="black", fontproperties=font, clip_on=True)
         rendered_texts += 1
     visible_inserts = _visible_points(inserts, bounds)
     if visible_inserts:
@@ -560,7 +597,7 @@ def render_layout(drawing, layout_name, bounds=None, module_layer=None, overlay=
             continue
         axes.add_collection(LineCollection([shape], colors=[color], linewidths=1.0))
     buffer = io.BytesIO()
-    figure.savefig(buffer, format="png")
+    figure.savefig(buffer, format="png", bbox_inches="tight" if cropped else None, pad_inches=.02)
     plt.close(figure)
     return buffer.getvalue(), {"layout": layout_name, "bounds": list(bounds),
                                "layers": len({layer for layer, _ in segments}),
@@ -580,6 +617,13 @@ def classify_units(directory, decisions):
         if not isinstance(item, dict):
             raise ValueError(f"Decision for {unit_id} must be an object")
         previous = stored.get(unit_id) or {}
+        if previous.get("origin") == "automatic":
+            if not _viewed(ledger, unit_id):
+                if all(previous.get(key) == value for key, value in item.items() if key != "reason"):
+                    continue
+                raise ValueError(f"{unit_id}: view the whole original before changing automatic classification")
+            if "roles" in item or "decision" in item:
+                previous = {"decision": previous["decision"], "roles": previous["roles"]}
         roles = item.get("roles", previous.get("roles") or [])
         unknown = [role for role in roles if role not in ROLES]
         if unknown:
@@ -610,6 +654,8 @@ def classify_units(directory, decisions):
                            **({"labels": labels} if labels else {}),
                            **({"regions": regions} if regions else {}),
                            **({"reason": reason} if reason else {})}
+        if not stored[unit_id]["viewed"] and _heading_reviewed(ledger, unit_id, stored[unit_id]):
+            stored[unit_id]["origin"] = "heading_review"
     _check_region_ids(stored, units)
     _check_duplicates(stored, units)
     ledger.pop("regions", None)
@@ -634,7 +680,7 @@ def classify_units(directory, decisions):
             duplicates[unit_id] = entry["duplicate_of"]
             continue
         roles = set()
-        for item in entry.get("regions") or _default_region_entries(entry):
+        for item in entry.get("regions") or _default_region_entries(entry, unit):
             region = _plan_region(unit, entry, item, counters, registry)
             if region.get("duplicate_of"):
                 duplicates[region["region_id"]] = region["duplicate_of"]
@@ -768,9 +814,21 @@ def _check_duplicates(decisions, units):
             node = edges[node]
 
 
-def _default_region_entries(decision):
+def wiring_entries(unit):
+    frames = unit["signals"].get("wiring_frames")
+    if frames:
+        return [{"role": "wiring", "bounds": frame["bbox"]} for frame in frames]
+    return [{"role": "wiring"}]
+
+
+def _default_region_entries(decision, unit=None):
     roles = decision.get("roles") or []
-    return [{"role": role} for role in ("wiring", "access") if role in roles]
+    entries = []
+    if "wiring" in roles:
+        entries = wiring_entries(unit) if unit else [{"role": "wiring"}]
+    if "access" in roles:
+        entries.append({"role": "access"})
+    return entries
 
 
 def _stored_regions(unit_id, decision, used):
@@ -941,9 +999,17 @@ def plan_regions(ledger, config):
     unit_bounds = config.get("unit_bounds") or {}
     access_tables = list((config.get("calibration") or {}).get("access_tables") or [])
 
-    _apply_scope_regions(decisions, units, scope_regions)
-    _apply_unit_bounds(decisions, unit_bounds)
-    _apply_access_tables(decisions, units, access_tables)
+    if scope_regions or unit_bounds or access_tables:
+        # Scope overrides are persisted with the plan. They must not inherit program evidence.
+        protected = {uid: d for uid, d in decisions.items() if d.get("origin") in ("automatic", "heading_review")}
+        if protected:
+            decisions = deepcopy(decisions)
+        _apply_scope_regions(decisions, units, scope_regions)
+        _apply_unit_bounds(decisions, unit_bounds)
+        _apply_access_tables(decisions, units, access_tables)
+        for uid, original in protected.items():
+            if decisions[uid] != original:
+                raise ValueError(f"{uid}: view the whole original and change scope with classify_units first")
     _check_region_ids(decisions, {unit["unit_id"] for unit in units})
     _check_duplicates(decisions, {unit["unit_id"] for unit in units})
 
@@ -955,11 +1021,15 @@ def plan_regions(ledger, config):
         decision = decisions.get(unit_id)
         if not _classified(ledger, unit_id, decision):
             pending.append(unit_id)
-            continue
+            draft_roles = ledger.get("questions", {}).get(unit_id, {}).get("draft_roles")
+            if decision or not draft_roles:
+                continue
+            # Measure located wiring without recording a decision about the unresolved heading.
+            decision = {"decision": "extract", "roles": draft_roles}
         if decision.get("duplicate_of"):
             duplicates.append(unit_id)
             continue
-        for entry in decision.get("regions") or _default_region_entries(decision):
+        for entry in decision.get("regions") or _default_region_entries(decision, unit):
             region = _plan_region(unit, decision, entry, counters, registry)
             if region.get("duplicate_of"):
                 duplicates.append(region["region_id"])
