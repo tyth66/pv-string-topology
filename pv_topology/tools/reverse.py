@@ -486,6 +486,22 @@ def _order_conflicts(sid, edges, missing, candidates, paths_at):
                        description="Candidate adjacency skips modules on the original path.")
 
 
+def _verified_access_views(sid, label, units, observed, member_ids, label_paths, candidates):
+    """Verify the same caption against a unique local path in every registered view."""
+    if not label.get("text") or not label.get("mppt") or not label.get("count"):
+        return
+    for uid in units:
+        copies = [item for item in observed[uid]["labels"] if item["code"] == sid]
+        if len(copies) != 1 or any(copies[0].get(k) != label[k] for k in ("mppt", "count", "text")):
+            return
+        bbox = copies[0]["bbox"]
+        status = label_binding({"unit_id": uid, "bbox": bbox}, member_ids, label_paths[uid, tuple(bbox)],
+                               candidates, sid, [], counted=bool(COUNTED_LABEL.fullmatch(label["text"])))
+        if status != "supported":
+            return
+    return dict(units=sorted(units), mppt=label["mppt"], count=label["count"], traced_count=len(member_ids))
+
+
 def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, access_rows=(),
                   verified_labels=None, devices=None):
     """Return located conflicts and distinguish supported from unmeasurable edges."""
@@ -642,6 +658,9 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
         outcomes = {}
     membership_counts = Counter()
     multi_view = Counter()
+    access_disputes = {item["string_id"] for item in topology["unresolved"]
+                       if item.get("reason") in {"access_row_missing", "access_table_conflict",
+                                                "access_table_count_conflict"} and item.get("string_id")}
     missing_edges = 0
     checked_edges = 0
     for string in topology["strings"]:
@@ -720,6 +739,12 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
                                         counted=bool(COUNTED_LABEL.fullmatch(label.get("text", ""))))
             if binding == "supported" and verified_labels is not None:
                 verified_labels.add(key)
+            if (sid in access_disputes and binding == "supported" and unit_id in measured_views
+                    and len(measured_views) >= 2 and len(edges) == len(member_ids) - 1
+                    and all(measured_views <= supported[edge] for edge in edges)):
+                proof = _verified_access_views(sid, label, measured_views, observed, member_ids, label_paths, candidates)
+                if proof:
+                    access.setdefault("verified_access_views", {})[sid] = proof
         result = {"membership_reverse_status": member_status, "label_binding_status": binding}
         conflicts = list(_order_conflicts(sid, edges, missing, candidates, paths_at))
         membership = None

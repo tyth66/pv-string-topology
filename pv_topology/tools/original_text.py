@@ -162,6 +162,7 @@ def check_access(plan, topology, observed, access_rows, issues):
                 cells[uid, tuple(value["bbox"])] = value["text"]
     claimed = defaultdict(set)
     counted_rows = set()
+    unverified = defaultdict(list)
     counts = Counter()
     for row in access_rows:
         if row.get("reserved") or row.get("blank"):
@@ -235,6 +236,7 @@ def check_access(plan, topology, observed, access_rows, issues):
                 raw = cad_mppt(raw, semantics) or raw
             if raw is None:
                 counts["unverified"] += 1
+                unverified[link["string_id"]].append(field)
             elif raw.upper().replace(" ", "") == str(value).upper() or (
                     raw.isdecimal() and str(value).isdecimal() and int(raw) == int(value)):
                 counts["matched"] += 1
@@ -246,4 +248,5 @@ def check_access(plan, topology, observed, access_rows, issues):
     return dict(unexplained_access_cells=missing, access_labels_matched=counts["row_match"],
                 access_inverter_headers_matched=counts["header_match"],
                 access_fields_matched=counts["matched"],
-                access_fields_unverified=counts["unverified"], access_conflicts=counts["conflict"])
+                access_fields_unverified=counts["unverified"], access_conflicts=counts["conflict"],
+                **({"unverified_access_fields": dict(unverified)} if unverified else {}))

@@ -118,6 +118,30 @@ def test_overview_cannot_hide_missing_detail_edges(tmp_path):
     assert not issues
 
 
+@pytest.mark.parametrize("change", ["none", "duplicate", "other_text", "other_mppt", "missing_caption", "wrong_path"])
+def test_access_caption_needs_independent_local_support_in_both_views(change):
+    from pv_topology.tools.reverse import _verified_access_views
+
+    label = dict(code="X-1", text="X-1-MPPT2-3", mppt="MPPT2", count=3, bbox=[0, 0, 10, 5])
+    views = {"P1": {"labels": [label]}, "P3": {"labels": [dict(label)]}}
+    detail = views["P3"]["labels"]
+    members = frozenset("ABC")
+    paths = {(uid, tuple(label["bbox"])): {members: (1, 5, {"unit_id": uid}, [])} for uid in views}
+    if change == "duplicate":
+        detail.append(label)
+    elif change == "other_text":
+        detail[0]["text"] = "X-1-MPPT2-4"
+    elif change == "other_mppt":
+        detail[0]["mppt"] = "MPPT1"
+    elif change == "missing_caption":
+        detail[0].pop("text")
+    elif change == "wrong_path":
+        local = paths["P3", tuple(label["bbox"])]
+        local[frozenset("XYZ")] = local.pop(members)
+    proof = _verified_access_views("X-1", label, set(views), views, members, paths, {})
+    assert bool(proof) == (change == "none")
+
+
 def test_large_multiview_detail_keeps_series_evidence_without_mutating_station(tmp_path):
     from pv_topology import tools
     from pv_topology.workflow.query import STRING_DETAIL_BUDGET, json_size, string_detail

@@ -283,6 +283,7 @@ def test_missing_count_locator_only_affects_the_corresponding_access_row():
     rows = [dict(string_id="A", source_ref={}, count=12), dict(string_id="B", source_ref={}, count=None)]
     report = check_access(plan, topology, {}, rows, [])
     assert report["access_fields_unverified"] == 1
+    assert report["unverified_access_fields"] == {"A": ["count"]}
     assert report["access_fields_matched"] == 0
 
 
