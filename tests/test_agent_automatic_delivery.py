@@ -95,6 +95,11 @@ def test_partial_draft_survives_model_timeout_and_reuses_measurements(tmp_path, 
     task = next((tmp_path / "runs").iterdir())
     result = json.loads((task / "result/result.json").read_text())
     assert result["status"] == "needs_classification" and result["pending_units"] == [pending]
+    coverage = result["coverage"]
+    assert result["quality_metrics"]["scope"] == {
+        "units_total": coverage["total"], "units_classified": coverage["classified"],
+    }
+    assert "pending_units" in result["quality_metrics"]["relation_compile"]["blocked_by"]
     assert result["topology_summary"]["string_count"] == 2
     assert set(result["region_results"]) == {"P2-R1"}
     ledger = json.loads((task / "units.json").read_text())

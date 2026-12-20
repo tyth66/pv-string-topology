@@ -1,4 +1,4 @@
-from pv_topology.tools.validation import _quality_metrics
+from pv_topology.tools.validation import _quality_metrics, _relation_blockers
 
 
 def _topology(*, relations=True):
@@ -27,7 +27,7 @@ def _topology(*, relations=True):
 
 
 def test_component_support_separates_assignment_from_reverse_evidence():
-    metrics = _quality_metrics(_topology(), {}, [], [], {"P1": {}})
+    metrics = _quality_metrics(_topology(), {}, [], {"total": 1, "classified": 1}, [])
 
     assert metrics["components"] == {
         "total": 3,
@@ -42,9 +42,10 @@ def test_component_support_separates_assignment_from_reverse_evidence():
 
 
 def test_work_draft_counts_survive_structural_relation_gate():
+    issues = [{"type": "duplicate_module_ownership", "status": "open"}]
     metrics = _quality_metrics(
-        _topology(relations=False), {},
-        [{"type": "duplicate_module_ownership", "status": "open"}], [], {"P1": {}},
+        _topology(relations=False), {}, issues, {"total": 1, "classified": 1},
+        _relation_blockers([], [], issues),
     )
 
     assert metrics["strings"]["total"] == 2

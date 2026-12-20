@@ -69,10 +69,21 @@ def _module_check(topology, config, checks, complete):
     return {**totals, "consistent": consistent}
 
 
-def _quality_metrics(topology, states, issues, pending, units, problems=()):
+def _relation_blockers(pending, problems, issues):
+    blocked = {item["type"] for item in issues if item["type"] in {
+        "duplicate_module_ownership", "path_gap", "duplicate_member_in_route",
+    }}
+    if pending:
+        blocked.add("pending_units")
+    if problems:
+        blocked.add("extraction_problems")
+    return sorted(blocked)
+
+
+def _quality_metrics(topology, states, issues, coverage, relation_blockers):
     series = topology.get("relations", {}).get("series") or []
-    work_strings = topology.get("strings") or []
-    modules = topology.get("modules") or {}
+    work_strings = topology["strings"]
+    modules = topology["modules"]
     work_string_status = {item["string_id"]: item.get("membership_reverse_status")
                           for item in work_strings if item.get("string_id")}
     assigned_modules = [item for item in modules.values() if item.get("string_id")]
@@ -97,31 +108,16 @@ def _quality_metrics(topology, states, issues, pending, units, problems=()):
         "unexplained_wiring", "original_path_review", "original_path_ambiguous",
         "original_path_boundary", "original_geometry_conflict",
     }
-    relation_gate_types = {
-        "duplicate_module_ownership", "path_gap", "duplicate_member_in_route",
-    }
-    relation_blockers = set()
-    if pending:
-        relation_blockers.add("pending_units")
-    if problems:
-        relation_blockers.add("extraction_problems")
-    relation_blockers.update(item.get("type") for item in issues if item.get("type") in relation_gate_types)
     formal_relations = isinstance(topology.get("relations"), dict)
     relation_status = "available" if formal_relations else ("blocked" if relation_blockers else "unavailable")
     return {
-        "scope": {"units_total": len(units), "units_classified": len(units) - len(pending)},
+        "scope": {"units_total": coverage["total"], "units_classified": coverage["classified"]},
         "components": {
-            "total": topology["summary"].get("module_count", 0),
-            "assigned": topology["summary"].get("assigned_module_count", len(assigned_modules)),
+            "total": len(modules),
+            "assigned": len(assigned_modules),
             "membership_supported": membership_supported_modules,
-            "membership_unresolved": max(
-                0, topology["summary"].get("module_count", 0)
-                - membership_supported_modules
-            ),
-            "assigned_without_reverse_support": max(
-                0, topology["summary"].get("assigned_module_count", len(assigned_modules))
-                - membership_supported_modules
-            ),
+            "membership_unresolved": len(modules) - membership_supported_modules,
+            "assigned_without_reverse_support": len(assigned_modules) - membership_supported_modules,
         },
         "strings": {
             "total": len(work_strings),
@@ -138,7 +134,7 @@ def _quality_metrics(topology, states, issues, pending, units, problems=()):
             "available": formal_relations,
             "work_string_count": len(work_strings),
             "formal_string_count": len(series),
-            "blocked_by": sorted(relation_blockers),
+            "blocked_by": relation_blockers,
         },
         "connections": {name: dict(values) for name, values in states.items()},
         "investigation": {
@@ -619,9 +615,8 @@ def _validation_result(plan, assembly, topology, checks, issues, candidates, uni
     manifest, merge = assembly["manifest"], assembly["merge"]
     results, problems = assembly["results"], assembly["problems"]
     topology = _reviewed_connections(topology, issues["issues"])
-    if not pending and not problems and not any(
-            i["type"] in {"duplicate_module_ownership", "path_gap", "duplicate_member_in_route"}
-            for i in issues["issues"]):
+    relation_blockers = _relation_blockers(pending, problems, issues["issues"])
+    if not relation_blockers:
         topology = _review_contract(plan, manifest, topology, issues, access_columns=assembly["access_columns"])
     topology = {**topology, "unresolved": issues["issues"]}
     if any(record["status"] == "failed" for record in results.values()) or any(
@@ -646,15 +641,16 @@ def _validation_result(plan, assembly, topology, checks, issues, candidates, uni
                if record.get("glyph_review")}
     public_results = {region_id: {key: value for key, value in record.items() if key != "glyph_review"}
                       for region_id, record in results.items()}
+    coverage = {"total": len(ledger["units"]), "classified": len(ledger["units"]) - len(pending)}
     result = {"status": status, "task_id": task_id, "mode": mode, "source": task["source"],
               "units": [uid for uid, record in units.items() if record["status"] == "done"],
               "pending_units": pending, "duplicates": duplicates, "merge": merge,
-              "coverage": {"total": len(ledger["units"]), "classified": len(ledger["units"]) - len(pending)},
+              "coverage": coverage,
               "unit_results": units, "region_results": public_results,
               "topology_summary": topology["summary"],
               "module_check": _module_check(topology, config, checks, not pending and not problems),
               "relations": states,
-              "quality_metrics": _quality_metrics(topology, states, issues["issues"], pending, units, problems),
+              "quality_metrics": _quality_metrics(topology, states, issues["issues"], coverage, relation_blockers),
               "label_candidates": sum(len(items) for items in candidates.values()),
               "open_issues": issues["open"], "unresolved_issues": issues["unresolved"], "artifacts": ROLES}
     review = glyph_review_summary(reviews)
