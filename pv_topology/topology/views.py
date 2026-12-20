@@ -27,7 +27,13 @@ def _fit(detail, overview):
     if len(anchors) < 3:
         return None
     x, y = np.asarray(anchors).transpose(1, 0, 2)
-    # Median slopes keep a misplaced label from moving all other strings.
+    result = fit_uniform_scale(x, y)
+    if result is not None and result[0] < 1:
+        return result
+
+
+def fit_uniform_scale(x, y):
+    """Median slopes keep a misplaced label from moving all other strings."""
     axis = np.ptp(x, axis=0).argmax()
     order = x[:, axis].argsort()
     left, right = order[:len(order) // 2], order[-(len(order) // 2):]
@@ -36,7 +42,7 @@ def _fit(detail, overview):
     if not dx.any():
         return None
     scale = np.median(dy[dx > 0] / dx[dx > 0])
-    if not 0 < scale < 1:
+    if scale <= 0:
         return None
     return scale, np.median(y - scale * x, axis=0)
 

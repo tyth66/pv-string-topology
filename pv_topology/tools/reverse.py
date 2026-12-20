@@ -1,6 +1,7 @@
 """Check drawing paths independently of the forward region plan and calibration."""
 
 from collections import Counter, defaultdict
+from functools import cache as memoize
 from math import dist
 from pathlib import Path
 
@@ -29,6 +30,7 @@ from .line_outlines import annotation_leader, outlined_bands, structural_lines
 from .system_links import note_devices, pdf_devices, symbol_devices
 from .path_geometry import adjacent_labels, label_binding, local_sequences, repeated_caption
 from .original_text import cad_text, check_access, check_label, pdf_text
+from .reference_views import repeated_wiring
 
 
 def _chains(groups):
@@ -283,7 +285,7 @@ def _original_observations(plan, cache):
             else:
                 build = lambda: _observe(path, [unit])[uid]
             observed[uid] = cache.compute("validation.original_paths", deps, build,
-                                          version=23 if ref.get("layout") else 28)
+                                          version=23 if ref.get("layout") else 29)
     return observed
 
 
@@ -477,6 +479,19 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
     rails = _shared_rails(plan.ledger, observed, members)
     if rails:
         access["mounting_rails_by_unit"] = {uid: len(indices) for uid, indices in rails.items()}
+
+    @memoize
+    def matched_paths(uid):
+        routes, objects = observed[uid]["paths"], members[uid]
+        # Ownership and evidence references are recomputed below, even on a geometry hit.
+        return cache.compute(
+            "validation.path_matches", {"paths": routes, "modules": objects},
+            lambda: _match_paths(routes, objects),
+        ) if cache else _match_paths(routes, objects)
+
+    repeats = repeated_wiring(plan.ledger, observed, members, topology["strings"], matched_paths)
+    if repeats:
+        access["repeated_wiring"] = repeats
     auxiliary, excluded_paths = {}, 0
     paths_by_members = defaultdict(dict)
     cad_passages = defaultdict(list)
@@ -516,16 +531,17 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
                                description="A duplicate wiring view needs a retained primary with measured modules."))
             continue
         routes = observed[uid]["paths"]
-        if uid in rails:
-            routes = [route for i, route in enumerate(routes) if i not in rails[uid]]
         if not routes:
             continue
+        skipped = set(rails.get(uid, ()))
+        skipped.update(i for pair in repeats.get(uid, ()) for i, _ in pair["path_pairs"])
+        if len(skipped) == len(routes):
+            continue
+        matched = matched_paths(uid)
+        if skipped:
+            routes = [route for i, route in enumerate(routes) if i not in skipped]
+            matched = [row for i, row in enumerate(matched) if i not in skipped]
         objects = members[uid]
-        # Ownership and evidence references are recomputed below, even on a geometry hit.
-        matched = cache.compute(
-            "validation.path_matches", {"paths": routes, "modules": objects},
-            lambda: _match_paths(routes, objects),
-        ) if cache else _match_paths(routes, objects)
         if unit["kind"] == "layout":
             excluded = cad_auxiliary_locations(routes, matched, labels_by_unit[uid], unit, objects)
         else:

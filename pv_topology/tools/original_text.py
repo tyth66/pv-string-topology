@@ -4,6 +4,8 @@ from collections import Counter, defaultdict
 import re
 from unicodedata import normalize
 
+from shapely import box
+
 from pv_topology.extract.discovery import PV_LABEL
 from pv_topology.extract.glyph.recognition import COUNTED_LABEL, PLAN_LABEL, SHORT_LABEL
 from pv_topology.extract.pdf.string_legend import COMPOUND_CODE, string_legend
@@ -41,13 +43,21 @@ def pdf_text(page, semantics=None):
     legend = string_legend(words)
     if legend:
         labels.extend(_compound_labels(words, legend["example"]))
-    for entry in words:
+    for index, entry in enumerate(words):
         word = normalize("NFKC", entry["text"])
         bbox = entry["bbox_pt"]
         if legend and re.fullmatch(r"(?:N\d+)?ZC\d+\(\d+\)", word):
             continue
         if match := _LABEL.fullmatch(word):
-            labels.append(dict(code=match[1], count=int(match[2]), bbox=bbox))
+            code = match[1]
+            # A reference view may split a printed code into words without repeating its legend.
+            if not legend and index and (joined := COMPOUND_CODE.fullmatch(words[index - 1]["text"] + word)):
+                prior = words[index - 1]
+                x, y, u, v = bbox
+                left, right = box(*prior["bbox_pt"]), box(*bbox)
+                if prior["line"] == entry["line"] and left.distance(right) <= min(u - x, v - y):
+                    code, bbox = joined[1], list(left.union(right).bounds)
+            labels.append(dict(code=code, count=int(match[2]), bbox=bbox))
         elif header_field(word, semantics) is not None:
             headings.append(dict(text=word, bbox=bbox))
         elif (is_mppt_value(word, semantics) or is_terminal_value(word, semantics)
