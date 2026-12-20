@@ -74,10 +74,16 @@ def _terminal_rows(line, sequence, short):
         if hypot((left + right) / 2 - x, (top + bottom) / 2 - y) > .2 * short:
             continue
         offsets = [h.offset for h in row]
+        steps = [abs(u.station - v.station) / short for u, v in pairwise(row)]
         if (max(offsets) <= .2 and max(offsets) - min(offsets) <= .05
                 and abs(row[2].station - row[0].station) <= hypot(a - x, b - y) + .05 * short
-                and all(abs(u.station - v.station) > .75 * short for u, v in pairwise(row))):
-            yield row[0].bounds
+                and min(steps) > .75):
+            # A tilted outline's bounding box is wider than its pitch. Only a
+            # centred, regularly spaced row measures that pitch independently.
+            radius = .5
+            if max(offsets) <= _CENTER_BAND and abs(steps[0] - steps[1]) <= .05:
+                radius = min(radius, max(steps) / 2)
+            yield row[0].bounds, radius
 
 
 def local_sequences(outlines, tree, short):
@@ -96,7 +102,7 @@ def local_sequences(outlines, tree, short):
         return all(b.station - a.station > .75 * short for a, b in pairwise(sequence))
 
     centered = defaultdict(dict)
-    terminals = defaultdict(set)
+    terminals = defaultdict(dict)
     edges = set()
     for index, sequence in hits.items():
         sequence.sort()
@@ -113,8 +119,8 @@ def local_sequences(outlines, tree, short):
                         sequence[end] = tip
         sequence[:] = [h for h in sequence if not h.shallow]
         if len(sequence) >= 3:
-            for bounds in _terminal_rows(tree.geometries[index], sequence, short):
-                terminals[bounds].add(index)
+            for bounds, radius in _terminal_rows(tree.geometries[index], sequence, short):
+                terminals[bounds][index] = radius
         if len(sequence) >= 2 and spaced(sequence) and all(h.offset <= _CENTER_BAND for h in sequence):
             for hit in sequence:
                 centered[hit.bounds][index] = hit.offset
@@ -139,7 +145,9 @@ def local_sequences(outlines, tree, short):
         if sequence[0].offset <= .1 and sequence[-1].offset <= .1:
             grazes = {h.bounds for h in sequence if h.bounds in alternatives and h.offset > .3}
             for prev, hit, nxt in zip(sequence, sequence[1:], sequence[2:]):
-                if hit.offset <= .5 or len(terminals[hit.bounds] | centered[hit.bounds].keys()) != 1:
+                tips = terminals[hit.bounds]
+                if (len(tips.keys() | centered[hit.bounds].keys()) != 1
+                        or hit.offset <= next(iter(tips.values()), .5)):
                     continue
                 if (max(prev.offset, nxt.offset) <= .1 and
                         all(abs(prev.bounds[i] - nxt.bounds[i]) > short / 2 for i in (0, 1))):

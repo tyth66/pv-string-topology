@@ -1,6 +1,7 @@
 """Original cable observations use source geometry without any draft ownership."""
 
 from itertools import pairwise
+from math import cos, radians, sin
 
 import pymupdf
 import pytest
@@ -214,6 +215,34 @@ def test_offset_return_bends_keep_both_disjoint_module_rows(rotate):
     path, = _paths(boxes, [LineString(points)])
     assert path["outlines"] == list(map(list, boxes[:4] + boxes[4:][::-1]))
     assert not _paths(boxes + [tuple(x + .1 for x in boxes[3])], [LineString(points)])
+
+
+@pytest.mark.parametrize("case", ["tilted", "reverse", "closer", "offset", "branch", "unequal"])
+def test_diagonal_near_a_tilted_terminal_uses_only_consistent_centred_pitch(case):
+    c, s = cos(radians(2)), sin(radians(2))
+
+    def point(x, y):
+        return c * x - s * y, s * x + c * y
+
+    def panel(x, y):
+        a, b = point(x, y)
+        w, h = 5 * c + 10 * s, 10 * c + 5 * s
+        return a - w, b - h, a + w, b + h
+
+    # A 10 x 20 row has pitch 10, but its axis-aligned bounding boxes are wider.
+    height = 28 if case == "closer" else 30
+    boxes = [panel(50, -height), panel(0, 0), panel(-10, 0), panel(-20, 0), panel(10, 0),
+             panel(20, 0), panel(29 if case == "unequal" else 30, 0), panel(40, 0), panel(40, 20)]
+    offset = .9 if case == "offset" else 0
+    diagonal = [point(50, -height), point(0, 0), point(-20, 0)]
+    adjacent = [point(10, offset), point(40, offset), point(40, 19.1)]
+    wires = [LineString(points[::-1] if case == "reverse" else points) for points in (diagonal, adjacent)]
+    if case == "branch":
+        wires.append(LineString([point(10, -1), point(30, -1)]))
+    paths = _paths(boxes, wires)
+    members = [{tuple(b) for b in p["outlines"]} for p in paths]
+    assert set(boxes[4:]) in members
+    assert (set(boxes[:4]) in members) is (case in ("tilted", "reverse"))
 
 
 def test_cross_hatched_symbol_requires_nested_frame_and_cutout():
