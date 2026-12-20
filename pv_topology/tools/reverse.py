@@ -181,12 +181,16 @@ def _cad_paths(layout, *, bands=None):
 
 
 def _paths(rectangles, lines):
-    groups = defaultdict(list)
+    exact = defaultdict(list)
     for x0, y0, x1, y1 in dict.fromkeys(rectangles):
-        short, long = sorted((x1 - x0, y1 - y0))
+        dims = tuple(sorted((round(x1 - x0, 6), round(y1 - y0, 6))))
+        exact[dims].append(box(x0, y0, x1, y1))
+    # A single symbol drawn first must not split a row of near-identical panels.
+    groups = defaultdict(list)
+    for short, long in sorted(exact, key=lambda dims: (-len(exact[dims]), dims)):
         size = next((s for s in groups if abs(short - s[0]) <= s[0] * .05 and abs(long - s[1]) <= s[1] * .05),
                     (short, long))
-        groups[size].append(box(x0, y0, x1, y1))
+        groups[size].extend(exact[short, long])
     paths = []
     tree = STRtree(lines)
     for size, outlines in groups.items():
@@ -252,7 +256,7 @@ def _original_observations(plan, cache):
             else:
                 build = lambda: _observe(path, [unit])[uid]
             observed[uid] = cache.compute("validation.original_paths", deps, build,
-                                          version=21 if ref.get("layout") else 25)
+                                          version=22 if ref.get("layout") else 26)
     return observed
 
 

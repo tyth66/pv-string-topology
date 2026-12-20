@@ -61,6 +61,21 @@ def module(x, y):
     return (x - 5, y - 10, x + 5, y + 10)
 
 
+@pytest.mark.parametrize("order", ["outlier_first", "outlier_last", "interleaved"])
+def test_repeated_outline_sizes_win_over_borderline_symbol_regardless_of_draw_order(order):
+    cells = [(x, 0, x + w, 20) for x, w in zip((0, 11, 22, 33), (10, 10.1, 10, 10.1))]
+    symbol = (0, 30, 10.6, 50)
+    other = [(0, 60, 11, 80), (11, 60, 22, 80)]
+    boxes = {
+        "outlier_first": [symbol, *cells, *other],
+        "outlier_last": [*reversed(cells), *other, symbol],
+        "interleaved": [*other, cells[2], cells[0], symbol, cells[1], cells[3]],
+    }[order]
+    lines = [LineString([(5, 10), (38, 10)]), LineString([(5, 70), (16, 70)])]
+    paths = _paths(boxes, lines)
+    assert sorted(p["outlines"] for p in paths) == [[list(r) for r in row] for row in (cells, other)]
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 def test_clipped_terminals_use_tangent_with_a_measured_neighbor(reverse):
     boxes = [module(x, 0) for x in (0, 10, 20)]
