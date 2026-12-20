@@ -28,6 +28,7 @@ from .cad_paths import cad_auxiliary_locations, mark_cad_paths
 from .cross_page import check_cross_page, printed_rows
 from .line_outlines import annotation_leader, outlined_bands, structural_lines
 from .system_links import legend_devices, note_devices, pdf_devices, symbol_devices
+from .partitions import separate_partitions
 from .path_geometry import adjacent_labels, label_binding, local_sequences, repeated_caption
 from .original_text import cad_text, check_access, check_label, pdf_text
 from .reference_views import registered_captions, repeated_wiring
@@ -302,6 +303,7 @@ def _observe(path, units, semantics=None):
                 data["bands"] = [dict(kind="inverter_symbol", **s["symbol_ref"]) for s in symbols]
                 ink = {seq for symbol in symbols for seq in symbol["symbol_ref"]["seqnos"]}
                 data["paths"] = _paths(*_pdf_shapes(page, drawings, bands=data["bands"], symbol_ink=ink))
+                separate_partitions(data, original, drawings)
                 mark_auxiliary(data["paths"], original, drawings, _rail_pairs(data["paths"]))
                 found[unit["unit_id"]] = data
     else:
@@ -336,7 +338,7 @@ def _original_observations(plan, cache):
             else:
                 build = lambda: _observe(path, [unit])[uid]
             observed[uid] = cache.compute("validation.original_paths", deps, build,
-                                          version=24 if ref.get("layout") else 35)
+                                          version=24 if ref.get("layout") else 36)
     return observed
 
 
