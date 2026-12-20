@@ -11,7 +11,7 @@ from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 
 
 _IMAGE_BLOCK_TYPES = frozenset({"image", "image_url", "input_image"})
-_HISTORY_ARTIFACT_ROLES = frozenset({"topology", "manifest", "issues"})
+_HISTORY_ARTIFACT_ROLES = frozenset({"topology", "manifest", "issues", "review_groups"})
 _HISTORY_SELECTION_TOOLS = frozenset({"extract", "commit_candidate"})
 _HISTORY_TOOLS = frozenset({"query_primitives", "read_artifact", *_HISTORY_SELECTION_TOOLS})
 _HISTORY_LOCATORS = ("source_ref", "unit_id", "region_id", "issue_group", "group")
@@ -82,6 +82,17 @@ def _compact_image_message(message: BaseMessage) -> BaseMessage:
     images = [block for block in content if _is_image_block(block)]
     if not images:
         return message
+    if (isinstance(message, ToolMessage) and message.name == "review_evidence"
+            and isinstance(content[0], Mapping) and content[0].get("type") == "text"):
+        header = _tool_payload(content[0]["text"])
+        if _tool_succeeded(message, header) and header.get("review_ref"):
+            summary = {key: header[key] for key in (
+                "review_ref", "mode", "page", "pages", "next_page", "overview_tiles", "tiles_returned"
+            )}
+            summary["groups"] = [group["review_group_id"] for group in header["groups"]]
+            compact = _history_envelope("review_evidence", "按 groups、mode 和 page 重取原批次，结果变更后重新核查",
+                                        summary, message.tool_call_id)
+            return message.model_copy(update={"content": compact})
     mime_types = sorted({mime for block in images if (mime := _image_mime_type(block))})
     mime_text = f"（{'、'.join(mime_types)}）" if mime_types else ""
     placeholder = {
@@ -124,11 +135,11 @@ def _compact_older_images(request: Any) -> Any:
     return request.override(messages=updated) if changed else request
 
 
-def _tool_payload(message: ToolMessage) -> Mapping[str, Any] | None:
-    if not isinstance(message.content, str):
+def _tool_payload(content: Any) -> Mapping[str, Any] | None:
+    if not isinstance(content, str):
         return None
     try:
-        payload = json.loads(message.content)
+        payload = json.loads(content)
     except (TypeError, ValueError):
         return None
     return payload if isinstance(payload, Mapping) else None
@@ -232,7 +243,7 @@ def _compact_older_tool_history(request: Any) -> Any:
         if info is None or info[0] not in _HISTORY_TOOLS:
             continue
         name, args, ai_index = info
-        payload = _tool_payload(message)
+        payload = _tool_payload(message.content)
         rows.append((index, message, name, args, ai_index, payload))
         if not _tool_succeeded(message, payload) or payload.get("history_compacted"):
             continue
@@ -251,6 +262,11 @@ def _compact_older_tool_history(request: Any) -> Any:
         replacement = None
         if name == "query_primitives" and ai_index < latest_query_batch and isinstance(payload.get("records"), list):
             replacement = _compact_query_result(payload, message.tool_call_id)
+        elif name == "extract" and ai_index < latest_selection_batch:
+            summary = {key: payload[key] for key in ("status", "open_issues", "unresolved_issues",
+                                                     "topology_summary", "module_check") if key in payload}
+            replacement = _history_envelope("superseded_extract", "后续提取已替换旧结果，按最新选择核查",
+                                            summary, message.tool_call_id)
         elif (name == "read_artifact" and args.get("role", "topology") in _HISTORY_ARTIFACT_ROLES
               and ai_index < latest_selection_batch):
             replacement = _compact_artifact_result(payload, args, message.tool_call_id)

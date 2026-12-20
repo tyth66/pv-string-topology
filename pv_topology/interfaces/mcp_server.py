@@ -16,8 +16,10 @@ STORE = TaskStore(Path.cwd())
 
 mcp = MCPServer("pv_topology", instructions=(
     "Extract one drawing booklet into inverter/MPPT/string/module topology. "
-    "discover(source) binds the original and returns a task_id with one unit per page or layout, plus measured "
+    "discover(source, semantic_profile) binds the original and returns a task_id with one unit per page or layout, plus measured "
     "candidate signals and a viewing priority; it proposes no decision. "
+    "semantic_profile contains only drawing vocabulary and identifier patterns, so the same extractor can adapt to "
+    "different title, header and CAD table conventions without changing topology rules. "
     "view_unit(task_id, unit_id) renders and records a page or layout, and its source_ref locates that exact "
     "original crop. classify_units(task_id, units) stores each viewed unit's decision, roles and reason. "
     "extract(task_id, config) measures parameters, merges regional evidence and checks the whole station; its "

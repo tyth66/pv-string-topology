@@ -4,14 +4,20 @@ from typing import Literal
 
 from pv_topology import tools
 from pv_topology.tools import candidate_versions
-from pv_topology.workflow.issues import expand_group_decisions
+from pv_topology.workflow import review as review_rules
 
 
 def register_tools(server, store: tools.TaskStore, tool_errors, glyph_reply):
     def settings(task_id, config):
         if not config or not config.get("corrections"):
             return config
-        changes = expand_group_decisions(config["corrections"], lambda: store.read_artifact(task_id, "issues")["issues"])
+        ledger = store.read_artifact(task_id, "units")
+        try:
+            issues_doc = store.read_artifact(task_id, "issues")
+        except (OSError, ValueError):
+            issues_doc = {"issues": []}
+        changes = review_rules.expand_review_group_corrections(
+            store.task_directory(task_id), ledger, config["corrections"], issues_doc, task_id=task_id)
         return {**config, "corrections": changes}
 
     @server.tool()
@@ -131,3 +137,16 @@ def register_tools(server, store: tools.TaskStore, tool_errors, glyph_reply):
         return tools.commit_candidate(
             store, task_id, candidate_id, rationale=rationale, evidence_refs=evidence_refs
         )
+
+    @server.tool()
+    @tool_errors
+    def review_evidence(task_id: str, groups: list[str], mode: Literal["original", "comparison"] = "original",
+                        page: int = 1):
+        """View grouped issue evidence as original or comparison images.
+        Returned original tiles are recorded as viewed evidence and a review_ref identifies them.
+        Comparison tiles explain the extraction and cannot close issues. Large groups return pages;
+        follow next_page with the same groups and mode.
+        """
+        from pv_topology.interfaces import operations
+
+        return operations.review_evidence(task_id, groups, mode, page)

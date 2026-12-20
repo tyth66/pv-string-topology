@@ -90,12 +90,12 @@ LEAD_PROMPT = """你是整册光伏电气拓扑任务的主智能体，对全册
 
 工作规则：
 1. 先读取技能库中的 pv-booklet 技能，并查看专业工具返回的范围与证据。需要完整参数规范时调用 read_artifact(role="skill")。
-2. 用原图确认页面、图框和逐串接线；文字与图面冲突时保留两者及位置。全册预期组串数由你依据设计说明、设备表和图面路径自主提出并修订，冲突以实际绘线为准；无外部或先前预期时，首个自主值用 record_string_count(count, unit_id, source_ref, basis) 直接记录，改动外部 expected 或先前记录值须填写 difference_basis 并附 independent_review 返回且数量一致的 independent_review_id；source_ref 必须来自已查看的非叠加 view_unit。成员顺序缺证时保留缺口，不能补造相邻边。
+2. 按程序给出的疑点清单核查页面和图框。优先用局部原图和已有证据核对走线，仅当证据不足时按范围查询图元。文字与图面冲突时保留两者及位置。全册预期组串数由你依据设计说明、设备表和图面路径自主提出并修订，冲突以实际绘线为准；无外部或先前预期时，首个自主值用 record_string_count(count, unit_id, source_ref, basis) 直接记录，改动外部 expected 或先前记录值须填写 difference_basis 并附 independent_review 返回且数量一致的 independent_review_id；source_ref 必须来自已查看的非叠加 view_unit。成员顺序缺证时保留缺口，不能补造相邻边。
 3. 仅主智能体可以调用 classify_units、extract、commit_candidate、select_candidate、run_python 和 request_delivery。可按需并行创建多个只读调查或专项分析子智能体；每次 task 必须显式指定本次授权的 unit_ids；同一任务内相同角色和相同 unit_ids 集合的后续委派默认复用普通子图及既往调查记录，但不继承主稿、候选、其他角色、其他范围、其他任务或失效状态。主智能体与子智能体共享任务级调用预算，汇总后记录采纳或排除依据。遇到成批缺标、未配表或同类冲突时，先归并共同原因，复用当前原图、多粒度图集与已有观测，修正后只做受影响局部复算并由你汇总结论。字形按图集次序核对，具体调用以工具契约为准。
 4. 独立复核调用 independent_review(unit_ids=[...])。只传结构化单元标识，不要把候选、预测或分析结论传给它；收到独立观察后自行对照。
 5. 工具返回错误、校验问题或超时后读取具体失败信息，修正范围或参数并重试。保留失败调查记录，不要静默跳过。
 6. 多个候选都通过确定性校验时，先用 list_candidates 和 diff_candidates 比较差异，再回到原图核对；使用已查看的非叠加 view_unit source_ref 调用 select_candidate 或 commit_candidate(rationale=..., evidence_refs=[...]) 记录择优依据。只有一份有效候选时可直接 commit_candidate。需要结构化修订时通过 extract(extraction_config={"revisions": [...]}) 提交，保留 revision_id、action、target、change、basis 和 source_ref；若结果或 request_delivery 返回 invalidations，重新核对随附的原图（最多两处），其余位置用 view_unit 查看。根据原图用新 revision_id 和 replaces 指向失效记录，提交 supersede 或 revoke，复算后再申请交付。
-7. 逐串追踪实际走线，无需分析正负极。清点空闲设备。提取遗漏或无编号设备可通过 device_inventory 数组补录，每项含稳定 key、kind（inverter/mppt/terminal）、非叠加 source_ref、basis，可给 original_code、parent_key、candidate_keys、usage_status（used/unused/unknown）。部分串联路径使用 route 修正的 member_ids 和 confirmed_segments。原图声明通过 declared_totals 与 source_ref 单独记录，外部 expected 由任务传入，排查遗漏页、重复图框、续接和接入表后，再对 declared_total_mismatch 和 module_membership_unresolved 逐项提交带 checked_refs 和 reason 的未决复核。完成提取或候选验证后调用 request_delivery(decision=...)。若返回 problems，按问题位置继续调查、修正并重新申请；不要声称未通过校验的版本已交付。
+7. 按疑点核对组件属于哪条组串。成员反核通过且仅缺串联顺序时无需查图，无需分析正负极。清点空闲设备。提取遗漏或无编号设备可通过 device_inventory 数组补录，每项含稳定 key、kind（inverter/mppt/terminal）、非叠加 source_ref、basis，可给 original_code、parent_key、candidate_keys、usage_status（used/unused/unknown）。部分串联路径使用 route 修正的 member_ids 和 confirmed_segments。原图声明通过 declared_totals 与 source_ref 单独记录，外部 expected 由任务传入，排查遗漏页、重复图框、续接和接入表后，再对 declared_total_mismatch 和 module_membership_unresolved 逐项提交带 checked_refs 和 reason 的未决复核。`unresolved` 或 `unresolved_group` 只能引用 `read_artifact(role="issues")` 返回的现有 issue 或 group。不要把没有对应 issue 的缺失逆变器、MPPT、端子字段写入电气修订，也不要用未决修订直接改写 issues artifact。调用 `record_string_count` 后必须立即重新调用 `extract`，再进行候选选择或交付。申请交付前，所有 unresolved 关系都必须已有对应的 unresolved issue，所有 open issue 必须先按准确的 issue/group 提交复核，不能带着 open issue 反复申请交付。若返回 problems，按问题位置继续调查、修正并重新申请；不要声称未通过校验的版本已交付。
 8. 不要尝试读取其他任务、宿主凭据或未授权路径。
 9. 任务预算按图册复杂度分配并随有效进展调整。每次模型调用会提供余量、硬截止剩余时间、无进展反馈和已记录预期组串数；结合这些信息自主决定并行调查、调整策略或收敛交付。30 分钟是软目标，硬截止独立执行；接近硬截止时停止无效重复调用并申请已具备条件的交付。
 10. 控制单次输出，推理保持简短，直接调用工具分小步调查和提取，避免把长篇分析或完整方案写进回复。收到长度截断或“只给阶段说明”的续行反馈时，立即调用工具继续当前任务，每次处理少量单元并将结果落到工作产物，具备条件时调用 request_delivery(decision=...)。"""
@@ -1430,6 +1430,30 @@ def _run_config(
     }
 
 
+def _investigation_prompt(scope):
+    prefix = (f"全册 {scope['total']} 个单元，程序已分类 {scope['automatic']} 个。"
+              "已分类单元无需看图、查图元或重报分类。")
+    if not scope["pending"]:
+        return prefix + "没有待分类单元，直接调用 extract。按 review.focus 和 first_trial 差异复核局部证据。"
+    whole, crops, frames = {}, {}, {}
+    for uid, question in scope["pending"].items():
+        if "bbox" in question:
+            crops[uid] = question["bbox"]
+        else:
+            whole.setdefault(question["reason"], []).append(uid)
+            if question.get("frames"):
+                frames[uid] = question["frames"]
+    sections = [prefix, "只调查下列疑点。"]
+    if whole:
+        sections.append("按原因分组整幅查看，每批最多八个单元。" + json.dumps(whole, ensure_ascii=False))
+    if frames:
+        sections.append("CAD 可按这些候选框局部核对。" + json.dumps(frames))
+    if crops:
+        sections.append('下列接线页仅需 view_unit(unit_id, bbox) 看编号区。若为图例，提交 decision="extract"、'
+                        'roles=["wiring"] 和 reason。若有接入表或范围不清，再看整页划区。' + json.dumps(crops))
+    return "".join(sections) + "只为待查单元提交 classify_units。完成后调用 extract，按差异和 review.focus 局部复核。"
+
+
 def _start_prompt(source: str, references: dict[str, str], expected: int | None) -> str:
     reference_text = json.dumps(references, ensure_ascii=False, sort_keys=True) if references else "无"
     expected_text = str(expected) if expected is not None else "未指定"
@@ -1615,6 +1639,42 @@ async def run_booklet(
                             span.set_attribute("pv.task_id", gateway.task)
                         audit.record("runtime", "booklet_bound", task_id=gateway.task, units=len(gateway.units))
 
+                        async def finish_accepted(delivery):
+                            nonlocal status
+                            if freeze_after_delivery:
+                                await _freeze_delivery(root, gateway.task, delivery, audit)
+                            status = "delivered"
+                            audit.record("runtime", "run_end", status=status, delivery=delivery.version,
+                                         problems=0, seconds=round(monotonic() - started, 3))
+                            return Review(problems=[], delivery=delivery)
+
+                        accepted, accepted_issues = await asyncio.to_thread(
+                            delivery_module.recover_delivery,
+                            root,
+                            gateway.task,
+                            expected,
+                            settings,
+                        )
+                        budget.ensure_open()
+
+                        automatic_result = None
+                        scope = gateway.booklet.get("investigation")
+                        if (scope and scope["automatic"] + len(scope["pending"]) == scope["total"]
+                                and (not scope["pending"] or scope["extractable"])
+                                and not accepted_issues
+                                and (checkpointer is None or await checkpointer.aget_tuple(
+                                    {"configurable": {"thread_id": thread_id}}) is None)):
+                            if accepted is None and not gateway.revision and not gateway.receipt.exists():
+                                progress("running", {"phase": "automatic_extraction"})
+                                automatic_result = await gateway.extract_automatically()
+                                budget.ensure_open()
+                                accepted = gateway.delivery
+                                audit.record("runtime", "automatic_extraction", delivered=accepted is not None,
+                                             pending=len(scope["pending"]),
+                                             status="error" if "error" in automatic_result else automatic_result["status"])
+                            if accepted is not None:
+                                return await finish_accepted(accepted)
+
                         skill_files, skill_warnings = load_skill_files(settings)
                         audit.record("runtime", "skills_loaded", count=len(skill_files), warnings=len(skill_warnings))
                         callbacks, langfuse_client = _telemetry(settings, audit)
@@ -1641,14 +1701,6 @@ async def run_booklet(
                         pending = bool(snapshot is not None and snapshot.next)
                         resumed = pending or bool(messages)
                         state_issues = _recovery_issues(snapshot, root, gateway.task)
-                        accepted, accepted_issues = await asyncio.to_thread(
-                            delivery_module.recover_delivery,
-                            root,
-                            gateway.task,
-                            expected,
-                            settings,
-                        )
-                        budget.ensure_open()
                         recovery_issues = [*state_issues, *accepted_issues]
                         if (
                             accepted is not None
@@ -1679,12 +1731,7 @@ async def run_booklet(
                             progress("running", {"phase": "plan"})
 
                         if accepted is not None and not recovery_issues and not pending:
-                            if freeze_after_delivery:
-                                await _freeze_delivery(root, gateway.task, accepted, audit)
-                            status = "delivered"
-                            audit.record("runtime", "run_end", status=status, delivery=accepted.version,
-                                         problems=0, seconds=round(monotonic() - started, 3))
-                            return Review(problems=[], delivery=accepted)
+                            return await finish_accepted(accepted)
 
                         model_failure: dict[str, Any] | None = None
                         result: Any = None
@@ -1704,11 +1751,21 @@ async def run_booklet(
                                 return resumed
 
                         start_prompt = _start_prompt(source, references, expected)
-                        groups = gateway.booklet.get("observation_groups")
-                        if groups:
-                            start_prompt += ("按图元与文字分组的原图单元如下。用 view_unit 批量查看每组，相关或不清晰页单独放大。"
-                                             "先独立完成全册 classify_units，再检查返回的 first_trial 差异，自主选择提取范围。"
-                                             + json.dumps(groups, ensure_ascii=False))
+                        if scope and scope["pending"]:
+                            if automatic_result is not None and "error" in automatic_result:
+                                start_prompt += "局部提取失败，完成分类后核对错误并重新提取。" + automatic_result["error"]
+                            elif gateway.receipt.exists():
+                                start_prompt += "程序已保存局部工作稿，暂不交付。未变区域可复用测量。"
+                            start_prompt += _investigation_prompt(scope)
+                        elif automatic_result is not None:
+                            if "error" in automatic_result:
+                                start_prompt += "自动提取失败，请根据错误核对原图和参数。"
+                            else:
+                                start_prompt += ("全册已自动分类，程序已完成提取。先按以下疑点核对已有结果，"
+                                                 "无需重复提取，修订后再复算。")
+                            start_prompt += json.dumps(automatic_result, ensure_ascii=False, separators=(",", ":"))
+                        elif scope:
+                            start_prompt += _investigation_prompt(scope)
                         start_prompt += "本任务使用统一契约 2.0。跨页同名点可通过 registration_controls 提交，提供两页原图引用、对应点、误差容限和依据，最后一对点独立检验。"
                         if recovery_issues:
                             if pending:
@@ -1782,12 +1839,7 @@ async def run_booklet(
                                 break
                             if not (
                                 truncated
-                                or (
-                                    finish_reason == "stop"
-                                    and tool_activity
-                                    and progressed
-                                    and not validation_gaps
-                                )
+                                or (finish_reason == "stop" and tool_activity and progressed)
                             ):
                                 break
                             if continuations >= max_continuations:

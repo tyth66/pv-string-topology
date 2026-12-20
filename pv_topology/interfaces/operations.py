@@ -12,6 +12,7 @@ from pv_topology.extract.access import access_image_slices
 from pv_topology.tools.booklet import render_unit
 from pv_topology.workflow.units import record_view
 from pv_topology.workflow import issues as _issues_contracts
+from pv_topology.workflow import review as _review_contracts
 from pv_topology.workflow.glyph_evidence import glyph_evidence as _glyph_evidence_data
 from pv_topology.workflow import query as _query
 
@@ -79,13 +80,14 @@ def _skill_doc_path() -> Path:
     raise ValueError("The pv-string-topology SKILL.md is unavailable in this installation.")
 
 def discover(source: str, reference_sources: dict[str, str] | None = None,
-             label_pattern: str | None = None) -> dict:
+             label_pattern: str | None = None, semantic_profile: dict | None = None) -> dict:
     """Bind one drawing and return every unit_id with compact viewing evidence.
 
+    semantic_profile may override title, header and identifier vocabulary for a drawing family.
     inventory carries mode, source ids and candidate unit ids. Use read_artifact(role="discovery",
     page=N or unit_id=...) for one saved page/layout record, or role="units" for one full unit.
     """
-    return _compact_discovery(tools.discover(task_store(), source, reference_sources, label_pattern))
+    return _compact_discovery(tools.discover(task_store(), source, reference_sources, label_pattern, semantic_profile))
 
 
 PDF_DISCOVERY_SIGNALS = (
@@ -241,7 +243,9 @@ def classify_units(task_id: str, units: dict, groups: list[dict] | None = None) 
 
     For repeated pages supply groups=[{"unit_ids":["P1","P2"],"decision":{...}}].
     Explicit entries in units take precedence, so only exceptions need individual decisions.
-    View the whole page or layout before classifying it, then record one decision per unit with roles and a
+    Skip automatically classified units. For a pending wiring legend, a non-overlay detailed view covering
+    its assigned bbox suffices to retain wiring. Otherwise view the whole unit before classifying or overriding it.
+    Record one decision per pending unit with roles and a
     reason naming its visible purpose. Omit names and quantities from reason by default; zoom the original before
     citing building or equipment IDs. Check wiring_units, access_units and duplicate_of for overlapping views
     before calling extract separately. Mark a confirmed duplicate view with duplicate_of; equal outline counts
@@ -320,6 +324,9 @@ def extract(task_id: str, config: dict | None = None) -> dict:
     read from the original. Candidates keep the issue unresolved with a null connection value and never replace
     native conflict candidates; omit them when no reviewed candidate exists.
     Track geometric order without polarity. Terminal identifiers describe inverter inputs.
+    The reply includes review and automatic_repairs summaries. Use review_evidence for grouped original
+    or comparison evidence and a review_ref for unresolved_group. Set config.auto_repair to {"disable": true}
+    to skip deterministic repair, or {"reject": [{"repair_id": ..., "reason": ...}]} to reject an adopted repair.
     """
     prepared = dict(config or {})
     corrections = _expand_group_decisions(task_id, prepared.get("corrections"))
@@ -341,9 +348,34 @@ def _glyph_reply(evidence):
     return evidence
 
 
+def review_evidence(task_id: str, groups: list[str], mode: str = "original", page: int = 1):
+    """Read grouped issue evidence as original or comparison images.
+
+    Each returned, sufficiently clear original tile is recorded as viewed evidence. Use the returned
+    review_ref with unresolved_group decisions after viewing the tiles that cover the group, or omit
+    review_ref to accumulate all currently available original evidence for the group. Downscaled tiles
+    are marked overview and comparison tiles explain the extraction; neither can close an issue. Large
+    groups return pages; follow next_page.
+    """
+    result = tools.review_evidence(task_store(), task_id, groups, mode, page)
+    meta = result["meta"]
+    content = [TextContent(type="text", text=json.dumps(meta, ensure_ascii=False))]
+    for tile in result["tiles"]:
+        content.append(TextContent(type="text", text=json.dumps(tile["meta"], ensure_ascii=False)))
+        content.append(Image(data=tile["image"], format="png"))
+    return content
+
+
 def _expand_group_decisions(task_id, corrections):
-    return _issues_contracts.expand_group_decisions(
-        corrections, lambda: tools.read_artifact(task_store(), task_id, "issues")["issues"])
+    store = task_store()
+    directory = store.task_directory(task_id)
+    ledger = store.read_artifact(task_id, "units")
+    try:
+        issues_doc = tools.read_artifact(store, task_id, "issues")
+    except (OSError, ValueError):
+        issues_doc = {"issues": []}
+    return _review_contracts.expand_review_group_corrections(
+        directory, ledger, corrections, issues_doc, task_id=task_id)
 
 
 ISSUES_PAGE_BUDGET = 16_000
@@ -484,6 +516,8 @@ def read_artifact(task_id: str, role: str = "topology", region_id: str | None = 
     reconstructing the whole list needs every page 1..pages merged in records order. An issue too large for one
     page becomes several records that share issue_id: a head record (part.field null) holds its non-list fields
     and each further record carries one numbered slice of a list field.
+    For role="review_groups", page=N returns a bounded page of review groups with objects, pages, blocking
+    status and viewed/missing evidence counts; the full list is available by following pages.
     For role="glyphs", region_id lists generated sheets; page=N (1-based sheet) returns that sheet's glyph IDs
     and PNG.
     For role="topology", add page=N to list every string as a compact row (string_id, region_id, route_id,
@@ -496,6 +530,17 @@ def read_artifact(task_id: str, role: str = "topology", region_id: str | None = 
         task_store().task_directory(task_id)
         path = _skill_doc_path()
         return {"name": path.name, "content": path.read_text(encoding="utf-8")}
+    if role == "review_groups":
+        if region_id is not None or string_id is not None or unit_id is not None or group is not None:
+            raise ValueError("Use page with role='review_groups'.")
+        store = task_store()
+        issues_doc = tools.read_artifact(store, task_id, "issues")
+        document = _review_contracts.ensure_review_groups(
+            store.task_directory(task_id), issues_doc, task_id=task_id)
+        ledger = store.read_artifact(task_id, "units")
+        return _review_contracts.review_groups_page(
+            document, 1 if page is None else page, directory=store.task_directory(task_id),
+            ledger=ledger, task_id=task_id, issues=issues_doc.get("issues"))
     if unit_id is not None and role not in ("discovery", "units"):
         raise ValueError("unit_id selects discovery or units.")
     if role == "glyphs":

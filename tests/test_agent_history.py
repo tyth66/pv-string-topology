@@ -578,3 +578,29 @@ def test_real_sdk_compacts_model_request_without_mutating_checkpoint(tmp_path: P
     actual = _message_bytes(final_request)
     assert baseline - actual > 512
     assert actual < baseline
+
+
+def test_older_review_keeps_refetch_keys_and_latest_images_after_new_extraction():
+    header = {"review_ref": "rv_first", "mode": "original", "page": 1, "pages": 2, "next_page": 2,
+              "overview_tiles": 0, "tiles_returned": 1,
+              "groups": [{"review_group_id": "RG-a", "issues": ["old detail" * 200]}]}
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,abcd"}}
+    original = ToolMessage(name="review_evidence", tool_call_id="review",
+                           content=[{"type": "text", "text": json.dumps(header)}, image])
+    latest = ToolMessage(name="view_unit", tool_call_id="image", content=[image])
+    messages = [
+        _ai(("first", "extract", {})),
+        _tool("first", {"status": "needs_correction", "open_issues": 2, "region_results": "x" * 2000}),
+        _ai(("index", "read_artifact", {"role": "review_groups"})),
+        _tool("index", {"groups": ["x" * 2000]}),
+        _ai(("review", "review_evidence", {"groups": ["RG-a"]})), original,
+        _ai(("image", "view_unit", {"unit_id": "P1"})), latest,
+        _ai(("second", "extract", {})), _tool("second", {"status": "completed"}),
+    ]
+    request = history._compact_older_tool_history(history._compact_older_images(_Request(messages)))
+    assert json.loads(request.messages[1].content)["history_compacted"] == "superseded_extract"
+    assert json.loads(request.messages[3].content)["summary"]["role"] == "review_groups"
+    summary = json.loads(request.messages[5].content)["summary"]
+    assert (summary["review_ref"], summary["groups"], summary["page"]) == ("rv_first", ["RG-a"], 1)
+    assert request.messages[7] is latest and request.messages[9] is messages[9]
+    assert original.content[1] == image and "old detail" in original.content[0]["text"]

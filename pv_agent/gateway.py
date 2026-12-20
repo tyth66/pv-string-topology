@@ -17,11 +17,11 @@ from langchain_core.tools import StructuredTool
 from opentelemetry import trace
 
 from pv_topology import tools
-from pv_topology.tools.survey import observation_groups
+from pv_topology.tools.survey import initialize_survey, investigation
 from pv_topology.tools.evidence import _reference_unit
 from pv_topology.workspace.io import read_json, write_json_atomic
 
-from . import coverage
+from . import coverage, review_context
 from .budget import workspace_revisions
 from .delivery import DELIVERY_RULES_VERSION, inspect_delivery, recover_delivery
 from .sandbox import analyze
@@ -31,7 +31,8 @@ ORIGINAL = {"view_unit", "query_primitives", "calibrate_region"}
 ANALYSIS = ORIGINAL | {"plan_regions", "trial_regions", "read_trial", "trial_glyphs",
                        "merge_regions", "match_access", "compile_topology", "validate_topology", "read_candidate",
                        "list_candidates", "diff_candidates"}
-LEAD = ANALYSIS | {"classify_units", "extract", "commit_candidate", "select_candidate", "read_artifact"}
+LEAD = ANALYSIS | {"classify_units", "extract", "commit_candidate", "select_candidate", "read_artifact",
+                    "review_evidence"}
 ROLE_TOOLS = {"lead": LEAD, "analyst": ANALYSIS, "reviewer": ORIGINAL}
 WRITE_TOOLS = frozenset({
     "view_unit",
@@ -44,6 +45,7 @@ WRITE_TOOLS = frozenset({
     "extract",
     "commit_candidate",
     "select_candidate",
+    "review_evidence",
 })
 STRING_COUNT_TOOL = "record_string_count"
 STRING_COUNT_SCHEMA = {
@@ -94,7 +96,7 @@ STRING_COUNT_SCHEMA = {
     "additionalProperties": False,
 }
 ARTIFACTS = {"station", "first_trial", "units", "discovery", "manifest", "topology", "issues", "labels", "result", "corrections",
-             "glyphs", "skill"}
+             "glyphs", "skill", "review_groups"}
 ANALYSIS_ARTIFACTS = {"topology", "manifest", "issues"}
 CONFIG_TOOLS = {"plan_regions", "trial_regions", "merge_regions", "extract"}
 TEXT_SUMMARY_DETAIL = (
@@ -146,7 +148,7 @@ def _view_key(view):
 
 
 def _reply_view_records(args, reply):
-    full = args.get("bbox") is None
+    default_full = args.get("bbox") is None
     views = []
     for item in getattr(reply, "content", None) or []:
         if getattr(item, "type", None) != "text":
@@ -160,12 +162,18 @@ def _reply_view_records(args, reply):
         source_ref = meta.get("source_ref")
         if not isinstance(source_ref, dict):
             continue
+        full = meta.get("full")
+        if not isinstance(full, bool):
+            full = default_full
+        overlay = meta.get("overlay")
+        if not isinstance(overlay, bool):
+            overlay = bool(args.get("overlay", False))
         views.append({
             "unit_id": meta["unit_id"],
             "source_ref": source_ref,
             "full": full,
-            **({"overview": True} if meta.get("scale", 1) < 1 else {}),
-            "overlay": bool(meta.get("overlay", args.get("overlay", False))),
+            **({"overview": True} if meta.get("overview", meta.get("scale", 1) < 1) else {}),
+            "overlay": overlay,
         })
     return views
 
@@ -465,14 +473,18 @@ class Gateway:
             self.units = {entry["unit_id"] for entry in entries}
             self._view_keys = None
             if isinstance(self.client, LocalTools):
+                if created:
+                    await self.client.run(initialize_survey, self.store, task_id)
                 ledger = self.store.read_artifact(task_id, "units")
                 booklet["inventory"] = {k: v for k, v in booklet["inventory"].items()
                                         if k in {"mode", "source_ids", "units_total"}}
                 for entry in entries:
                     entry.pop("priority", None)
                     entry.pop("suggested", None)
-                booklet["observation_groups"] = observation_groups(ledger["units"])
+                booklet["investigation"], booklet["observation_groups"] = investigation(ledger)
                 self.client.start_survey(task_id)
+                if not booklet["investigation"]["pending"] and not self.client.scope.exists():
+                    self.client.freeze_scope(task_id, coverage.load_record(self.store, task_id))
             if created:
                 write_json_atomic(path, booklet)
             return self.booklet
@@ -561,7 +573,7 @@ class Gateway:
                 if not self._candidate_units(args.get(key)) <= units:
                     raise ValueError("Candidate outside assigned scope")
 
-    def _authorize(self, role, name, args, scope):
+    def _authorize(self, role, name, args, scope, *, automatic):
         allowed = ROLE_TOOLS.get(role)
         if allowed is None:
             raise ValueError("Unknown agent role")
@@ -595,6 +607,8 @@ class Gateway:
         if (name in ANALYSIS or name == "select_candidate") and units != self.units:
             self._authorize_analysis(name, args, units)
         if isinstance(self.client, LocalTools) and not self.client.scope.exists():
+            if automatic and name == "extract" and not args and units == self.units:
+                return units
             if (name not in ORIGINAL | {"classify_units", STRING_COUNT_TOOL, "read_artifact"}
                     or name == "read_artifact" and args.get("role") != "skill"
                     or name == "view_unit" and args.get("overlay")):
@@ -666,52 +680,54 @@ class Gateway:
         filtered["frozen"] = None
         return filtered
 
-    async def invoke(self, role, name, args, scope):
+    async def invoke(self, role, name, args, scope, *, automatic=False):
+        actor = "runtime" if automatic else role
         async with self.lock:
             start = monotonic()
             if args is None:
                 args = {}
             if not isinstance(args, dict):
-                self.record(role, name, error="TypeError")
+                self.record(actor, name, error="TypeError")
                 return {"error": "Tool arguments must be an object"}
             try:
                 detail = False
                 call_args = args
-                if name == "query_primitives" and "detail" in args:
+                if name in {"query_primitives", "read_artifact", "review_evidence"} and "detail" in args:
                     if not isinstance(args["detail"], bool):
                         raise ValueError("detail must be a boolean")
                     detail = args["detail"]
                     call_args = {key: value for key, value in args.items() if key != "detail"}
-                units = self._authorize(role, name, call_args, scope)
+                units = self._authorize(role, name, call_args, scope, automatic=automatic)
                 if name == STRING_COUNT_TOOL:
                     Draft202012Validator(STRING_COUNT_SCHEMA).validate(args)
                 else:
                     params = {**call_args, "task_id": self.task}
                     Draft202012Validator(self.schemas[name].input_schema).validate(params)
             except (ValueError, TypeError, KeyError, OSError, ValidationError) as exc:
-                self.record(role, name, error=type(exc).__name__)
+                self.record(actor, name, error=type(exc).__name__)
                 return {"error": str(exc)[:1500]}
 
             if name == STRING_COUNT_TOOL:
                 try:
                     data = self._record_string_count(args)
                 except (ValueError, TypeError, KeyError) as exc:
-                    self.record(role, name, error=type(exc).__name__)
+                    self.record(actor, name, error=type(exc).__name__)
                     return {"error": str(exc)[:1500]}
-                self.record(role, name, args=args, seconds=monotonic() - start)
+                self.record(actor, name, args=args, seconds=monotonic() - start)
                 return json.dumps(data, ensure_ascii=False)
 
             if name not in WRITE_TOOLS:
                 self._progress("running", {})
             try:
-                if name == "view_unit" and self._view_keys is None:
+                if name in {"view_unit", "review_evidence"} and self._view_keys is None:
                     self._view_keys = self._ledger_view_keys()
                 comparison = None
                 if isinstance(self.client, LocalTools) and self.client.scope.exists():
                     if name == "read_artifact" and args.get("role") == "first_trial":
                         comparison = await self.client.compare(wait=True)
                     elif name == "extract" and not self.client.report.exists():
-                        comparison = await self.client.compare()
+                        # Without an investigation phase, extraction can race the first measurement.
+                        comparison = await self.client.compare(wait=not self.booklet["investigation"]["pending"])
                 reply = await self.client.call_tool(name, params)
                 if getattr(reply, "is_error", False):
                     raise ValueError(_reply_error(reply))
@@ -721,12 +737,12 @@ class Gateway:
             except Exception as exc:
                 if name == "view_unit":
                     self._view_keys = None
-                self.record(role, name, error=type(exc).__name__)
+                self.record(actor, name, error=type(exc).__name__)
                 return {"error": str(exc)[:1500]}
 
             new_view = False
             reviewer_progress = False
-            if name == "view_unit":
+            if name in {"view_unit", "review_evidence"}:
                 returned = _reply_view_records(args, reply)
                 keys = {
                     _view_key(view)
@@ -741,7 +757,7 @@ class Gateway:
             if name == "list_candidates" and units != self.units:
                 data = self._filter_candidates(data, units)
             if name in WRITE_TOOLS:
-                if name == "view_unit":
+                if name in {"view_unit", "review_evidence"}:
                     effective_progress = new_view or reviewer_progress
                 elif name == "classify_units":
                     effective_progress = not (
@@ -749,14 +765,27 @@ class Gateway:
                     )
                 else:
                     effective_progress = True
-                if name == "classify_units" and not data["pending"] and isinstance(self.client, LocalTools):
-                    self.client.freeze_scope(self.task, coverage.load_record(self.store, self.task))
-                    data["first_trial"] = await self.client.compare()
+                if name == "classify_units" and isinstance(self.client, LocalTools):
+                    if data["pending"]:
+                        data["next"] = "Only resolve pending_review before extraction"
+                    else:
+                        self.client.freeze_scope(self.task, coverage.load_record(self.store, self.task))
+                        data["first_trial"] = await self.client.compare()
                 self._record_tool_commit(name, args, data, effective_progress=effective_progress)
-            self.record(role, name, args=args, seconds=monotonic() - start)
+            self.record(actor, name, args=args, seconds=monotonic() - start)
+            if automatic:
+                return data
             if data is not None:
                 if name == "query_primitives" and args.get("kind") == "text" and not detail:
                     data = _text_summary_reply(data)
+                elif name == "extract" and "issue_groups" in data:
+                    data = review_context.extraction_summary(data)
+                elif name == "read_artifact" and args.get("role") == "review_groups" and not detail:
+                    data = review_context.group_index(data)
+                elif name == "review_evidence" and not detail:
+                    data = review_context.evidence_summary(data)
+                if not detail and (name in {"extract", "review_evidence"} or args.get("role") == "review_groups"):
+                    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
                 return json.dumps(data, ensure_ascii=False)
             blocks = []
             for item in getattr(reply, "content", None) or []:
@@ -765,7 +794,11 @@ class Gateway:
                     mime = getattr(item, "mime_type", None) or getattr(item, "mimeType", None) or "image/png"
                     blocks.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{item.data}"}})
                 elif kind == "text":
-                    blocks.append({"type": "text", "text": item.text})
+                    value = item.text
+                    if name == "review_evidence" and not detail:
+                        project = review_context.tile_summary if blocks else review_context.evidence_summary
+                        value = json.dumps(project(json.loads(value)), ensure_ascii=False, separators=(",", ":"))
+                    blocks.append({"type": "text", "text": value})
             return blocks
 
     async def reanalysis_reply(self, result, scope):
@@ -814,6 +847,11 @@ class Gateway:
                 "type": "boolean",
                 "default": False,
                 "description": "Return exact MCP primitive records instead of the compact runtime text summary.",
+            }
+        elif name in {"read_artifact", "review_evidence"}:
+            properties["detail"] = {
+                "type": "boolean", "default": False,
+                "description": "Include full review_groups or review_evidence metadata, including all members.",
             }
         schema["properties"] = properties
         schema["required"] = [
@@ -909,8 +947,36 @@ class Gateway:
             self.record("lead", "run_python", **audit)
         return result
 
-    async def request_delivery(self, decision: str) -> dict:
+    async def extract_automatically(self) -> dict:
+        """Save the working draft before model calls. Only a complete scope can enter release checks."""
+        trial = None if self.booklet["investigation"]["pending"] else await self.client.compare(wait=True)
+        result = await self.invoke("lead", "extract", {}, self.units, automatic=True)
+        if "error" in result:
+            return result
+        if trial is None:
+            return {"status": result["status"]}
+        reverse = result["reverse_check"]
+        summary = result["topology_summary"]
+        scope_gaps = {k: trial[k][:8] for k in ("outside_scope", "not_measured", "access_outside_scope",
+                                                "access_not_measured", "wiring_review") if trial[k]}
+        measured = trial["summary"]
+        count = reverse["strings"]
+        trial_agrees = (not scope_gaps and not trial["problem_count"] and measured
+                        and all(measured[k] == summary[k] for k in ("module_count", "string_count")))
+        all_bound = (count > 0 and count == reverse["membership_supported"] == reverse["label_bindings_supported"]
+                     and not reverse["unmatched_modules"] and result["module_check"]["consistent"] is not False)
+        if (trial_agrees and all_bound and result["status"] in {"completed", "completed_with_unresolved"}
+                and not result["open_issues"] and not result["unresolved_issues"]):
+            await self.request_delivery("全册自动分类，试算范围与数量一致，组件集合及串号绑定均通过原图反核。",
+                                        automatic=True)
+        return dict(status=result["status"], strings=count, membership_supported=reverse["membership_supported"],
+                    label_bindings_supported=reverse["label_bindings_supported"], review=result["review"],
+                    trial_scope=scope_gaps, trial_problems=trial["problem_groups"], measured=measured,
+                    delivery_problems=self.gaps[:3])
+
+    async def request_delivery(self, decision: str, *, automatic: bool = False) -> dict:
         """Submit the current station for release with the reasoning behind its selection. Correct any gaps returned."""
+        actor = "runtime" if automatic else "lead"
         async with self.lock:
             if self.delivery:
                 return {"accepted": self.delivery.version}
@@ -931,7 +997,7 @@ class Gateway:
                 current_digest = coverage.selection_digest(self.store, self.task)
             except (OSError, ValueError, TypeError) as exc:
                 self.gaps = [{"type": "selection", "detail": str(exc)[:500]}]
-                self.record("lead", "request_delivery", decision=decision, problems=1)
+                self.record(actor, "request_delivery", decision=decision, problems=1)
                 self._progress("correcting", {"gaps": self.gaps[:20]})
                 return {"count": 1, "problems": self.gaps[:20]}
             if receipt.get("string_count_digest") != current_digest:
@@ -942,14 +1008,14 @@ class Gateway:
                         "run extract or commit_candidate again before requesting delivery."
                     ),
                 }]
-                self.record("lead", "request_delivery", decision=decision, problems=1)
+                self.record(actor, "request_delivery", decision=decision, problems=1)
                 self._progress("correcting", {"gaps": self.gaps[:20]})
                 return {"count": 1, "problems": self.gaps[:20]}
             try:
                 plan = await asyncio.to_thread(tools.prepare_plan, self.store, self.task)
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 self.gaps = [{"type": "stale_version", "detail": str(exc)[:500]}]
-                self.record("lead", "request_delivery", decision=decision, problems=1)
+                self.record(actor, "request_delivery", decision=decision, problems=1)
                 self._progress("correcting", {"gaps": self.gaps[:20]})
                 return {"count": 1, "problems": self.gaps[:20]}
             invalidations = getattr(plan, "invalidations", None)
@@ -961,13 +1027,13 @@ class Gateway:
                     "invalidations": values[:10],
                     "detail": "Resolved revision invalidations are required before delivery.",
                 }]
-                self.record("lead", "request_delivery", decision=decision, problems=1)
+                self.record(actor, "request_delivery", decision=decision, problems=1)
                 self._progress("correcting", {"gaps": self.gaps[:20]})
                 return {"count": 1, "problems": self.gaps[:20]}
             self._progress("validating", {})
             provenance = {
                 **receipt,
-                "model": self.settings.vlm_model,
+                "model": None if automatic else self.settings.vlm_model,
                 "rules": DELIVERY_RULES_VERSION,
             }
             delivery = None
@@ -978,7 +1044,7 @@ class Gateway:
                 self.gaps = review.problems
             except Exception as exc:
                 self.gaps = [{"type": "validation_error", "detail": str(exc)[:1000]}]
-            self.record("lead", "request_delivery", decision=decision, problems=len(self.gaps))
+            self.record(actor, "request_delivery", decision=decision, problems=len(self.gaps))
             if delivery is not None:
                 try:
                     write_json_atomic(self.root / "accepted.json", delivery.model_dump(mode="json"))

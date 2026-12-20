@@ -80,7 +80,7 @@ def test_local_gateway_config_role_isolation_and_audit(tmp_path):
             lead = {tool.name: tool for tool in gateway.available("lead")}
             reviewer = {tool.name: tool for tool in gateway.available("reviewer", {"P1"})}
             analyst = {tool.name: tool for tool in gateway.available("analyst", {"P1"})}
-            assert len(lead) == 20
+            assert len(lead) == 21
             assert set(reviewer) == {"view_unit", "query_primitives", "calibrate_region"}
             assert set(analyst) == {
                 "view_unit", "query_primitives", "calibrate_region", "plan_regions", "trial_regions",
@@ -968,3 +968,74 @@ def test_sandbox_cleanup_failure_still_closes_and_persists_report(tmp_path, monk
     assert calls["events"][-2:] == ["kill", "close"]
     report_path = tmp_path / "experiments" / report["experiment"] / "report.json"
     assert json.loads(report_path.read_text()) == report
+
+
+def test_review_focus_is_lazy_and_agent_can_recover_full_evidence(tmp_path):
+    _wiring_pdf(tmp_path / "book.pdf")
+
+    async def exercise():
+        gateway = Gateway(tmp_path, client_for(tmp_path), _settings(), None, lambda *args: None)
+        async with gateway.client:
+            await gateway.bind("book.pdf", {})
+            lead = {tool.name: tool for tool in gateway.available("lead")}
+            await lead["view_unit"].ainvoke({"unit_id": "P1"})
+            await lead["classify_units"].ainvoke({"units": {
+                "P1": {"decision": "extract", "roles": ["wiring"], "reason": "visible cable"}}})
+            store, task = gateway.store, gateway.task
+            views = store.read_artifact(task, "units")["views"]
+            result = json.loads(await lead["extract"].ainvoke({"extraction_config": _pdf_config()}))
+            assert store.read_artifact(task, "units")["views"] == views
+            assert not (store.task_directory(task) / "review_views").exists()
+            assert "parameters" not in result["region_results"]["P1-R1"]
+            saved = json.loads(await lead["read_artifact"].ainvoke({"role": "result"}))
+            assert saved["region_results"]["P1-R1"]["parameters"]
+            focus = result["review"]["focus"][0]
+            assert focus["tiles"] and focus["first_units"] == ["P1"]
+            index = json.loads(await lead["read_artifact"].ainvoke({"role": "review_groups"}))
+            full = json.loads(await lead["read_artifact"].ainvoke({"role": "review_groups", "detail": True}))
+            assert "members" not in index["groups"][0]
+            assert full["groups"][0]["members"]
+            assert index["groups"][0]["required_action"] == full["groups"][0]["required_action"]
+            args = {"groups": focus["groups"]}
+            brief = await lead["review_evidence"].ainvoke(args)
+            exact = await lead["review_evidence"].ainvoke({**args, "detail": True})
+            header, detail = json.loads(brief[0]["text"]), json.loads(exact[0]["text"])
+            assert "tiles" not in header and "objects" not in header["groups"][0]
+            assert header["groups"][0]["issue_examples"]
+            assert header["review_ref"] == detail["review_ref"]
+            assert json.loads(brief[1]["text"])["source_ref"] == detail["tiles"][0]["source_ref"]
+            assert brief[2] == exact[2]
+
+    asyncio.run(exercise())
+
+
+def test_review_summary_limits_shared_location_and_keeps_unlocated_issues():
+    from pv_agent import review_context
+
+    records = [dict(issue_id=f"i{index}", type="missing_mppt", can_defer=True, status="open",
+                    source_ref={"seqnos": list(range(100))}) for index in range(100)]
+    tile = {"issue_ids": [i["issue_id"] for i in records[:80]]}
+    meta = {"tiles": [tile], "tiles_total": 2, "groups": [{"review_group_id": "RG-a", "issue_count": 100,
+            "issues": records, "unlocated_issue_ids": ["i99"]}]}
+    result = review_context.evidence_summary(meta)["groups"][0]
+    assert result["issue_count"] == 100 and result["page_types"] == {"missing_mppt": 80}
+    assert result["unlocated_examples"] == ["i99"]
+    assert len(result["issue_examples"]) == 4
+    assert "seqnos" not in json.dumps(result)
+    assert review_context.tile_summary(tile)["issue_count"] == 80
+    assert len(tile["issue_ids"]) == 80 and len(records[0]["source_ref"]["seqnos"]) == 100
+
+
+def test_device_review_summary_keeps_native_location_and_observed_strings():
+    from pv_agent.review_context import evidence_summary
+
+    source = {"unit_id": "L1", "bbox": [10, 20, 90, 30], "entity_handles": ["M"]}
+    issues = [{"issue_id": str(index), "type": "connection_unresolved", "can_defer": True,
+               "table_handle": "H", "observed_string_id": name, "source_ref": source}
+              for index, name in enumerate(["A-01", "A-02"])]
+    group = {"review_group_id": "RG-a", "title": "A MPPT1", "issues": issues, "unlocated_issue_ids": []}
+    header = evidence_summary({"groups": [group], "tiles": [{"issue_ids": ["0", "1"]}], "tiles_total": 1})
+    summary, = header["groups"]
+    assert summary["source_ref"] == source and summary["observed_strings"] == ["A-01", "A-02"]
+    assert summary["page_types"] == {"connection_unresolved": 2}
+    assert "issues" not in summary

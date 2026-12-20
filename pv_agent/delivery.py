@@ -64,7 +64,7 @@ _RELATIONS = (("inverter", "inverter_id"), ("mppt", "mppt"), ("terminal", "termi
 _LOCATOR_FIELDS = ("source_id", "unit_id", "region_id", "page", "layout", "coordinate_frame", "bbox")
 _ACCESS_ROW_REF_FIELDS = ("label_source_ref", "mppt_source_ref", "terminal_source_ref",
                           "count_source_ref", "row_source_ref")
-DELIVERY_RULES_VERSION = 11
+DELIVERY_RULES_VERSION = 14
 _VERIFIED_REGIONS = VerifiedRegionCache()
 
 
@@ -378,7 +378,7 @@ def _check_issues(plan, issues_doc, result, topology, problems):
             continue
         if issue.get("status") != "unresolved":
             continue
-        if not isinstance(kind, str) or not issue_can_defer(kind):
+        if not isinstance(kind, str) or not issue_can_defer(kind, issue):
             problems.append(_issue_problem(issue, "non-deferrable issue cannot be closed as unresolved"))
             continue
         decision = decisions.get(issue_id)
@@ -627,6 +627,8 @@ def _check_relation_issues(topology, issues_doc, problems):
                  and (issue.get("string_id") == sid or sid in (issue.get("string_ids") or []))]
         for name, _ in _RELATIONS:
             if row.get(name + "_status") != "unresolved":
+                continue
+            if name == "terminal" and row.get("terminal_unmarked"):
                 continue
             if name == "terminal" and row.get("terminal_basis") == "terminal_conflict":
                 matched = any(issue.get("type") == "terminal_conflict" and sid in (issue.get("string_ids") or [])
@@ -1140,11 +1142,14 @@ def inspect_delivery(store: tools.TaskStore, task_id: str, expected: int | None,
 
         status = result.get("status")
         unresolved_count = issues_doc.get("unresolved") if isinstance(issues_doc, dict) else 0
+        unmarked = any(r.get("terminal_unmarked") for r in topology.get("connection_observations") or [])
+        unknown_order = any(s["order"]["status"] == "unresolved"
+                            for s in topology.get("relations", {}).get("series", []))
         if status not in {"completed", "completed_with_unresolved"}:
             problems.append({"type": "working_status", "status": status})
-        elif unresolved_count and status != "completed_with_unresolved":
+        elif (unresolved_count or unmarked or unknown_order) and status != "completed_with_unresolved":
             problems.append({"type": "working_status", "status": status, "unresolved": unresolved_count})
-        elif not unresolved_count and status != "completed":
+        elif not unresolved_count and not unmarked and not unknown_order and status != "completed":
             problems.append({"type": "working_status", "status": status, "unresolved": 0})
         if problems:
             return Review(problems)
@@ -1313,7 +1318,7 @@ def recover_delivery(
 
     provenance = {
         **selection,
-        "model": settings.vlm_model,
+        "model": None if delivery.provenance.get("model", settings.vlm_model) is None else settings.vlm_model,
         "rules": DELIVERY_RULES_VERSION,
     }
     try:

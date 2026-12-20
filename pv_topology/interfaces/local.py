@@ -74,6 +74,7 @@ class LocalTools:
         if self.trial is None and not self.report.exists():
             units = self.store.read_artifact(task_id, "units")["units"]
             plan = trial_plan(task_id, task, units, inputs=self.store.station_inputs(task_id, task))
+            plan.trial_observation_root = self.directory
             self.temp = TemporaryDirectory()
             self.trial = asyncio.create_task(self._measure(plan))
 
@@ -81,12 +82,12 @@ class LocalTools:
         batches = []
         for region in plan.regions:
             batches.append(await self.run(measure_batch, plan, Path(self.temp.name), [region]))
-        return await self.run(trial_summary, plan, batches)
+        return await self.run(trial_summary, plan, batches, Path(self.temp.name))
 
     def freeze_scope(self, task_id, count):
         if not self.scope.exists():
             ledger = self.store.read_artifact(task_id, "units")
-            write_json_atomic(self.scope, dict(task_id=task_id, decisions=ledger["decisions"], views=ledger["views"],
+            write_json_atomic(self.scope, dict(task_id=task_id, decisions=ledger["decisions"], views=ledger.get("views", []),
                                                digests=self.digests, count=count, observation_version=1))
 
     async def compare(self, *, wait=False):
