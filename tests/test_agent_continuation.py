@@ -297,6 +297,10 @@ def test_model_audit_records_sanitized_finish_reason_and_tool_calls(tmp_path: Pa
     assert event["tool_calls"] == 2
     assert event["output_tokens"] == 7
     assert callback.last_main_call == {"finish_reason": "length", "tool_calls": 2, "output_tokens": 7}
+    audit = runtime.AgentAudit(tmp_path).summary()
+    assert audit["model_requests"] == 1
+    assert audit["input_tokens"] == 5 and audit["output_tokens"] == 7 and audit["total_tokens"] == 12
+    assert audit["token_usage_complete"] is True
 
     raw_reason = "provider-specific-unlisted-reason"
     callback._start("run-2", {"pv_agent_kind": "main", "pv_agent_role": "lead"})

@@ -212,6 +212,42 @@ class AgentAudit:
             with self.path.open("a", encoding="utf-8") as stream:
                 stream.write(line)
 
+    def summary(self) -> dict[str, Any]:
+        with self._lock:
+            if not self.path.is_file():
+                events = []
+            else:
+                events = [json.loads(line) for line in self.path.read_text(encoding="utf-8").splitlines() if line]
+        model_calls = [event for event in events if event.get("tool") == "model_call"]
+        model_errors = [event for event in events if event.get("tool") == "model_error"]
+        usage_fields = ("input_tokens", "output_tokens", "total_tokens")
+        usage_complete = not model_calls or all(all(field in event for field in usage_fields) for event in model_calls)
+        usage = {
+            field: (sum(event[field] for event in model_calls) if usage_complete else None)
+            for field in usage_fields
+        }
+        view_events = [event for event in events if event.get("tool") in {"view_unit", "review_evidence"}
+                       and isinstance(event.get("args"), dict)]
+        view_keys = {
+            json.dumps({"tool": event["tool"], "args": event["args"]}, ensure_ascii=False, sort_keys=True)
+            for event in view_events
+        }
+        return {
+            "model_requests": len(model_calls) + len(model_errors),
+            "model_call_events": len(model_calls),
+            "model_errors": len(model_errors),
+            "token_usage_complete": usage_complete,
+            **usage,
+            "tool_calls": sum("args" in event for event in events
+                               if event.get("tool") not in {"model_call", "model_error"}),
+            "view_calls": len(view_events),
+            "unique_view_calls": len(view_keys),
+        }
+
+
+def _record_run_end(audit: AgentAudit, **data: Any) -> None:
+    audit.record("runtime", "run_end", **data, audit=audit.summary())
+
 
 def _agent_identity(metadata: Any) -> tuple[str, str]:
     values = metadata if isinstance(metadata, Mapping) else {}
@@ -1622,8 +1658,8 @@ async def run_booklet(
                     status = "incomplete"
                     problems = [{"type": "budget_state_error", "detail": str(exc)[:500]}]
                     audit.record("runtime", "budget_error", error=type(exc).__name__)
-                    audit.record("runtime", "run_end", status=status, delivery=None, problems=1,
-                                 seconds=round(monotonic() - started, 3))
+                    _record_run_end(audit, status=status, delivery=None, problems=1,
+                                    seconds=round(monotonic() - started, 3))
                     return Review(problems=problems, delivery=None)
 
                 async def execute() -> Review:
@@ -1644,8 +1680,8 @@ async def run_booklet(
                             if freeze_after_delivery:
                                 await _freeze_delivery(root, gateway.task, delivery, audit)
                             status = "delivered"
-                            audit.record("runtime", "run_end", status=status, delivery=delivery.version,
-                                         problems=0, seconds=round(monotonic() - started, 3))
+                            _record_run_end(audit, status=status, delivery=delivery.version,
+                                            problems=0, seconds=round(monotonic() - started, 3))
                             return Review(problems=[], delivery=delivery)
 
                         accepted, accepted_issues = await asyncio.to_thread(
@@ -1918,9 +1954,8 @@ async def run_booklet(
                                     "detail": _last_ai_text(result)[:1000],
                                 }]
                             status = "incomplete"
-                        audit.record(
-                            "runtime",
-                            "run_end",
+                        _record_run_end(
+                            audit,
                             status=status,
                             delivery=delivery.version if delivery is not None else None,
                             problems=len(problems),
@@ -1932,8 +1967,8 @@ async def run_booklet(
             except TaskBudgetExceeded as exc:
                 status = "incomplete"
                 problems = [exc.problem()]
-                audit.record("runtime", "run_end", status=status, delivery=None, problems=1,
-                             seconds=round(monotonic() - started, 3))
+                _record_run_end(audit, status=status, delivery=None, problems=1,
+                                seconds=round(monotonic() - started, 3))
                 return Review(problems=problems, delivery=None)
             except GraphRecursionError:
                 problems = [{
@@ -1942,8 +1977,8 @@ async def run_booklet(
                     "limit": settings.recursion_limit,
                 }]
                 status = "incomplete"
-                audit.record("runtime", "run_end", status=status, problems=1,
-                             seconds=round(monotonic() - started, 3))
+                _record_run_end(audit, status=status, problems=1,
+                                seconds=round(monotonic() - started, 3))
                 return Review(problems=problems, delivery=None)
             except BaseException as exc:
                 status = "error"

@@ -67,6 +67,12 @@ def run_local(source, references, *, workspace, budget_seconds, expected=None, l
     if (root / BUDGET_FILE).exists():
         used = read_json(root / BUDGET_FILE)["used"]
         report.update(vlm_calls=used["model_calls"], tool_calls=used["tool_calls"])
+    actions = root / "actions.jsonl"
+    if actions.is_file():
+        events = [json.loads(line) for line in actions.read_text(encoding="utf-8").splitlines() if line]
+        end = next((event for event in reversed(events) if event.get("tool") == "run_end"), None)
+        if isinstance(end, dict) and isinstance(end.get("audit"), dict):
+            report["audit"] = end["audit"]
     report.update(elapsed_seconds=round(monotonic() - started, 3), report_path=str(root / "run.json"))
     write_json_atomic(root / "run.json", report)
     return report
