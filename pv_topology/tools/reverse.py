@@ -27,10 +27,10 @@ from .cad_devices import cad_inverters, observe_devices
 from .cad_paths import cad_auxiliary_locations, mark_cad_paths
 from .cross_page import check_cross_page, printed_rows
 from .line_outlines import annotation_leader, outlined_bands, structural_lines
-from .system_links import note_devices, pdf_devices, symbol_devices
+from .system_links import legend_devices, note_devices, pdf_devices, symbol_devices
 from .path_geometry import adjacent_labels, label_binding, local_sequences, repeated_caption
 from .original_text import cad_text, check_access, check_label, pdf_text
-from .reference_views import repeated_wiring
+from .reference_views import registered_captions, repeated_wiring
 
 
 def _chains(groups):
@@ -285,7 +285,7 @@ def _original_observations(plan, cache):
             else:
                 build = lambda: _observe(path, [unit])[uid]
             observed[uid] = cache.compute("validation.original_paths", deps, build,
-                                          version=23 if ref.get("layout") else 29)
+                                          version=23 if ref.get("layout") else 30)
     return observed
 
 
@@ -490,8 +490,10 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
         ) if cache else _match_paths(routes, objects)
 
     repeats = repeated_wiring(plan.ledger, observed, members, topology["strings"], matched_paths)
+    verified_captions, disputed_captions = registered_captions(repeats, observed, matched_paths, topology["strings"])
     if repeats:
         access["repeated_wiring"] = repeats
+        access["registered_captions"] = len(verified_captions)
     auxiliary, excluded_paths = {}, 0
     paths_by_members = defaultdict(dict)
     cad_passages = defaultdict(list)
@@ -537,17 +539,18 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
         skipped.update(i for pair in repeats.get(uid, ()) for i, _ in pair["path_pairs"])
         if len(skipped) == len(routes):
             continue
+        indices = [i for i in range(len(routes)) if i not in skipped]
         matched = matched_paths(uid)
         if skipped:
-            routes = [route for i, route in enumerate(routes) if i not in skipped]
-            matched = [row for i, row in enumerate(matched) if i not in skipped]
+            routes = [routes[i] for i in indices]
+            matched = [matched[i] for i in indices]
         objects = members[uid]
         if unit["kind"] == "layout":
             excluded = cad_auxiliary_locations(routes, matched, labels_by_unit[uid], unit, objects)
         else:
             excluded = auxiliary_locations(routes, matched, objects, labels_by_unit[uid], decision.get("decision"))
         auxiliary.update({(uid, bounds): kind for bounds, kind in excluded.items()})
-        for route, (sequence, bounds) in zip(routes, matched, strict=True):
+        for index, route, (sequence, bounds) in zip(indices, routes, matched, strict=True):
             if tuple(bounds) in excluded:
                 excluded_paths += 1
                 continue
@@ -567,10 +570,15 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
             seen.update(m for m in sequence if m)
             if None in sequence:
                 ambiguous.update(affected)
-                issues.append(dict(type="unexplained_wiring", unit_id=uid, source_ref=ref,
-                                   missing=sequence.count(None), observed=len(sequence),
-                                   description="Original path crosses repeated outlines outside the identified modules. "
-                                               "Check omitted frames, crops or duplicate views."))
+                item = dict(type="unexplained_wiring", unit_id=uid, source_ref=ref,
+                            missing=sequence.count(None), observed=len(sequence),
+                            description="Original path crosses repeated outlines outside the identified modules. "
+                                        "Check omitted frames, crops or duplicate views.")
+                if row := disputed_captions.get((uid, index)):
+                    item.update(reason="reference_caption_review", string_id=row["string_id"],
+                                source_refs=[ref, row["source_ref"]],
+                                description="总图与接线图的组件和走线一致，串号、数量或标注位置未能对应，请核对两处原图。")
+                issues.append(item)
             else:
                 key = min(tuple(sequence), tuple(reversed(sequence)))
                 if len(set(sequence)) == len(sequence):
@@ -666,7 +674,10 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
         if label and member_status == "supported":
             anchor = tuple(label["bbox"])
             nearby = label_paths[unit_id, anchor]
-            if (not nearby and unit_id in measured_views
+            if key in verified_captions and (not nearby or (member_ids in nearby and all(
+                    nearby[member_ids][0] < value[0] for group, value in nearby.items() if group != member_ids))):
+                binding = "supported"
+            elif (not nearby and unit_id in measured_views
                     and repeated_caption(label, member_ids, measured_views, observed, passages)):
                 binding = "supported"
                 multi_view["offset_captions"] += 1
@@ -735,6 +746,9 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
     if devices is not None and any(d.get("cad_devices", {}).get("tags") for d in observed.values()):
         devices.extend(cad_inverters(plan, observed, topology, verified_labels, issues))
         access["access_conflicts"] += sum(i.get("reason") == "inverter_capacity_disagreement" for i in issues)
+    if devices is not None and verified_labels:
+        disputed_ids = {s["string_uid"] for s in disputed_captions.values()}
+        devices.extend(legend_devices(plan, observed, topology, verified_labels - disputed_ids))
     if view_pairs:
         access["duplicate_views"] = dict(multi_view)
     bindings = Counter(row["label_binding_status"] for row in outcomes.values())

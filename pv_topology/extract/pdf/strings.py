@@ -17,7 +17,7 @@ from shapely.strtree import STRtree
 
 from pv_topology.topology.compile import write_json
 from pv_topology.extract.pdf.inverter_symbols import inverter_symbols
-from pv_topology.extract.pdf.string_legend import COMPOUND_CODE, string_legend
+from pv_topology.extract.pdf.string_legend import string_legend
 from pv_topology.extract.pdf.linework import extract, triangle_chains, triangle_width_bands
 from pv_topology.extract.sources import load_pdf_page, source_info
 from pv_topology.extract.pdf.regions import pdf_regions
@@ -181,7 +181,7 @@ def region_labels(page, region, bounds, atlas=None, glyph_tolerance=None):
                 for item in counted_labels(page["paths"]) if scope.covers(box(*item["bbox"]))]
     if style == "native_text":
         words = page["words"]
-        if config["id_pattern"] == COMPOUND_CODE.pattern and (legend := string_legend(words)):
+        if (legend := string_legend(words)) and config["id_pattern"] == legend["id_pattern"]:
             sample = box(*legend["example"])
             words = [w for w in words if not sample.covers(box(*w["bbox_pt"]))]
         return native_labels(words, config, config.get("group_id") or region.get("group_id"), box(*bounds), source_ref)

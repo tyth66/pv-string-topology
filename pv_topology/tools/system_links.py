@@ -180,6 +180,38 @@ def symbol_devices(plan, observed):
                        caption=symbol["caption"], source_refs=refs)
 
 
+def legend_devices(plan, observed, topology, verified):
+    """The printed key must connect its first field to the inverter and its second to the string."""
+    if plan.pending:
+        return
+    by_unit = defaultdict(list)
+    for s in topology["strings"]:
+        by_unit[s["source_ref"].get("unit_id")].append(s)
+    for unit in plan.ledger["units"]:
+        uid = unit["unit_id"]
+        data = observed[uid]
+        proof = data.get("string_legend", {}).get("leaders")
+        if not proof or "wiring" not in plan.ledger["decisions"].get(uid, {}).get("roles", []):
+            continue
+        printed = defaultdict(list)
+        for label in data["labels"]:
+            printed[label["code"]].append(label)
+        groups = defaultdict(list)
+        for s in by_unit[uid]:
+            labels = printed[s.get("original_code", s["string_id"])]
+            if s["string_uid"] not in verified or len(labels) != 1:
+                continue
+            label, = labels
+            group = label.get("inverter")
+            if (group and group == s["group_id"] and label["count"] in (None, len(s["member_ids"]))
+                    and s["declared_module_count"] in (None, len(s["member_ids"]))):
+                groups[group].append(s)
+        for code, strings in groups.items():
+            ref = dict(unit["source_ref"], unit_id=uid, coordinate_frame="pdf_display_pt", **proof)
+            yield dict(inverter_id=code, source_refs=[strings[0]["source_ref"], ref],
+                       legend_strings=[s["string_uid"] for s in strings])
+
+
 def _symbol_zones(topology, strings, device, verified_labels):
     # Group adjacent strings of one printed inverter. Half a cell on each side
     # bridges a row gap without letting a distant namesake enlarge the zone.
@@ -353,11 +385,11 @@ def apply_system_links(plan, topology, manifest, markers, verified_labels, issue
     """Attach evidence-backed devices to the checked working topology without changing the raw manifest."""
     typed = [m for m in markers if "legend_bbox" in m]
     symbols = [d for d in notes if "rating_kw" in d]
-    cad = [d for d in notes if "cad_strings" in d]
-    notes = [d for d in notes if "rating_kw" not in d and "cad_strings" not in d]
+    direct = [d for d in notes if "cad_strings" in d or "legend_strings" in d]
+    notes = [d for d in notes if "rating_kw" not in d and "cad_strings" not in d and "legend_strings" not in d]
     if plan.pending:
         typed, notes = [], []
-    if not (typed or notes or symbols or cad):
+    if not (typed or notes or symbols or direct):
         return topology
     refs = {u["unit_id"]: u["source_ref"] for u in plan.ledger["units"]}
     identities = Counter(m["group"] for m in markers)
@@ -370,25 +402,27 @@ def apply_system_links(plan, topology, manifest, markers, verified_labels, issue
             groups[s["source_ref"]["unit_id"], s["group_id"]].append(s)
     identities.update(d["inverter_id"] for d in notes)
     identities.update(d["inverter_id"] for d in symbols)
-    identities.update(d["inverter_id"] for d in cad)
+    identities.update(d["inverter_id"] for d in direct)
     devices = [d for d in notes if identities[d["inverter_id"]] == 1]
     updates = dict(_note_assignments(plan, topology, devices, verified_labels, issues)) if devices else {}
     links = {row["string_uid"]: row for row in topology["connection_observations"]}
-    for device in cad:
+    for device in direct:
         code = device["inverter_id"]
         if identities[code] != 1:
             continue
         devices.append(device)
-        for key in device["cad_strings"]:
+        legend = "legend_strings" in device
+        basis = "wiring_label_legend" if legend else "cad_inverter_configuration"
+        for key in device["legend_strings" if legend else "cad_strings"]:
             row = links[key]
             if row["inverter_basis"] == "inverter_unresolved" and row["inverter_id"] is None:
                 updates[key] = dict(row, inverter_id=code, inverter_status="confirmed",
-                                    inverter_basis="cad_inverter_configuration", inverter_source_ref=device["source_refs"][0])
+                                    inverter_basis=basis, inverter_source_ref=device["source_refs"][1 if legend else 0])
             elif row["inverter_id"] and row["inverter_id"] != code:
                 issues.append(dict(type="original_access_conflict", field="inverter_id", string_id=row["string_id"],
                                    source_ref=row["source_ref"], source_refs=device["source_refs"],
                                    observed_value=code, claimed_value=row["inverter_id"],
-                                   description="组串编号与原图逆变器接入配置不一致。"))
+                                   description="组串编号与原图逆变器标注不一致。"))
     if symbols:
         symbols = [d for d in symbols if identities[d["inverter_id"]] == 1]
         updates.update(_symbol_assignments(topology, symbols, verified_labels, issues))

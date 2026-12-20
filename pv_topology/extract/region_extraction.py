@@ -27,7 +27,7 @@ from pv_topology.workflow.units import access_spec_error
 
 
 _CACHE_SCHEMA = 4
-_PDF_PREPROCESS_VERSION = "pdf-preprocess-v6"
+_PDF_PREPROCESS_VERSION = "pdf-preprocess-v7"
 _PREPARED_CACHE_PREFIX = "prepared-cache-"
 
 

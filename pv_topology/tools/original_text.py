@@ -8,30 +8,36 @@ from shapely import box
 
 from pv_topology.extract.discovery import PV_LABEL
 from pv_topology.extract.glyph.recognition import COUNTED_LABEL, PLAN_LABEL, SHORT_LABEL
-from pv_topology.extract.pdf.string_legend import COMPOUND_CODE, string_legend
+from pv_topology.extract.pdf.string_legend import COMPOUND_CODE, legend_leaders, string_legend
 from pv_topology.extract.semantics import cad_access_header, cad_count, cad_mppt, header_field
 from pv_topology.extract.semantics import is_count_value, is_device_value, is_mppt_value
 from pv_topology.extract.semantics import is_string_label, is_terminal_value, resolve_profile, string_id_for
 
 
 _LABEL = re.compile(r"([^()（）\s]+)[（(]([0-9]+)[）)]")
-def _compound_labels(words, sample):
+
+
+def _compound_labels(words, legend, consumed):
     # Reassemble the original printed run independently of the forward assignment.
+    pattern = re.compile(legend["id_pattern"])
     for i, word in enumerate(words):
-        if not word["text"].startswith("N"):
+        if i in consumed or not word["text"][:1].isupper():
             continue
         parts = [word]
         for token in words[i + 1:i + 3]:
-            if token["line"] != word["line"] or token["text"].startswith("N"):
+            if token["line"] != word["line"]:
                 break
             parts.append(token)
-        ink = "".join(p["text"] for p in parts)
-        if not (match := COMPOUND_CODE.fullmatch(ink)):
-            continue
-        bounds = [op(p["bbox_pt"][j] for p in parts) for j, op in enumerate((min, min, max, max))]
-        if bounds != sample:
-            count = int(match["count"]) if match["count"] else None
-            yield dict(code=match[1], count=count, bbox=bounds, text=ink, inverter=match["group"])
+        while parts:
+            ink = "".join(p["text"] for p in parts)
+            if match := pattern.fullmatch(ink):
+                consumed.update(range(i, i + len(parts)))
+                bounds = [op(p["bbox_pt"][j] for p in parts) for j, op in enumerate((min, min, max, max))]
+                if bounds != legend["example"]:
+                    count = int(match["count"]) if match["count"] else None
+                    yield dict(code=match[1], count=count, bbox=bounds, text=ink, inverter=match["group"])
+                break
+            parts.pop()
 
 
 def pdf_text(page, semantics=None):
@@ -41,12 +47,15 @@ def pdf_text(page, semantics=None):
     labels, values, headings = [], [], []
     words = access_page(page)["words"]
     legend = string_legend(words)
+    consumed = set()
     if legend:
-        labels.extend(_compound_labels(words, legend["example"]))
+        labels.extend(_compound_labels(words, legend, consumed))
+        if proof := legend_leaders(legend, words, page["paths"]):
+            legend["leaders"] = proof
     for index, entry in enumerate(words):
         word = normalize("NFKC", entry["text"])
         bbox = entry["bbox_pt"]
-        if legend and re.fullmatch(r"(?:N\d+)?ZC\d+\(\d+\)", word):
+        if index in consumed:
             continue
         if match := _LABEL.fullmatch(word):
             code = match[1]

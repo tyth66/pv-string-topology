@@ -404,7 +404,7 @@ def _scope_reviews(plan, manifest, work, issues, station, *, access_columns=0):
     rows = {r["string_id"]: r for r in work["connection_observations"]}
     owners = {sid: links[r["string_uid"]]["inverter"]["target_uid"] for sid, r in rows.items()}
     system_units = {d["source_refs"][0]["unit_id"] for d in work.get("system_inverters", [])
-                    if "rating_kw" not in d}
+                    if "rating_kw" not in d and "legend_strings" not in d}
     labels = defaultdict(list)
     for s in work["strings"]:
         labels[s["source_ref"]["unit_id"], s.get("original_code", s["string_id"])].append(s["string_id"])
@@ -723,7 +723,7 @@ def validate_station(plan: ExtractionPlan, assembly: dict, topology: dict, *,
             inverters=len(topology["system_inverters"]),
             mppts=sum(len(d.get("tracks", [])) for d in topology["system_inverters"]),
             linked=sum(r["inverter_basis"] in ("wiring_note", "cross_page_inverter_legend", "wiring_symbol",
-                                               "cad_inverter_configuration") for r in links),
+                                               "cad_inverter_configuration", "wiring_label_legend") for r in links),
             symbol_linked=sum(r["inverter_basis"] == "wiring_symbol" for r in links),
             partition_linked=sum("partition" in r and r["inverter_status"] == "confirmed" for r in links),
             system_anchor_linked=sum("system_anchors" in r.get("partition", {}) and r["inverter_status"] == "confirmed"

@@ -12,7 +12,7 @@ from shapely import LineString, Polygon, STRtree, box
 
 from pv_topology.extract.pdf.linework import cable_widths, ribbon_axes, triangle_strips
 from pv_topology.extract.pdf.strings import module_outlines, native_labels
-from pv_topology.extract.pdf.string_legend import COMPOUND_CODE, string_legend
+from pv_topology.extract.pdf.string_legend import string_legend
 from pv_topology.extract.glyph.recognition import COUNTED_LABEL, counted_labels
 from pv_topology.extract.glyph.runs import fragmented_dash_candidates, fragmented_runs
 from pv_topology.extract.pdf.split_shapes import rectangle_outlines
@@ -185,7 +185,8 @@ def _pdf_candidates(drawing, region):
         paths = [path for path in paths if path["seqno"] not in edges]
     cables = _pdf_cables(paths, bounds, modules[0]["short"], index)
     legend = string_legend(page["words"])
-    native = native_labels(page["words"], {"id_pattern": COMPOUND_CODE.pattern if legend else NATIVE_LABEL_PATTERN},
+    native = native_labels(page["words"], {"id_pattern": legend["id_pattern"] if legend else NATIVE_LABEL_PATTERN,
+                                         "max_words_per_label": 3 if legend else 2},
                            None, box(*bounds), {})
     anchors = [] if native else fragmented_dash_candidates(page["paths"], bounds, number)
     counted = not native and not anchors and any(
@@ -387,7 +388,7 @@ def _pdf_label(scale, outlined, anchors, counted, legend=None):
                 "glyph_height_pt": [scale * .2, scale * .45], "baseline_tolerance_pt": scale * .23,
                 "reach_pt": scale * 1.5, "match_distance_pt": reach, "match_margin_pt": reach * .2}
     if legend:
-        return {"style": "native_text", "id_pattern": COMPOUND_CODE.pattern, "max_words_per_label": 3,
+        return {"style": "native_text", "id_pattern": legend["id_pattern"], "max_words_per_label": 3,
                 "match_distance_pt": reach, "match_margin_pt": max(2.0, round(scale * .2, 3))}
     return {"style": "counted_outlines" if counted else "native_text",
             "id_pattern": COUNTED_LABEL.pattern if counted else NATIVE_LABEL_PATTERN,
