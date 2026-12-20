@@ -38,6 +38,10 @@ def test_unmarked_terminal_survives_formal_delivery_without_a_review_task(tmp_pa
     store, task, changes = station(tmp_path, 1)
     result = tools.extract(store, task, dict(corrections=changes))
     assert result["status"] == "completed_with_unresolved"
+    metrics = result["quality_metrics"]
+    assert metrics["components"]["membership_supported"] == 2
+    assert metrics["strings"]["path_and_label_supported"] == 1
+    assert metrics["connections"]["terminal"] == {"unresolved": 1}
     assert result["relations"]["terminal"] == {"unresolved": 1}
     assert result["open_issues"] == result["review"]["groups"] == 0
     review = inspect_delivery(store, task, 1, "Checked the wiring sheet", dict(tool="extract", model="test", rules=1))

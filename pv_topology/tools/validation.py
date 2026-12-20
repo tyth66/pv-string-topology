@@ -69,6 +69,53 @@ def _module_check(topology, config, checks, complete):
     return {**totals, "consistent": consistent}
 
 
+def _quality_metrics(topology, states, issues, pending, units):
+    series = topology.get("relations", {}).get("series") or []
+    membership_supported = sum(
+        item.get("membership", {}).get("status") == "confirmed" for item in series
+    )
+    path_label_supported = sum(
+        item.get("membership", {}).get("status") == "confirmed"
+        and item.get("label_binding_status") == "supported"
+        for item in series
+    )
+    order_supported = sum(item.get("order", {}).get("status") == "confirmed" for item in series)
+    issue_counts = Counter(item.get("type", "issue") for item in issues)
+    conflict_types = {
+        "code_conflict", "duplicate_label", "duplicate_route", "duplicate_module_ownership",
+        "original_path_boundary", "original_geometry_conflict", "terminal_assignment_conflict",
+    }
+    wiring_types = {
+        "unexplained_wiring", "original_path_review", "original_path_ambiguous",
+        "original_path_boundary", "original_geometry_conflict",
+    }
+    return {
+        "scope": {"units_total": len(units), "units_classified": len(units) - len(pending)},
+        "components": {
+            "total": topology["summary"].get("module_count", 0),
+            "membership_supported": topology["summary"].get("assigned_module_count", 0),
+            "membership_unresolved": max(
+                0, topology["summary"].get("module_count", 0)
+                - topology["summary"].get("assigned_module_count", 0)
+            ),
+        },
+        "strings": {
+            "total": len(series),
+            "membership_supported": membership_supported,
+            "path_and_label_supported": path_label_supported,
+            "order_supported": order_supported,
+        },
+        "connections": {name: dict(values) for name, values in states.items()},
+        "investigation": {
+            "open_issues": sum(item.get("status") != "unresolved" for item in issues),
+            "unresolved_issues": sum(item.get("status") == "unresolved" for item in issues),
+            "unexplained_wiring": sum(issue_counts[name] for name in wiring_types),
+            "conflicts": sum(issue_counts[name] for name in conflict_types),
+            "by_type": dict(sorted(issue_counts.items())),
+        },
+    }
+
+
 def _coverage(ledger, pending, config, topology, units, drawings=None):
     def component_centers(unit, drawings):
         if not drawings or unit.get("kind") != "layout":
@@ -572,6 +619,7 @@ def _validation_result(plan, assembly, topology, checks, issues, candidates, uni
               "topology_summary": topology["summary"],
               "module_check": _module_check(topology, config, checks, not pending and not problems),
               "relations": states,
+              "quality_metrics": _quality_metrics(topology, states, issues["issues"], pending, units),
               "label_candidates": sum(len(items) for items in candidates.values()),
               "open_issues": issues["open"], "unresolved_issues": issues["unresolved"], "artifacts": ROLES}
     review = glyph_review_summary(reviews)
