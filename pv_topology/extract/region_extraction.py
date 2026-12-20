@@ -27,7 +27,7 @@ from pv_topology.workflow.units import access_spec_error
 
 
 _CACHE_SCHEMA = 4
-_PDF_PREPROCESS_VERSION = "pdf-preprocess-v5"
+_PDF_PREPROCESS_VERSION = "pdf-preprocess-v6"
 _PREPARED_CACHE_PREFIX = "prepared-cache-"
 
 
@@ -398,7 +398,8 @@ def _trial(drawing, region, options, config, output, *, drawing_digest=None, pre
     manifest = build_pdf_manifest(prepared, glyph_map)
     evidence = prepared["regions"][0]
     manifest["source"]["candidates"] = {key: evidence[key] for key in (
-        "crosshatched_component_candidates", "boundary_label_candidates", "width_trials") if evidence.get(key)}
+        "crosshatched_component_candidates", "boundary_label_candidates", "width_trials", "drawing_frames")
+        if evidence.get(key)}
     return manifest, region_glyph_review(prepared, region["region_id"], glyph_map)
 
 

@@ -118,6 +118,40 @@ def ribbon_axes(items):
     return [strip_axis(outline) for outline in outlines]
 
 
+def _drawing_frames(paths, bounds):
+    """Identify the four outer edges on the full sheet, including a retraced title block edge."""
+    x0, y0, x1, y1 = bounds
+    for path in paths:
+        if path["type"] != "fs" or path["width_pt"] or len(path["items"]) != 24:
+            continue
+        a, b, c, d = path["bbox_pt"]
+        if c - a < .9 * (x1 - x0) or d - b < .9 * (y1 - y0):
+            continue
+        axes = ribbon_axes(path["items"])
+        if not axes:
+            continue
+        widths = [w for _, w in axes]
+        tolerance = min(widths) / 4
+        if max(widths) - min(widths) > tolerance:
+            continue
+        xs, ys = zip(*(point for edge, _ in axes for point in edge))
+        left, right, top, bottom = min(xs), max(xs), min(ys), max(ys)
+        corners = [(left, top), (right, top), (right, bottom), (left, bottom), (left, top)]
+        if not all(any(min(max(dist(p, a), dist(q, b)), max(dist(q, a), dist(p, b))) <= tolerance
+                       for (a, b), _ in axes) for p, q in pairwise(corners)):
+            continue
+        seqnos = [path["seqno"]]
+        border = LineString(corners).buffer(tolerance)
+        for other in paths:
+            if (other["type"] != "fs" or other["width_pt"] or len(other["items"]) != 6
+                    or other["fill"] != path["fill"]):
+                continue
+            for edge, width in ribbon_axes(other["items"]):
+                if width <= max(widths) + tolerance and border.covers(LineString(edge)):
+                    seqnos.append(other["seqno"])
+        yield {"seqnos": seqnos, "bbox_pt": path["bbox_pt"]}
+
+
 def dedupe_ribbon_runs(ribbons, tolerance):
     """Fold a run whose axis repeats part of a longer same-fill ribbon into that ribbon."""
     kept = []
@@ -316,8 +350,14 @@ def extract(data, args):
                 "candidates": candidates, "unresolved": unresolved}
     x0, y0, x1, y1 = args.bounds
     fills = [tuple(fill) for fill in args.fill]
+    frames = []
+    if args.encoding == "filled-stroked-ribbons" and page.get("display_bbox_pt"):
+        frames = list(_drawing_frames(page["paths"], page["display_bbox_pt"]))
+    frame_ink = {seq for frame in frames for seq in frame["seqnos"]}
     paths, clipped = [], []
     for path in page["paths"]:
+        if path["seqno"] in frame_ink:
+            continue
         if path["fill"] is None or not color_in(tuple(path["fill"]), fills):
             continue
         a, b, c, d = path["bbox_pt"]
@@ -343,6 +383,7 @@ def extract(data, args):
             candidates.append({**item, "points_pt": points})
     return {
         "source": data["source"], "coordinate_frame": data["coordinate_frame"],
+        **({"drawing_frames": frames} if frames else {}),
         "page": page["page"], "bounds_pt": args.bounds, "encoding": args.encoding,
         "width_range_pt": args.width_range, "min_span_pt": args.min_span,
         "join_tolerance_pt": args.join_tolerance, "fills": args.fill,

@@ -80,6 +80,22 @@ class PdfLineworkTests(unittest.TestCase):
         cable, = result["candidates"]
         self.assertEqual({tuple(point) for point in cable["points_pt"]}, {(6, 9.5), (26, 9.5)})
 
+    def test_sheet_border_and_retraced_title_edge_are_not_cables(self):
+        def rectangle(x, y, u, v):
+            return strip((x, y), (u, y)) + strip((u, y), (u, v)) + strip((u, v), (x, v)) + strip((x, v), (x, y+.03))
+
+        paths = [path(1, "fs", rectangle(3, 2, 58, 58)),
+                 path(2, "fs", strip((46, 58.03), (58, 58.03))),
+                 path(3, "fs", strip((15, 57), (48, 57))),
+                 path(4, "fs", rectangle(20, 15, 40, 35))]
+        page = {"page": 1, "display_bbox_pt": [0, 0, 60, 60], "paths": paths}
+        args = Namespace(bounds=[0, 0, 60, 60], encoding="filled-stroked-ribbons", fill=[[0, 0, 0]],
+                         width_range=[.8, 1.2], min_span=3, join_tolerance=.3)
+        result = extract({"source": {}, "pages": [page], "coordinate_frame": "pdf_display_pt"}, args)
+        self.assertEqual(result["drawing_frames"][0]["seqnos"], [1, 2])
+        retained = [s for r in result["candidates"] + result["unresolved"] for s in r["seqnos"]]
+        self.assertCountEqual(retained, [3, 4])
+
     def prepared_return_leg(self, panel_boxes, points):
         paths = [{"seqno": i, "type": "s", "items": [["re", rect]], "bbox_pt": rect,
                   "stroke": [0, 0, 0], "fill": None} for i, rect in enumerate(panel_boxes, 1)]
