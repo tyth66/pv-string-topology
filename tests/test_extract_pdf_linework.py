@@ -154,6 +154,24 @@ class PdfLineworkTests(unittest.TestCase):
         route, = prepared["routes"]
         self.assertEqual(route["ordered_module_ids"], ["P4-Q1", "P4-Q2"])
 
+    def test_shallow_ends_require_a_measured_continuation_and_independent_count(self):
+        panels = [[x, y, x + 2, y + 8] for y in (3, 12) for x in (5, 7.1, 9.2, 11.3)]
+
+        def read(tip=6.7, y=7, count=8, competing=False):
+            prepared = self.prepared_return_leg(panels, [(tip, y), (12.3, y), (12.3, 16), (6.7, 16)])
+            prepared["labels"] = [dict(native=True, parsed_id="S1", label_text=f"S1({count})", plan_count=count,
+                                       source_ref={"page": 4, "bbox": [8, 8, 11, 9]})]
+            prepared["calibration"]["label"].update(match_distance_pt=3, match_margin_pt=.2)
+            if competing:
+                prepared["unresolved"].append({"points_pt": [[6.71, 2], [6.71, 8]], "source_ref": {"page": 4}})
+            result = build_manifest({"source": {"file": "fixture.pdf"}, "regions": [prepared]}, {})
+            return result["routes"][0]["ordered_module_ids"]
+
+        self.assertEqual(read(), [f"P4-Q{i}" for i in (1, 2, 3, 4, 8, 7, 6, 5)])
+        for scenario in (dict(tip=7.03), dict(y=7.5), dict(count=7), dict(competing=True)):
+            with self.subTest(scenario=scenario):
+                self.assertEqual(len(read(**scenario)), 6)
+
     def test_pdf_repeated_crossing_follows_the_pass_through_the_panel_center(self):
         prepared = self.prepared_return_leg(([5, 10, 7, 18], [11, 3, 13, 11]),
                                             [(1, 10.5), (18, 10.5), (18, 14), (2, 14)])

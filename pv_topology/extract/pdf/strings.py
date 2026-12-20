@@ -12,7 +12,7 @@ import re
 import sys
 
 import pymupdf
-from shapely.geometry import LineString, Polygon, box
+from shapely.geometry import LineString, Point, Polygon, box
 from shapely.strtree import STRtree
 
 from pv_topology.topology.compile import write_json
@@ -735,6 +735,66 @@ def _label_group(label):
     return label.get("group_id") or (sid.split("-", 1)[0] if "-" in sid else None)
 
 
+def _terminal_members(region, matched):
+    """Check short terminal strokes only after the label has been bound to a route."""
+    routes = region["routes"]
+    targets = {}
+    for i, labels in matched.items():
+        route = routes[i]
+        if len(labels) != 1 or route.get("ambiguous_crossings") or labels[0].get("match_evidence"):
+            continue
+        count = labels[0].get("plan_count")
+        size = len(route["ordered_module_ids"])
+        if count and size >= 2 and 0 < count - size <= 2 and not labels[0]["source_ref"].get("manual"):
+            targets[i] = count
+    if not targets or not region["modules"]:
+        return {}
+    config = region["calibration"]["module"]
+    if "member_min_intersection_pt" in config:
+        return {}
+    small = config["size_bands_pt"][0][0] if config.get("style") == "segmented_rectangles" else min(config["size_pt"])
+    inset = max(.1 * small, config.get("member_inset_pt", 0))
+    radius = min(.4 * small, config.get("member_max_center_offset_pt", math.inf))
+    modules = {m["module_id"]: m for m in region["modules"]}
+    unowned = modules.keys() - {mid for route in routes for mid in route["ordered_module_ids"]}
+    if not unowned:
+        return {}
+    axes = [LineString(r["source_polyline_pt"]) for r in routes]
+    for issue in region["unresolved"]:
+        if issue.get("points_pt"):
+            axes.append(LineString(issue["points_pt"]))
+        elif issue.get("source_ref", {}).get("bbox"):
+            axes.append(box(*issue["source_ref"]["bbox"]))
+    index = STRtree(axes)
+    tips = defaultdict(lambda: defaultdict(list))
+    for mid in unowned:
+        cell = Polygon([(x - region["offset_x_pt"], region["page_height_pt"] - y)
+                        for x, y in modules[mid]["polygon"]])
+        hits = index.query(cell, predicate="intersects")
+        if len(hits) != 1 or hits[0] not in targets:
+            continue
+        i = int(hits[0])
+        points, members = routes[i]["source_polyline_pt"], routes[i]["ordered_module_ids"]
+        for end, step in ((0, 1), (-1, -1)):
+            tip = Point(points[end])
+            if not cell.buffer(-inset).contains(tip):
+                continue
+            leg = LineString([points[end], points[end + step]])
+            center = cell.centroid
+            if leg.project(center) or tip.distance(center) > radius:
+                continue
+            first, second = (box(*modules[members[j]]["source_ref"]["bbox"]).centroid for j in (end, end + step))
+            predicted = Point(2 * first.x - second.x, 2 * first.y - second.y)
+            if max(leg.distance(first), leg.distance(second), center.distance(predicted)) <= .1 * small:
+                tips[i][end].append(mid)
+    extensions = {}
+    for i, ends in tips.items():
+        members = [*ends[0], *routes[i]["ordered_module_ids"], *ends[-1]]
+        if max(map(len, ends.values())) == 1 and len(members) == len(set(members)) == targets[i]:
+            extensions[i] = members
+    return extensions
+
+
 def build_manifest(prepared, glyph_map):
     issues, linked, modules, source_regions = [], [], [], []
     labels, routes = [], []
@@ -758,12 +818,16 @@ def build_manifest(prepared, glyph_map):
             add_raster_manifest_rows(region, glyph_map, labels, routes, issues)
             continue
         matched = associate_labels(region, glyph_map, issues)
+        extended = _terminal_members(region, matched)
         for i, route in enumerate(region["routes"]):
             chosen = matched.get(i, [])
             label = chosen[0] if len(chosen) == 1 else None
             if label is None:
                 issues.append({"description": "A PDF cable has no uniquely matched string label.", "reason": "missing_label",
                                "source_ref": route["source_ref"], "candidate_labels": chosen})
+            if i in extended:
+                route = {**route, "ordered_module_ids": extended[i],
+                         "terminal_module_ids": [mid for mid in extended[i] if mid not in route["ordered_module_ids"]]}
             linked.append((route, label))
 
     names = Counter(label["parsed_id"] for _, label in linked if label is not None)
@@ -839,6 +903,9 @@ def build_manifest(prepared, glyph_map):
         else:
             match = reading.get("match_evidence") if reading is not None else None
             evidence = [f"PDF page {page}, cable sequences {seqnos} and ordered interior crossings."]
+            if path.get("terminal_module_ids"):
+                evidence.append("Terminal strokes enter the next aligned cells at the measured row spacing "
+                                "and complete the independently matched label count.")
             if match:
                 if match["method"] == "unique_bbox_declared_count":
                     evidence.append("Only one cable was near the label bounds and matched the printed module count.")
