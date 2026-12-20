@@ -285,7 +285,7 @@ def _original_observations(plan, cache):
             else:
                 build = lambda: _observe(path, [unit])[uid]
             observed[uid] = cache.compute("validation.original_paths", deps, build,
-                                          version=24 if ref.get("layout") else 31)
+                                          version=24 if ref.get("layout") else 32)
     return observed
 
 

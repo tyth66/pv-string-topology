@@ -54,6 +54,32 @@ def test_table_grid_is_not_an_omitted_wiring_diagram(tmp_path):
     assert any(p["outlines"][0][1] == 95 and "auxiliary" not in p for p in paths)
 
 
+@pytest.mark.parametrize("case", ["occupied", "one_row", "unsegmented", "shifted", "empty_column"])
+def test_stroked_schedule_requires_segmented_rules_and_multiple_rows_in_every_column(tmp_path, case):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=180, height=220)
+        for x in (20, 50, 80):
+            page.draw_rect((x, 20, x + 30, 170))
+            for y in (26, 50, 80, 110, 140):
+                if case == "unsegmented" and y == 80:
+                    continue
+                station = y + (2 if case == "shifted" and x == 50 else 0)
+                page.draw_line((x, station), (x + 30, station))
+            if case == "empty_column" and x == 50:
+                continue
+            for y in (35, 60 if case != "one_row" else 42):
+                page.draw_polyline([(x + 5 + k * .5, y + k % 2 * 4) for k in range(12)])
+        if case == "unsegmented":
+            page.draw_line((20, 80), (110, 80))
+        doc.save(tmp_path / "grid.pdf")
+    unit = dict(unit_id="P1", source_ref=dict(page=1))
+    paths = _observe(tmp_path / "grid.pdf", [unit])["P1"]["paths"]
+    rules = [p for p in paths if p["bbox"][1] == 80]
+    if case != "shifted":
+        assert rules
+    assert any(p.get("auxiliary", {}).get("kind") == "table_grid" for p in rules) == (case == "occupied")
+
+
 @pytest.mark.parametrize("case", ["reference", "wiring", "partial", "label"])
 def test_local_exclusion_never_hides_a_real_string(tmp_path, monkeypatch, case):
     from pv_topology.tools import reverse

@@ -14,7 +14,7 @@ def _cell_marks(bounds, marks):
     short = min(w, h)
     ratio = max(w, h) / short
     frames, hatch, bars = [], {True: [], False: []}, []
-    dividers, glyphs = [], []
+    dividers, glyphs, stroked, rules = [], [], [], []
     lips, posts, holes = [], [], []
     for mark in marks:
         a, b, c, d = mark["bbox_pt"]
@@ -28,6 +28,8 @@ def _cell_marks(bounds, marks):
                 bars.append(seq)
         if mark["type"] != "s":
             continue
+        if inside and h >= 3 * w and len(items) >= 8 and 0 < dx < .3 * w and 0 < dy < .3 * w:
+            stroked.append(mark)
         if items[0][0] in ("qu", "re") and len(items) == 1:
             offsets = (a - x, b - y, u - c, v - d)
             if max(map(abs, offsets)) <= 0.01:
@@ -49,8 +51,11 @@ def _cell_marks(bounds, marks):
             posts.append(seq)
         if not inside:
             continue
-        if dy == 0 and dx >= 0.95 * w and y + 0.05 * h < b < v - 0.05 * h:
-            dividers.append(mark)
+        if dy == 0 and dx >= 0.95 * w:
+            if y + 0.05 * h < b < v - 0.05 * h:
+                dividers.append(mark)
+            if abs(a - x) <= .01 and abs(c - u) <= .01 and y + .01 < b < v - .01:
+                rules.append(mark)
         if 0 < 0.8 * dx <= dy <= 1.2 * dx:
             _, p, q = items[0]
             hatch[(p[0] - q[0]) * (p[1] - q[1]) > 0].append(seq)
@@ -61,6 +66,8 @@ def _cell_marks(bounds, marks):
         result["solid_bar"] = bars
     if dividers:
         result["rules"] = dividers, glyphs
+    if stroked and len(rules) >= 4:
+        result["stroked_grid"] = rules, stroked
     if ratio < 1.2 and frames and lips and posts:
         result["support_bracket"] = [frames[0][0], lips[0], posts[0]]
     if sum(t < 0.3 for _, t in holes) >= 2 and sum(t > 0.7 for _, t in holes) >= 2:
@@ -173,6 +180,39 @@ def _ruled_cells(bounds, cells, marks):
         return "caption_box", ids
 
 
+def _stroked_grid(route, cells):
+    """Require shared full-width row boundaries and small strokes inside distinct occupied rows."""
+    bounds = route["bbox"]
+    if bounds[1] != bounds[3]:
+        return
+    vertices = {round(x, 2) for x, _ in route["axis"]}
+    if any(x not in vertices or u not in vertices for x, _, u, _ in route["outlines"]):
+        return
+    columns = [cell["stroked_grid"] for cell in cells]
+    shared = set.intersection(*({p["bbox_pt"][1] for p in lines} for lines, _ in columns))
+    if bounds[1] not in shared or len(shared) < 4:
+        return
+    levels = sorted(shared)
+    ids, colors = [], set()
+    for lines, marks in columns:
+        occupied = {}
+        for mark in marks:
+            _, top, _, bottom = mark["bbox_pt"]
+            for a, b in zip(levels, levels[1:]):
+                if a < top < bottom < b:
+                    occupied[a] = mark["seqno"]
+                    break
+        if len(occupied) < 2:
+            return
+        ids.extend(list(occupied.values())[:2])
+        for mark in lines:
+            if mark["bbox_pt"][1] in shared:
+                colors.add(mark["stroke"])
+                ids.append(mark["seqno"])
+    if len(colors) == 1:
+        return "table_grid", ids
+
+
 def mark_auxiliary(routes, original, drawings, rail_pairs):
     """Annotate candidates without dropping paths or consulting extraction choices."""
     marks = original["paths"]
@@ -243,7 +283,11 @@ def mark_auxiliary(routes, original, drawings, rail_pairs):
         for kind in cells[0]:
             if not all(kind in c for c in cells):
                 continue
-            if kind == "rules":
+            if kind == "stroked_grid":
+                if not (proof := _stroked_grid(route, cells)):
+                    continue
+                kind, seqnos = proof
+            elif kind == "rules":
                 if not touching(row) or not (proof := _ruled_cells(bounds, cells, marks_at_line)):
                     continue
                 kind, seqnos = proof
