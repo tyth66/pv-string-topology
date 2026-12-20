@@ -6,7 +6,7 @@ from math import dist
 from pathlib import Path
 
 from shapely import STRtree
-from shapely.geometry import LineString, Polygon, box
+from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import polygonize
 
 from pv_topology.contracts.drawing import module_polygon
@@ -33,15 +33,43 @@ from .original_text import cad_text, check_access, check_label, pdf_text
 from .reference_views import registered_captions, repeated_wiring
 
 
-def _chains(groups):
+def _chains(groups, *, joints=None):
     for segments in groups.values():
-        for points, indices in endpoint_chains([ends for ends, _ in segments], 0):
+        ends = [(path[0], path[-1]) for path, _ in segments]
+        for points, indices in endpoint_chains(ends, 0):
             widths = [segments[i][1] for i in indices]
+            if points and joints is not None:
+                points = (join_strips([segments[i][0] for i in indices], 0)
+                          if all(p in joints for p in points[1:-1]) else None)
+                if points and not LineString(points).is_simple:
+                    points = None
             if points and max(widths) <= 1.3 * min(widths):
                 yield LineString(points)
             else:
                 for i in indices:
                     yield LineString(segments[i][0])
+
+
+def _polyline_joints(turns, strokes, rectangles):
+    """Require one shared terminal cell with no third stroke at the junction."""
+    opposite = defaultdict(list)
+    for group in turns.values():
+        for path, _ in group:
+            opposite[path[0]].append(path[-1])
+            opposite[path[-1]].append(path[0])
+    shared = {pt for pt, ends in opposite.items() if len(ends) == 2}
+    shared.difference_update(pt for group in strokes.values() for pair, _ in group for pt in pair)
+    if not shared:
+        return set()
+    cells = STRtree([box(*rect) for rect in set(rectangles)])
+    joints = set()
+    for point in shared:
+        # A roof or sheet border can enclose both arms as well as the cell.
+        ends = [Point(pt) for pt in opposite[point]]
+        candidates = cells.query(Point(point), predicate="within")
+        if sum(all(not cells.geometries[i].covers(end) for end in ends) for i in candidates) == 1:
+            joints.add(point)
+    return joints
 
 
 def _filled_chains(segments):
@@ -108,7 +136,7 @@ def _pdf_shapes(page, paths, *, bands=None, symbol_ink=()):
 
     matrix = page.rotation_matrix
     borders = defaultdict(set)
-    axes = defaultdict(list)
+    axes, turns = defaultdict(list), defaultdict(list)
     footprints, fills = {}, defaultdict(list)
     strips = list(triangle_strips(paths, footprints=footprints))
     layers = {mark["seqno"]: mark["layer"] for mark in paths if mark["type"] == "f"}
@@ -161,6 +189,9 @@ def _pdf_shapes(page, paths, *, bands=None, symbol_ink=()):
         if points and not path["closePath"]:
             if len(points) == 2 and path["dashes"] in ("[] 0", None):
                 axes["stroke", path["color"]].append((points, path["width"]))
+            elif (points[0] != points[-1] and path["dashes"] in ("[] 0", None)
+                  and all(item[0] == "l" for item in path["items"])):
+                turns[path["color"], path["layer"]].append((points, path["width"]))
             else:
                 lines.append(LineString(points))
     lines.extend(_chains(axes))
@@ -173,7 +204,9 @@ def _pdf_shapes(page, paths, *, bands=None, symbol_ink=()):
             x0, y0, x1, y1 = face.bounds
             if module_size_like((x1 - x0, y1 - y0)) and Polygon(face.exterior).area >= .99 * (x1 - x0) * (y1 - y0):
                 rectangles.append(face.bounds)
-    return [r for r in rectangles if r not in excluded], lines
+    rectangles = [r for r in rectangles if r not in excluded]
+    lines.extend(_chains(turns, joints=_polyline_joints(turns, axes, rectangles)))
+    return rectangles, lines
 
 
 def _cad_paths(layout, *, bands=None):
@@ -285,7 +318,7 @@ def _original_observations(plan, cache):
             else:
                 build = lambda: _observe(path, [unit])[uid]
             observed[uid] = cache.compute("validation.original_paths", deps, build,
-                                          version=24 if ref.get("layout") else 32)
+                                          version=24 if ref.get("layout") else 34)
     return observed
 
 

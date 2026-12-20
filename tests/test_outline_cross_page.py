@@ -46,6 +46,42 @@ def test_segmented_turn_and_branch():
     assert len(list(_chains({"red": [legs[0], (legs[1][0], 2)]}))) == 2
 
 
+@pytest.mark.parametrize("variant", ["joined", "gap", "branch", "layer", "dashed", "width", "between_cells"])
+def test_reverse_joins_only_unambiguous_polyline_ends_and_preserves_bends(variant):
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.draw_rect((1, 1, 100, 60), width=.2)
+        for x, y in [(10, 10), (30, 10), (30, 30), (10, 30), (70, 10), (70, 30)]:
+            page.draw_rect((x, y, x + 10, y + 18), width=.25)
+        x = 8 if variant == "between_cells" else 15
+        page.draw_polyline([(x, 19), (35, 19), (35, 39), (15, 39)], width=.6)
+        page.draw_polyline([(15.1 if variant == "gap" else x, 19), (x, 5), (75, 5), (75, 39)],
+                           width=1.5 if variant == "width" else .6,
+                           dashes="[2 1] 0" if variant == "dashed" else None)
+        if variant == "branch":
+            page.draw_line((15, 19), (5, 19), width=.6)
+        drawings = page.get_drawings()
+        if variant == "layer":
+            drawings[-1]["layer"] = "Roof"
+        paths = _paths(*_pdf_shapes(page, drawings))
+        if variant == "joined":
+            path, = paths
+            assert len(path["outlines"]) == 6
+            assert len(path["axis"]) == 7
+        else:
+            assert all(len(path["outlines"]) < 6 for path in paths)
+
+
+def test_short_stroke_and_bent_glyph_do_not_make_a_two_cell_passage():
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        for y in (10, 30):
+            page.draw_rect((10, y, 20, y + 20), width=.25)
+        page.draw_line((15, 25), (15, 29), width=.5)
+        page.draw_polyline([(15, 29), (14.9, 32), (14.8, 36)], width=.5)
+        assert not _paths(*_pdf_shapes(page, page.get_drawings()))
+
+
 def test_component_holes_and_separate_strokes():
     with pymupdf.open() as doc:
         page = doc.new_page()
