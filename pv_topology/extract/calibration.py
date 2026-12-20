@@ -199,6 +199,42 @@ def _pdf_candidates(drawing, region):
             for module in modules[:2] for cable in cables[:2]]
 
 
+def exclude_hatched_openings(drawing, region, candidate, manifest):
+    """Offer a new measurement only when original counts independently explain every remaining module."""
+    marked = manifest["source"].get("candidates", {}).get("crosshatched_component_candidates")
+    if not marked or region.get("labels") or candidate["module"].get("exclude_outlines"):
+        return
+    excluded = {m["module_id"] for m in marked}
+    printed = {label["string_id"]: label["count_claims"][0]["count"] for label in manifest["labels"]
+               if len(label.get("count_claims", [])) == 1}
+    claimed = Counter()
+    for route in manifest["routes"]:
+        members = [mid for mid in route.get("ordered_module_ids", []) if mid not in excluded]
+        if not members or printed.get(route["string_id"]) != len(members):
+            return
+        claimed.update(members)
+    remaining = {m["module_id"] for m in manifest["inventory"]["modules"]} - excluded
+    if not remaining or claimed != Counter(remaining):
+        return
+
+    import pymupdf
+    from pv_topology.extract.pdf.hatched import hatched_symbols
+
+    with pymupdf.open(drawing) as document:
+        page = document[region["page"] - 1]
+        symbols = {tuple(s["frame_seqnos"]): s for s in hatched_symbols(page.get_drawings(), page.rotation_matrix)}
+    exclusions = []
+    for mark in marked:
+        ref = mark["source_ref"]
+        symbol = symbols.get(tuple(ref["seqnos"]))
+        if not symbol:
+            return
+        exclusions.append({"seqnos": ref["seqnos"], "source_ref": {**ref, "seqnos": symbol["seqnos"]},
+                           "reason": "Nested crosshatched opening. All remaining members match printed string counts."})
+    return {**candidate, "module": {**candidate["module"], "exclude_outlines": exclusions},
+            "outline_count": len(remaining)}
+
+
 def _pdf_modules(paths, bounds):
     sizes = Counter()
     opposite_sides = {}

@@ -9,6 +9,7 @@ from shapely.ops import polygonize
 
 from pv_topology.contracts.drawing import module_polygon
 from pv_topology.extract.linework_chains import endpoint_chains
+from pv_topology.extract.pdf.hatched import hatched_symbols
 from pv_topology.extract.pdf.inverter_symbols import inverter_symbols
 from pv_topology.extract.pdf.linework import join_strips, ribbon_axes, triangle_strips
 from pv_topology.extract.discovery import cad_rectangles, module_size_like
@@ -22,7 +23,7 @@ from .cad_details import detail_marks
 from .cad_devices import cad_inverters, observe_devices
 from .cad_paths import cad_auxiliary_locations, mark_cad_paths
 from .cross_page import check_cross_page, printed_rows
-from .line_outlines import annotation_leader, hatched_symbols, outlined_bands
+from .line_outlines import annotation_leader, outlined_bands
 from .system_links import note_devices, pdf_devices, symbol_devices
 from .path_geometry import adjacent_labels, label_binding, local_sequences
 from .original_text import cad_text, check_access, check_label, pdf_text

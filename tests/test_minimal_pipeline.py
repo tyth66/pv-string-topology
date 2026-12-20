@@ -487,6 +487,39 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(configured["pending_units"], [])
         self.assertEqual(configured["region_results"]["P2-R1"]["modules"], 2)
 
+    def test_crosshatched_opening_exclusion_needs_both_geometry_and_printed_count(self):
+        for name, opening, printed, accepted in (("match", True, 2, True), ("count", True, 3, False),
+                                                 ("shape", False, 2, False)):
+            with self.subTest(name=name), pymupdf.open() as doc:
+                page = doc.new_page(width=140, height=90)
+                for x in (32, 60, 90, 90):
+                    page.draw_rect((x, 40, x + 20, 50), color=(.4, .4, .4), width=.4)
+                for x in range(91, 109):
+                    page.draw_line((x, 42), (x + 1, 43))
+                    page.draw_line((x, 46), (x + 1, 45))
+                page.draw_rect((90.25, 40.25, 109.75, 49.75))
+                if opening:
+                    page.draw_rect((92, 42, 98, 48), fill=(1, 1, 1))
+                page.draw_line((25, 45), (115, 45), color=(0, .5, 0), width=.65)
+                page.insert_text((34, 41), f"Q1-01({printed})", fontsize=8)
+                doc.save(self.root / f"{name}.pdf")
+                task = tools.discover(self.store, f"{name}.pdf")["task_id"]
+                view_and_classify(self.store, task, {"P1": {"roles": ["wiring"], "decision": "extract"}})
+                result = tools.extract(self.store, task)
+                region = result["region_results"]["P1-R1"]
+                if not accepted:
+                    self.assertEqual(region["status"], "needs_correction")
+                    self.assertEqual(len(region["outline_review"]), 1)
+                    continue
+                self.assertEqual(region["status"], "done")
+                self.assertEqual(region["modules"], 2)
+                excluded, = region["parameters"]["module"]["exclude_outlines"]
+                self.assertEqual(len(excluded["seqnos"]), 2)
+                self.assertEqual(excluded["source_ref"]["bbox"], [90, 40, 110, 50])
+                manifest = self.store.read_artifact(task, "manifest")
+                self.assertEqual(len(manifest["routes"][0]["ordered_module_ids"]), 2)
+                self.assertTrue(tools.extract(self.store, task)["region_results"]["P1-R1"]["reused"])
+
     def test_marked_outline_stays_out_of_totals_until_reviewed(self):
         wiring_pdf(self.root / "source.pdf")
         with pymupdf.open(self.root / "source.pdf") as document:

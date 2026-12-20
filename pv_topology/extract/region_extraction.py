@@ -503,6 +503,9 @@ def _select(drawing, region, settings, directory, *, drawing_digest=None, prepar
             except (ValueError, KeyError, TypeError) as error:
                 trial["error"] = str(error)
                 continue
+            if not options and drawing.suffix.lower() == ".pdf":
+                if refined := calibration.exclude_hatched_openings(drawing, region, candidate, manifest):
+                    choices.append(refined)
             score = calibration.score(manifest, candidate.get("outline_count"))
             trial.update(score=score, modules=len(manifest["inventory"]["modules"]), routes=len(manifest["routes"]),
                          issues=len(manifest["unresolved"]))
@@ -587,7 +590,7 @@ def region_settings(drawing, region, config, digest, *, drawing_digest=None):
     if region["role"] == "access" and "page" not in region:
         cache_scope = "access-table-source-v5"
     elif region["role"] == "wiring":
-        cache_scope = ("pdf-regional-calibration-v12" if drawing.suffix.lower() == ".pdf"
+        cache_scope = ("pdf-regional-calibration-v13" if drawing.suffix.lower() == ".pdf"
                        else "cad-regional-calibration-v9")
     else:
         cache_scope = "pdf-access-table-v9"
