@@ -27,7 +27,7 @@ from .cad_paths import cad_auxiliary_locations, mark_cad_paths
 from .cross_page import check_cross_page, printed_rows
 from .line_outlines import annotation_leader, outlined_bands, structural_lines
 from .system_links import note_devices, pdf_devices, symbol_devices
-from .path_geometry import adjacent_labels, label_binding, local_sequences
+from .path_geometry import adjacent_labels, label_binding, local_sequences, repeated_caption
 from .original_text import cad_text, check_access, check_label, pdf_text
 
 
@@ -480,6 +480,8 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
     auxiliary, excluded_paths = {}, 0
     paths_by_members = defaultdict(dict)
     cad_passages = defaultdict(list)
+    view_pairs = topology["source"].get("unit_merge", {}).get("view_matches", [])
+    passages = defaultdict(list)
     member_views = defaultdict(set)
     paths_at = defaultdict(list)
     label_checks = Counter()
@@ -536,6 +538,8 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
             ref = {**unit["source_ref"], "unit_id": uid, "bbox": bounds,
                    "coordinate_frame": "pdf_display_pt" if unit["kind"] == "page" else "drawing_xy"}
             group = frozenset(sequence)
+            if view_pairs and unit["kind"] == "page":
+                passages[uid].append((route, group))
             centered = "string_legend" in observed[uid] or (
                 unit["kind"] == "layout" and any(
                     min(r[2] - r[0], r[3] - r[1]) > 100 for r in route["outlines"]))
@@ -581,7 +585,6 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
         outcomes = {}
     membership_counts = Counter()
     multi_view = Counter()
-    view_pairs = topology["source"].get("unit_merge", {}).get("view_matches", [])
     missing_edges = 0
     checked_edges = 0
     for string in topology["strings"]:
@@ -614,6 +617,7 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
         missing = edges - supported.keys()
         member_ids = frozenset(string["member_ids"])
         candidates = paths_by_members.get(member_ids, {})
+        measured_views = set()
         if view_pairs:
             by_region = {ref["region_id"]: ref for ref in string["source_refs"]
                          if ref.get("region_id") and ref.get("unit_id")}
@@ -633,6 +637,7 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
                                        description="Check the complete module set independently on both views."))
                 else:
                     multi_view["supported"] += 1
+                    measured_views.update(units)
         missing_edges += len(missing)
         if sid in ambiguous or string.get("missing_module_ids") or string.get("conflict_module_ids"):
             member_status = "ambiguous"
@@ -644,9 +649,15 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
         binding = "insufficient"
         if label and member_status == "supported":
             anchor = tuple(label["bbox"])
-            binding = label_binding({**label_ref, "bbox": list(anchor)}, member_ids,
-                                    label_paths[unit_id, anchor], candidates, sid, issues,
-                                    counted=bool(COUNTED_LABEL.fullmatch(label.get("text", ""))))
+            nearby = label_paths[unit_id, anchor]
+            if (not nearby and unit_id in measured_views
+                    and repeated_caption(label, member_ids, measured_views, observed, passages)):
+                binding = "supported"
+                multi_view["offset_captions"] += 1
+            else:
+                binding = label_binding({**label_ref, "bbox": list(anchor)}, member_ids,
+                                        nearby, candidates, sid, issues,
+                                        counted=bool(COUNTED_LABEL.fullmatch(label.get("text", ""))))
             if binding == "supported" and verified_labels is not None:
                 verified_labels.add(key)
         result = {"membership_reverse_status": member_status, "label_binding_status": binding}

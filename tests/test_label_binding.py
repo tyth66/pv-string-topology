@@ -93,3 +93,33 @@ def test_same_printed_text_cannot_verify_another_original_code(pair):
     assert report["membership_supported"] == 2
     assert report["label_bindings_supported"] == report["labels_review"] == 1
     assert issues[0]["type"] == "original_label_review"
+
+
+@pytest.mark.parametrize("case", ["same", "wrong_wire", "rival", "count", "mppt", "repeated", "absent", "far"])
+def test_offset_caption_requires_two_unique_original_views(case):
+    from pv_topology.tools.path_geometry import repeated_caption
+
+    label = dict(code="AB12-01", count=2, mppt="MPPT3", bbox=[20, 18, 40, 20])
+    copy = dict(label, bbox=[40, 36, 80, 40])
+    copies = [copy]
+    group = frozenset(("m1", "m2"))
+    rival = frozenset(("m3", "m4"))
+    route = dict(axis=[[15, 31], [45, 31]], outlines=[[10, 21, 20, 41], [40, 21, 50, 41]])
+    detail = dict(axis=[[30, 62], [90, 62]], outlines=[[20, 42, 40, 82], [80, 42, 100, 82]])
+    passages = {"a": [(route, group)], "b": [(detail, group)]}
+    if case in ("rival", "wrong_wire"):
+        y = 64 if case == "rival" else 45
+        passages["b"].append((dict(detail, axis=[[30, y], [90, y]]), rival))
+    elif case == "count":
+        copy["count"] = 4
+    elif case == "mppt":
+        copy["mppt"] = "MPPT4"
+    elif case == "repeated":
+        copies.append(copy)
+    elif case == "absent":
+        copies.clear()
+    elif case == "far":
+        copy["bbox"] = [40, 28, 80, 32]
+    observed = {"a": dict(labels=[label]), "b": dict(labels=copies)}
+    assert repeated_caption(label, group, {"a", "b"}, observed, passages) is (case == "same")
+    assert not repeated_caption(label, group, {"a"}, observed, passages)

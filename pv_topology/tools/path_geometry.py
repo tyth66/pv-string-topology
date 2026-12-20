@@ -137,6 +137,28 @@ def adjacent_labels(route, labels, *, use_center=False):
             yield label.bounds, axis.distance(anchor), short
 
 
+def repeated_caption(label, member_ids, units, observed, passages):
+    """Verify a caption outside the array against the same complete cable in two measured views."""
+    if label["count"] != len(member_ids) or not label.get("mppt") or len(units) < 2:
+        return False
+    for uid in units:
+        copies = [item for item in observed[uid]["labels"] if item["code"] == label["code"]]
+        if len(copies) != 1 or any(copies[0].get(k) != label[k] for k in ("count", "mppt")):
+            return False
+        caption = box(*copies[0]["bbox"])
+        distances = {}
+        for route, group in passages[uid]:
+            distance = LineString(route["axis"]).distance(caption)
+            if group not in distances or distance < distances[group][0]:
+                x, y, u, v = route["outlines"][0]
+                distances[group] = distance, min(u - x, v - y)
+        distance, short = distances[member_ids]
+        if distance > 1.25 * short or any(
+                d <= distance + short / 4 for key, (d, _) in distances.items() if key != member_ids):
+            return False
+    return True
+
+
 def label_binding(label_ref, member_ids, nearby, expected, sid, issues, *, counted):
     """Compare the claimed members with the distinct source paths beside a printed label."""
     ranked = sorted(nearby.items(), key=lambda item: item[1][0])
