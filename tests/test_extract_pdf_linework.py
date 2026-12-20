@@ -102,6 +102,39 @@ class PdfLineworkTests(unittest.TestCase):
         issue, = result["unresolved"]
         self.assertEqual(issue["bbox_pt"], [10.0, 9.5, 20.0, 10.5])
 
+    def test_closed_ribbon_rectangle_isolated_before_attached_wire_is_joined(self):
+        corners = [(10, 10), (24, 10.03), (24, 20.03), (10, 20), (10, 10)]
+        frame = path(1, "fs", sum((strip(a, b) for a, b in zip(corners, corners[1:])), []))
+        wire = path(2, "fs", strip((24, 10.03), (49, 10.03)))
+        open_turn = path(3, "fs", strip((10, 31), (24, 31)) + strip((24, 31), (24, 40))
+                         + strip((24, 40), (10, 40)) + strip((10, 40), (10, 33)))
+        result = recover([frame, wire, open_turn], "filled-stroked-ribbons", ribbon_join_tolerance=.25)
+        self.assertEqual(result["closed_rectangles"][0]["seqnos"], [1])
+        self.assertCountEqual([r["seqnos"] for r in result["candidates"]], [[2], [3]])
+        self.assertFalse(result["unresolved"])
+
+    def test_stroked_sheet_frame_and_local_branch_in_shared_drawing_command(self):
+        def stroke(seq, points):
+            return dict(path(seq, "s", [["l", a, b] for a, b in points]), stroke=[0, 0, 0], width_pt=1)
+
+        corners = [(2, 2), (58, 2), (58, 58), (2, 58), (2, 2)]
+        paths = [stroke(i, [(a, b)]) for i, (a, b) in enumerate(zip(corners, corners[1:]), 1)]
+        paths.extend([stroke(5, [((10, 8), (20, 8)), ((45, 47), (55, 47))]),
+                      stroke(6, [((20, 8), (30, 8))]), stroke(7, [((20, 8), (20, 16))])])
+        page = {"page": 1, "display_bbox_pt": [0, 0, 60, 60], "paths": paths}
+        args = Namespace(bounds=[0, 0, 60, 60], encoding="stroked-polylines", stroke=[[0, 0, 0]],
+                         width_range=[.8, 1.2], min_span=3, join_tolerance=.3)
+        result = extract({"source": {}, "pages": [page], "coordinate_frame": "pdf_display_pt"}, args)
+        self.assertEqual(result["drawing_frames"][0]["seqnos"], [1, 2, 3, 4])
+        issue, = result["unresolved"]
+        self.assertEqual(issue["bbox_pt"], [10, 8, 30, 16])
+        self.assertEqual(issue["path_items"][0], {"seqno": 5, "start": 0, "stop": 1})
+        self.assertEqual(result["candidates"][0]["points_pt"], [(45, 47), (55, 47)])
+        paths.append(stroke(8, [((58, 2), (41, 15))]))
+        changed = extract({"source": {}, "pages": [page], "coordinate_frame": "pdf_display_pt"}, args)
+        self.assertFalse(changed.get("drawing_frames"))
+        self.assertIn([1, 2, 3, 4, 8], [i["seqnos"] for i in changed["unresolved"]])
+
     def prepared_return_leg(self, panel_boxes, points):
         paths = [{"seqno": i, "type": "s", "items": [["re", rect]], "bbox_pt": rect,
                   "stroke": [0, 0, 0], "fill": None} for i, rect in enumerate(panel_boxes, 1)]

@@ -434,6 +434,7 @@ def prepare_region(page, source, region, x_offset, atlas, glyph_tolerance, multi
         "offset_x_pt": x_offset, "page_height_pt": height, "calibration": region,
         "source_module_count": expected, "modules": modules, "routes": routes, "labels": labels,
         "drawing_frames": axes.get("drawing_frames", []),
+        "closed_rectangles": axes.get("closed_rectangles", []),
         "crosshatched_component_candidates": crosshatched_outlines(page["paths"], modules, outlines, small),
         "boundary_label_candidates": boundary_label_candidates(page, region, labels),
         "inverter_symbols": [s for s in symbols if box(*bounds).covers(box(*s["symbol_ref"]["bbox"]))],

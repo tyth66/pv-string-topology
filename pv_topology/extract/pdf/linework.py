@@ -8,7 +8,7 @@ from math import dist, isfinite
 from pathlib import Path
 import sys
 
-from shapely.geometry import LineString, MultiPoint, Polygon
+from shapely.geometry import LineString, MultiLineString, MultiPoint, Polygon, box
 
 from pv_topology.extract.sources import inspect_pdf, source_info
 from pv_topology.extract.linework_chains import endpoint_chains
@@ -179,8 +179,12 @@ def ribbon_paths(paths, args):
         if not axes or not all(args.width_range[0] <= width <= args.width_range[1] for _, width in axes):
             continue
         points = join_strips([ends for ends, _ in axes], args.join_tolerance)
-        if points is None or not LineString(points).is_simple:
+        line = LineString(points) if points else None
+        if line is None or not line.is_simple:
             yield path["fill"], [path["seqno"]], points, "ribbon_seam"
+        elif (len(axes) == 4 and line.is_ring
+              and line.hausdorff_distance(box(*line.bounds).boundary) <= min(width for _, width in axes) / 4):
+            yield path["fill"], [path["seqno"]], points, "closed_rectangle"
         else:
             axis = tuple(tuple(round(value, 3) for value in point) for point in points)
             key = min(axis, axis[::-1])
@@ -313,7 +317,17 @@ def stroke_axes(page, args):
     x0, y0, x1, y1 = args.bounds
     palette = [tuple(color) for color in args.stroke]
     groups = defaultdict(dict)
-    candidates, unresolved = [], []
+    candidates, unresolved, frames, rectangles = [], [], [], []
+
+    def record_rectangle(geometry, item):
+        a, b, c, d = geometry.bounds
+        if a == c or b == d or not geometry.equals(box(a, b, c, d).boundary):
+            return False
+        sheet = page.get("display_bbox_pt")
+        outer = sheet and c - a >= .9 * (sheet[2] - sheet[0]) and d - b >= .9 * (sheet[3] - sheet[1])
+        (frames if outer else rectangles).append({**item, "bbox_pt": [a, b, c, d]})
+        return True
+
     for path in page["paths"]:
         color, width = tuple(path.get("stroke") or ()), path["width_pt"]
         if not color_in(color, palette) or not args.width_range[0] <= width <= args.width_range[1]:
@@ -329,6 +343,8 @@ def stroke_axes(page, args):
                 continue
             line = LineString(points)
             if line.is_ring or not line.is_simple:
+                if record_rectangle(line, item):
+                    continue
                 unresolved.append({**item, "reason": "closed_or_self_intersecting_stroke", "bbox_pt": [a, b, c, d]})
                 continue
             axis = tuple(tuple(round(value, 3) for value in point) for point in points)
@@ -345,16 +361,21 @@ def stroke_axes(page, args):
             if points and LineString(points).is_simple:
                 candidates.append({**item, "points_pt": points})
             else:
+                geometry = MultiLineString([paths[i][0] for i in indices])
+                if record_rectangle(geometry, item):
+                    continue
                 unresolved.append({**item, "reason": "ambiguous_stroke_connection",
-                                   "bbox_pt": _seqno_bbox(page["paths"], item["seqnos"])})
-    return candidates, unresolved
+                                   "bbox_pt": list(geometry.bounds)})
+    return candidates, unresolved, frames, rectangles
 
 
 def extract(data, args):
     page, = data["pages"]
     if args.encoding == "stroked-polylines":
-        candidates, unresolved = stroke_axes(page, args)
+        candidates, unresolved, frames, rectangles = stroke_axes(page, args)
         return {"source": data["source"], "coordinate_frame": data["coordinate_frame"],
+                **({"drawing_frames": frames} if frames else {}),
+                **({"closed_rectangles": rectangles} if rectangles else {}),
                 "page": page["page"], "bounds_pt": args.bounds, "encoding": args.encoding,
                 "width_range_pt": args.width_range, "min_span_pt": args.min_span,
                 "join_tolerance_pt": args.join_tolerance, "strokes": args.stroke,
@@ -385,10 +406,12 @@ def extract(data, args):
         paths.append({**path, "fill": tuple(path["fill"])})
 
     recover = triangle_paths if args.encoding == "filled-triangles" else ribbon_paths
-    candidates, unresolved = [], clipped
+    candidates, unresolved, rectangles = [], clipped, []
     for fill, seqnos, points, reason in recover(paths, args):
         item = {"page": page["page"], "seqnos": seqnos, "fill": fill}
-        if points is None or len(set(points)) < 2 or not LineString(points).is_simple:
+        if reason == "closed_rectangle":
+            rectangles.append({**item, "bbox_pt": list(LineString(points).bounds)})
+        elif points is None or len(set(points)) < 2 or not LineString(points).is_simple:
             unresolved.append({**item, "reason": reason if points is None else "self_intersection",
                                "bbox_pt": _seqno_bbox(paths, seqnos)})
         else:
@@ -396,6 +419,7 @@ def extract(data, args):
     return {
         "source": data["source"], "coordinate_frame": data["coordinate_frame"],
         **({"drawing_frames": frames} if frames else {}),
+        **({"closed_rectangles": rectangles} if rectangles else {}),
         "page": page["page"], "bounds_pt": args.bounds, "encoding": args.encoding,
         "width_range_pt": args.width_range, "min_span_pt": args.min_span,
         "join_tolerance_pt": args.join_tolerance, "fills": args.fill,
