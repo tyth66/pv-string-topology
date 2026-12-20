@@ -17,6 +17,7 @@ import pv_topology.extract.region_extraction as region_extraction
 import pv_topology.extract.sources as sources
 import pv_topology.tools as tools
 from pv_topology.extract.region_extraction import extract_region, fingerprint, region_settings
+from pv_topology.extract.semantics import DEFAULT_PROFILE
 from pv_topology.tools.regions import measured_region, run_regions, source_errors
 from pv_topology.tools.trials import selected_observations
 
@@ -111,6 +112,22 @@ def _explicit_access_region(source_ref):
     }
 
 
+@pytest.mark.parametrize("suffix,location", [("pdf", {"page": 1}), ("dxf", {"layout": "Model"})])
+def test_semantic_dependencies_cover_effective_rules_without_remeasuring_wires(tmp_path, suffix, location):
+    drawing = tmp_path / ("drawing." + suffix)
+    drawing.write_bytes(b"x")
+    access = dict(location, role="access", region_id="A")
+    wiring = dict(location, role="wiring", region_id="W")
+
+    def key(region, profile=None):
+        return region_settings(drawing, region, {"semantic_profile": profile}, "digest")[0]
+
+    assert key(access) == key(access, DEFAULT_PROFILE.as_dict())
+    assert key(access, {"headers": {"count": ["Panel Qty"]}}) != key(access)
+    assert key(wiring, {"headers": {"count": ["Panel Qty"]}}) == key(wiring)
+    assert key(wiring, DEFAULT_PROFILE.as_dict()) == key(wiring)
+
+
 def test_region_settings_use_current_keys_and_add_drawing_digest_when_distinct(tmp_path):
     cad = tmp_path / "model.dxf"
     cad.write_bytes(b"x")
@@ -135,13 +152,13 @@ def test_region_settings_use_current_keys_and_add_drawing_digest_when_distinct(t
     access_page_geometry = {key: value for key, value in access_page.items()
                             if key not in ("physical_id", "transform", "reason")}
     assert region_settings(pdf, access_page, {}, "digest")[0] == fingerprint(
-        ["digest", access_page_geometry, {}, "pdf-access-table-v9"])
+        ["digest", access_page_geometry, {"semantic_profile": DEFAULT_PROFILE.as_dict()}, "pdf-access-table-v9"])
 
     access_layout = {**cad_wiring, "role": "access"}
     access_layout_geometry = {key: value for key, value in access_layout.items()
                               if key not in ("physical_id", "transform", "reason")}
     assert region_settings(cad, access_layout, {}, "digest")[0] == fingerprint(
-        ["digest", access_layout_geometry, {}, "access-table-source-v5"])
+        ["digest", access_layout_geometry, {"semantic_profile": DEFAULT_PROFILE.as_dict()}, "access-table-source-v5"])
 
     converted = tmp_path / "converted.pdf"
     converted.write_bytes(b"first")

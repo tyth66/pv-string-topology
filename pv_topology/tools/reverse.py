@@ -14,6 +14,7 @@ from pv_topology.extract.pdf.inverter_symbols import inverter_symbols
 from pv_topology.extract.pdf.linework import join_strips, ribbon_axes, triangle_strips
 from pv_topology.extract.discovery import cad_rectangles, module_size_like
 from pv_topology.extract.glyph.recognition import COUNTED_LABEL, original_labels
+from pv_topology.extract.semantics import resolve_profile
 from pv_topology.extract.sources import load_dxf_document, pdf_page, source_info
 
 from .auxiliary_paths import auxiliary_locations, mark_auxiliary
@@ -194,8 +195,6 @@ def _paths(rectangles, lines):
 
 
 def _observe(path, units, semantics=None):
-    from pv_topology.extract.semantics import resolve_profile
-
     semantics = resolve_profile(semantics)
     found = {}
     if path.suffix.lower() == ".pdf":
@@ -230,21 +229,21 @@ def _observe(path, units, semantics=None):
 
 def _original_observations(plan, cache):
     semantics = plan.config.get("semantic_profile")
-    custom_semantics = semantics is not None
+    profile = resolve_profile(semantics).as_dict()
     observed = {}
     for source_id, source in plan.task["sources"].items():
         units = [u for u in plan.ledger["units"] if u["source_ref"]["source_id"] == source_id]
         path = Path(source["drawing"])
         if not cache or not cache.enabled:
-            observed.update(_observe(path, units, semantics) if custom_semantics else _observe(path, units))
+            observed.update(_observe(path, units, semantics) if semantics is not None else _observe(path, units))
             continue
         digest = source_info(path)["sha256"]
         for unit in units:
             uid = unit["unit_id"]
             ref = unit["source_ref"]
             deps = {"drawing": digest, "page": ref.get("page"), "layout": ref.get("layout"),
-                    "semantic_profile": semantics}
-            if custom_semantics:
+                    "semantic_profile": profile}
+            if semantics is not None:
                 build = lambda: _observe(path, [unit], semantics)[uid]
             else:
                 build = lambda: _observe(path, [unit])[uid]

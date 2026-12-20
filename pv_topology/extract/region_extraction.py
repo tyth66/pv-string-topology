@@ -17,6 +17,7 @@ from pv_topology.extract.cad.segmented import build_manifest as build_segmented_
 from pv_topology.extract.cad.strings import build_manifest as build_polyline_manifest
 from pv_topology.extract.pdf.strings import build_manifest as build_pdf_manifest
 from pv_topology.extract.pdf.strings import prepare as prepare_pdf
+from pv_topology.extract.semantics import resolve_profile
 from pv_topology.topology.compile import read_json, write_json
 from pv_topology.extract.access.region import read_region_access
 from pv_topology.workflow.glyph_evidence import (
@@ -145,10 +146,7 @@ def _pdf_prepare_config(region, options, config):
     settings = {**options, "page": region["page"], "region_id": region["region_id"],
                 "bounds_pt": region["bounds"], "labels": region.get("labels", [])}
     settings["skip_polarity"] = True
-    prepared = {**config["calibration"], "regions": [settings]}
-    if config.get("semantic_profile"):
-        prepared["semantic_profile"] = config["semantic_profile"]
-    return prepared
+    return {**config["calibration"], "regions": [settings]}
 
 
 def _pdf_preprocess_input(drawing_digest, prepare_config):
@@ -572,8 +570,8 @@ def _select(drawing, region, settings, directory, *, drawing_digest=None, prepar
 def region_settings(drawing, region, config, digest, *, drawing_digest=None):
     """Derive a shared cache identity for the same measurement in any workspace."""
     settings = {}
-    if config.get("semantic_profile"):
-        settings["semantic_profile"] = config["semantic_profile"]
+    if region["role"] == "access":
+        settings["semantic_profile"] = resolve_profile(config.get("semantic_profile")).as_dict()
     if region["role"] == "wiring":
         settings["options"] = config["parameters"][region["parameters"]] if region.get("parameters") else None
         if drawing.suffix.lower() == ".pdf":
@@ -782,7 +780,7 @@ def extract_region(directory, drawing, region, config, digest, document_cache=No
         region = {**region, "bounds": layout_bounds(drawing, region["layout"])}
     if region["role"] == "access":
         table = read_region_access(drawing, region, document_cache=document_cache,
-                                   semantics=config.get("semantic_profile"))
+                                   semantics=settings["semantic_profile"])
         if table["rows"] or table.get("terminal_inventory"):
             result = {"status": "done", "table": table}
         else:

@@ -5,6 +5,7 @@ import pytest
 
 from pv_topology.extract.region_extraction import extract_region, fingerprint, region_settings
 from pv_topology.extract.cad.strings import match_routes
+from pv_topology.extract.semantics import DEFAULT_PROFILE
 from pv_topology.topology.compile import compile_manifest
 from pv_topology.workflow.query import filter_topology, paged_strings, string_detail, string_records
 
@@ -258,12 +259,12 @@ def test_cad_wiring_cache_invalidates_old_unstructured_binding_only(tmp_path):
     access_geometry = {key: value for key, value in access_page.items()
                        if key not in ("physical_id", "transform", "reason")}
     assert region_settings(pdf, access_page, {}, "digest")[0] == fingerprint(
-        ["digest", access_geometry, {}, "pdf-access-table-v9"])
+        ["digest", access_geometry, {"semantic_profile": DEFAULT_PROFILE.as_dict()}, "pdf-access-table-v9"])
     access_layout = {**region, "role": "access"}
     access_layout_geometry = {key: value for key, value in access_layout.items()
                               if key not in ("physical_id", "transform", "reason")}
     assert region_settings(drawing, access_layout, {}, "digest")[0] == fingerprint(
-        ["digest", access_layout_geometry, {}, "access-table-source-v5"])
+        ["digest", access_layout_geometry, {"semantic_profile": DEFAULT_PROFILE.as_dict()}, "access-table-source-v5"])
 
 
 @pytest.mark.parametrize("version", [7, 9, 10, 11, 12])

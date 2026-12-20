@@ -219,6 +219,28 @@ def test_original_cache_rebuilds_only_damaged_page_and_changed_geometry(tmp_path
     assert incremental == reverse_check(plan, work)
 
 
+def test_original_observations_cache_keys_include_resolved_semantics(tmp_path):
+    from unittest.mock import patch
+
+    from pv_topology.extract.semantics import DEFAULT_PROFILE
+    from pv_topology.tools import reverse
+    from pv_topology.workspace.artifacts import ArtifactCache
+
+    store, task, _ = booklet(tmp_path, [("Q1-01", 3)])
+    tools.extract(store, task, wiring_config())
+    plan = tools.prepare_plan(store, task)
+    cache = ArtifactCache(store.task_directory(task))
+    with patch.object(reverse, "_observe", wraps=reverse._observe) as observe:
+        plan.config["semantic_profile"] = DEFAULT_PROFILE.as_dict()
+        reverse._original_observations(plan, cache)
+        assert not observe.called
+        plan.config["semantic_profile"] = {"string_patterns": [r"ABC\d+"]}
+        changed = reverse._original_observations(plan, cache)
+        assert observe.call_count == 1
+        assert changed == reverse._original_observations(plan, cache)
+        assert observe.call_count == 1
+
+
 def test_cached_path_matches_recheck_ownership_and_read_changed_drawing(tmp_path):
     from unittest.mock import patch
 
