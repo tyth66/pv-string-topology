@@ -7,8 +7,10 @@ from pathlib import Path
 from pv_topology.contracts.snapshot import StationSnapshot
 from pv_topology.contracts import ARTIFACT_PATHS as ROLES
 from pv_topology.extract.region_extraction import source_ref
+from pv_topology.extract.semantics import DEFAULT_PROFILE
 from pv_topology.topology.artifact_targets import artifact_addresses, artifact_key, bind_artifacts, value_digest
 from pv_topology.topology.revisions import apply_revisions, merge_changes, semantic_state
+from pv_topology.workflow import review as review_workflow
 from pv_topology.workflow.glyph_evidence import validate_glyph_chars
 from pv_topology.workflow.units import _safe_region_id, access_spec_error, plan_regions
 from pv_topology.workspace import TaskStore
@@ -31,6 +33,7 @@ class ExtractionPlan:
     revisions: list[dict] = field(default_factory=list)
     invalidations: list[dict] = field(default_factory=list)
     cache_root: Path | None = None
+    trial_observation_root: Path | None = field(default=None, kw_only=True, repr=False)
     inputs: dict = field(kw_only=True, repr=False)
     station: StationSnapshot | None = field(default=None, repr=False, compare=False)
 
@@ -187,13 +190,13 @@ def reconcile_revisions(plan, artifacts, region_records):
 
 
 def prepare_plan(store: TaskStore, task_id: str, config: dict | None = None, *,
-                 region_ids: set[str] | None = None) -> ExtractionPlan:
+                 region_ids: set[str] | None = None, excluded_repair_ids=None) -> ExtractionPlan:
     """Resolve effective settings and validate the requested regions without writing to the task."""
     with store.lock(task_id):
-        return _prepare_plan(store, task_id, config, region_ids)
+        return _prepare_plan(store, task_id, config, region_ids, excluded_repair_ids)
 
 
-def _prepare_plan(store, task_id, config, region_ids):
+def _prepare_plan(store, task_id, config, region_ids, excluded_repair_ids=None):
     directory = store.task_directory(task_id)
     task = store.read_task(task_id)
     settings_path = directory / "settings.json"
@@ -204,6 +207,9 @@ def _prepare_plan(store, task_id, config, region_ids):
     incoming_revisions = requested.get("revisions", [])
     config = {**previous, **deepcopy(requested)}
     config.pop("revisions", None)
+    if "semantic_profile" not in config and task.get("semantic_profile"):
+        if task["semantic_profile"] != DEFAULT_PROFILE.as_dict():
+            config["semantic_profile"] = deepcopy(task["semantic_profile"])
     inputs = store.station_inputs(task_id, task)
     if "delivery_schema" in config:
         raise ValueError("The station contract is fixed. Remove delivery_schema from extraction settings.")
@@ -240,7 +246,18 @@ def _prepare_plan(store, task_id, config, region_ids):
     corrections_path = directory / ROLES["corrections"]
     issues_doc = read_json(issues_path) if issues_path.exists() else None
     issues = issues_doc["issues"] if issues_doc is not None else []
-    changes = merge_changes(read_json(corrections_path)["corrections"], config.pop("corrections", []),
+    incoming_corrections = review_workflow.expand_review_group_corrections(
+        directory, ledger, config.pop("corrections", []), issues_doc or {"issues": []}, task_id=task_id)
+    stored_corrections = read_json(corrections_path)["corrections"]
+    if excluded_repair_ids:
+        excluded = set(excluded_repair_ids)
+        stored_corrections = [
+            item for item in stored_corrections
+            if not (isinstance(item, dict) and isinstance(item.get("auto_repair"), dict)
+                    and (item["auto_repair"].get("repair_id") in excluded
+                         or item["auto_repair"].get("combined_repair_id") in excluded))
+        ]
+    changes = merge_changes(stored_corrections, incoming_corrections,
                             issues, lambda item, issue: _validate_evidence(ledger, item, issue))
     history = previous.get("revision_history", [])
     if not isinstance(incoming_revisions, list) or not isinstance(history, list):

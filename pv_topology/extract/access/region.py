@@ -4,11 +4,13 @@ from collections import Counter, defaultdict
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 
 from pv_topology.extract.access.pdf_tables import access_rows as pdf_access_rows
 from pv_topology.extract.access.pdf_tables import explicit_access_rows
 from pv_topology.extract.access.pdf_tables import read_page_access
 from pv_topology.extract.access.pdf_tables import region_spec
+from pv_topology.extract.semantics import resolve_profile
 from pv_topology.contracts.strings import base_string_id as _base_string_id, match_key as _match_key
 
 
@@ -85,13 +87,13 @@ def _region_ref(region):
     return ref
 
 
-def _read_page_region(drawing, region):
+def _read_page_region(drawing, region, semantics=None):
     source_id, region_id = region.get("source_id"), region.get("region_id")
     if (region.get("access") or {}).get("rows") is not None:
         table = explicit_access_rows(region)
     else:
         spec = region_spec(region)
-        table = read_page_access(drawing, spec, source_id, region_id, region.get("bounds"))
+        table = read_page_access(drawing, spec, source_id, region_id, region.get("bounds"), semantics=semantics)
     rows = pdf_access_rows(table, source_id, region_id)
     inverters = [{"group_id": entry.get("group_id") or entry["inverter_id"],
                   "inverter_id": entry["inverter_id"],
@@ -128,7 +130,7 @@ def _table_bounds_review(table, region, source_id, region_id, layout, tolerance=
     }
 
 
-def _read_layout_region(drawing, region, document_cache=None):
+def _read_layout_region(drawing, region, document_cache=None, semantics=None):
     from ezdxf import recover
 
     from pv_topology.extract.access.dxf_tables import access_rows as layout_access_rows
@@ -147,7 +149,16 @@ def _read_layout_region(drawing, region, document_cache=None):
             document_cache[key] = document
     layout = document.layout(region["layout"])
     tables, issues = extract_tables(layout, table_layer, {table_layer, *text_layers}, tolerance,
-                                    region.get("bounds"))
+                                    region.get("bounds"), semantics=semantics)
+    # The heading must identify one inverter and a real grid of its own numbered strings.
+    frequency = Counter(t["group_id"] for t in tables)
+    for table in tables:
+        group = table["group_id"]
+        headings = table.get("column_headers", [])
+        if (frequency[group] == 1 and re.fullmatch(r"(?:\d+#?)?(?:NB|INV)\d+", group, re.I)
+                and {"组串编号", "MPPT"} <= set(headings)
+                and table.get("physical_row_count") and any(r["string_id"] for r in table["rows"])):
+            groups.setdefault(group, group)
     source_id, region_id = region.get("source_id"), region.get("region_id")
     table_bounds_review = [
         review for table in tables
@@ -161,11 +172,13 @@ def _read_layout_region(drawing, region, document_cache=None):
         inverter_id = groups.get(group)
         ref = {"source_id": source_id, "region_id": region_id, "layout": layout.name,
                "layer": table["header_layer"],
-               "coordinate_frame": "drawing_xy", "entity_handles": [table["header_handle"]]}
+               "coordinate_frame": "drawing_xy", "entity_handles": [table["header_handle"]],
+               "bbox": table["block_bbox"]}
         inverters.append({"group_id": group, "inverter_id": inverter_id, "source_ref": ref})
         if inverter_id:
             inventory.extend({"inverter_id": inverter_id, "mppt": cell["mppt"],
-                              "source_ref": {**ref, "layer": cell["layer"], "entity_handles": [cell["handle"]]}}
+                              "source_ref": {**ref, "layer": cell["layer"], "entity_handles": [cell["handle"]],
+                                             "bbox": cell["bbox"]}}
                              for cell in table.get("mppt_cells") or [])
     if not tables:
         issues.append({"description": f"Region {region_id or layout.name} has no supported access table."})
@@ -177,7 +190,7 @@ def _read_layout_region(drawing, region, document_cache=None):
     return body
 
 
-def read_region_access(drawing, region, document_cache=None):
+def read_region_access(drawing, region, document_cache=None, *, semantics=None):
     """Read one region's access table and return serializable rows and their cell sources."""
     drawing = Path(drawing)
     if "access" not in region:
@@ -186,10 +199,11 @@ def read_region_access(drawing, region, document_cache=None):
         raise ValueError("Region access must not name another document; pass that drawing as the source.")
     if "rows" in region["access"] and "page" not in region:
         raise ValueError("Explicit access rows are only supported on a PDF page.")
+    semantics = resolve_profile(semantics)
     if "page" in region:
-        body = _read_page_region(drawing, region)
+        body = _read_page_region(drawing, region, semantics)
     elif "layout" in region:
-        body = _read_layout_region(drawing, region, document_cache)
+        body = _read_layout_region(drawing, region, document_cache, semantics)
     else:
         raise ValueError("An access region needs page or layout.")
 
@@ -213,6 +227,8 @@ def read_region_access(drawing, region, document_cache=None):
         if occurrences[row["group_id"], stem(row)] > 1:
             location = ({key: row.get(key) for key in ("source_ref", "mppt", "terminal", "count")}
                         if explicit else row["source_ref"])
+            if "layout" in region:
+                location = {k: v for k, v in location.items() if k != "bbox"}
             row["row_id"] += f"-{sha256(json.dumps(location, sort_keys=True).encode()).hexdigest()[:16]}"
         if explicit:
             if row["row_id"] in row_ids:
@@ -359,12 +375,39 @@ def apply_region_access(manifest, tables):
                     **_multi_group_issue_fields(matched),
                     "source_ref": matched[0].get("source_ref")})
             continue
+        mismatch_fields = set()
+        for row in matched:
+            corrected = row.get("corrected") or {}
+            for field in row.get("access_column_mismatch") or []:
+                if field in FIELDS and field not in corrected:
+                    mismatch_fields.add(field)
+        if mismatch_fields:
+            refs = []
+            for row in matched:
+                for field in mismatch_fields:
+                    reference = row.get(f"{field}_source_ref") or row.get("source_ref")
+                    if reference and reference not in refs:
+                        refs.append(reference)
+            manifest["unresolved"].append({
+                "description": f"Access-table columns for {label['string_id']} contain values whose content does not match the column heading.",
+                "reason": "access_column_mismatch", "string_id": label["string_id"],
+                "mismatch_fields": sorted(mismatch_fields),
+                "source_refs": refs, **_multi_group_issue_fields(matched)})
         ids = {row["inverter_id"] for row in matched if row.get("inverter_id")}
         mppts = {row["mppt"] for row in matched if row.get("mppt")}
         terminals = {row["terminal"] for row in matched if row.get("terminal")}
+        if "inverter_id" in mismatch_fields:
+            ids = set()
+        if "mppt" in mismatch_fields:
+            mppts = set()
+        if "terminal" in mismatch_fields:
+            terminals = set()
         contested = any(len(values) > 1 for values in (ids, mppts, terminals))
         inferred_by_row = {id(row): _row_inferred_fields(row) for row in matched}
         for field, values in (("inverter_id", ids), ("mppt", mppts), ("terminal", terminals)):
+            if field in mismatch_fields:
+                _write(label, field, None, "unresolved", "access_column_mismatch")
+                continue
             original = _current(label, field)
             prior = label.get(f"{FIELDS[field]}_status") or (label.get("electrical_assignment") or {}).get("status")
             if original is not None and prior == "confirmed" and values and original not in values:

@@ -13,13 +13,13 @@ def cubic_points(start, control_a, control_b, end):
              for a, b, c, d in zip(start, control_a, control_b, end)] for t in (i / 12 for i in range(13))]
 
 
-def glyph_mask(path, *, allow_curves=False):
+def glyph_mask(path, *, allow_curves=False, scale=1):
     x0, y0, x1, y1 = path["bbox_pt"]
     def pixel(point):
-        return (round((point[0] - x0) / (x1 - x0) * 28) + 1,
-                round((point[1] - y0) / (y1 - y0) * 36) + 1)
+        return (round((point[0] - x0) / (x1 - x0) * 28 * scale) + scale,
+                round((point[1] - y0) / (y1 - y0) * 36 * scale) + scale)
 
-    mask = Image.new("1", (32, 40))
+    mask = Image.new("1", (32 * scale, 40 * scale))
     contour = []
 
     def paint(points):
@@ -53,6 +53,9 @@ def glyph_mask(path, *, allow_curves=False):
         else:
             return None
     paint(contour)
+    if scale > 1:
+        # Adjacent counters in small serif glyphs can merge when rounded directly to 32x40.
+        mask = mask.convert("L").resize((32, 40), Image.Resampling.BOX).point(lambda v: 255 if v >= 90 else 0, "1")
     return mask if mask.getbbox() else None
 
 
@@ -87,6 +90,48 @@ def outlined_text_runs(paths, config, bounds, fills):
             run.append(path)
         if len(run) > 1:
             yield run
+
+
+def short_dash_config(config):
+    return (config.get("style") == "dash" and config.get("prefix_glyphs", 3) == 3
+            and not config.get("suffix_glyphs") and not config.get("id_pattern")
+            and config.get("serial_glyphs", [1, 2]) == [1, 2])
+
+
+def _adjacent_ink(left, right, height):
+    a, b, c, d = left["bbox_pt"]
+    x, y, u, v = right["bbox_pt"]
+    return (left["type"] == right["type"] == "f" and left["fill"] == right["fill"]
+            and a < c and x < u and -.03 * height <= x - c <= .5 * height
+            and abs(b + d - y - v) <= .5 * height)
+
+
+def short_dash_run(paths, i):
+    """Read the entire span around a separator, including any extra prefix or suffix ink."""
+    dash = paths[i]
+    if i < 3 or i + 1 >= len(paths) or dash["type"] != "f" or len(dash["items"]) != 4:
+        return
+    x, y, u, v = dash["bbox_pt"]
+    if not 0 < 3 * (v - y) <= u - x:
+        return
+    _, top, _, bottom = paths[i - 1]["bbox_pt"]
+    height = bottom - top
+    if not .2 * height <= u - x <= height:
+        return
+    start, end = i - 3, i + 2
+    if end < len(paths) and _adjacent_ink(paths[end - 1], paths[end], height):
+        end += 1
+    if ((start and _adjacent_ink(paths[start - 1], paths[start], height))
+            or (end < len(paths) and _adjacent_ink(paths[end - 1], paths[end], height))):
+        return
+    run = paths[start:end]
+    if not all(_adjacent_ink(a, b, height) for a, b in zip(run, run[1:])):
+        return
+    for path in run:
+        a, b, c, d = path["bbox_pt"]
+        if path is not dash and not (.8 * height <= d - b <= 1.2 * height and c - a <= 1.3 * height):
+            return
+    return run
 
 
 def glyph_runs(paths, config, bounds, fills):
@@ -137,8 +182,59 @@ def glyph_runs(paths, config, bounds, fills):
                 if not neighbor(path, dash, False, anchor_fraction):
                     break
                 suffix.append(path)
-            yield [*before, dash, *after, *suffix]
+            run = [*before, dash, *after, *suffix]
+            if short_dash_config(config) and run != short_dash_run(paths, i):
+                break
+            yield run
             break
+
+
+def _fragment_slots(parts, fragment_gap):
+    slots = []
+    for path in parts:
+        a, b, c, d = path["bbox_pt"]
+        if not slots or a > slots[-1][2] + fragment_gap:
+            slots.append([a, b, c, d, [path]])
+        else:
+            old = slots[-1]
+            old[1:4] = min(b, old[1]), max(c, old[2]), max(d, old[3])
+            old[4].append(path)
+    return slots
+
+
+def _ink_lines(paths):
+    """Collect same-colour ink in drawing order before merging overlapping glyph fragments."""
+    parts = []
+    extent = None
+    for path in paths:
+        if path["type"] != "fs" and not (path["type"] == "f" and len(path["items"]) >= 4):
+            continue
+        a, b, c, d = path["bbox_pt"]
+        if a >= c or b >= d:
+            continue
+        if extent:
+            top, right, bottom = extent
+            height = max(bottom - top, d - b)
+            last = parts[-1]
+            if (path["fill"] != last["fill"] or path["seqno"] - last["seqno"] > 4
+                    or b > bottom + height / 4 or d < top - height / 4
+                    or a > right + .75 * height or c < right - height):
+                yield parts
+                parts = []
+        extent = (min(top, b), max(right, c), max(bottom, d)) if parts else (b, c, d)
+        parts.append(path)
+    if parts:
+        yield parts
+
+
+def counted_runs(paths):
+    # The shortest complete form, 1#AB1-1(1块), has eleven glyphs.
+    for parts in _ink_lines(paths):
+        if len(parts) < 11:
+            continue
+        slots = _fragment_slots(sorted(parts, key=lambda p: p["bbox_pt"][0]), .001)
+        if len(slots) >= 11 and any(c - a >= 3 * (d - b) for a, b, c, d, _ in slots):
+            yield slots
 
 
 def stroked_glyph_runs(paths, config, bounds):
@@ -168,15 +264,7 @@ def stroked_glyph_runs(paths, config, bounds):
     starts = [path["bbox_pt"][0] for path in strokes]
 
     def group(parts, dash_y):
-        slots = []
-        for path in parts:
-            a, b, c, d = path["bbox_pt"]
-            if not slots or a > slots[-1][2] + fragment_gap:
-                slots.append([a, b, c, d, [path]])
-            else:
-                old = slots[-1]
-                old[1:4] = min(b, old[1]), max(c, old[2]), max(d, old[3])
-                old[4].append(path)
+        slots = _fragment_slots(parts, fragment_gap)
         return [slot for slot in slots if min_height <= slot[3] - slot[1] <= max_height
                 and abs((slot[1] + slot[3]) / 2 - dash_y) <= baseline]
 
@@ -347,23 +435,30 @@ def record_glyph(path, page, atlas, tolerance, *, allow_curves=False):
     return classify_mask(mask, (x1 - x0) / (y1 - y0), page, location, atlas, tolerance, 0.25)
 
 
-def record_fragments(parts, page, atlas, tolerance):
-    if not parts:
-        return None
+def fragment_mask(parts, *, allow_curves=False):
     boxes = [p["bbox_pt"] for p in parts]
     ax, ay = min(b[0] for b in boxes), min(b[1] for b in boxes)
     bx, by = max(b[2] for b in boxes), max(b[3] for b in boxes)
     canvas = Image.new("1", (32, 40))
     for part in parts:
-        mask = glyph_mask(part)
+        mask = glyph_mask(part, allow_curves=allow_curves)
         if mask is None:
-            return None
+            return None, None
         x, y, u, v = part["bbox_pt"]
         left, top = round((x - ax) / (bx - ax) * 28), round((y - ay) / (by - ay) * 36)
         right, bottom = round((u - ax) / (bx - ax) * 28) + 1, round((v - ay) / (by - ay) * 36) + 1
         crop = mask.crop((1, 1, 30, 38)).resize((right - left, bottom - top))
         canvas.paste(crop, (left + 1, top + 1), crop)
-    return classify_mask(canvas, (bx - ax) / (by - ay), page, {"seqno": parts[0]["seqno"]}, atlas, tolerance, 0.22)
+    return canvas, (bx - ax) / (by - ay)
+
+
+def record_fragments(parts, page, atlas, tolerance):
+    if not parts:
+        return None
+    canvas, aspect = fragment_mask(parts)
+    if canvas is None:
+        return None
+    return classify_mask(canvas, aspect, page, {"seqno": parts[0]["seqno"]}, atlas, tolerance, 0.22)
 
 
 def classify_mask(mask, aspect, page, location, atlas, tolerance, aspect_slack):

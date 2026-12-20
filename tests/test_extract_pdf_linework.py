@@ -696,6 +696,9 @@ class PdfLineworkTests(unittest.TestCase):
                                   {"G01": "N", "G02": "0", "G03": "1", "G04": "-"})
         self.assertEqual([l["label_text"] for l in manifest["labels"]], ["N01-1", "N01-1"])
         self.assertEqual(len({l["string_id"] for l in manifest["labels"]}), 2)
+        self.assertTrue(all(l["original_string_id"] == "N01-1" for l in manifest["labels"]))
+        self.assertTrue(all(i["reason"] == "duplicate_label" and i["original_string_id"] == "N01-1"
+                            for i in manifest["unresolved"]))
         self.assertTrue(all(l["group_id"] is None for l in manifest["labels"]))
         self.assertEqual([r["ordered_module_ids"] for r in manifest["routes"]],
                          [["11-1", "11-2"], ["22-1", "22-2"]])

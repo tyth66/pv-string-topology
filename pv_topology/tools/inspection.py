@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 import json
 from pathlib import Path
 
-from pv_topology.contracts.geometry import as_bbox
+from pv_topology.contracts.geometry import as_bbox, bbox_iou
 from pv_topology.extract.calibration import candidates
 from pv_topology.extract.access.pdf_tables import (
     RASTER_ACCESS_FRACTION, native_access_search, raster_region_fraction,
@@ -235,8 +235,8 @@ def _pdf_access_calibration(unit, drawing, unit_id, bounds, offset, limit, fragm
     if parsed is None:
         descriptions = {
             "raster_region": "This PDF page crop is covered by an embedded raster image; use a non-overlay view for transcription.",
-            "no_native_text": "This PDF page crop contains no native text words; use view_unit for a raster inspection.",
-            "no_match": "No supported native PDF access-table rows matched this crop; check the title, headers and bounds.",
+            "no_native_text": "No native text or supported outline table was found in this crop. Inspect it with view_unit.",
+            "no_match": "No supported PDF access-table rows matched this crop; check the title, headers and bounds.",
         }
         by_type = {status: 1}
         records = [{
@@ -294,7 +294,7 @@ def _pdf_access_calibration(unit, drawing, unit_id, bounds, offset, limit, fragm
         "searched": {"titles": found["titles_searched"], "tolerances": found["tolerances_searched"]},
     }
     notes = [
-        "Rows are raw native-text observations, not verified electrical truth; duplicate and conflicting ids stay separate.",
+        "Rows are raw PDF observations, not verified electrical truth; duplicate and conflicting ids stay separate.",
         "unique_ids counts distinct parsed ids; single_row_ids and complete_ids describe raw 1:1 coverage.",
         "Paste access with bounds=source_ref.bbox into classification; after classification use read_trial(section='rows').",
     ]
@@ -310,19 +310,12 @@ def _pdf_access_calibration(unit, drawing, unit_id, bounds, offset, limit, fragm
     }
 
 
-def _bbox_iou(left: list[float], right: list[float]) -> float:
-    x0, y0 = max(left[0], right[0]), max(left[1], right[1])
-    x1, y1 = min(left[2], right[2]), min(left[3], right[3])
-    if x0 >= x1 or y0 >= y1:
-        return 0.0
-    inter = (x1 - x0) * (y1 - y0)
-    area = ((left[2] - left[0]) * (left[3] - left[1])
-            + (right[2] - right[0]) * (right[3] - right[1]) - inter)
-    return inter / area if area > 0 else 0.0
-
 def cad_frame_candidates(unit: dict) -> list[dict]:
     signals = unit.get("signals") or {}
     module_layer = signals.get("module_layer")
+    if signals.get("wiring_frames"):
+        originals = {frame["handle"]: frame for frame in signals["frame_candidates"]}
+        return [{**originals.get(frame.get("handle"), {}), **frame} for frame in signals["wiring_frames"]]
     frames = []
     for frame in signals.get("frame_candidates") or []:
         if not isinstance(frame, dict):
@@ -338,7 +331,7 @@ def cad_frame_candidates(unit: dict) -> list[dict]:
     eligible = [frame for frame in frames if frame["component_like"] >= max(20, peak * 0.5)]
     kept = []
     for frame in eligible:
-        if any(_bbox_iou(frame["bbox"], other["bbox"]) >= 0.95 for other in kept):
+        if any(bbox_iou(frame["bbox"], other["bbox"]) >= 0.95 for other in kept):
             continue
         kept.append(frame)
     kept.sort(key=lambda frame: -frame["component_like"])
@@ -347,7 +340,7 @@ def cad_frame_candidates(unit: dict) -> list[dict]:
 
 def calibrate_region(store: TaskStore, task_id: str, unit_id: str, bounds=None, mode=None,
                      offset=0, limit=50, fragment=0) -> dict:
-    """Measure wiring candidates or native PDF access-table parameters before classification."""
+    """Measure wiring candidates or PDF access-table parameters before classification."""
     with store.lock(task_id):
         unit, drawing = _original(store, task_id, unit_id)
         if mode == "pdf_access" and unit["kind"] != "page":

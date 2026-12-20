@@ -12,14 +12,16 @@ from shapely import LineString, Polygon, STRtree, box
 
 from pv_topology.extract.pdf.linework import cable_widths, ribbon_axes, triangle_strips
 from pv_topology.extract.pdf.strings import module_outlines, native_labels
+from pv_topology.extract.pdf.string_legend import COMPOUND_CODE, string_legend
+from pv_topology.extract.glyph.recognition import COUNTED_LABEL, counted_labels
 from pv_topology.extract.glyph.runs import fragmented_dash_candidates, fragmented_runs
 from pv_topology.extract.pdf.split_shapes import rectangle_outlines
 
 MODULE_MIN_SIDE_PT = 3.0
 MODULE_MAX_RATIO = 6.0
 NATIVE_LABEL_PATTERN = r"([A-Za-z0-9][A-Za-z0-9#_]*-\d+|(?=[A-Za-z0-9#_]*[A-Za-z])[A-Za-z0-9][A-Za-z0-9#_]*\d(?=\())(?:\((\d+)\))?"
-CAD_LABEL_PATTERN = r"(?P<group>[A-Za-z0-9]+)-[0-9]+(?:\([0-9]+\))?"
-CAD_LABEL_TEXT = re.compile(r"(?:[A-Za-z0-9]+-[0-9]+(?:\([0-9]+\))?|[Ss]\d+\(\d+\))")
+CAD_LABEL_PATTERN = r"(?P<group>[A-Za-z0-9]+)(?:-[0-9]+(?:\([0-9]+\))?|(?i:PV)[0-9]+)"
+CAD_LABEL_TEXT = re.compile(r"(?:[A-Za-z0-9]+-[0-9]+(?:\([0-9]+\))?|[Ss]\d+\(\d+\)|\d{2}(?i:PV)\d+)")
 CAD_LABEL_COUNT = re.compile(r"\(\d+\)$")
 PDF_MODES = ("pdf", "manual_pdf")
 CAD_MODES = ("cad_polyline", "cad_segmented")
@@ -170,18 +172,24 @@ def _pdf_candidates(drawing, region):
         edges = {seq for _, seqs, _ in outlines for seq in seqs}
         paths = [path for path in paths if path["seqno"] not in edges]
     cables = _pdf_cables(paths, bounds, modules[0]["short"], index)
-    native = native_labels(page["words"], {"id_pattern": NATIVE_LABEL_PATTERN}, None, box(*bounds), {})
+    legend = string_legend(page["words"])
+    native = native_labels(page["words"], {"id_pattern": COMPOUND_CODE.pattern if legend else NATIVE_LABEL_PATTERN},
+                           None, box(*bounds), {})
     anchors = [] if native else fragmented_dash_candidates(page["paths"], bounds, number)
+    counted = not native and not anchors and any(
+        _covers(bounds, label["bbox"]) for label in counted_labels(page["paths"]))
     if native and cables and cables[0]["encoding"] == "filled-stroked-ribbons":
         cables.insert(1, {**cables[0], "ribbon_join_tolerance": cables[0]["join_tolerance"]})
     return [{"module": _module_config(module), "cable": cable,
-             "label": _pdf_label(module["short"], not native and cable["encoding"] == "filled-stroked-ribbons", anchors),
+             "label": _pdf_label(module["short"], not native and cable["encoding"] == "filled-stroked-ribbons",
+                                 anchors, counted, legend),
              "outline_count": modules[0]["count"]}
             for module in modules[:2] for cable in cables[:2]]
 
 
 def _pdf_modules(paths, bounds):
     sizes = Counter()
+    opposite_sides = {}
     for path in paths:
         if path["type"] != "s" or len(path["items"]) != 1 or path["stroke"] is None:
             continue
@@ -199,7 +207,12 @@ def _pdf_modules(paths, bounds):
         short, long = edges[0], edges[2]
         if not _module_like(short, long):
             continue
-        sizes[tuple(path["stroke"]), round(short, 3), round(long, 3)] += 1
+        key = tuple(path["stroke"]), round(short, 3), round(long, 3)
+        sizes[key] += 1
+        # PDF quantization can move one end of a rotated side by a drawing unit.
+        other = opposite_sides.setdefault(key, [short, long])
+        if edges[1] - short <= .1 and edges[3] - long <= .1:
+            other[0], other[1] = max(other[0], edges[1]), max(other[1], edges[3])
     clusters = []
     for (color, short, long), count in sizes.most_common():
         match = next((entry for entry in clusters if entry["color"] == color
@@ -209,7 +222,9 @@ def _pdf_modules(paths, bounds):
             match = {"color": color, "short": short, "long": long, "count": 0, "spread": 0}
             clusters.append(match)
         match["count"] += count
-        match["spread"] = max(match["spread"], abs(short - match["short"]), abs(long - match["long"]))
+        a, b = opposite_sides[color, short, long]
+        match["spread"] = max(match["spread"], abs(short - match["short"]), abs(long - match["long"]),
+                              abs(a - match["short"]), abs(b - match["long"]))
     clusters.sort(key=lambda entry: -entry["count"])
     rectangles = Counter()
     for (left, top, right, bottom), _ in rectangle_outlines(paths, bounds):
@@ -315,15 +330,19 @@ def _pdf_cables(paths, bounds, module_span, index):
     return configs
 
 
-def _pdf_label(scale, outlined, anchors):
+def _pdf_label(scale, outlined, anchors, counted, legend=None):
     reach = max(12.0, round(scale, 3))
     if anchors:
         return {**_fragmented_label_config(anchors), "match_distance_pt": reach}
-    if outlined:
+    if outlined and not counted:
         return {"style": "dash", "dash_width_pt": [scale * .1, scale * .4], "dash_max_height_pt": scale * .08,
                 "glyph_height_pt": [scale * .2, scale * .45], "baseline_tolerance_pt": scale * .23,
                 "reach_pt": scale * 1.5, "match_distance_pt": reach, "match_margin_pt": reach * .2}
-    return {"style": "native_text", "id_pattern": NATIVE_LABEL_PATTERN,
+    if legend:
+        return {"style": "native_text", "id_pattern": COMPOUND_CODE.pattern, "max_words_per_label": 3,
+                "match_distance_pt": reach, "match_margin_pt": max(2.0, round(scale * .2, 3))}
+    return {"style": "counted_outlines" if counted else "native_text",
+            "id_pattern": COUNTED_LABEL.pattern if counted else NATIVE_LABEL_PATTERN,
             "match_distance_pt": reach, "match_margin_pt": max(2.0, round(scale * 0.2, 3))}
 
 
@@ -362,6 +381,13 @@ def _cad_candidates(drawing, region, mode):
                        "min_members": 1}
     if module_block is not None:
         segmented["module_block"] = module_block
+    if module_layer == wire_layer and not counted_labels:
+        # Native inverter tags and construction instructions can share the cable label layer.
+        notes = [normalize("NFKC", e.plain_text()).strip() for e in layout.query("TEXT MTEXT")
+                 if e.dxf.layer in label_layers and _covers(bounds, [e.dxf.insert.x, e.dxf.insert.y] * 2)]
+        if notes and all(CAD_LABEL_TEXT.fullmatch(t) or re.fullmatch(r"N\d+|[\u4e00-\u9fff。]+", t) for t in notes):
+            segmented["label_unmatched"] = "ignore"
+        return [segmented]
     return [segmented] if region.get("mode") == "cad_segmented" else [polyline, segmented]
 
 
@@ -504,10 +530,7 @@ def _module_shapes(modules, blocks, module_layer, module_block):
 
 
 def _pick_wire(wires, module_layer, label_layers, module_shapes):
-    candidates = [(layer, entry) for layer, entry in wires.items()
-                  if layer != module_layer]
-    if not candidates:
-        candidates = list(wires.items())
+    candidates = list(wires.items())
     if not candidates:
         return None, None
     shapes = module_shapes or []
@@ -526,13 +549,13 @@ def _pick_wire(wires, module_layer, label_layers, module_shapes):
                     members.add(position)
                     hit = True
             crossed += hit
-        return crossed, len(members)
+        return len(members), crossed
 
     evidence = {layer: crossing_evidence(entry) for layer, entry in candidates}
     proven = [item for item in candidates
               if item[0] not in label_layers or evidence[item[0]][0]]
     if proven:
         candidates = proven
-    layer, entry = max(candidates, key=lambda item: (*evidence[item[0]], item[1]["count"]))
+    layer, entry = max(candidates, key=lambda item: (*evidence[item[0]], item[0] != module_layer, item[1]["count"]))
     color = entry["colors"].most_common(1)[0][0]
     return layer, color

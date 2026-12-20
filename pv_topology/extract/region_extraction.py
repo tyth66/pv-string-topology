@@ -6,6 +6,7 @@ import hashlib
 import json
 from argparse import Namespace
 from collections import defaultdict
+from copy import deepcopy
 from pathlib import Path
 from shutil import copy2, copytree
 from tempfile import TemporaryDirectory
@@ -25,7 +26,7 @@ from pv_topology.workflow.units import access_spec_error
 
 
 _CACHE_SCHEMA = 4
-_PDF_PREPROCESS_VERSION = "pdf-preprocess-v2"
+_PDF_PREPROCESS_VERSION = "pdf-preprocess-v5"
 _PREPARED_CACHE_PREFIX = "prepared-cache-"
 
 
@@ -144,7 +145,10 @@ def _pdf_prepare_config(region, options, config):
     settings = {**options, "page": region["page"], "region_id": region["region_id"],
                 "bounds_pt": region["bounds"], "labels": region.get("labels", [])}
     settings["skip_polarity"] = True
-    return {**config["calibration"], "regions": [settings]}
+    prepared = {**config["calibration"], "regions": [settings]}
+    if config.get("semantic_profile"):
+        prepared["semantic_profile"] = config["semantic_profile"]
+    return prepared
 
 
 def _pdf_preprocess_input(drawing_digest, prepare_config):
@@ -468,6 +472,9 @@ def locate_objects(manifest, region):
                 reference.setdefault("bbox", route["source_ref"]["bbox"])
         entry["source_ref"] = reference
         entry["region_id"] = region["region_id"]
+        # CAD can return the route itself as evidence. Freeze its locator before station edits.
+        if entry.get("reason") == "missing_label" and "candidate_paths" in entry:
+            entry["candidate_paths"] = deepcopy(entry["candidate_paths"])
 
 
 def _select(drawing, region, settings, directory, *, drawing_digest=None, prepared_dirs=(),
@@ -562,6 +569,8 @@ def _select(drawing, region, settings, directory, *, drawing_digest=None, prepar
 def region_settings(drawing, region, config, digest, *, drawing_digest=None):
     """Derive a shared cache identity for the same measurement in any workspace."""
     settings = {}
+    if config.get("semantic_profile"):
+        settings["semantic_profile"] = config["semantic_profile"]
     if region["role"] == "wiring":
         settings["options"] = config["parameters"][region["parameters"]] if region.get("parameters") else None
         if drawing.suffix.lower() == ".pdf":
@@ -576,12 +585,12 @@ def region_settings(drawing, region, config, digest, *, drawing_digest=None):
                 settings["glyph_chars"] = {region["region_id"]: glyph_chars[region["region_id"]]}
     geometry = {key: value for key, value in region.items() if key not in ("physical_id", "transform", "reason")}
     if region["role"] == "access" and "page" not in region:
-        cache_scope = "access-table-source-v3"
+        cache_scope = "access-table-source-v5"
     elif region["role"] == "wiring":
-        cache_scope = ("pdf-regional-calibration-v9" if drawing.suffix.lower() == ".pdf"
-                       else "cad-regional-calibration-v8")
+        cache_scope = ("pdf-regional-calibration-v12" if drawing.suffix.lower() == ".pdf"
+                       else "cad-regional-calibration-v9")
     else:
-        cache_scope = "regional-calibration-v8"
+        cache_scope = "pdf-access-table-v9"
     dependencies = [digest, geometry, settings, cache_scope]
     actual_drawing = _drawing_sha256(drawing, digest, drawing_digest)
     if actual_drawing is not None and actual_drawing != digest:
@@ -769,7 +778,8 @@ def extract_region(directory, drawing, region, config, digest, document_cache=No
     if region.get("bounds") is None and drawing.suffix.lower() == ".dxf":
         region = {**region, "bounds": layout_bounds(drawing, region["layout"])}
     if region["role"] == "access":
-        table = read_region_access(drawing, region, document_cache=document_cache)
+        table = read_region_access(drawing, region, document_cache=document_cache,
+                                   semantics=config.get("semantic_profile"))
         if table["rows"] or table.get("terminal_inventory"):
             result = {"status": "done", "table": table}
         else:

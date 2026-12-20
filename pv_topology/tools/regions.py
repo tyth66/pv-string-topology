@@ -52,12 +52,20 @@ def measure_regions(plan: ExtractionPlan, *, use_cache=False, reuse_records=None
 
 
 def source_errors(task):
+    # A same-size rewrite may share timestamps. Reuse digests only within this check.
+    digests = {}
+
+    def digest(path):
+        path = Path(path).resolve()
+        if path not in digests:
+            digests[path] = _region_extraction._file_sha256(path)
+        return digests[path]
+
     errors = {}
     for name, info in task["sources"].items():
         try:
-            if (source_info(Path(info["source"]))["sha256"] != info["sha256"]
-                    or (info.get("drawing_sha256")
-                        and source_info(info["drawing"])["sha256"] != info["drawing_sha256"])):
+            if (digest(info["source"]) != info["sha256"]
+                    or (info.get("drawing_sha256") and digest(info["drawing"]) != info["drawing_sha256"])):
                 errors[name] = "Drawing changed since discovery. Rediscover the booklet."
         except OSError as error:
             errors[name] = str(error)

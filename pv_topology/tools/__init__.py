@@ -10,6 +10,7 @@ from .extraction import extract
 from .inspection import calibrate_region, query_primitives
 from .planning import ExtractionPlan, prepare_plan
 from .regions import RegionObservations, measure_regions
+from .review import review_evidence
 from .station import compile_topology, match_access, merge_wiring, station_page
 from .trials import plan_regions, read_trial, trial_glyphs, trial_regions
 from .validation import validate_station
@@ -20,4 +21,5 @@ __all__ = [
     "merge_regions", "match_candidate", "compile_candidate", "validate_candidate", "read_candidate", "commit_candidate",
     "ExtractionPlan", "RegionObservations", "prepare_plan", "measure_regions",
     "station_page", "merge_wiring", "match_access", "compile_topology", "validate_station",
+    "review_evidence",
 ]

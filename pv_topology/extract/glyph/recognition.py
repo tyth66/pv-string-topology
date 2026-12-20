@@ -7,8 +7,11 @@ from string import ascii_uppercase, digits
 import cv2
 import numpy as np
 
-from .runs import fragmented_dash_candidates, fragmented_runs, record_fragments
+from .runs import (counted_runs, fragment_mask, fragmented_dash_candidates, fragmented_runs,
+                   glyph_mask, short_dash_config, short_dash_run)
 
+COUNTED_LABEL = re.compile(r"([0-9]+#[A-Z]{2}[0-9]+(?:\([0-9]+\))?-[0-9]+)\(([0-9]+)块\)")
+SHORT_LABEL = re.compile(r"[A-Z][0-9]{2}-[0-9]{1,2}")
 PLAN_LABEL = re.compile(r"([A-Z]{2}[0-9]{2}-[0-9]{2})-(?:MTTP|MPPT)([0-9])-([0-9]{2})")
 
 
@@ -18,19 +21,19 @@ def _normalize(ink):
     return cv2.GaussianBlur(patch, (5, 5), 1.25)
 
 
-@lru_cache(maxsize=1)
-def _templates():
+@lru_cache(maxsize=6)
+def _templates(chars=digits + ascii_uppercase, fonts=("tiro", "cour", "helv", "china-s")):
     import pymupdf
 
     samples = []
     with pymupdf.open() as doc:
-        for font in ("tiro", "cour", "helv", "china-s"):
-            page = doc.new_page(width=120 * 36, height=130)
-            for i, char in enumerate(digits + ascii_uppercase):
+        for font in fonts:
+            page = doc.new_page(width=120 * len(chars), height=130)
+            for i, char in enumerate(chars):
                 page.insert_text((120 * i + 5, 95), char, fontsize=90, fontname=font)
             pix = page.get_pixmap(colorspace=pymupdf.csGRAY)
             ink = (np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width) < 140).astype("uint8")
-            samples.append([_normalize(part) for part in np.hsplit(ink, 36)])
+            samples.append([_normalize(part) for part in np.hsplit(ink, len(chars))])
     return np.array(samples)
 
 
@@ -39,6 +42,9 @@ def _read(bits, alphabet):
     if not bits:
         return "?"
     ink = np.unpackbits(np.frombuffer(bits.to_bytes(160, "big"), np.uint8)).reshape(40, 32)
+    if alphabet == "*":
+        score = np.mean((_templates("*", ("tiro",))[0, 0] - _normalize(ink)) ** 2)
+        return "*" if score < .04 else "?"
     if alphabet == "-":
         _, _, width, height = cv2.boundingRect(ink)
         return "-" if ink.sum() >= .9 * width * height else "?"
@@ -57,6 +63,49 @@ def _read(bits, alphabet):
     return alphabet[best]
 
 
+@lru_cache(maxsize=2048)
+def read_outline_char(bits, *, equipment=False):
+    if not bits:
+        return "?"
+    ink = np.unpackbits(np.frombuffer(bits.to_bytes(160, "big"), np.uint8)).reshape(40, 32)
+    target = _normalize(ink)
+    chars = digits + ascii_uppercase + "#()"
+    if equipment:
+        chars += "k"
+    scores = np.mean((_templates(chars) - target) ** 2, axis=(2, 3)).min(axis=0)
+    scores = np.append(scores, np.mean((_templates("块", ("china-s",))[0, 0] - target) ** 2))
+    chars += "块"
+    best, other, third = scores.argsort()[:3]
+    if scores[best] > .09:
+        return "?"
+    if scores[other] - scores[best] < .008:
+        # A round glyph can stand for zero only where the complete syntax requires digits.
+        if {chars[best], chars[other]} == {"0", "O"} and scores[third] - scores[best] >= .008:
+            return "0"
+        return "?"
+    return chars[best]
+
+
+def counted_labels(paths):
+    """Read printed string IDs with a separate module count, including adjacent labels."""
+    for slots in counted_runs(paths):
+        chars = []
+        for a, b, c, d, parts in slots:
+            mask, _ = fragment_mask(parts, allow_curves=True)
+            bits = int.from_bytes(mask.tobytes(), "big") if mask else None
+            chars.append(_read(bits, "-") if c - a >= 3 * (d - b) else read_outline_char(bits))
+        text = "".join(chars)
+        matches = list(COUNTED_LABEL.finditer(text))
+        if sum(len(m[0]) for m in matches) != len(text):
+            continue
+        for match in matches:
+            run = slots[match.start():match.end()]
+            x, y, u, v, groups = zip(*run)
+            yield dict(code=match[1], count=int(match[2]), text=match[0],
+                       bbox=[min(x), min(y), max(u), max(v)],
+                       seqnos=sorted(p["seqno"] for group in groups for p in group))
+
+
 def read_code(masks):
     if len(masks) != 16:
         return None
@@ -65,19 +114,67 @@ def read_code(masks):
     return token if PLAN_LABEL.fullmatch(token) else None
 
 
+def _read_short(masks):
+    # A numeric prefix must not be forced into a visually similar letter.
+    if len(masks) not in (5, 6) or _read(masks[0], digits) != "?":
+        return None
+    token = _read(masks[0], ascii_uppercase) + "".join(
+        _read(bits, "-" if i == 3 else digits) for i, bits in enumerate(masks[1:], 1))
+    return token if SHORT_LABEL.fullmatch(token) else None
+
+
 def atlas_readings(regions, atlas):
     masks = {entry["id"]: entry["bits"] for entry in atlas}
     readings = {}
     for region in regions:
-        if region.get("calibration", {}).get("label", {}).get("style") != "fragmented_three_dashes":
+        config = region["calibration"]["label"]
+        if config.get("style") == "fragmented_three_dashes":
+            read = read_code
+        elif short_dash_config(config):
+            read = _read_short
+        else:
             continue
         for label in region["labels"]:
+            if "glyphs" not in label:
+                continue
             ids = label["glyphs"]
-            token = read_code([masks.get(key) for key in ids])
+            token = read([masks.get(key) for key in ids])
             if token:
                 for key, char in zip(ids, token):
                     readings.setdefault(key, set()).add(char)
     return {key: next(iter(chars)) for key, chars in readings.items() if len(chars) == 1}
+
+
+def boxed_groups(paths):
+    """Read a short group mark enclosed by a same-colour rectangular border."""
+    for i, frame in enumerate(paths):
+        if i < 3 or frame["type"] != "fs" or len(frame["items"]) != 24:
+            continue
+        x, y, u, v = frame["bbox_pt"]
+        corners = {(a, b) for a in (x, u) for b in (y, v)}
+        if not corners <= {tuple(item[1]) for item in frame["items"] if item[0] == "l"}:
+            continue
+        run = paths[i-3:i]
+        previous = x
+        chars = []
+        for glyph, alphabet in zip(run, (ascii_uppercase, digits, digits)):
+            a, b, c, d = glyph["bbox_pt"]
+            if (glyph["type"] != "f" or glyph["fill"] != frame["fill"] or not previous <= a < c <= u
+                    or not y <= b < d <= v or d - b < .5 * (v - y)):
+                break
+            mask = glyph_mask(glyph, allow_curves=True)
+            if not mask:
+                break
+            bits = int.from_bytes(mask.tobytes(), "big")
+            if alphabet == ascii_uppercase and _read(bits, digits) != "?":
+                break
+            char = _read(bits, alphabet)
+            chars.append(_read(bits, "*") if alphabet == digits and char == "?" else char)
+            previous = c
+        else:
+            code = "".join(chars)
+            if re.fullmatch(r"[A-Z](?:[0-9]{2}|[*]{2})", code):
+                yield dict(code=code, bbox=frame["bbox_pt"], fill=frame["fill"], frame_index=i)
 
 
 def original_labels(page):
@@ -85,6 +182,18 @@ def original_labels(page):
     from pv_topology.extract.calibration import _fragmented_label_config
 
     paths, bounds = page["paths"], page["display_bbox_pt"]
+    yield from counted_labels(paths)
+    for i in range(len(paths)):
+        run = short_dash_run(paths, i)
+        if not run:
+            continue
+        masks = [glyph_mask(part, allow_curves=True) for part in run]
+        token = _read_short([int.from_bytes(mask.tobytes(), "big") if mask else None for mask in masks])
+        if token:
+            x, y, u, v = zip(*(p["bbox_pt"] for p in run))
+            yield dict(code=token, text=token, count=None, bbox=[min(x), min(y), max(u), max(v)],
+                       seqnos=[p["seqno"] for p in run])
+
     anchors = fragmented_dash_candidates(paths, bounds, page["page"])
     seen = set()
     for bars in anchors:
@@ -94,9 +203,8 @@ def original_labels(page):
                 continue
             masks = []
             for parts in slots:
-                samples = []
-                record_fragments(parts, page["page"], samples, 0)
-                masks.append(samples[0]["bits"] if samples else None)
+                mask, _ = fragment_mask(parts)
+                masks.append(int.from_bytes(mask.tobytes(), "big") if mask else None)
             token = read_code(masks)
             if token:
                 seen.add(anchor)

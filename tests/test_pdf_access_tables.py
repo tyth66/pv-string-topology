@@ -5,8 +5,8 @@ from pathlib import Path
 
 import pymupdf
 
-from pv_topology.extract.access.pdf_tables import (access_rows, explicit_access_rows, parse_access_page, raster_region_fraction,
-                               read_page_access, region_spec)
+from pv_topology.extract.access.pdf_tables import (access_rows, explicit_access_rows, native_access_search,
+                               parse_access_page, raster_region_fraction, read_page_access, region_spec)
 from pv_topology.extract.region_extraction import extract_region
 
 
@@ -98,6 +98,30 @@ class AccessPageRasterFlagTest(unittest.TestCase):
         parsed = parse_access_page(native_table_page(), [40, 80], 0.5, 0.5, r"UNIT[0-9]+", "未出现标题")
         self.assertEqual([issue.get("reason") for issue in parsed["unresolved"]], [None, None])
         self.assertIn("matches no word", parsed["unresolved"][0]["description"])
+
+
+class GenericAccessSemanticsTest(unittest.TestCase):
+    def test_native_search_uses_table_structure_when_title_and_headers_are_english(self):
+        words = [
+            ("Direct", 5, 5), ("input", 20, 5), ("registry", 35, 5),
+            ("Inverter", 5, 20), ("INV-01", 5, 25),
+            ("MPPT", 5, 40), ("Terminal", 5, 50), ("String", 5, 60), ("Modules", 5, 70),
+            ("MPPT1", 55, 40), ("1", 55, 50), ("INV-01-01", 55, 60), ("14", 55, 70),
+        ]
+        page = {
+            "page": 2, "display_bbox_pt": [0, 0, 100, 100],
+            "words": [{"text": value, "bbox_pt": [x, y, x + 2, y + 2]} for value, x, y in words],
+            "paths": [{"fill": (0, 0, 0), "bbox_pt": [x, 39, x + .2, 73],
+                       "items": [["re", [x, 39, x + .2, 73], 1]]}
+                      for x in (48, 62)],
+        }
+        found = native_access_search(page, [0, 0, 100, 100])
+        self.assertFalse(found["title_found"])
+        self.assertEqual(found["rows"][0]["string_id"], "INV-01-01")
+        self.assertEqual(found["rows"][0]["group_id"], "INV-01")
+        self.assertEqual(found["rows"][0]["mppt"], "MPPT1")
+        self.assertEqual(found["rows"][0]["terminal"], "1")
+        self.assertEqual(found["rows"][0]["count"], 14)
 
 
 class AccessRegionDiagnosticTest(unittest.TestCase):

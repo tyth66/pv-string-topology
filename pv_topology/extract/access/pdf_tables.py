@@ -1,8 +1,18 @@
-"""Read native-word MPPT tables with column dividers in the PDF display frame."""
+"""Read native or outlined MPPT tables with column dividers in the PDF display frame."""
 
 from collections import Counter, defaultdict
 from itertools import pairwise
 import re
+
+from pv_topology.extract.semantics import header_field as _header_field
+from pv_topology.extract.semantics import is_count_value as _is_count_value
+from pv_topology.extract.semantics import is_device_value as _is_device_value
+from pv_topology.extract.semantics import is_mppt_value as _is_mppt_value
+from pv_topology.extract.semantics import is_named_mppt_value as _is_named_mppt_value
+from pv_topology.extract.semantics import is_terminal_value as _is_terminal_value
+from pv_topology.extract.semantics import is_unused_marker as _is_unused_marker
+from pv_topology.extract.semantics import resolve_profile
+from pv_topology.extract.semantics import string_id_for as _string_id_for
 
 
 # Pick up access regions that are a single embedded raster image. Such a scan
@@ -10,7 +20,9 @@ import re
 # of blaming the configured header text.
 RASTER_ACCESS_FRACTION = 0.25
 ACCESS_ROW_DESCRIPTION_FIELDS = ("seq", "location", "inverter_capacity_kw")
-NATIVE_ACCESS_TITLES = ("逆变器接入表格", "直流配置表", "光伏发电侧电气连接图", "直流侧系统图", "组串接入表")
+NATIVE_ACCESS_TITLES = ("逆变器接入表格", "直流配置表", "光伏发电侧电气连接图", "直流侧系统图", "组串接入表",
+                        "inverter connection table", "dc configuration table", "string access table",
+                        "string connection table", "pv electrical connection", "dc string diagram", "dc system diagram")
 NATIVE_ACCESS_TOLERANCES = ((1.0, 3.0), (2.0, 4.0), (4.0, 8.0), (6.0, 8.0))
 
 
@@ -220,6 +232,8 @@ def access_rows(table, source_id=None, region_id=None):
             entry["reserved"] = True
         if row.get("blank"):
             entry["blank"] = True
+        if row.get("access_column_mismatch"):
+            entry["access_column_mismatch"] = list(row["access_column_mismatch"])
         entry.update({field: row[field] for field in ACCESS_ROW_DESCRIPTION_FIELDS if field in row})
         for field, key in (("mppt", "mppt_source_ref"), ("terminal", "terminal_source_ref"),
                            ("count", "count_source_ref")):
@@ -231,6 +245,14 @@ def access_rows(table, source_id=None, region_id=None):
             entry["candidates"] = candidates
         rows.append(entry)
     return rows
+
+
+def access_page(page):
+    if page["words"]:
+        return page
+    from .outline_words import outline_access_words
+
+    return {**page, "words": outline_access_words(page["paths"])}
 
 
 def clip_to_bounds(page, bounds):
@@ -246,7 +268,7 @@ def clip_to_bounds(page, bounds):
             "paths": [path for path in page["paths"] if overlaps(path["bbox_pt"])]}
 
 
-def read_page_access(drawing, spec, source_id=None, region_id=None, bounds=None):
+def read_page_access(drawing, spec, source_id=None, region_id=None, bounds=None, *, semantics=None):
     import pymupdf
 
     from pv_topology.extract.sources import load_pdf_page
@@ -257,7 +279,7 @@ def read_page_access(drawing, spec, source_id=None, region_id=None, bounds=None)
         if not 1 <= number <= len(document):
             raise ValueError(f"Access-table page must be in 1..{len(document)}: {number}")
         target = document[number - 1]
-        page = load_pdf_page(drawing, number, detailed=True)
+        page = access_page(load_pdf_page(drawing, number, detailed=True))
         region = list(bounds) if bounds is not None else page["display_bbox_pt"]
         raster = raster_region_fraction(target, region)
     if bounds is not None:
@@ -265,7 +287,7 @@ def read_page_access(drawing, spec, source_id=None, region_id=None, bounds=None)
     table = parse_access_page(page, spec["data_x_bounds_pt"], spec["row_tolerance_pt"],
                               spec["column_tolerance_pt"], spec.get("inverter_id_pattern"),
                               spec.get("title", "逆变器接入表格"), source, spec.get("divider_fill"),
-                              spec.get("divider_max_width_pt", 1.0), raster=raster)
+                              spec.get("divider_max_width_pt", 1.0), raster=raster, semantics=semantics)
     table.update(source_id=source_id, region_id=region_id)
     return table
 
@@ -282,14 +304,17 @@ def pdf_access_specs(config):
 
 
 def parse_access_page(page, data_x_bounds, row_tolerance, column_tolerance, inverter_id_pattern, title,
-                      source=None, divider_fill=None, divider_max_width_pt=1.0, raster=None):
+                      source=None, divider_fill=None, divider_max_width_pt=1.0, raster=None, *, semantics=None):
+    semantics = resolve_profile(semantics)
     low_x, high_x = data_x_bounds
     words = page["words"]
     divider = tuple(divider_fill) if divider_fill is not None else (0, 0, 0)
     dividers = [i[1] for path in page["paths"] if path["fill"] == divider
                 for i in path["items"] if i[0] == "re"
                 and 0 < i[1][2] - i[1][0] < divider_max_width_pt]
-    starts = sorted({w["bbox_pt"][1] for w in words if w["text"] == title})
+    starts = sorted({w["bbox_pt"][1] for w in words if title is not None and w["text"] == title})
+    if title is None:
+        starts = [page["display_bbox_pt"][1]]
     inverter_label = re.compile(inverter_id_pattern) if inverter_id_pattern is not None else None
     inverters, mppt_inventory, rows, issues = [], [], [], []
     terminals = []
@@ -299,7 +324,8 @@ def parse_access_page(page, data_x_bounds, row_tolerance, column_tolerance, inve
         return (bbox[axis] + bbox[axis + 2]) / 2
 
     def ref(word):
-        return {**(source or {}), "page": page["page"], "bbox": word["bbox_pt"], "coordinate_frame": "pdf_display_pt"}
+        return {**(source or {}), "page": page["page"], "bbox": word["bbox_pt"], "coordinate_frame": "pdf_display_pt",
+                **({"seqnos": word["seqnos"]} if "seqnos" in word else {})}
 
     page_ref = {**(source or {}), "page": page["page"]}
 
@@ -322,15 +348,21 @@ def parse_access_page(page, data_x_bounds, row_tolerance, column_tolerance, inve
 
     for top, bottom in pairwise([*starts, page["display_bbox_pt"][3]]):
         section = [w for w in words if top - 0.15 <= w["bbox_pt"][1] < bottom - 0.15]
-        headings = [word for word in section if word["text"] == "逆变器编号"]
+        headings = [word for word in section if _header_field(word["text"], semantics) == "inverter"]
         location = {**page_ref, "y_range_pt": [top, bottom]}
         if len(headings) == 1:
             heading, = headings
             left, _, right, base = heading["bbox_pt"]
             location.update(ref(heading))
             candidates = [word for word in section if word["bbox_pt"][1] > base
-                          and left < center(word, 0) < right and word["text"] != "/"]
+                          and left < center(word, 0) < right and word["text"] != "/"
+                          and _header_field(word["text"], semantics) is None]
+            if not candidates and title is None:
+                candidates = [word for word in section if word["text"] != "/"
+                              and _is_device_value(word["text"])]
             valid = len(candidates) == 1 and (inverter_label is None or inverter_label.fullmatch(candidates[0]["text"]))
+            if valid and "seqnos" in candidates[0]:
+                valid = bool(re.fullmatch(r"[A-Z]+[0-9]+", candidates[0]["text"]))
         else:
             candidates = [word for word in section if inverter_label and inverter_label.fullmatch(word["text"])]
             valid = not headings and len({word["text"] for word in candidates}) == 1
@@ -341,16 +373,17 @@ def parse_access_page(page, data_x_bounds, row_tolerance, column_tolerance, inve
             continue
         group = candidates[0]["text"]
         inverters.append({"inverter_id": group, "source_refs": [ref(word) for word in candidates]})
-        mppt_headers = sorted((w for w in section if w["text"] == "MPPT编号"), key=lambda w: center(w, 1))
+        mppt_headers = sorted((w for w in section if _header_field(w["text"], semantics) == "mppt"),
+                              key=lambda w: center(w, 1))
         for i, header in enumerate(mppt_headers):
             end = center(mppt_headers[i + 1], 1) if i + 1 < len(mppt_headers) else bottom
             below = [w for w in section if center(header, 1) < center(w, 1) < end]
-            headers = {"MPPT编号": header}
-            for heading in ("MPPT端子编号", "组串编号", "组串块数"):
-                options = [w for w in below if w["text"] == heading]
+            headers = {"mppt": header}
+            for field in ("terminal", "string", "count"):
+                options = [w for w in below if _header_field(w["text"], semantics) == field]
                 if len(options) == 1:
-                    headers[heading] = options[0]
-            if "组串编号" not in headers:
+                    headers[field] = options[0]
+            if "string" not in headers:
                 issues.append({"description": "PDF access-table block has no unique string row heading; the parser expects stacked row labels.",
                                "source_ref": ref(header)})
                 continue
@@ -358,10 +391,11 @@ def parse_access_page(page, data_x_bounds, row_tolerance, column_tolerance, inve
                             and abs(center(w, 1) - center(h, 1)) <= row_tolerance]
                      for name, h in headers.items()}
             cells, clipped = [], []
-            for item in bands["MPPT编号"]:
-                if not re.fullmatch(r"MPPT[0-9]+", item["text"]):
+            for item in bands["mppt"]:
+                if not _is_mppt_value(item["text"], semantics):
                     continue
-                mppt_inventory.append({"inverter_id": group, "mppt": item["text"], "source_ref": ref(item)})
+                if _is_named_mppt_value(item["text"], semantics):
+                    mppt_inventory.append({"inverter_id": group, "mppt": item["text"], "source_ref": ref(item)})
                 x, y = center(item, 0), center(item, 1)
                 xs = {a for a, b, _, d in dividers if b < y < d}
                 left = max((a for a in xs if a < x), default=None)
@@ -369,36 +403,38 @@ def parse_access_page(page, data_x_bounds, row_tolerance, column_tolerance, inve
                 if left is not None and right is not None:
                     (cells if low_x < left and right < high_x else clipped).append((left, right, item))
             # A slash represents a free numbered input only in a populated, intact grid.
-            count_row = bands.get("组串块数", [])
-            populated = any(tag["text"].removeprefix(f"{group}-").isdecimal()
-                            and any(value["text"].isdecimal()
+            count_row = bands.get("count", [])
+            populated = any(_string_id_for(tag["text"], group, semantics) is not None
+                            and any(_is_count_value(value["text"])
                                     and abs(center(value, 0) - center(tag, 0)) <= column_tolerance
-                                    for value in count_row) for tag in bands["组串编号"])
-            for word in bands.get("MPPT端子编号", []):
-                if not word["text"].isdecimal():
+                                    for value in count_row) for tag in bands["string"])
+            for word in bands.get("terminal", []):
+                if not _is_terminal_value(word["text"], semantics):
                     continue
                 x = center(word, 0)
                 parents = [item for left, right, item in cells if left < x < right]
                 if len(parents) != 1:
                     continue
-                labels = [w for w in bands["组串编号"] if abs(center(w, 0) - x) <= column_tolerance]
+                if not (word["text"].isdecimal() and _is_named_mppt_value(parents[0]["text"], semantics)):
+                    continue
+                labels = [w for w in bands["string"] if abs(center(w, 0) - x) <= column_tolerance]
                 entry = {"inverter_id": group, "mppt": parents[0]["text"], "terminal": word["text"],
                          "source_ref": ref(word), "usage_status": "unknown"}
                 if len(labels) == 1:
                     tag, = labels
                     text = tag["text"]
-                    if text in {"备用", "空闲", "未接入"}:
+                    if _is_unused_marker(text):
                         entry["usage_status"] = "unused"
-                    elif text.removeprefix(f"{group}-").isdecimal():
+                    elif _string_id_for(text, group, semantics) is not None:
                         entry["usage_status"] = "used"
                     elif text in {"/", "／"} and populated:
-                        y = center(headers["组串块数"], 1)
+                        y = center(headers["count"], 1)
                         cuts = [a for a, b, _, d in dividers if b < center(word, 1) < y < d and low_x < a < high_x]
                         left = max((a for a in cuts if a < x), default=None)
                         right = min((a for a in cuts if a > x), default=None)
                         if left is not None and right is not None:
                             top_y = word["bbox_pt"][1]
-                            bottom_y = headers["组串块数"]["bbox_pt"][3]
+                            bottom_y = headers["count"]["bbox_pt"][3]
                             occupied = any(w != word and w != tag and left < center(w, 0) < right
                                            and top_y <= center(w, 1) <= bottom_y for w in below)
                             if not occupied and left < center(tag, 0) < right:
@@ -409,13 +445,15 @@ def parse_access_page(page, data_x_bounds, row_tolerance, column_tolerance, inve
                         entry.setdefault("usage_source_ref", ref(tag))
                         entry["usage_marker"] = text
                 terminals.append(entry)
-            for tag in bands["组串编号"]:
+            for tag in bands["string"]:
                 token = tag["text"]
-                if token.isdecimal():
-                    sid = f"{group}-{token}"
-                elif token.startswith(f"{group}-") and token.removeprefix(f"{group}-").isdecimal():
-                    sid = token
-                else:
+                sid = _string_id_for(token, group, semantics)
+                if sid is None:
+                    if ("seqnos" in tag and not _is_unused_marker(token) and token not in {"/", "／"}
+                            and any(left < center(tag, 0) < right for left, right, _ in cells)):
+                        issues.append({"reason": "outline_access_code_review", "source_ref": ref(tag),
+                                       "group_id": group, "observed_code": token,
+                                       "description": "Check the outlined string code and its inverter heading."})
                     continue
                 x = center(tag, 0)
                 mppt = [item for left, right, item in cells if left < x < right]
@@ -428,8 +466,10 @@ def parse_access_page(page, data_x_bounds, row_tolerance, column_tolerance, inve
                     continue
                 row = {"string_id": sid, "group_id": group, "mppt": mppt[0]["text"],
                        "source_ref": ref(tag), "mppt_source_ref": ref(mppt[0]), "access_block_ref": ref(header)}
-                for name, key in (("MPPT端子编号", "terminal"), ("组串块数", "count")):
-                    options = [w for w in bands.get(name, []) if w["text"].isdecimal()
+                for key in ("terminal", "count"):
+                    options = [w for w in bands.get(key, []) if (
+                        (key == "terminal" and _is_terminal_value(w["text"], semantics))
+                        or (key == "count" and _is_count_value(w["text"])))
                                and abs(center(w, 0) - x) <= column_tolerance]
                     if len(options) == 1:
                         word, = options
@@ -442,6 +482,13 @@ def parse_access_page(page, data_x_bounds, row_tolerance, column_tolerance, inve
                         else:
                             issues.append({"description": f"PDF access-table string has ambiguous {key} values.",
                                            "string_id": sid, "source_ref": ref(tag), "candidates": list(map(ref, options))})
+                mismatch = []
+                if not _is_named_mppt_value(row.get("mppt") or "", semantics):
+                    mismatch.append("mppt")
+                if "terminal" in row and not _is_terminal_value(row["terminal"], semantics):
+                    mismatch.append("terminal")
+                if mismatch:
+                    row["access_column_mismatch"] = mismatch
                 rows.append(row)
     if not rows:
         issues.append(raster_note or {"description": "No supported PDF access-table entries found; check the row-label layout.",
@@ -450,22 +497,31 @@ def parse_access_page(page, data_x_bounds, row_tolerance, column_tolerance, inve
             "terminal_inventory": terminals, "rows": rows, "unresolved": issues}
 
 
-def native_access_search(page, bounds, *, include_mppt_gap_candidates=False):
-    """Search the shared PDF access-table titles and tolerances inside one page crop."""
+def native_access_search(page, bounds, *, include_mppt_gap_candidates=False, semantics=None):
+    """Search known titles, then fall back to the table's semantic column structure."""
     from pv_topology.extract.access import native_access_conflict
 
-    clipped = clip_to_bounds(page, bounds)
+    semantics = resolve_profile(semantics)
+    clipped = clip_to_bounds(access_page(page), bounds)
     data_x_bounds = [bounds[0], bounds[2]]
     best = None
     best_gap = None
-    title_found = False
-    for title in NATIVE_ACCESS_TITLES:
-        matched = any(word["text"] == title for word in clipped["words"])
-        title_found = title_found or matched
+    page_text = " ".join(word["text"] for word in clipped["words"])
+    title_found = any(alias.replace(" ", "") in re.sub(r"\s+", "", page_text).casefold()
+                      for alias in semantics.access_titles)
+    titles = [title for title in semantics.access_titles
+              if any(word["text"] == title for word in clipped["words"])]
+    if not titles:
+        titles = [None]
+    elif any(_header_field(word["text"], semantics) for word in clipped["words"]):
+        titles.append(None)
+    for title in titles:
+        matched = title is not None and any(word["text"] == title for word in clipped["words"])
         for row_tolerance, column_tolerance in NATIVE_ACCESS_TOLERANCES:
             try:
                 parsed = parse_access_page(
-                    clipped, data_x_bounds, row_tolerance, column_tolerance, None, title)
+                    clipped, data_x_bounds, row_tolerance, column_tolerance, None, title,
+                    semantics=semantics)
             except (ValueError, KeyError, TypeError):
                 continue
             rows = parsed.get("rows") or []
@@ -491,7 +547,7 @@ def native_access_search(page, bounds, *, include_mppt_gap_candidates=False):
         "rows": chosen["rows"] if chosen else [],
         "title_found": title_found,
         "word_count": len(clipped["words"]),
-        "titles_searched": len(NATIVE_ACCESS_TITLES),
+        "titles_searched": len(titles),
         "tolerances_searched": len(NATIVE_ACCESS_TOLERANCES),
     }
 

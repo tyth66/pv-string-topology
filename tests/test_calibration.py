@@ -323,6 +323,22 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual(page["string_label_count"], 1)
         self.assertEqual(page["system_tokens"], 0)
 
+    def test_pdf_discovery_uses_semantic_access_headers_without_chinese_titles(self):
+        pdf = self.root / "english-access.pdf"
+        with pymupdf.open() as document:
+            page = document.new_page(width=300, height=180)
+            for x, text in ((10, "Direct"), (55, "input"), (95, "registry"),
+                            (10, "Inverter"), (10, "MPPT"), (10, "Terminal"),
+                            (10, "String"), (10, "Modules"), (160, "INV-01"),
+                            (190, "MPPT1"), (220, "INV-01-01")):
+                page.insert_text((x, 20 + 12 * (text in {"Inverter", "MPPT", "Terminal", "String", "Modules"})),
+                                 text, fontsize=8)
+            document.save(pdf)
+        discovery = discover_topology.pdf_candidates(pdf, self.root / "review-english")
+        page = discovery["pages"][0]
+        self.assertIn("inverter", page["access_headings"])
+        self.assertIn(1, discovery["access_page_candidates"])
+
     def test_cad_discovery_reports_visual_hash_and_labels(self):
         dxf = self.root / "probe.dxf"
         wiring_dxf(dxf)

@@ -174,9 +174,25 @@ def trace(modules, labels, segments, handles, args, issues):
                            ]})
         else:
             proposed[rank[0][1]].append((label["string_id"], rank[0][0]))
-    uses = Counter(mid for _, _, members, _ in cables for mid in members)
+    # Short unlabeled strokes inside a longer, labeled run can be inverter leaders.
+    # Keep any passage offering a competing centre-to-centre connection.
+    centers = {mid: p.centroid for mid, p in modules}
+    runs = [(axis, set(members)) for i, (axis, _, members, crossings) in enumerate(cables)
+            if len(proposed[i]) == 1 and len(members) >= 3 and not crossings]
+    embedded = set()
+    for i, (axis, _, members, crossings) in enumerate(cables):
+        if proposed[i] or crossings or len(members) > 2 or axis.length > args.module_size[1] * 1.05:
+            continue
+        if len(members) == 2 and any(axis.distance(centers[m]) <= args.module_size[0] * .3 for m in members):
+            continue
+        if sum(set(members) < group and all(line.distance(centers[m]) <= args.module_size[0] * .1 for m in members)
+               for line, group in runs) == 1:
+            embedded.add(i)
+    uses = Counter(mid for i, (_, _, members, _) in enumerate(cables) if i not in embedded for mid in members)
     routes = []
     for i, (axis, refs, members, ambiguous_crossings) in enumerate(cables):
+        if i in embedded:
+            continue
         matched = proposed[i]
         if len(matched) != 1 or any(uses[mid] != 1 for mid in members):
             if not matched and not any(uses[mid] != 1 for mid in members):

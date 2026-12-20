@@ -752,6 +752,12 @@ class RegionAccessTests(unittest.TestCase):
         self.assertEqual(len({row["row_id"] for row in rows}), 4)
         self.assertEqual([row["seq"] for row in rows], [1, 2, 3, 4])
         self.assertEqual([row["mppt"] for row in rows[:2]], ["MPPT1", "MPPT2"])
+        self.assertEqual([r["mppt_source_ref"]["bbox"] for r in rows],
+                         [[0, 30, 100, 40], [0, 20, 100, 30], [0, 0, 100, 20], [0, 0, 100, 20]])
+        self.assertEqual(rows[-1]["source_ref"]["bbox"], [0, 0, 100, 10])
+        self.assertEqual(rows[0]["block_source_ref"]["bbox"], [0, 0, 100, 57.5])
+        self.assertEqual([entry["source_ref"]["bbox"] for entry in table["mppt_inventory"]],
+                         [row["mppt_source_ref"]["bbox"] for row in rows[:3]])
         for row in rows[2:]:
             self.assertEqual(row["row_id"], f"L2-R1-INV1-reserved-seq-{row['seq']}")
             self.assertNotEqual(row["row_id"], "")

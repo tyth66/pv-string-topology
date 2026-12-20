@@ -7,31 +7,104 @@ import re
 from statistics import median
 from unicodedata import normalize
 
+from pv_topology.contracts.geometry import bbox_iou
 from pv_topology.extract.sources import cad_entity
+from pv_topology.extract.semantics import ACCESS_TITLE_ALIASES
+from pv_topology.extract.semantics import DEFAULT_PROFILE
+from pv_topology.extract.semantics import cad_access_header
+from pv_topology.extract.semantics import cad_count
+from pv_topology.extract.semantics import cad_mppt
+from pv_topology.extract.semantics import header_field
+from pv_topology.extract.semantics import HEADER_ALIASES
+from pv_topology.extract.semantics import REFERENCE_TITLE_ALIASES
+from pv_topology.extract.semantics import SYSTEM_TERMS
+from pv_topology.extract.semantics import WIRING_TITLE_ALIASES
+from pv_topology.extract.semantics import is_string_label
+from pv_topology.extract.semantics import resolve_profile
+from pv_topology.extract.semantics import semantic_hits
 
 
 PV_LABEL = re.compile(r"\d{2}PV\d+", re.IGNORECASE)
 NUMBERED_LABEL = re.compile(r"[A-Z]+\d+-\d+(?:-(?:MPPT|MTTP)\d+-\d+)?", re.IGNORECASE)
-PDF_HEADINGS = ("逆变器接入", "逆变器编号", "MPPT编号", "MPPT端子编号", "组串编号", "组串块数")
-PDF_TOPOLOGY_TITLES = ("组串平面布置图", "组串平面图", "组串接线图", "直流组串图", "组件串接示意图")
-PDF_ACCESS_TITLES = ("光伏发电侧电气连接图", "直流侧系统图", "组串接入表")
+PDF_HEADINGS = tuple(dict.fromkeys(token for aliases in HEADER_ALIASES.values() for token in aliases))
+WIRING_TITLES = WIRING_TITLE_ALIASES
+REFERENCE_TITLES = REFERENCE_TITLE_ALIASES
+PDF_ACCESS_TITLES = ACCESS_TITLE_ALIASES
 PDF_MPPT_PORT = re.compile(r"(?<![A-Z0-9])MPPT\s*[0-9IL]+(?![A-Z0-9])", re.IGNORECASE)
 STRING_LABEL = re.compile(
     r"(?<![A-Za-z0-9-])(?:[A-Za-z]\d{0,3}-\d{1,3}(?:\(\d+\))?"
     r"|(?:PV|INV|MPPT|MTTP|STR)\d{0,3}-\d{1,3}(?:\(\d+\))?"
     r"|\d{1,2}PV\d{1,4}|[Ss]\d+\(\d+\))(?![A-Za-z0-9-])", re.IGNORECASE)
-SYSTEM_TOKENS = ("逆变器", "汇流", "直流", "交流", "变压器", "母线", "MPPT", "MTTP",
-                 "组串", "配电", "开关", "箱变", "电缆", "接地", "系统图", "电气连接")
+SYSTEM_TOKENS = SYSTEM_TERMS
 LARGE_RASTER_FRACTION = .45
 
 
-def pdf_candidates(source, out):
+def module_size_like(size):
+    try:
+        short, long = sorted(float(value) for value in size)
+    except (TypeError, ValueError):
+        return False
+    return short >= 3.0 and long >= 4.0 and long / short <= 6.0
+
+
+def _pdf_wiring_scope(pages):
+    # Keep ambiguous views available even when a clearer wiring page exists elsewhere.
+    primary, uncertain = set(), set()
+    for page in pages:
+        if page["directory_page"]:
+            continue
+        outlines = sum(item["count"] for item in page["outline_signatures"])
+        lines = page["linework_signatures"]
+        title = page["topology_title_hints"]
+        if outlines and (title or (lines and page["string_label_count"] and not page["reference_title_hints"])):
+            primary.add(page["page"])
+        elif (page["reference_title_hints"] or page["access_title_hints"]) and not title:
+            continue
+        elif outlines and lines:
+            ribbons = sum(item["count"] for item in lines if item["encoding"] == "filled-stroked-ribbons")
+            # Outlined lettering has no native words. Repeated multi-segment ribbons
+            # distinguish string runs from the individual strips on auxiliary plans.
+            triangles = sum(item["count"] for item in lines if item["encoding"] == "filled-triangles")
+            repeated_runs = ribbons >= 2 and page["multisegment_ribbon_candidates"] * 2 >= ribbons
+            if (not page["word_count"] and page["raster_coverage_fraction"] < LARGE_RASTER_FRACTION
+                    and outlines >= 8 and (repeated_runs or triangles >= outlines)):
+                primary.add(page["page"])
+            elif (outlines > 1 or page.get("vector_title", {}).get("kind")
+                  not in ("notes", "drawing", "system", "empty_frame")):
+                # A lone title block with separator lines is not evidence of an array.
+                uncertain.add(page["page"])
+    selected = primary or uncertain
+    for page in pages:
+        page["wiring_candidate"] = page["page"] in selected
+        if page["page"] in primary:
+            page["wiring_primary"] = True
+        if page["wiring_candidate"] or page["directory_page"]:
+            continue
+        if (page["access_title_hints"] or len(page["access_headings"]) >= 3
+                or page["mppt_port_mentions"] >= 2):
+            continue
+        if (page["topology_title_hints"] or page["string_label_count"]
+                or page.get("vector_title", {}).get("kind") == "wiring"
+                or page["raster_coverage_fraction"] >= LARGE_RASTER_FRACTION
+                or (not page["reference_title_hints"]
+                    and any(o["count"] >= 8 and module_size_like(o["size_pt"]) for o in page["outline_signatures"]))):
+            page["wiring_review"] = True
+    return selected
+
+
+def pdf_candidates(source, out, semantics=None):
     import pymupdf
     from shapely.geometry import box
     from shapely.ops import unary_union
     from pv_topology.extract.pdf.linework import ribbon_axes
+    from pv_topology.extract.pdf.string_legend import string_legend
+    from pv_topology.extract.access.outline_words import outline_access_words
+    from pv_topology.extract.sources import pdf_page
+    from pv_topology.extract.pdf.vector_titles import array_geometry, match_auxiliary_arrays, title_evidence
 
-    pages = []
+    semantics = resolve_profile(semantics)
+    headings_aliases = tuple(alias for aliases in semantics.headers.values() for alias in aliases)
+    pages, arrays = [], {}
     with pymupdf.open(source) as doc:
         for page in doc:
             number = page.number + 1
@@ -39,15 +112,29 @@ def pdf_candidates(source, out):
             normalized = normalize("NFKC", " ".join(word[4] for word in words))
             compact_text = re.sub(r"\s+", "", normalized)
             directory_page = "图纸目录" in compact_text or ("卷册" in compact_text and "图名" in compact_text)
-            headings = [token for token in PDF_HEADINGS if token in compact_text]
-            titles = [token for token in PDF_TOPOLOGY_TITLES if token in compact_text]
-            access_titles = [token for token in PDF_ACCESS_TITLES if token in compact_text]
+            headings = semantic_hits(compact_text, headings_aliases, semantics)
+            titles = semantic_hits(compact_text, semantics.wiring_titles, semantics)
+            reference_titles = semantic_hits(compact_text, semantics.reference_titles, semantics)
+            access_titles = semantic_hits(compact_text, semantics.access_titles, semantics)
+            heading_bounds = None
+            heading_hits = {
+                field: [word for word in words if header_field(word[4], semantics) == field]
+                for field in ("inverter", "string")
+            }
+            if all(len(hits) == 1 for hits in heading_hits.values()):
+                rect = (pymupdf.Rect(heading_hits["inverter"][0][:4])
+                        | pymupdf.Rect(heading_hits["string"][0][:4])) * page.rotation_matrix
+                pad = max(rect.width, rect.height)
+                crop = (rect + (-pad, -pad, pad, pad)) & page.rect
+                if 0 < crop.get_area() < page.rect.get_area() / 2:
+                    heading_bounds = list(pymupdf.Rect(crop.irect) & page.rect)
             signatures, examples, fills, fill_examples = Counter(), {}, Counter(), {}
             stroke_counts = Counter()
             bbox_sides, strip_widths = defaultdict(list), defaultdict(list)
             strokes = multisegment = 0
             min_span = max(8, min(page.rect.width, page.rect.height) * .018)
-            for path in page.get_drawings():
+            paths = page.get_drawings()
+            for path in paths:
                 items = path["items"]
                 if path["type"] == "s":
                     if len(items) == 1 and items[0][0] in ("qu", "re"):
@@ -91,11 +178,17 @@ def pdf_candidates(source, out):
                           "has_raster": bool(images), "largest_image_fraction": round(raster_fraction, 3),
                           "raster_coverage_fraction": round(raster_coverage, 3),
                           "topology_title_hints": titles, "access_title_hints": access_titles,
-                          "access_headings": headings, "mppt_port_mentions": len(PDF_MPPT_PORT.findall(normalized)),
+                          "reference_title_hints": reference_titles,
+                          **({"heading_bounds": heading_bounds} if heading_bounds else {}),
+                          "access_headings": headings,
+                          "mppt_port_mentions": sum(cad_mppt(word[4], semantics) is not None
+                                                     for word in words),
                           "directory_page": directory_page,
-                          "string_label_count": sum(
-                              1 for word in words if STRING_LABEL.search(normalize("NFKC", word[4]))),
-                          "system_tokens": sum(compact_text.count(token) for token in SYSTEM_TOKENS),
+                              "string_label_count": sum(
+                              1 for word in words
+                              if is_string_label(word[4], semantics)
+                              or STRING_LABEL.search(normalize("NFKC", word[4]))),
+                          "system_tokens": sum(compact_text.count(token) for token in semantics.system_terms),
                           "visual_hash": hashlib.blake2b(pix.samples, digest_size=16).hexdigest(),
                           "outline_signatures": outline, "stroke_paths": strokes,
                           "multisegment_ribbon_candidates": multisegment,
@@ -110,23 +203,44 @@ def pdf_candidates(source, out):
                                                      "width_pt": width, "count": count}
                                                     for (color, width), count in stroke_counts.most_common(8)]})
 
-    # Independent native hints keep image and outlined-text pages visible for review.
-    def strength(page):
-        repeated = page["outline_signatures"][0]["count"] if page["outline_signatures"] else 0
-        axes = sum(item["count"] for item in page["linework_signatures"])
-        return (bool(page["topology_title_hints"] and (axes or repeated >= 8)),
-                bool(repeated >= 8 and (axes or page["stroke_paths"])),
-                bool(axes and page["raster_coverage_fraction"] < LARGE_RASTER_FRACTION),
-                page["multisegment_ribbon_candidates"], axes, repeated)
+            record = pages[-1]
+            if titles and heading_bounds and not access_titles and not record["mppt_port_mentions"]:
+                info = [{"text": w[4], "bbox_pt": list(pymupdf.Rect(w[:4]) * page.rotation_matrix),
+                         "line": w[5:7]} for w in words]
+                if legend := string_legend(info):
+                    record["string_legend"] = legend
+            if not words and raster_coverage < LARGE_RASTER_FRACTION:
+                if any(p["type"] == "f" and len(p["items"]) == 1 and p["items"][0][0] == "re"
+                       and min(p["rect"].width, p["rect"].height) < 1 for p in paths):
+                    cells = outline_access_words(pdf_page(page, True, drawings=paths)["paths"])
+                    if cells:
+                        tokens = {w["text"] for w in cells}
+                        record["access_headings"] = [h for h in headings_aliases if h in tokens]
+                        record["mppt_port_mentions"] = sum(cad_mppt(w["text"], semantics) is not None
+                                                           for w in cells)
+                template = next((o for o in outline if module_size_like(o["size_pt"])), None)
+                if evidence := title_evidence(page, paths, record, template):
+                    record["vector_title"] = evidence
+                    if template and evidence["kind"] in ("wiring", "auxiliary"):
+                        if geometry := array_geometry(paths, template):
+                            arrays[number] = geometry
+            del paths
 
-    topology = [page["page"] for page in sorted(pages, key=strength, reverse=True)
-                if page["topology_title_hints"] or any(strength(page))]
+    selected = _pdf_wiring_scope(pages)
+    match_auxiliary_arrays(pages, arrays)
+    review = [p["page"] for p in pages if p.get("wiring_review")]
     return {"mode": "pdf", "coordinate_frame": "pdf_display_pt", "pages": pages,
-            "topology_page_candidates": topology,
-            "topology_geometry_page_candidates": [p["page"] for p in pages if strength(p)[1]],
-            "topology_title_page_candidates": [p["page"] for p in pages if p["topology_title_hints"]],
+            "semantic_profile": semantics.as_dict(),
+            "topology_page_candidates": sorted(selected), "wiring_review_pages": review,
+            "topology_geometry_page_candidates": [p["page"] for p in pages
+                                                  if p["linework_signatures"] and any(
+                                                      o["count"] >= 8 for o in p["outline_signatures"])],
+            "topology_title_page_candidates": [p["page"] for p in pages
+                                               if not p["directory_page"] and (p["topology_title_hints"]
+                                                   or p.get("vector_title", {}).get("kind") == "wiring")],
             "access_page_candidates": [p["page"] for p in pages
-                                       if p["access_headings"] or p["access_title_hints"] or p["mppt_port_mentions"] >= 2],
+                                       if p["access_headings"] or p["access_title_hints"] or p["mppt_port_mentions"] >= 2
+                                       or p.get("vector_title", {}).get("kind") == "access"],
             "visual_review_pages": [p["page"] for p in pages
                                     if not p["word_count"] or p["raster_coverage_fraction"] >= LARGE_RASTER_FRACTION]}
 
@@ -149,9 +263,10 @@ def closed_rectangle(entity, points=None):
             "handle": entity.dxf.handle}
 
 
-def cad_access_tables(layout, text_candidates, grid, header_boxes):
+def cad_access_tables(layout, text_candidates, grid, header_boxes, *, semantics=None):
     from pv_topology.extract.access.dxf_tables import extract_tables, region_options
 
+    semantics = resolve_profile(semantics)
     role_layers = {role: Counter() for role in ("access_header", "mppt", "count")}
     for (role, layer), entry in text_candidates.items():
         if role in role_layers:
@@ -170,14 +285,17 @@ def cad_access_tables(layout, text_candidates, grid, header_boxes):
             "count_layers": dict(role_layers["count"]),
         },
     }
-    candidates, errors = {}, []
+    candidates, errors, row_labels = {}, [], set()
     for table_layer in table_layers:
         try:
             _, _, tolerance, _ = region_options({"access": {
                 "access_table_layer": table_layer,
                 "access_text_layer": text_layers,
             }})
-            tables, _ = extract_tables(layout, table_layer, set(text_layers), tolerance)
+            if semantics.as_dict() == DEFAULT_PROFILE.as_dict():
+                tables, _ = extract_tables(layout, table_layer, set(text_layers), tolerance)
+            else:
+                tables, _ = extract_tables(layout, table_layer, set(text_layers), tolerance, semantics=semantics)
         except Exception as error:
             # One malformed table layer must not suppress the rest of discover.
             errors.append(f"{table_layer}: {type(error).__name__}: {error}")
@@ -196,9 +314,11 @@ def cad_access_tables(layout, text_candidates, grid, header_boxes):
                 errors.append(f"{table_layer}: {type(error).__name__}: {error}")
                 continue
             candidates[table["header_text"], tuple(bbox)] = candidate
+            if {"组串编号", "MPPT"} <= set(table.get("column_headers", [])):
+                row_labels.update(r["label_handle"] for r in table["rows"] if r.get("label_handle"))
     ordered = sorted(candidates.values(),
                      key=lambda item: (item["bbox"][1], item["bbox"][0], item["header_text"]))
-    return ordered, errors, evidence
+    return ordered, errors, evidence, row_labels
 
 
 def cad_rectangles(layout):
@@ -214,14 +334,75 @@ def cad_rectangles(layout):
     return rectangles, modules
 
 
-def cad_candidates(drawing, pattern=None):
+def _cad_wiring_frames(frames, rectangles, template, occurrences, titles, wiring_titles=WIRING_TITLES):
+    """Use co-located labels or a wiring title, never outline density alone."""
+
+    def inside(point, bounds):
+        return bounds[0] <= point[0] <= bounds[2] and bounds[1] <= point[1] <= bounds[3]
+
+    def labels_in(bounds):
+        return [text for text, hits in occurrences.items() for hit in hits if inside(hit["anchor_xy"], bounds)]
+
+    layer, _, long = template
+    selected = []
+    # Assess the titled sheet before inner roof borders that enclose the same array.
+    for frame in sorted(frames, key=lambda f: -f["size"][0] * f["size"][1]):
+        bounds = frame["bbox"]
+        local_titles = [title for point, title in titles if inside(point, bounds)]
+        hints = [title for title in local_titles if any(token in title for token in wiring_titles)]
+        if not hints and (frame["layer"] == layer or local_titles):
+            continue
+        labels = labels_in(bounds)
+        if not hints and not (labels and frame["line_layers"]):
+            continue
+        if not hints and any(other["title_hints"] and frame["component_like"] == other["component_like"]
+                             and len(labels) == other["label_count"]
+                             and inside(bounds[:2], other["bbox"]) and inside(bounds[2:], other["bbox"])
+                             for other in selected):
+            continue
+        if any(bbox_iou(bounds, other["bbox"]) >= .95
+               and frame["component_like"] == other["component_like"]
+               and len(labels) == other["label_count"] for other in selected):
+            continue
+        if any(bbox_iou(bounds, other["bbox"]) for other in selected):
+            # Nested or overlapping sheets cannot be extracted independently.
+            return []
+        selected.append(dict(bbox=bounds, component_like=frame["component_like"], label_count=len(labels),
+                             title_hints=hints, handle=frame["handle"]))
+    if selected or len(occurrences) < 2 or not all(len(hits) > 1 for hits in occurrences.values()):
+        return selected
+
+    # Borderless repeated views: only use the module envelope when it isolates
+    # exactly one occurrence of every repeated label.
+    boxes = [r["bbox"] for r in rectangles if (r["layer"], r["short"], r["long"]) == template]
+    bounds = [min(b[0] for b in boxes) - long, min(b[1] for b in boxes) - long,
+              max(b[2] for b in boxes) + long, max(b[3] for b in boxes) + long]
+    labels = labels_in(bounds)
+    if len(labels) == len(occurrences) and set(labels) == set(occurrences):
+        region = dict(bbox=bounds, component_like=len(boxes), label_count=len(labels), basis="module_envelope")
+        shifts = []
+        for hits in occurrences.values():
+            anchor, = [h["anchor_xy"] for h in hits if inside(h["anchor_xy"], bounds)]
+            shifts.append(sorted((p[0] - anchor[0], p[1] - anchor[1]) for h in hits
+                                 if not inside(p := h["anchor_xy"], bounds)))
+        if (len(shifts) >= 3 and all(len(offsets) == len(shifts[0])
+                and all(dist(a, b) <= long * .001 for a, b in zip(offsets, shifts[0])) for offsets in shifts)
+                and all(not bbox_iou(bounds, [v + d for v, d in zip(bounds, shift * 2)]) for shift in shifts[0])):
+            region["label_view_offsets"] = shifts[0]
+        return [region]
+    return []
+
+
+def cad_candidates(drawing, pattern=None, semantics=None):
     from ezdxf import bbox
 
+    from pv_topology.extract.cad import views
     from pv_topology.extract.cad.strings import LABEL
     from pv_topology.extract.sources import load_dxf_document
-    from pv_topology.extract.access.dxf_tables import COUNT, HEADER, MPPT
 
-    def frames(rectangles, outlines, wire_centers):
+    semantics = resolve_profile(semantics)
+
+    def frames(rectangles, outlines, wire_centers, titles):
         if not rectangles:
             return []
         repeat_sizes = Counter((item["layer"], item["short"], item["long"]) for item in rectangles)
@@ -238,9 +419,12 @@ def cad_candidates(drawing, pattern=None):
         for outer in rectangles:
             size = outer["layer"], outer["short"], outer["long"]
             area = outer["short"] * outer["long"]
-            if area < minimum_area or repeat_sizes[size] < 2:
+            if area < minimum_area:
                 continue
             x0, y0, x1, y1 = outer["bbox"]
+            if repeat_sizes[size] < 2 and not any(
+                    x0 <= x <= x1 and y0 <= y <= y1 for (x, y), _ in titles):
+                continue
             children = []
             for inner in rectangles:
                 if inner["handle"] == outer["handle"] or inner["short"] * inner["long"] >= area / 8:
@@ -266,7 +450,7 @@ def cad_candidates(drawing, pattern=None):
                  "same_component_frames": same_size[item["layer"], item["short"], item["long"]],
                  "handle": item["handle"]}
                 for item in sorted(found, key=lambda item: (-item["component_like"], item["bbox"][1],
-                                                            item["bbox"][0]))[:20]]
+                                                            item["bbox"][0]))]
 
     doc, audit = load_dxf_document(drawing)
     layouts = []
@@ -275,6 +459,7 @@ def cad_candidates(drawing, pattern=None):
         modules, wires, blocks, grid = Counter(), Counter(), Counter(), Counter()
         rectangles = []
         wire_centers = []
+        titles = []
         block_samples = defaultdict(list)
         occurrences = defaultdict(list)
         access_header_boxes = {}
@@ -284,16 +469,21 @@ def cad_candidates(drawing, pattern=None):
             kind, layer, handle = entity.dxftype(), entity.dxf.layer, entity.dxf.handle
             if kind in ("TEXT", "MTEXT"):
                 raw = normalize("NFKC", entity.plain_text()).strip()
-                system_tokens += sum(raw.count(token) for token in SYSTEM_TOKENS)
+                system_tokens += sum(raw.casefold().count(token.casefold()) for token in semantics.system_terms)
                 signature.append(("text", layer, raw))
+                compact = re.sub(r"\s+", "", raw)
+                if len(compact) <= 50 and any(token in compact for token in semantics.wiring_titles
+                                              + semantics.reference_titles + views.REFERENCE_TITLES):
+                    titles.append((tuple(entity.dxf.insert)[:2], compact))
                 roles = []
-                if HEADER.fullmatch(raw):
+                if cad_access_header(raw, semantics):
                     roles.append("access_header")
-                if COUNT.fullmatch(raw):
+                if cad_count(raw, semantics) is not None:
                     roles.append("count")
-                if MPPT.fullmatch(raw):
+                if cad_mppt(raw, semantics):
                     roles.append("mppt")
-                if LABEL.fullmatch(raw) or PV_LABEL.fullmatch(raw) or NUMBERED_LABEL.fullmatch(raw):
+                if LABEL.fullmatch(raw) or PV_LABEL.fullmatch(raw) or NUMBERED_LABEL.fullmatch(raw) \
+                        or is_string_label(raw, semantics):
                     roles.append("string_label")
                 if pattern and pattern.search(raw):
                     roles.append("custom_label")
@@ -351,14 +541,44 @@ def cad_candidates(drawing, pattern=None):
         def ranked(counter, fields):
             return [dict(zip(fields, key), count=count) for key, count in counter.most_common(20)]
 
+        access_tables, access_errors, access_layers, row_labels = cad_access_tables(
+            layout, text_candidates, grid, access_header_boxes, semantics=semantics)
+        if row_labels:
+            occurrences = {text: remaining for text, hits in occurrences.items()
+                           if (remaining := [hit for hit in hits if hit["handle"] not in row_labels])}
         # Text extents are locators, with the full vertices and terminals needed for crop selection.
-        frame_candidates = frames(rectangles, modules, wire_centers)
-        access_tables, access_errors, access_layers = cad_access_tables(
-            layout, text_candidates, grid, access_header_boxes)
+        frame_candidates = frames(rectangles, modules, wire_centers, titles)
+        wiring_frames = _cad_wiring_frames(
+            frame_candidates, rectangles, modules.most_common(1)[0][0], occurrences, titles,
+            semantics.wiring_titles) if modules else []
+        repeats_of_wiring = views.repeated_arrays(
+            frame_candidates, wiring_frames, rectangles, modules.most_common(1)[0][0],
+            titles, occurrences, semantics.reference_titles + views.REFERENCE_TITLES
+        ) if wiring_frames and modules.most_common(1)[0][0][1] > 0 else []
+        if layout.is_modelspace and wiring_frames:
+            template, total = modules.most_common(1)[0]
+            accounted = (sum(r["component_like"] for r in wiring_frames)
+                         + sum(r["matched_modules"] for r in repeats_of_wiring))
+            if total > accounted and template[1] > 0:
+                repeats_of_wiring.extend(views.viewport_arrays(
+                    doc, rectangles, template, wiring_frames, repeats_of_wiring, titles, occurrences))
+        # Unused sheets still need a coordinate frame when compiling a trial
+        # before any original views have been recorded.
+        sheet_bounds = None
+        if not layout.is_modelspace and not wiring_frames and not occurrences:
+            extent = bbox.extents(layout, fast=True)
+            if extent.has_data and extent.size.x > 0 and extent.size.y > 0:
+                sheet_bounds = [extent.extmin.x, extent.extmin.y, extent.extmax.x, extent.extmax.y]
+            else:
+                lo, hi = layout.dxf.limmin, layout.dxf.limmax
+                if lo.x < hi.x and lo.y < hi.y:
+                    sheet_bounds = [lo.x, lo.y, hi.x, hi.y]
         repeats = [{"text": token, "matches": hits[:8], "count": len(hits)}
                    for token, hits in occurrences.items() if len(hits) > 1]
         samples = sorted(occurrences.values(), key=lambda hits: (len(hits) != 1, LABEL.fullmatch(
             normalize("NFKC", hits[0]["text"]).strip()) is None))
+        empty_sheet = sheet_bounds and all(e.dxftype() == "VIEWPORT" and e.dxf.id == 1 for e in layout)
+        viewport = views.paper_view(layout) if sheet_bounds and not empty_sheet and not modules else None
         layouts.append({
             "layout": layout.name,
             "string_label_count": sum(entry["count"] for (role, _), entry in text_candidates.items()
@@ -372,7 +592,12 @@ def cad_candidates(drawing, pattern=None):
             "repeated_string_examples": repeats[:8],
             "string_anchors": [hit for hits in occurrences.values() for hit in hits],
             "outline_candidates": ranked(modules, ("layer", "short", "long")),
-            "frame_candidates": frame_candidates,
+            "frame_candidates": frame_candidates[:20],
+            "wiring_frames": wiring_frames,
+            **({"repeated_arrays": repeats_of_wiring} if repeats_of_wiring else {}),
+            "sheet_bounds": sheet_bounds,
+            **({"empty_sheet": True} if empty_sheet else {}),
+            **({"paper_view": viewport} if viewport else {}),
             "access_table_candidates": access_tables,
             "access_layer_candidates": access_layers,
             **({"access_table_candidate_errors": access_errors} if access_errors else {}),
@@ -381,6 +606,11 @@ def cad_candidates(drawing, pattern=None):
             "wire_candidates": ranked(wires, ("layer", "entity_type", "aci")),
             "grid_candidates": [{"layer": layer, "axis_aligned_line_count": count} for layer, count in grid.most_common(20)],
         })
+    if any(layout["wiring_frames"] for layout in layouts):
+        for layout in layouts:
+            if not layout["wiring_frames"] and not layout["string_anchors"] and layout["outline_candidates"]:
+                layout["wiring_review"] = True
     return {"mode": "cad", "coordinate_frame": "cad_wcs", "insunits_code": doc.units,
+            "semantic_profile": semantics.as_dict(),
             "audit_errors": [item.message for item in audit.errors], "audit_fix_count": len(audit.fixes),
             "layouts": layouts}

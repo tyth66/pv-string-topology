@@ -16,14 +16,17 @@ from shapely.geometry import LineString, Polygon, box
 from shapely.strtree import STRtree
 
 from pv_topology.topology.compile import write_json
+from pv_topology.extract.pdf.inverter_symbols import inverter_symbols
+from pv_topology.extract.pdf.string_legend import COMPOUND_CODE, string_legend
 from pv_topology.extract.pdf.linework import extract, triangle_chains, triangle_width_bands
 from pv_topology.extract.sources import load_pdf_page, source_info
 from pv_topology.extract.pdf.regions import pdf_regions
 from pv_topology.extract.linework_chains import interior_passages
-from pv_topology.extract.access.pdf_tables import attach_pdf_access, parse_access_page, pdf_access_specs
-from pv_topology.extract.glyph.recognition import atlas_readings
+from pv_topology.extract.access.pdf_tables import access_page, attach_pdf_access, parse_access_page, pdf_access_specs
+from pv_topology.extract.semantics import resolve_profile
+from pv_topology.extract.glyph.recognition import SHORT_LABEL, atlas_readings, counted_labels
 from pv_topology.extract.glyph.runs import (fragmented_runs, glyph_runs, glyph_text, outlined_text_runs, record_fragments, record_glyph,
-                            record_stroked_glyph, stroked_glyph_runs, write_atlas)
+                            record_stroked_glyph, short_dash_config, stroked_glyph_runs, write_atlas)
 from pv_topology.extract.pdf.raster_outlines import raster_outline_paths
 from pv_topology.extract.pdf.raster_wiring import prepare_raster_wiring
 from pv_topology.extract.pdf.polarity import annotate_polarity
@@ -171,9 +174,17 @@ def region_labels(page, region, bounds, atlas=None, glyph_tolerance=None):
                 label["plan_count"] = int(item["count"])
             labels.append(label)
         return labels
+    if style == "counted_outlines":
+        scope = box(*bounds)
+        return [{"label_text": item["text"],
+                 "source_ref": {**source_ref, "bbox": item["bbox"], "seqnos": item["seqnos"]}}
+                for item in counted_labels(page["paths"]) if scope.covers(box(*item["bbox"]))]
     if style == "native_text":
-        return native_labels(page["words"], config, config.get("group_id") or region.get("group_id"),
-                             box(*bounds), source_ref)
+        words = page["words"]
+        if config["id_pattern"] == COMPOUND_CODE.pattern and (legend := string_legend(words)):
+            sample = box(*legend["example"])
+            words = [w for w in words if not sample.covers(box(*w["bbox_pt"]))]
+        return native_labels(words, config, config.get("group_id") or region.get("group_id"), box(*bounds), source_ref)
 
     paths = page["paths"]
     label_fills = config.get("fills")
@@ -184,18 +195,19 @@ def region_labels(page, region, bounds, atlas=None, glyph_tolerance=None):
         scans, record = fragmented_runs(paths, config, bounds, fills), record_fragments
     elif style == "stroked_glyphs":
         scans, record = stroked_glyph_runs(paths, config, bounds), record_stroked_glyph
-    elif style == "outlined_text":
-        if outline_crop:
-            paths, bounds = page[OUTLINE_CROPS[outline_crop]], config[outline_crop]
-        if outline_crop == "raster_outline_bounds_pt":
-            fills = {(0, 0, 0)}
-        scans = (([[path] for path in run], None) for run in outlined_text_runs(paths, config, bounds, fills))
-        record = lambda slot, number, atlas, tolerance: record_glyph(slot[0], number, atlas, tolerance,
-                                                                    allow_curves=True)
     else:
-        prefix = config.get("prefix_glyphs", 3)
-        scans = (([[path] for path in run], run[prefix]["seqno"]) for run in glyph_runs(paths, config, bounds, fills))
-        record = lambda slot, number, atlas, tolerance: record_glyph(slot[0], number, atlas, tolerance)
+        if style == "outlined_text":
+            if outline_crop:
+                paths, bounds = page[OUTLINE_CROPS[outline_crop]], config[outline_crop]
+            if outline_crop == "raster_outline_bounds_pt":
+                fills = {(0, 0, 0)}
+            scans = (([[path] for path in run], None) for run in outlined_text_runs(paths, config, bounds, fills))
+        else:
+            prefix = config.get("prefix_glyphs", 3)
+            scans = (([[path] for path in run], run[prefix]["seqno"]) for run in glyph_runs(paths, config, bounds, fills))
+
+        def record(slot, number, atlas, tolerance):
+            return record_glyph(slot[0], number, atlas, tolerance, allow_curves=True)
 
     group_id = (config.get("group_id") or region.get("group_id")) if style == "outlined_text" else None
     labels = []
@@ -247,6 +259,10 @@ def prepare_region(page, source, region, x_offset, atlas, glyph_tolerance, multi
     def drawing(point):
         return [point[0] + x_offset, height - point[1]]
 
+    symbols = list(inverter_symbols(page["paths"]))
+    if symbols:
+        excluded_ink = {seq for symbol in symbols for seq in symbol["symbol_ref"]["seqnos"]}
+        page = dict(page, paths=[p for p in page["paths"] if p["seqno"] not in excluded_ink])
     found = module_outlines(page["paths"], module, bounds)
     excluded = {tuple(sorted(item["seqnos"])) for item in module.get("exclude_outlines", [])}
     if excluded:
@@ -413,6 +429,7 @@ def prepare_region(page, source, region, x_offset, atlas, glyph_tolerance, multi
         "source_module_count": expected, "modules": modules, "routes": routes, "labels": labels,
         "crosshatched_component_candidates": crosshatched_outlines(page["paths"], modules, outlines, small),
         "boundary_label_candidates": boundary_label_candidates(page, region, labels),
+        "inverter_symbols": [s for s in symbols if box(*bounds).covers(box(*s["symbol_ref"]["bbox"]))],
         "width_trials": width_trials[:3],
         "unresolved": issues,
     }
@@ -468,6 +485,7 @@ def prepare_raster_region(original_page, page, region, x_offset, atlas, glyph_to
 
 def read_access_tables(source_path, config, *, tables_only=False):
     tables = []
+    semantics = resolve_profile(config.get("semantic_profile"))
     with ExitStack() as stack:
         documents = {}
         for table in pdf_access_specs(config):
@@ -478,12 +496,12 @@ def read_access_tables(source_path, config, *, tables_only=False):
             number = table["page"]
             if not 1 <= number <= len(table_doc):
                 raise ValueError(f"Access-table page must be in 1..{len(table_doc)}: {number}")
-            tables.append(parse_access_page(load_pdf_page(table_path, number, detailed=True),
+            tables.append(parse_access_page(access_page(load_pdf_page(table_path, number, detailed=True)),
                                             table["data_x_bounds_pt"], table["row_tolerance_pt"],
                                             table["column_tolerance_pt"], table.get("inverter_id_pattern"),
                                             table.get("title", "逆变器接入表格"), table_source,
                                             table.get("divider_fill"),
-                                            table.get("divider_max_width_pt", 1.0)))
+                                            table.get("divider_max_width_pt", 1.0), semantics=semantics))
     return tables
 
 
@@ -550,7 +568,10 @@ def associate_labels(region, glyph_map, issues):
     label_config = region["calibration"]["label"]
     reach = label_config["match_distance_pt"]
     margin = label_config["match_margin_pt"]
+    counted = label_config.get("style") == "counted_outlines"
     pattern = label_config.get("id_pattern")
+    if short_dash_config(label_config):
+        pattern = f"({SHORT_LABEL.pattern})"
     if pattern is None:
         patterns = {"fragmented_three_dashes": r"([A-Za-z0-9]{2}[0-9]{2}-[0-9]{2})-(?:MTTP|MPPT)([0-9])-(\d{2})",
                     "stroked_glyphs": r"([A-Za-z0-9][A-Za-z0-9#_]*(?:\([0-9]+\))?-[0-9]+)(?:\(([0-9]+)(?:[^\W\d_]+)?\))?"}
@@ -582,11 +603,27 @@ def associate_labels(region, glyph_map, issues):
                               for idx in index.query(bounds, predicate="dwithin", distance=reach + margin))
                 if len(rank) == 1 and rank[0][0] <= reach:
                     tied = rank
+            if counted and external and rank and rank[0][0] <= reach:
+                # A long label can extend into an array gap. Require its box and centre
+                # to independently select the same cable, before considering any counts.
+                nearest = rank[0][1]
+                if ((len(rank) == 1 or rank[0][0] < rank[1][0])
+                        and all(lines[nearest].distance(point) + margin <= lines[i].distance(point)
+                                for _, i in rank[1:])):
+                    by_route[nearest].append(label)
+                    continue
             observed = [routes[i].get("ordered_module_ids", []) for _, i in tied]
             issue = {"description": f"Page {region['page']} label or cable match requires review.",
                      "reason": "pdf_label_route_match", "label_text": token, "source_ref": ref,
                      "candidate_paths": [{"distance_pt": d, "member_count": len(routes[i].get("ordered_module_ids", [])),
                                           **routes[i]["source_ref"]} for d, i in (tied or rank[:2])]}
+            if label_id:
+                issue["candidate_string_id"] = label_id
+            if count is not None:
+                issue["declared_count"] = count
+            if counted:
+                issues.append(issue)
+                continue
             if (label_id and count is not None and (external or len(tied) > 1) and all(observed)
                     and not any(routes[i].get("ambiguous_crossings") for _, i in tied)
                     and len({mid for ids in observed for mid in ids}) == sum(map(len, observed))):
@@ -749,7 +786,8 @@ def build_manifest(prepared, glyph_map):
                 sid = f"{sid}@P{page}-{location}"
                 if not reading.get("group_id") and not color_corroborates(path, group):
                     group = None
-                issues.append({"description": f"String label {raw} repeats on separate cable paths.",
+                issues.append({"reason": "duplicate_label", "original_string_id": reading["parsed_id"],
+                               "description": f"String label {raw} repeats on separate cable paths.",
                                "string_id": sid, "label_text": raw, "source_ref": ref,
                                "candidate_group_ids": sorted(nearby_groups[page, tuple(path["source_color"])])})
         if "seqnos" in ref:
@@ -762,6 +800,8 @@ def build_manifest(prepared, glyph_map):
             label["inverter_claims"] = reading["inverter_claims"]
         if raw is not None:
             label["label_text"] = raw
+            if sid != reading["parsed_id"]:
+                label["original_string_id"] = reading["parsed_id"]
         if reading is not None and ("plan_count" in reading or "plan_mppt" in reading):
             claimed = reading.get("plan_count")
             if claimed is not None:

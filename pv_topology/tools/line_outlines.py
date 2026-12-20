@@ -93,3 +93,65 @@ def outlined_bands(drawings, matrix, strips):
                     and abs(first[3 - axis] - second[1 - axis]) <= tolerance):
                 yield dict(record, aligned_outlines=[list(first), list(second)])
                 break
+
+
+def hatched_symbols(drawings, matrix):
+    """A repeated frame encloses a cross hatch, inset border and square opening."""
+    frames = defaultdict(list)
+    for index, path in enumerate(drawings):
+        if path["type"] == "s" and len(path["items"]) == 1 and path["items"][0][0] in ("re", "qu"):
+            frames[tuple(round(x, 2) for x in path["rect"])].append(index)
+    for bounds, indices in frames.items():
+        if len(indices) < 2:
+            continue
+        for start in indices:
+            outer = drawings[start]["rect"]
+            short = min(outer.width, outer.height)
+            slopes = [0, 0]
+            end = start + 1
+            while end < len(drawings):
+                path = drawings[end]
+                if path["type"] != "s" or len(path["items"]) != 1 or path["items"][0][0] != "l":
+                    break
+                _, a, b = path["items"][0]
+                dx, dy = b.x - a.x, b.y - a.y
+                if path["rect"] in outer and .8 * abs(dx) <= abs(dy) <= 1.2 * abs(dx) and dx:
+                    slopes[int(dx * dy > 0)] += 1
+                end += 1
+            if min(slopes) < 8 or end + 1 >= len(drawings):
+                continue
+            inset, opening = drawings[end:end + 2]
+            inner, hole = inset["rect"], opening["rect"]
+            if (inset["type"] == "s" and inset["items"][0][0] in ("qu", "re")
+                    and inner in outer and all(0 < abs(a - b) < .05 * short for a, b in zip(inner, bounds))
+                    and opening["type"] == "fs" and hole in inner
+                    and .5 * short < hole.width < .9 * short and abs(hole.width - hole.height) < .05 * short):
+                yield dict(seqnos=[*(drawings[i]["seqno"] for i in indices), inset["seqno"], opening["seqno"]],
+                           bbox=list(outer * matrix), inset=list(inner * matrix))
+                break
+
+
+def annotation_leader(paths, index):
+    """A marked endpoint followed by a sloping underline and aligned outline glyphs."""
+    line = paths[index]
+    if (index < 4 or len(line["items"]) != 1 or line["items"][0][0] != "l"
+            or not line["layer"] or line["rect"].width < 8 * line["width"]
+            or not 0 < line["rect"].height < .15 * line["rect"].width):
+        return False
+    _, a, b = line["items"][0]
+    dot = paths[index - 4:index]
+    if not all(p["type"] == "fs" and p["layer"] == line["layer"] and p["fill"] == line["color"]
+               and max(p["rect"].width, p["rect"].height) < 2 * line["width"]
+               and a.distance_to(p["rect"]) < 5 * line["width"] for p in dot):
+        return False
+    previous = line["rect"].x0
+    for count, path in enumerate(paths[index + 1:index + 17], 1):
+        r = path["rect"]
+        y = a.y + ((r.x0 + r.x1) / 2 - a.x) * (b.y - a.y) / (b.x - a.x)
+        if (path["type"] != "f" or path["layer"] != line["layer"] or len(path["items"]) < 8
+                or not previous <= r.x0 < r.x1 <= line["rect"].x1 or abs(y - r.y1) > .3 * r.height):
+            break
+        previous = r.x1
+        if count >= 4 and previous - line["rect"].x0 > .7 * line["rect"].width:
+            return True
+    return False

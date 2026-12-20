@@ -121,7 +121,7 @@ def test_region_settings_use_current_keys_and_add_drawing_digest_when_distinct(t
     cad_geometry = {key: value for key, value in cad_wiring.items()
                     if key not in ("physical_id", "transform", "reason")}
     assert region_settings(cad, cad_wiring, {}, "digest")[0] == fingerprint(
-        ["digest", cad_geometry, {"options": None}, "cad-regional-calibration-v8"])
+        ["digest", cad_geometry, {"options": None}, "cad-regional-calibration-v9"])
 
     pdf_wiring = {"source_id": "main", "unit_id": "P1", "region_id": "P1-R1", "role": "wiring",
                   "page": 1, "bounds": [0, 0, 140, 90]}
@@ -129,19 +129,19 @@ def test_region_settings_use_current_keys_and_add_drawing_digest_when_distinct(t
                     if key not in ("physical_id", "transform", "reason")}
     settings = {"options": None, "calibration": {}, "glyph_map": {}}
     assert region_settings(pdf, pdf_wiring, {"calibration": {}, "glyph_map": {}}, "digest")[0] == fingerprint(
-        ["digest", pdf_geometry, settings, "pdf-regional-calibration-v9"])
+        ["digest", pdf_geometry, settings, "pdf-regional-calibration-v12"])
 
     access_page = {**pdf_wiring, "role": "access"}
     access_page_geometry = {key: value for key, value in access_page.items()
                             if key not in ("physical_id", "transform", "reason")}
     assert region_settings(pdf, access_page, {}, "digest")[0] == fingerprint(
-        ["digest", access_page_geometry, {}, "regional-calibration-v8"])
+        ["digest", access_page_geometry, {}, "pdf-access-table-v9"])
 
     access_layout = {**cad_wiring, "role": "access"}
     access_layout_geometry = {key: value for key, value in access_layout.items()
                               if key not in ("physical_id", "transform", "reason")}
     assert region_settings(cad, access_layout, {}, "digest")[0] == fingerprint(
-        ["digest", access_layout_geometry, {}, "access-table-source-v3"])
+        ["digest", access_layout_geometry, {}, "access-table-source-v5"])
 
     converted = tmp_path / "converted.pdf"
     converted.write_bytes(b"first")
@@ -150,10 +150,10 @@ def test_region_settings_use_current_keys_and_add_drawing_digest_when_distinct(t
     config = {"calibration": {}, "glyph_map": {}}
     key, _ = region_settings(converted, pdf_wiring, config, original, drawing_digest=actual)
     assert key == fingerprint([
-        original, pdf_geometry, settings, "pdf-regional-calibration-v9", {"drawing_sha256": actual}])
+        original, pdf_geometry, settings, "pdf-regional-calibration-v12", {"drawing_sha256": actual}])
     assert region_settings(converted, pdf_wiring, config, original)[0] == key
     assert region_settings(converted, pdf_wiring, config, actual, drawing_digest=actual)[0] == fingerprint(
-        [actual, pdf_geometry, settings, "pdf-regional-calibration-v9"])
+        [actual, pdf_geometry, settings, "pdf-regional-calibration-v12"])
     converted.write_bytes(b"second")
     changed = _sha256(converted)
     assert region_settings(converted, pdf_wiring, config, original, drawing_digest=changed)[0] != key
@@ -719,3 +719,34 @@ def test_source_caches_invalidate_on_same_size_and_mtime_replacement(tmp_path):
     after_doc, _ = sources.load_dxf_document(first_dxf)
     assert "LAYERB" in {layer.dxf.name for layer in after_doc.layers}
     assert "LAYERA" not in {layer.dxf.name for layer in after_doc.layers}
+
+
+def test_unlabelled_cad_path_keeps_same_evidence_after_region_cache_round_trip():
+    from pv_topology.topology.merge import assign_string_uids
+
+    route = {"string_id": "W97", "source_line_handle": "97", "ordered_module_ids": ["a", "b"],
+             "source_polyline_xy": [[0, 0], [10, 0]]}
+    manifest = {"inventory": {"modules": []}, "labels": [], "routes": [route],
+                "unresolved": [{"reason": "missing_label", "string_id": "W97", "candidate_paths": [route]}]}
+    region = dict(source_id="main", unit_id="L1", layout="Model", region_id="L1-R1", bounds=[0, 0, 10, 10])
+    region_extraction.locate_objects(manifest, region)
+    cached = json.loads(json.dumps(manifest))
+    assign_string_uids([manifest])
+    assign_string_uids([cached])
+    assert manifest == cached
+    path, = manifest["unresolved"][0]["candidate_paths"]
+    assert path["route_id"] == route["route_id"] and path["source_ref"]["entity_handles"] == ["97"]
+
+
+@pytest.mark.parametrize("changed", ["source", "drawing"])
+def test_acceptance_rechecks_content_when_file_metadata_is_unchanged(tmp_path, changed):
+    paths = {key: tmp_path / f"{key}.pdf" for key in ("source", "drawing")}
+    for path in paths.values():
+        path.write_bytes(b"one")
+    info = {**paths, "sha256": _sha256(paths["source"]), "drawing_sha256": _sha256(paths["drawing"])}
+    task = {"sources": {"main": info}}
+    with patch.object(sources, "_file_identity", return_value=(1, 2, 3, 4, 5)):
+        sources.source_info(paths[changed])
+        assert not source_errors(task)
+        paths[changed].write_bytes(b"two")
+        assert "main" in source_errors(task)

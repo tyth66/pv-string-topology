@@ -12,6 +12,8 @@ from ezdxf import bbox as dxf_bbox
 from ezdxf import recover
 
 from pv_topology.extract.sources import source_info
+from pv_topology.extract.semantics import cad_access_header, cad_count, cad_mppt, is_sequence_header, string_id_for
+from pv_topology.extract.semantics import resolve_profile
 
 
 HEADER = re.compile(r"([A-Za-z0-9#\u4e00-\u9fff]+)\s*逆变器接入组串参数")
@@ -54,14 +56,17 @@ def region_options(region):
 
 
 def access_rows(layout_name, table_layer, tables, groups, source_id=None, region_id=None):
-    def ref(handles, layer=table_layer):
+    def ref(handles, bbox, layer=table_layer):
         return {"source_id": source_id, "region_id": region_id, "layout": layout_name, "layer": layer,
-                "coordinate_frame": "drawing_xy", "entity_handles": handles}
+                "coordinate_frame": "drawing_xy", "entity_handles": handles, "bbox": bbox}
 
     rows = []
     for table in tables:
         group = table["group_id"]
+        left, _, right, _ = table["bounds"]
         for row in table["rows"]:
+            low, high = row["row_y_range"]
+            row_bbox = [left, low, right, high]
             source_handles = [table["header_handle"]]
             if row.get("label_handle"):
                 source_handles.append(row["label_handle"])
@@ -73,15 +78,19 @@ def access_rows(layout_name, table_layer, tables, groups, source_id=None, region
             entry = {"string_id": row["string_id"], "group_id": group,
                      "inverter_id": groups.get(group), "mppt": None, "terminal": None, "count": None,
                      "source_id": source_id, "region_id": region_id,
-                     "source_ref": ref([handle for handle in source_handles if handle]),
-                     "block_source_ref": ref([table["header_handle"]], table["header_layer"])}
+                     "source_ref": ref([handle for handle in source_handles if handle], row_bbox),
+                     "block_source_ref": ref([table["header_handle"]], table.get("block_bbox", table["bounds"]),
+                                             table["header_layer"])}
+            if "column_headers" in table:
+                entry["column_headers"] = table["column_headers"]
+                entry["columns_source_ref"] = ref(table["column_handles"], table["column_bounds"])
             if row.get("label_handle"):
-                entry["label_source_ref"] = ref([row["label_handle"]], row["label_layer"])
+                entry["label_source_ref"] = ref([row["label_handle"]], row_bbox, row["label_layer"])
             if row.get("sequence_handle") is not None:
                 entry["seq"] = row["seq"]
-                entry["sequence_source_ref"] = ref([row["sequence_handle"]], row["sequence_layer"])
+                entry["sequence_source_ref"] = ref([row["sequence_handle"]], row_bbox, row["sequence_layer"])
             if row.get("row_boundary_handles"):
-                entry["row_source_ref"] = ref(row["row_boundary_handles"])
+                entry["row_source_ref"] = ref(row["row_boundary_handles"], row_bbox)
             if row.get("reserved"):
                 entry["reserved"] = True
                 if row.get("reserved_note"):
@@ -95,10 +104,10 @@ def access_rows(layout_name, table_layer, tables, groups, source_id=None, region
             if row.get("mppt_status") != "unresolved" and len({cell["mppt"] for cell in cells}) == 1:
                 cell = cells[0]
                 entry["mppt"] = cell["mppt"]
-                entry["mppt_source_ref"] = ref([cell["handle"]], cell["layer"])
+                entry["mppt_source_ref"] = ref([cell["handle"]], cell.get("bbox", row_bbox), cell["layer"])
             else:
                 candidates.extend({"field": "mppt", "value": cell["mppt"],
-                                   "source_ref": ref([cell["handle"]], cell["layer"]),
+                                   "source_ref": ref([cell["handle"]], cell.get("bbox", row_bbox), cell["layer"]),
                                    **{key: cell[key] for key in ("cell_y_range", "boundary_handles",
                                                                   "column_anchor_x") if key in cell}}
                                   for cell in cells)
@@ -106,10 +115,10 @@ def access_rows(layout_name, table_layer, tables, groups, source_id=None, region
             if len(counts) == 1:
                 candidate = row["count_candidates"][0]
                 entry["count"] = candidate["count"]
-                entry["count_source_ref"] = ref([candidate["handle"]], candidate["layer"])
+                entry["count_source_ref"] = ref([candidate["handle"]], row_bbox, candidate["layer"])
             else:
                 candidates.extend({"field": "count", "value": candidate["count"],
-                                   "source_ref": ref([candidate["handle"]], candidate["layer"])}
+                                   "source_ref": ref([candidate["handle"]], row_bbox, candidate["layer"])}
                                   for candidate in row["count_candidates"])
             if candidates:
                 entry["candidates"] = candidates
@@ -141,8 +150,8 @@ def _text_center_y(entity, anchor_y):
     return (extents.extmin.y + extents.extmax.y) / 2
 
 
-def _sequence_column(vertical, texts, left, right, top, tolerance):
-    heading = next((text for text in texts if SEQUENCE_HEADER.fullmatch(text[0])), None)
+def _sequence_column(vertical, texts, left, right, top, tolerance, semantics=None):
+    heading = next((text for text in texts if is_sequence_header(text[0], semantics)), None)
     if heading is None:
         return None
     x = heading[2]
@@ -218,8 +227,8 @@ def _sequence_mppt_evidence(mppt_cells, mid, row_y_range, tolerance):
 
 
 def _sequence_rows(texts, horizontal, vertical, left, right, top, labels, count_tokens, mppt_cells,
-                   tolerance):
-    sequences = _sequence_column(vertical, texts, left, right, top, tolerance)
+                   tolerance, semantics=None):
+    sequences = _sequence_column(vertical, texts, left, right, top, tolerance, semantics)
     if sequences is None:
         return None
     slots = []
@@ -245,9 +254,31 @@ def _sequence_rows(texts, horizontal, vertical, left, right, top, labels, count_
     return slots
 
 
-def extract_tables(layout, table_layer, text_layers, tolerance, bounds=None):
+def _column_headers(verticals, lines, texts, left, right, top, tolerance):
+    """Read the entire heading band, including text outside the selected data layers."""
+    bottom = max((y for x1, x2, y, _ in lines
+                  if x1 <= left + tolerance and x2 >= right - tolerance and y < top - tolerance), default=None)
+    if bottom is None:
+        return {}
+    cuts = sorted({left, right, *(x for x, low, _, _ in verticals
+                                 if left + tolerance < x < right - tolerance and low <= bottom + tolerance)})
+    headers, handles = [], []
+    for a, b in zip(cuts, cuts[1:]):
+        hits = [(name, handle) for name, x, y, handle in texts if a < x < b and bottom < y < top]
+        if len(hits) != 1:
+            return {}
+        name, handle = hits[0]
+        headers.append("".join(name.split()).upper())
+        handles.append(handle)
+    return dict(column_headers=headers, column_handles=handles, column_bounds=[left, bottom, right, top])
+
+
+def extract_tables(layout, table_layer, text_layers, tolerance, bounds=None, *, semantics=None):
+    semantics = resolve_profile(semantics)
     horizontal, vertical, texts = [], [], []
+    all_texts = []
     text_centers = {}
+    header_tops = {}
     for entity in layout:
         kind, layer = entity.dxftype(), entity.dxf.layer
         handle = entity.dxf.handle
@@ -261,18 +292,24 @@ def extract_tables(layout, table_layer, text_layers, tolerance, bounds=None):
                 horizontal.append((min(a.x, b.x), max(a.x, b.x), (a.y + b.y) / 2, handle))
             elif abs(a.x - b.x) <= tolerance and abs(a.y - b.y) > tolerance:
                 vertical.append(((a.x + b.x) / 2, min(a.y, b.y), max(a.y, b.y), handle))
-        if kind in ("TEXT", "MTEXT") and layer in text_layers:
+        if kind in ("TEXT", "MTEXT"):
             raw = entity.plain_text()
             anchor = entity.ocs().to_wcs(entity.get_placement()[1]) if kind == "TEXT" else entity.dxf.insert
             if bounds is not None and not _covered((anchor.x, anchor.y), bounds):
                 continue
             name = normalize("NFKC", raw).strip()
+            all_texts.append((name, anchor.x, anchor.y, handle))
+            if layer not in text_layers:
+                continue
             texts.append((name, raw, anchor.x, anchor.y, handle, layer))
-            if MPPT.fullmatch(name):
+            if cad_access_header(name, semantics):
+                height = entity.dxf.height if kind == "TEXT" else entity.dxf.char_height
+                header_tops[handle] = anchor.y + height
+            if cad_mppt(name, semantics):
                 text_centers[handle] = _text_center_y(entity, anchor.y)
     tables, issues = [], []
     for name, raw_name, x, y, header, header_layer in texts:
-        match = HEADER.fullmatch(name)
+        match = cad_access_header(name, semantics)
         if match is None:
             continue
         group = match[1]
@@ -292,9 +329,10 @@ def extract_tables(layout, table_layer, text_layers, tolerance, bounds=None):
                  and bottom - tolerance <= edge[2] <= top + tolerance]
         cells = [text for text in texts if left < text[2] < right and bottom < text[3] < top]
         rows = []
-        labels = [text for text in cells if re.fullmatch(rf"{re.escape(group)}-[0-9]+", text[0])]
-        count_tokens = [(int(count[1]), *text[1:]) for text in cells if (count := COUNT.fullmatch(text[0]))]
-        mppt_tokens = [(f"MPPT{mppt[1]}", *text[1:]) for text in cells if (mppt := MPPT.fullmatch(text[0]))]
+        labels = [text for text in cells if not text[0].strip().isdecimal()
+                  and string_id_for(text[0], group, semantics) is not None]
+        count_tokens = [(count, *text[1:]) for text in cells if (count := cad_count(text[0], semantics)) is not None]
+        mppt_tokens = [(mppt, *text[1:]) for text in cells if (mppt := cad_mppt(text[0], semantics))]
         raw_cells = []
         for mppt, raw, xx, yy, handle, layer in mppt_tokens:
             grid_band = band_at(lines, xx, yy)
@@ -342,7 +380,7 @@ def extract_tables(layout, table_layer, text_layers, tolerance, bounds=None):
                                           if cell["cell_y_range"][0] < yy < cell["cell_y_range"][1]]),
             })
         physical = _sequence_rows(
-            cells, lines, verticals, left, right, top, labels, count_tokens, mppt_cells, tolerance)
+            cells, lines, verticals, left, right, top, labels, count_tokens, mppt_cells, tolerance, semantics)
         by_handle = {row["label_handle"]: row for row in rows}
         if physical is not None and any(
                 slot["label"] is not None and slot["label"][4] not in by_handle for slot in physical):
@@ -380,7 +418,19 @@ def extract_tables(layout, table_layer, text_layers, tolerance, bounds=None):
                     "blank_note": BLANK_ROW_NOTE,
                 })
             rows = ordered
+        # Merged grid cells can contain several MPPT labels. Use the rows assigned
+        # to each native label, including blank slots, without changing their status.
+        for cell in mppt_cells:
+            bands = [row["row_y_range"] for row in rows if cell in row["mppt_candidates"]]
+            low, high = cell["cell_y_range"]
+            if bands:
+                low = min(cell["anchor_y"], *(band[0] for band in bands))
+                high = max(cell["text_center_y"], cell["anchor_y"], *(band[1] for band in bands))
+            cell["bbox"] = [left, low, right, high]
+        headings = _column_headers(verticals, lines, all_texts, left, right, top, tolerance)
         tables.append({"group_id": group, "header_text": raw_name, "header_handle": header,
+                       **headings,
+                       "block_bbox": [left, bottom, right, header_tops[header]],
                        "header_layer": header_layer,
                        "top_line_handle": top_handle, "bounds": [left, bottom, right, top],
                        "mppt_grouping": mppt_grouping, "mppt_cells": mppt_cells, "rows": rows,

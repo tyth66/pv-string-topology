@@ -12,6 +12,7 @@ from pv_topology.contracts import ARTIFACT_PATHS as ROLES
 from pv_topology.contracts.geometry import same_bbox
 from pv_topology.extract.calibration import pdf_overlap_review
 from pv_topology.extract.discovery import cad_candidates, pdf_candidates
+from pv_topology.extract.semantics import resolve_profile
 from pv_topology.extract.region_extraction import source_ref
 from pv_topology.extract.sources import source_info
 from pv_topology.workflow.units import (
@@ -47,7 +48,7 @@ def _convert_dwg(source, directory):
 
 
 def discover(store: TaskStore, source: str | Path, reference_sources: dict | None = None,
-             label_pattern: str | None = None) -> dict:
+             label_pattern: str | None = None, semantic_profile: dict | None = None) -> dict:
     """Inventory all pages and layouts of the main source and named references."""
     references = {name: _source_path(store, value) for name, value in (reference_sources or {}).items()}
     if "main" in references or "" in references:
@@ -55,6 +56,7 @@ def discover(store: TaskStore, source: str | Path, reference_sources: dict | Non
     task_id = store.new_task_id()
     directory = store.task_directory(task_id, create=True)
     units, sources, inventories = [], {}, {}
+    semantics = resolve_profile(semantic_profile)
     for index, (name, original) in enumerate({"main": _source_path(store, source), **references}.items()):
         output = directory if index == 0 else directory / f"ref{index}"
         output.mkdir(parents=True, exist_ok=True)
@@ -64,9 +66,9 @@ def discover(store: TaskStore, source: str | Path, reference_sources: dict | Non
         if drawing != original:
             sources[name]["drawing_sha256"] = source_info(drawing)["sha256"]
         if drawing.suffix.lower() == ".pdf":
-            inventory = pdf_candidates(drawing, output)
+            inventory = pdf_candidates(drawing, output, semantics)
         else:
-            inventory = cad_candidates(drawing, re.compile(label_pattern) if label_pattern else None)
+            inventory = cad_candidates(drawing, re.compile(label_pattern) if label_pattern else None, semantics)
             inventory["drawing"] = str(drawing)
         inventories[name] = inventory
         for unit in build_units(inventory):
@@ -75,7 +77,9 @@ def discover(store: TaskStore, source: str | Path, reference_sources: dict | Non
                 unit["unit_id"] = f"ref{index}-{unit['unit_id']}"
             units.append(unit)
     inventory = {**inventories.pop("main"), "references": inventories}
-    task = {"created_at": datetime.now(timezone.utc).isoformat(), **sources["main"], "sources": sources, "references": {key: str(path) for key, path in references.items()}}
+    task = {"created_at": datetime.now(timezone.utc).isoformat(), **sources["main"],
+            "sources": sources, "references": {key: str(path) for key, path in references.items()},
+            "semantic_profile": semantics.as_dict()}
     store.write_artifact(task_id, "task", task)
     store.write_artifact(task_id, "discovery", inventory)
     store.write_artifact(task_id, "units", {"units": units, "decisions": {}})
@@ -228,5 +232,12 @@ def render_unit(store: TaskStore, task_id: str, unit_id: str, bbox=None, scale=2
 
 def read_artifact(store: TaskStore, task_id: str, role: str):
     """Load a saved booklet artifact."""
+    if role == "review_groups":
+        from pv_topology.workflow import review as review_workflow
+
+        with store.lock(task_id):
+            issues_doc = store.read_artifact(task_id, "issues")
+            return review_workflow.ensure_review_groups(
+                store.task_directory(task_id), issues_doc, task_id=task_id)
     with store.lock(task_id):
         return store.read_artifact(task_id, role)
