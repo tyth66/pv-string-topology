@@ -69,8 +69,16 @@ def _module_check(topology, config, checks, complete):
     return {**totals, "consistent": consistent}
 
 
-def _quality_metrics(topology, states, issues, pending, units):
+def _quality_metrics(topology, states, issues, pending, units, problems=()):
     series = topology.get("relations", {}).get("series") or []
+    work_strings = topology.get("strings") or []
+    modules = topology.get("modules") or {}
+    work_string_status = {item["string_id"]: item.get("membership_reverse_status")
+                          for item in work_strings if item.get("string_id")}
+    assigned_modules = [item for item in modules.values() if item.get("string_id")]
+    membership_supported_modules = sum(
+        work_string_status.get(item["string_id"]) == "supported" for item in assigned_modules
+    )
     membership_supported = sum(
         item.get("membership", {}).get("status") == "confirmed" for item in series
     )
@@ -89,21 +97,48 @@ def _quality_metrics(topology, states, issues, pending, units):
         "unexplained_wiring", "original_path_review", "original_path_ambiguous",
         "original_path_boundary", "original_geometry_conflict",
     }
+    relation_gate_types = {
+        "duplicate_module_ownership", "path_gap", "duplicate_member_in_route",
+    }
+    relation_blockers = set()
+    if pending:
+        relation_blockers.add("pending_units")
+    if problems:
+        relation_blockers.add("extraction_problems")
+    relation_blockers.update(item.get("type") for item in issues if item.get("type") in relation_gate_types)
+    formal_relations = isinstance(topology.get("relations"), dict)
+    relation_status = "available" if formal_relations else ("blocked" if relation_blockers else "unavailable")
     return {
         "scope": {"units_total": len(units), "units_classified": len(units) - len(pending)},
         "components": {
             "total": topology["summary"].get("module_count", 0),
-            "membership_supported": topology["summary"].get("assigned_module_count", 0),
+            "assigned": topology["summary"].get("assigned_module_count", len(assigned_modules)),
+            "membership_supported": membership_supported_modules,
             "membership_unresolved": max(
                 0, topology["summary"].get("module_count", 0)
-                - topology["summary"].get("assigned_module_count", 0)
+                - membership_supported_modules
+            ),
+            "assigned_without_reverse_support": max(
+                0, topology["summary"].get("assigned_module_count", len(assigned_modules))
+                - membership_supported_modules
             ),
         },
         "strings": {
-            "total": len(series),
+            "total": len(work_strings),
+            "formal_total": len(series),
+            "work_membership_supported": sum(
+                item.get("membership_reverse_status") == "supported" for item in work_strings
+            ),
             "membership_supported": membership_supported,
             "path_and_label_supported": path_label_supported,
             "order_supported": order_supported,
+        },
+        "relation_compile": {
+            "status": relation_status,
+            "available": formal_relations,
+            "work_string_count": len(work_strings),
+            "formal_string_count": len(series),
+            "blocked_by": sorted(relation_blockers),
         },
         "connections": {name: dict(values) for name, values in states.items()},
         "investigation": {
@@ -619,7 +654,7 @@ def _validation_result(plan, assembly, topology, checks, issues, candidates, uni
               "topology_summary": topology["summary"],
               "module_check": _module_check(topology, config, checks, not pending and not problems),
               "relations": states,
-              "quality_metrics": _quality_metrics(topology, states, issues["issues"], pending, units),
+              "quality_metrics": _quality_metrics(topology, states, issues["issues"], pending, units, problems),
               "label_candidates": sum(len(items) for items in candidates.values()),
               "open_issues": issues["open"], "unresolved_issues": issues["unresolved"], "artifacts": ROLES}
     review = glyph_review_summary(reviews)

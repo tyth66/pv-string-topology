@@ -620,3 +620,19 @@ def test_continuation_respects_shared_budget_and_timeout(
     assert timeout_review.problems[0]["type"] == "task_timeout"
     assert timeout_model.index == 1
     assert timeout_model.cancelled == 1
+
+
+def test_model_error_without_usage_is_not_reported_as_zero_cost(tmp_path: Path) -> None:
+    audit = runtime.AgentAudit(tmp_path)
+    audit.record("runtime", "model_error", failure_type="model_timeout", seconds=15.0)
+
+    summary = audit.summary()
+
+    assert summary["model_requests"] == 1
+    assert summary["model_call_events"] == 0
+    assert summary["model_errors"] == 1
+    assert summary["token_usage_complete"] is False
+    assert summary["input_tokens"] is None
+    assert summary["output_tokens"] is None
+    assert summary["total_tokens"] is None
+    assert summary["token_usage_unavailable_reason"] == "model_error_without_usage"

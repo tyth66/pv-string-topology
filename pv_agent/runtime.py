@@ -220,10 +220,15 @@ class AgentAudit:
                 events = [json.loads(line) for line in self.path.read_text(encoding="utf-8").splitlines() if line]
         model_calls = [event for event in events if event.get("tool") == "model_call"]
         model_errors = [event for event in events if event.get("tool") == "model_error"]
+        model_events = [*model_calls, *model_errors]
         usage_fields = ("input_tokens", "output_tokens", "total_tokens")
-        usage_complete = not model_calls or all(all(field in event for field in usage_fields) for event in model_calls)
+        usage_complete = not model_events or all(
+            all(field in event and isinstance(event[field], int) and event[field] >= 0
+                for field in usage_fields)
+            for event in model_events
+        )
         usage = {
-            field: (sum(event[field] for event in model_calls) if usage_complete else None)
+            field: (sum(event[field] for event in model_events) if usage_complete else None)
             for field in usage_fields
         }
         view_events = [event for event in events if event.get("tool") in {"view_unit", "review_evidence"}
@@ -237,6 +242,10 @@ class AgentAudit:
             "model_call_events": len(model_calls),
             "model_errors": len(model_errors),
             "token_usage_complete": usage_complete,
+            "token_usage_unavailable_reason": (
+                None if usage_complete else
+                ("model_error_without_usage" if model_errors else "model_call_without_usage")
+            ),
             **usage,
             "tool_calls": sum("args" in event for event in events
                                if event.get("tool") not in {"model_call", "model_error"}),
