@@ -2,6 +2,8 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from pv_topology.tools.cross_page import check_cross_page
 
 
@@ -26,6 +28,60 @@ def test_legend_types_only_the_matching_wiring_symbol():
     legend["prefix"] = "K"
     plan.ledger["decisions"]["overview"]["roles"] = ["drawing"]
     assert "legend_bbox" not in markers()
+
+
+@pytest.mark.parametrize("case", ["registered", "pair", "shift", "wrong_size", "overlap", "same_scale",
+                                  "mirrored", "other_reference", "untyped", "conflicting_labels", "no_legend"])
+def test_layout_markers_need_consistent_positions_and_box_dimensions(case):
+    units = [dict(unit_id=uid, source_ref=dict(source_id="main", page=n))
+             for n, uid in enumerate(("layout", "wire"), 1)]
+    decisions = dict(layout=dict(decision="reference", roles=["drawing"]),
+                     wire=dict(decision="extract", roles=["wiring"]))
+    plan = SimpleNamespace(ledger=dict(units=units, decisions=decisions), pending=set())
+    legend = dict(prefix="K", bbox=[30, 130, 80, 145], fill=[0, 1, 0])
+    layout = dict(labels=[], group_markers=[])
+    wire = dict(labels=[], group_markers=[], inverter_legends=[legend])
+    for i, (x, y) in enumerate([(10, 15), (70, 20), (50, 105)]):
+        if i == 2 and case == "pair":
+            continue
+        code = f"K{i + 1:02d}"
+        wire["labels"].append(dict(code=code + "-1", text=code + "-1", bbox=[x, y+18, x+4, y+22], count=None))
+        bbox = [x, y, x + 12, y + 8]
+        wire["group_markers"].append(dict(code=code, bbox=bbox, fill=legend["fill"]))
+        small = [u*.5 + delta for u, delta in zip(bbox, [80, 40, 80, 40])]
+        layout["group_markers"].append(dict(code=code, bbox=small, fill=legend["fill"]))
+    if case == "shift":
+        layout["group_markers"][0]["bbox"] = [v + 3 for v in layout["group_markers"][0]["bbox"]]
+    elif case == "wrong_size":
+        layout["group_markers"][0]["bbox"][3] += 1
+    elif case == "overlap":
+        for view in (layout, wire):
+            view["group_markers"][1]["bbox"] = view["group_markers"][0]["bbox"]
+    elif case == "same_scale":
+        for i, marker in enumerate(layout["group_markers"]):
+            marker["bbox"] = wire["group_markers"][i]["bbox"]
+    elif case == "mirrored":
+        for marker in layout["group_markers"]:
+            x, y, u, v = marker["bbox"]
+            marker["bbox"] = [200-u, y, 200-x, v]
+    elif case == "other_reference":
+        units[0]["source_ref"]["source_id"] = "other"
+    elif case == "untyped":
+        decisions["layout"]["roles"] = ["detail"]
+    elif case == "conflicting_labels":
+        layout["labels"].append(dict(code="Z01-1", text="Z01-1", bbox=[1, 1, 3, 5], count=None))
+    elif case == "no_legend":
+        wire["inverter_legends"].clear()
+    topology = dict(strings=[], connection_observations=[])
+    result = check_cross_page(plan, dict(layout=layout, wire=wire), topology, [])["cross_page"]
+    confirmed = [p for p in result.get("group_markers", []) if "legend_bbox" in p]
+    if case in ("registered", "pair"):
+        assert len(confirmed) == len(wire["group_markers"])
+        fit, = result["overview_registrations"]
+        assert fit["scale"] == .5 and fit["offset_pt"] == [80, 40] and fit["max_error_pt"] == 0
+        assert fit["groups"] == [p["group"] for p in confirmed]
+    else:
+        assert not confirmed and "overview_registrations" not in result
 
 
 def test_native_system_tracks_are_local_to_their_inverter():

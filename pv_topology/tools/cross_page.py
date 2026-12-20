@@ -3,8 +3,11 @@
 from collections import Counter, defaultdict
 from itertools import combinations
 
+import numpy as np
+
 from pv_topology.extract.semantics import header_field, is_device_value, is_named_mppt_value
 from pv_topology.extract.semantics import resolve_profile, string_id_for
+from pv_topology.topology.views import fit_uniform_scale
 from .system_links import system_views
 
 
@@ -66,6 +69,28 @@ def printed_rows(data, drawings, matrix, semantics=None):
                                  right if parents else code["bbox"][2], rows[-1]["bbox"][3]])
 
 
+def _overview_registration(pairs):
+    """Verify separated device frames against a reduced site plan, including all four corners."""
+    if len(pairs) < 2:
+        return
+    wire, overview = np.asarray([pair["boxes"] for pair in pairs]).transpose(1, 0, 2)
+    dimensions = wire[:, 2:] - wire[:, :2]
+    centers = (wire[:, :2] + wire[:, 2:]) / 2
+    if np.ptp(centers, axis=0).max() < 2 * dimensions.max():
+        return
+    if any(np.all(np.minimum(a[2:], b[2:]) > np.maximum(a[:2], b[:2])) for a, b in combinations(wire, 2)):
+        return
+    fit = fit_uniform_scale(centers, (overview[:, :2] + overview[:, 2:]) / 2)
+    if fit is None or fit[0] >= 1:
+        return
+    scale, offset = fit
+    error = np.max(np.abs(wire * scale + np.tile(offset, 2) - overview))
+    if error <= .05 * np.min(overview[:, 2:] - overview[:, :2]):
+        return dict(wiring=pairs[0]["wiring"], reference=pairs[0]["reference"],
+                    groups=[pair["group"] for pair in pairs], scale=float(scale),
+                    offset_pt=offset.tolist(), max_error_pt=float(error))
+
+
 def check_cross_page(plan, observed, topology, issues):
     labels, rows = defaultdict(list), defaultdict(list)
     markers = defaultdict(list)
@@ -90,8 +115,11 @@ def check_cross_page(plan, observed, topology, issues):
     for columns in rows.values():
         for row, ref in columns:
             groups[row["inverter_id"]].append(ref)
-    # A repeated device mark supports a group candidate only, never a terminal assignment.
     marker_matches = []
+    layouts = defaultdict(list)
+    registrations = []
+    decisions = plan.ledger["decisions"]
+    duplicate_codes = {code for code, views in labels.items() if len(views) > 1}
     for (source, group), sightings in sorted(markers.items()):
         if len(sightings) != 2 or sightings[0][0] == sightings[1][0] or group in groups:
             continue
@@ -103,15 +131,23 @@ def check_cross_page(plan, observed, topology, issues):
         (wiring, first), (reference, second) = sorted(sightings, key=lambda item: item[0] != eligible[0])
         pair = dict(group=group, unique_labels=len(eligible), wiring=wiring, reference=reference,
                     boxes=[first["bbox"], second["bbox"]])
-        decisions = plan.ledger["decisions"]
         legends = [l for l in observed[wiring].get("inverter_legends", [])
                    if l["prefix"] == group[0] and l["fill"] == first["fill"] == second["fill"]]
-        if (len(legends) == 1 and "system" in decisions.get(reference, {}).get("roles", [])
-                and "wiring" in decisions.get(wiring, {}).get("roles", [])):
-            pair["legend_bbox"] = legends[0]["bbox"]
-            pair["duplicate_labels"] = sorted(code for code, views in labels.items()
-                                              if code.startswith(group + "-") and len(views) > 1)
+        if len(legends) == 1 and "wiring" in decisions.get(wiring, {}).get("roles", []):
+            ref = decisions.get(reference, {})
+            proof = dict(legend_bbox=legends[0]["bbox"],
+                         duplicate_labels=sorted(code for code in duplicate_codes if code.startswith(group + "-")))
+            if "system" in ref.get("roles", []):
+                pair.update(proof)
+            elif (ref.get("decision") == "reference" and "drawing" in ref["roles"]
+                  and not observed[reference]["labels"]):
+                layouts[wiring, reference, tuple(legends[0]["bbox"])].append((pair, proof))
         marker_matches.append(pair)
+    for matches in layouts.values():
+        if fit := _overview_registration([pair for pair, _ in matches]):
+            registrations.append(fit)
+            for pair, proof in matches:
+                pair.update(proof)
     devices = list(system_views(plan, observed))
     labels = {code: views for code, views in labels.items()
               if code.split("-")[0] in groups or any("mppt" in v for v, _ in views)}
@@ -191,6 +227,7 @@ def check_cross_page(plan, observed, topology, issues):
     return dict(outline_labels=outline_count, cross_page=dict(
         **({"system_views": devices} if devices else {}),
         **({"group_markers": marker_matches} if marker_matches else {}),
+        **({"overview_registrations": registrations} if registrations else {}),
         codes=len(labels), columns=sum(map(len, rows.values())), repeated_views=sum(len(v) > 1 for v in labels.values()),
         agreeing_views=[dict(units=list(pair), codes=count) for pair, count in overlaps.most_common(8)],
         matched=stats.pop("matched", 0), **stats))
