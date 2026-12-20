@@ -29,6 +29,32 @@ def pdf_shapes(commands, rotation=0):
         return _pdf_shapes(page, page.get_drawings())
 
 
+def filled_strip(a, b, width=1, color="0 0 0"):
+    # Two separate triangle fills, unlike a single stroked ribbon path.
+    x, y = a
+    u, v = b
+    dx, dy = (width / 2, 0) if x == u else (0, width / 2)
+    p, q = f"{x-dx} {y-dy}", f"{x+dx} {y+dy}"
+    r, s = f"{u+dx} {v+dy}", f"{u-dx} {v-dy}"
+    return f"q {color} rg {p} m {q} l {r} l {p} l f {p} m {r} l {s} l {p} l f Q"
+
+
+@pytest.mark.parametrize("rotation", [0, 270])
+def test_overlapping_triangle_ink_bridges_quantized_corner_only(rotation):
+    first = filled_strip((20, 20), (60, 20))
+    turn = filled_strip((60.1, 20.1), (60.1, 60))
+    rects, lines = pdf_shapes(["15 15 10 10 re S 55 15 10 10 re S 55 55 10 10 re S", first, turn], rotation)
+    path, = _paths(rects, lines)
+    assert len(path["outlines"]) == 3
+    for others in ([filled_strip((60.1, 20), (90, 20))],
+                   [turn, filled_strip((60.1, 20.1), (90, 20.1))],
+                   [filled_strip((60.1, 20.1), (60.1, 60), color="1 0 0")],
+                   [filled_strip((60.1, 20.1), (60.1, 60), width=2)],
+                   [filled_strip((60.4, 20.1), (60.4, 60))]):
+        _, lines = pdf_shapes([first, *others], rotation)
+        assert len(lines) == 1 + len(others)
+
+
 @pytest.mark.parametrize("rotation", [0, 90, 270])
 def test_ribbon_joins_unique_seam_preserving_turns_and_deduplicates_reverse(rotation):
     first = [(20, 20), (60, 20), (60, 50)]

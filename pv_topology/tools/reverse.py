@@ -1,6 +1,7 @@
 """Check drawing paths independently of the forward region plan and calibration."""
 
 from collections import Counter, defaultdict
+from math import dist
 from pathlib import Path
 
 from shapely import STRtree
@@ -39,6 +40,24 @@ def _chains(groups):
             else:
                 for i in indices:
                     yield LineString(segments[i][0])
+
+
+def _filled_chains(segments):
+    # Quantized triangle corners can overlap even when their axes miss by a fraction of the ink width.
+    def joinable(i, j):
+        a, w, ink = segments[i // 2]
+        b, v, other = segments[j // 2]
+        return (dist(a[i % 2], b[j % 2]) <= min(w, v) / 4 and ink.intersects(other))
+
+    axes, widths, _ = zip(*segments)
+    for chain, indices in endpoint_chains(axes, max(widths) / 4, joinable=joinable):
+        parts = [axes[i] for i in indices]
+        low, high = min(widths[i] for i in indices), max(widths[i] for i in indices)
+        points = join_strips(parts, high / 4) if chain and high <= 1.3 * low else None
+        if points and (line := LineString(points)).is_simple:
+            yield line
+        else:
+            yield from map(LineString, parts)
 
 
 def _ribbon_lines(paths, matrix):
@@ -88,7 +107,9 @@ def _pdf_shapes(page, paths, *, bands=None, symbol_ink=()):
     matrix = page.rotation_matrix
     borders = defaultdict(set)
     axes = defaultdict(list)
-    strips = list(triangle_strips(paths))
+    footprints, fills = {}, defaultdict(list)
+    strips = list(triangle_strips(paths, footprints=footprints))
+    layers = {mark["seqno"]: mark["layer"] for mark in paths if mark["type"] == "f"}
     outlines = list(outlined_bands(paths, matrix, strips))
     if bands is not None:
         bands.extend(outlines)
@@ -99,7 +120,7 @@ def _pdf_shapes(page, paths, *, bands=None, symbol_ink=()):
         axis = LineString([tuple(pymupdf.Point(*point) * matrix) for point in ends])
         if axis.length > width * 3 and width * axis.length <= 1.55 * area:
             used.add(seq + 1)
-            axes[fill].append((list(axis.coords), width))
+            fills[fill, layers[seq]].append((list(axis.coords), width, footprints[seq]))
     symbols = list(hatched_symbols(paths, matrix))
     excluded = {tuple(round(x, 2) for x in symbol[k]) for symbol in symbols for k in ("bbox", "inset")}
     if bands is not None:
@@ -141,6 +162,8 @@ def _pdf_shapes(page, paths, *, bands=None, symbol_ink=()):
             else:
                 lines.append(LineString(points))
     lines.extend(_chains(axes))
+    for segments in fills.values():
+        lines.extend(_filled_chains(segments))
     lines.extend(_ribbon_lines(paths, matrix))
     for strokes in borders.values():
         segments = sorted({tuple((round(x, 2), round(y, 2)) for x, y in pair) for pair in strokes})
@@ -256,7 +279,7 @@ def _original_observations(plan, cache):
             else:
                 build = lambda: _observe(path, [unit])[uid]
             observed[uid] = cache.compute("validation.original_paths", deps, build,
-                                          version=22 if ref.get("layout") else 26)
+                                          version=22 if ref.get("layout") else 27)
     return observed
 
 

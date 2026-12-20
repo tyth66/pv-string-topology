@@ -202,7 +202,7 @@ def ribbon_paths(paths, args):
                 yield fill, seqnos, points, "ribbon_seam"
 
 
-def triangle_strips(paths):
+def triangle_strips(paths, *, footprints=None):
     triangles = {}
     for path in paths:
         if path["type"] == "f" and (vertices := triangle(path["items"], 2)):
@@ -214,6 +214,8 @@ def triangle_strips(paths):
         outline = strip_outline(first, second[1])
         if outline is None:
             continue
+        if footprints is not None:
+            footprints[seq] = outline
         ends, width = strip_axis(outline)
         yield seq, fill, ends, width, outline.area
 
