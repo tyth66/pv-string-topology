@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from pv_topology.tools.original_text import pdf_text
-from pv_topology.tools.reference_views import repeated_wiring
+from pv_topology.tools.reference_views import registered_captions, repeated_wiring
 
 
 @pytest.mark.parametrize("prefix, line, expected", [
@@ -44,7 +44,7 @@ def views(labelled=True):
             observation["B"]["labels"].append(dict(label, bbox=project(label["bbox"])))
         ids = [f"{code}-{j}" for j in range(3)]
         matches.append((ids.copy(), None))
-        strings.append(dict(string_id=code, member_ids=ids))
+        strings.append(dict(string_id=code, string_uid=code, member_ids=ids.copy()))
     return dict(units=units, decisions=decisions), observation, {"A": True}, strings, lambda uid: matches
 
 
@@ -83,3 +83,23 @@ def test_registered_background_requires_a_unique_complete_passage(case):
         match, = result["B"]
         start = 0 if case in ("rotated", "no_labels") else 1
         assert match["path_pairs"] == [[i, i] for i in range(start, 4)]
+        checked, disputed = registered_captions(result, obs, matches, strings)
+        if case in ("wrong_code", "count"):
+            assert disputed["B", 0]["string_id"] == "AB-0"
+            assert "AB-0" not in checked
+
+
+@pytest.mark.parametrize("case", ["both", "rival", "same_wrong_count", "far", "single_view"])
+def test_registered_caption_needs_count_and_local_support_on_both_pages(case):
+    ledger, obs, members, strings, matches = views(case != "single_view")
+    if case == "rival":
+        obs["B"]["paths"].append(dict(obs["B"]["paths"][0], axis=[[122, 250], [122, 290]]))
+    if case == "same_wrong_count":
+        for page in obs.values():
+            page["labels"][0]["count"] = 4
+    if case == "far":
+        obs["A"]["labels"][0]["bbox"] = [0, 30, 20, 35]
+        obs["B"]["labels"][0]["bbox"] = [160, 260, 170, 300]
+    result = repeated_wiring(ledger, obs, members, strings, matches)
+    checked, _ = registered_captions(result, obs, matches, strings)
+    assert ("AB-0" in checked) is (case == "both")

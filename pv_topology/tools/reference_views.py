@@ -3,7 +3,7 @@
 from collections import Counter, defaultdict
 
 import numpy as np
-from shapely import LineString, STRtree
+from shapely import LineString, STRtree, box, union_all
 
 from pv_topology.topology.views import fit_uniform_scale
 
@@ -84,7 +84,7 @@ def repeated_wiring(ledger, observed, members, strings, matches):
         for key in primary[source]:
             detail = observed[key]
             for matrix, offset, errors in _transforms(detail, data):
-                pairs = []
+                pairs, pending = [], []
                 for j, (seq, _) in enumerate(matches(key)):
                     code = names.get(frozenset(seq))
                     if not code or len(set(seq)) != len(seq):
@@ -94,15 +94,16 @@ def repeated_wiring(ledger, observed, members, strings, matches):
                         continue
                     (i, tolerance), = hits
                     if errors is not None and (code not in errors or errors[code] > 4 * tolerance):
+                        pending.append([i, j])
                         continue
                     pairs.append((i, j, tolerance))
                 if len(pairs) < 3 or len({i for i, _, _ in pairs}) != len(pairs):
                     continue
-                registrations.append((key, matrix, offset, pairs))
+                registrations.append((key, matrix, offset, pairs, pending))
         if not data["labels"] and len(registrations) != 1:
             continue
-        votes = Counter(i for _, _, _, pairs in registrations for i, _, _ in pairs)
-        for key, matrix, offset, pairs in registrations:
+        votes = Counter(i for _, _, _, pairs, pending in registrations for i, *_ in [*pairs, *pending])
+        for key, matrix, offset, pairs, pending in registrations:
             unique = [(i, j, tol) for i, j, tol in pairs if votes[i] == 1]
             if len(unique) < 3:
                 continue
@@ -113,5 +114,56 @@ def repeated_wiring(ledger, observed, members, strings, matches):
             if spread[1] < np.median([tol for _, _, tol in unique]) / _CELL_TOLERANCE:
                 continue
             result.setdefault(uid, []).append(dict(primary=key, matrix=matrix.tolist(), offset_pt=offset.tolist(),
+                                                   review_pairs=[[i, j] for i, j in pending if votes[i] == 1],
                                                    path_pairs=[[i, j] for i, j, _ in unique]))
     return result
+
+
+def _caption_at_path(data, label, index, axes):
+    route = data["paths"][index]
+    if label.get("count") != len(route["outlines"]):
+        return False
+    x, y, u, v = route["outlines"][0]
+    short = min(u - x, v - y)
+    caption = box(*label["bbox"])
+    if axes.geometries[index].distance(caption) > .15 * short:
+        return False
+    rivals = set(axes.query(caption, predicate="dwithin", distance=.4 * short)) - {index}
+    if not rivals:
+        return True
+    # Long text can clip another cable. Compare the text centreline to both sets of original cells.
+    a, b, c, d = caption.bounds
+    cx, cy = caption.centroid.coords[0]
+    center = LineString([(a, cy), (c, cy)] if c - a > d - b else [(cx, b), (cx, d)])
+
+    def coverage(i):
+        cells = union_all([box(*r) for r in data["paths"][i]["outlines"]])
+        return center.intersection(cells).length / center.length
+
+    return coverage(index) >= .6 and all(coverage(i) <= .15 for i in rivals)
+
+
+def registered_captions(repeats, observed, matches, strings):
+    """Check both views independently and keep the distinct local evidence for unmatched captions."""
+    checked, disputed = set(), {}
+    by_members = {frozenset(s["member_ids"]): s for s in strings}
+    for uid, views in repeats.items():
+        view = observed[uid]
+        if not view["labels"]:
+            continue
+        labels = _unique_labels(view["labels"])
+        axes = STRtree([LineString(r["axis"]) for r in view["paths"]])
+        for pair in views:
+            key = pair["primary"]
+            detail = observed[key]
+            originals = _unique_labels(detail["labels"])
+            original_axes = STRtree([LineString(r["axis"]) for r in detail["paths"]])
+            for i, j in pair["review_pairs"]:
+                disputed[uid, i] = by_members[frozenset(matches(key)[j][0])]
+            for i, j in pair["path_pairs"]:
+                row = by_members[frozenset(matches(key)[j][0])]
+                code = row.get("original_code", row["string_id"])
+                if (_caption_at_path(view, labels[code], i, axes)
+                        and _caption_at_path(detail, originals[code], j, original_axes)):
+                    checked.add(row["string_uid"])
+    return checked, disputed
