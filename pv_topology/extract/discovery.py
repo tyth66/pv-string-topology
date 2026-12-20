@@ -14,6 +14,7 @@ from pv_topology.extract.semantics import DEFAULT_PROFILE
 from pv_topology.extract.semantics import cad_access_header
 from pv_topology.extract.semantics import cad_count
 from pv_topology.extract.semantics import cad_mppt
+from pv_topology.extract.semantics import compact_text as normalize_key
 from pv_topology.extract.semantics import header_field
 from pv_topology.extract.semantics import HEADER_ALIASES
 from pv_topology.extract.semantics import REFERENCE_TITLE_ALIASES
@@ -25,7 +26,7 @@ from pv_topology.extract.semantics import semantic_hits
 
 
 PV_LABEL = re.compile(r"\d{2}PV\d+", re.IGNORECASE)
-NUMBERED_LABEL = re.compile(r"[A-Z]+\d+-\d+(?:-(?:MPPT|MTTP)\d+-\d+)?", re.IGNORECASE)
+NUMBERED_LABEL = re.compile(r"(?:\d+#?)?[A-Z]+\d+-\d+(?:-(?:MPPT|MTTP)\d+-\d+)?", re.IGNORECASE)
 PDF_HEADINGS = tuple(dict.fromkeys(token for aliases in HEADER_ALIASES.values() for token in aliases))
 WIRING_TITLES = WIRING_TITLE_ALIASES
 REFERENCE_TITLES = REFERENCE_TITLE_ALIASES
@@ -92,6 +93,23 @@ def _pdf_wiring_scope(pages):
     return selected
 
 
+def _pdf_headings(words, aliases):
+    """A heading names a column. A title or a sentence containing its name does not."""
+    lines = defaultdict(list)
+    hits = defaultdict(list)
+    for word in words:
+        lines[word[5:7]].append(word)
+        if key := aliases.get(normalize_key(word[4])):
+            hits[key[0]].append((key[1], word[:4]))
+    for line in lines.values():
+        if len(line) < 2:
+            continue
+        if key := aliases.get(normalize_key(" ".join(w[4] for w in line))):
+            bounds = [op(w[i] for w in line) for i, op in enumerate((min, min, max, max))]
+            hits[key[0]].append((key[1], bounds))
+    return hits
+
+
 def pdf_candidates(source, out, semantics=None):
     import pymupdf
     from shapely.geometry import box
@@ -104,6 +122,8 @@ def pdf_candidates(source, out, semantics=None):
 
     semantics = resolve_profile(semantics)
     headings_aliases = tuple(alias for aliases in semantics.headers.values() for alias in aliases)
+    aliases = {normalize_key(alias): (field, alias)
+               for field, names in semantics.headers.items() for alias in names}
     pages, arrays = [], {}
     with pymupdf.open(source) as doc:
         for page in doc:
@@ -112,18 +132,16 @@ def pdf_candidates(source, out, semantics=None):
             normalized = normalize("NFKC", " ".join(word[4] for word in words))
             compact_text = re.sub(r"\s+", "", normalized)
             directory_page = "图纸目录" in compact_text or ("卷册" in compact_text and "图名" in compact_text)
-            headings = semantic_hits(compact_text, headings_aliases, semantics)
             titles = semantic_hits(compact_text, semantics.wiring_titles, semantics)
             reference_titles = semantic_hits(compact_text, semantics.reference_titles, semantics)
             access_titles = semantic_hits(compact_text, semantics.access_titles, semantics)
             heading_bounds = None
-            heading_hits = {
-                field: [word for word in words if header_field(word[4], semantics) == field]
-                for field in ("inverter", "string")
-            }
-            if all(len(hits) == 1 for hits in heading_hits.values()):
-                rect = (pymupdf.Rect(heading_hits["inverter"][0][:4])
-                        | pymupdf.Rect(heading_hits["string"][0][:4])) * page.rotation_matrix
+            heading_hits = _pdf_headings(words, aliases)
+            ports = sum(cad_mppt(word[4], semantics) is not None for word in words)
+            headings = [hits[0][0] for hits in heading_hits.values()] if len(heading_hits) >= 2 or ports else []
+            if all(len(heading_hits.get(field, ())) == 1 for field in ("inverter", "string")):
+                rect = (pymupdf.Rect(heading_hits["inverter"][0][1])
+                        | pymupdf.Rect(heading_hits["string"][0][1])) * page.rotation_matrix
                 pad = max(rect.width, rect.height)
                 crop = (rect + (-pad, -pad, pad, pad)) & page.rect
                 if 0 < crop.get_area() < page.rect.get_area() / 2:
@@ -167,6 +185,9 @@ def pdf_candidates(source, out, semantics=None):
                     bbox_sides[key].append(min(path["rect"].width, path["rect"].height))
             outline = [{"size_pt": size, "stroke": stroke, "count": count, "sample": examples[(size, stroke)]}
                        for (size, stroke), count in signatures.most_common(5)]
+            # A generic equipment or material code alone is weak evidence on a sheet without an array.
+            has_array = any(o["count"] >= 2 and module_size_like(o["size_pt"]) for o in outline)
+            allow_generic = has_array or titles or headings or semantics.string_patterns != DEFAULT_PROFILE.string_patterns
             images = page.get_image_info()
             page_area = page.rect.get_area()
             image_boxes = [(pymupdf.Rect(image["bbox"]) * page.rotation_matrix) & page.rect for image in images]
@@ -181,13 +202,12 @@ def pdf_candidates(source, out, semantics=None):
                           "reference_title_hints": reference_titles,
                           **({"heading_bounds": heading_bounds} if heading_bounds else {}),
                           "access_headings": headings,
-                          "mppt_port_mentions": sum(cad_mppt(word[4], semantics) is not None
-                                                     for word in words),
+                          "mppt_port_mentions": ports,
                           "directory_page": directory_page,
-                              "string_label_count": sum(
+                          "string_label_count": sum(
                               1 for word in words
-                              if is_string_label(word[4], semantics)
-                              or STRING_LABEL.search(normalize("NFKC", word[4]))),
+                              if STRING_LABEL.search(normalize("NFKC", word[4]))
+                              or allow_generic and is_string_label(word[4], semantics)),
                           "system_tokens": sum(compact_text.count(token) for token in semantics.system_terms),
                           "visual_hash": hashlib.blake2b(pix.samples, digest_size=16).hexdigest(),
                           "outline_signatures": outline, "stroke_paths": strokes,
@@ -204,11 +224,12 @@ def pdf_candidates(source, out, semantics=None):
                                                     for (color, width), count in stroke_counts.most_common(8)]})
 
             record = pages[-1]
-            if titles and heading_bounds and not access_titles and not record["mppt_port_mentions"]:
+            if titles and not access_titles and not ports and not ({"terminal", "mppt", "count"} & heading_hits.keys()):
                 info = [{"text": w[4], "bbox_pt": list(pymupdf.Rect(w[:4]) * page.rotation_matrix),
                          "line": w[5:7]} for w in words]
                 if legend := string_legend(info):
                     record["string_legend"] = legend
+                    record["heading_bounds"] = legend["bbox"]
             if not words and raster_coverage < LARGE_RASTER_FRACTION:
                 if any(p["type"] == "f" and len(p["items"]) == 1 and p["items"][0][0] == "re"
                        and min(p["rect"].width, p["rect"].height) < 1 for p in paths):
@@ -314,7 +335,7 @@ def cad_access_tables(layout, text_candidates, grid, header_boxes, *, semantics=
                 errors.append(f"{table_layer}: {type(error).__name__}: {error}")
                 continue
             candidates[table["header_text"], tuple(bbox)] = candidate
-            if {"组串编号", "MPPT"} <= set(table.get("column_headers", [])):
+            if {"string", "mppt"} <= {header_field(name, semantics) for name in table.get("column_headers", [])}:
                 row_labels.update(r["label_handle"] for r in table["rows"] if r.get("label_handle"))
     ordered = sorted(candidates.values(),
                      key=lambda item: (item["bbox"][1], item["bbox"][0], item["header_text"]))
@@ -462,6 +483,7 @@ def cad_candidates(drawing, pattern=None, semantics=None):
         titles = []
         block_samples = defaultdict(list)
         occurrences = defaultdict(list)
+        generic_codes = set()
         access_header_boxes = {}
         system_tokens = 0
         signature = []
@@ -482,9 +504,12 @@ def cad_candidates(drawing, pattern=None, semantics=None):
                     roles.append("count")
                 if cad_mppt(raw, semantics):
                     roles.append("mppt")
-                if LABEL.fullmatch(raw) or PV_LABEL.fullmatch(raw) or NUMBERED_LABEL.fullmatch(raw) \
-                        or is_string_label(raw, semantics):
+                if LABEL.fullmatch(raw) or PV_LABEL.fullmatch(raw) or NUMBERED_LABEL.fullmatch(raw):
                     roles.append("string_label")
+                elif is_string_label(raw, semantics):
+                    roles.append("string_label")
+                    if semantics.string_patterns == DEFAULT_PROFILE.string_patterns and not (pattern and pattern.search(raw)):
+                        generic_codes.add(handle)
                 if pattern and pattern.search(raw):
                     roles.append("custom_label")
                 if not roles:
@@ -541,11 +566,23 @@ def cad_candidates(drawing, pattern=None, semantics=None):
         def ranked(counter, fields):
             return [dict(zip(fields, key), count=count) for key, count in counter.most_common(20)]
 
-        access_tables, access_errors, access_layers, row_labels = cad_access_tables(
+        access_tables, access_errors, access_layers, excluded_anchors = cad_access_tables(
             layout, text_candidates, grid, access_header_boxes, semantics=semantics)
-        if row_labels:
+        if generic_codes and modules:
+            from shapely import Point, STRtree, box
+
+            template, peak = modules.most_common(1)[0]
+            nearby = STRtree([box(*r["bbox"]) for r in rectangles
+                              if modules[r["layer"], r["short"], r["long"]] >= peak / 2])
+            for hits in occurrences.values():
+                for hit in hits:
+                    if hit["handle"] not in generic_codes:
+                        continue
+                    if not nearby.query(Point(hit["anchor_xy"]), predicate="dwithin", distance=2 * template[2]).size:
+                        excluded_anchors.add(hit["handle"])
+        if excluded_anchors:
             occurrences = {text: remaining for text, hits in occurrences.items()
-                           if (remaining := [hit for hit in hits if hit["handle"] not in row_labels])}
+                           if (remaining := [hit for hit in hits if hit["handle"] not in excluded_anchors])}
         # Text extents are locators, with the full vertices and terminals needed for crop selection.
         frame_candidates = frames(rectangles, modules, wire_centers, titles)
         wiring_frames = _cad_wiring_frames(
@@ -581,8 +618,7 @@ def cad_candidates(drawing, pattern=None, semantics=None):
         viewport = views.paper_view(layout) if sheet_bounds and not empty_sheet and not modules else None
         layouts.append({
             "layout": layout.name,
-            "string_label_count": sum(entry["count"] for (role, _), entry in text_candidates.items()
-                                       if role == "string_label"),
+            "string_label_count": sum(len(hits) for hits in occurrences.values()),
             "system_tokens": system_tokens,
             "visual_hash": hashlib.blake2b(repr(sorted(signature, key=repr)).encode("utf-8"),
                                            digest_size=16).hexdigest(),

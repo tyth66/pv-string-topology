@@ -4,13 +4,12 @@ from collections import Counter, defaultdict
 from hashlib import sha256
 import json
 from pathlib import Path
-import re
 
 from pv_topology.extract.access.pdf_tables import access_rows as pdf_access_rows
 from pv_topology.extract.access.pdf_tables import explicit_access_rows
 from pv_topology.extract.access.pdf_tables import read_page_access
 from pv_topology.extract.access.pdf_tables import region_spec
-from pv_topology.extract.semantics import resolve_profile
+from pv_topology.extract.semantics import header_field, is_device_value, resolve_profile
 from pv_topology.contracts.strings import base_string_id as _base_string_id, match_key as _match_key
 
 
@@ -154,9 +153,9 @@ def _read_layout_region(drawing, region, document_cache=None, semantics=None):
     frequency = Counter(t["group_id"] for t in tables)
     for table in tables:
         group = table["group_id"]
-        headings = table.get("column_headers", [])
-        if (frequency[group] == 1 and re.fullmatch(r"(?:\d+#?)?(?:NB|INV)\d+", group, re.I)
-                and {"组串编号", "MPPT"} <= set(headings)
+        headings = {header_field(name, semantics) for name in table.get("column_headers", [])}
+        if (frequency[group] == 1 and is_device_value(group, semantics)
+                and {"string", "mppt"} <= headings
                 and table.get("physical_row_count") and any(r["string_id"] for r in table["rows"])):
             groups.setdefault(group, group)
     source_id, region_id = region.get("source_id"), region.get("region_id")

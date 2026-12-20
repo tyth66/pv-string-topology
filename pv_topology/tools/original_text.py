@@ -7,7 +7,7 @@ from unicodedata import normalize
 from pv_topology.extract.discovery import PV_LABEL
 from pv_topology.extract.glyph.recognition import COUNTED_LABEL, PLAN_LABEL, SHORT_LABEL
 from pv_topology.extract.pdf.string_legend import COMPOUND_CODE, string_legend
-from pv_topology.extract.semantics import cad_access_header, cad_count, header_field
+from pv_topology.extract.semantics import cad_access_header, cad_count, cad_mppt, header_field
 from pv_topology.extract.semantics import is_count_value, is_device_value, is_mppt_value
 from pv_topology.extract.semantics import is_string_label, is_terminal_value, resolve_profile, string_id_for
 
@@ -78,7 +78,7 @@ def cad_text(layout, semantics=None):
         elif (is_mppt_value(text, semantics) or is_terminal_value(text, semantics)
               or is_count_value(text, semantics) or cad_count(text, semantics) is not None
               or is_device_value(text, semantics) or is_string_label(text, semantics)
-              or cad_access_header(text, semantics) is not None):
+              or cad_mppt(text, semantics) or cad_access_header(text, semantics) is not None):
             values.append(dict(text=text, handle=entity.dxf.handle, bbox=bbox))
     return dict(labels=labels, headings=[], values=values)
 
@@ -206,6 +206,8 @@ def check_access(plan, topology, observed, access_rows, issues):
                 raw = handles.get((uid, ref["entity_handles"][0]))
             if field == "count" and raw:
                 raw = str(cad_count(raw, semantics) or raw)
+            if field == "mppt" and raw and "layout" in ref:
+                raw = cad_mppt(raw, semantics) or raw
             if raw is None:
                 counts["unverified"] += 1
             elif raw.upper().replace(" ", "") == str(value).upper() or (

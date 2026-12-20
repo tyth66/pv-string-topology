@@ -41,7 +41,7 @@ _DEFAULT_HEADERS = {
     "count": ("组串块数", "组串数量", "组件数量", "组件数", "string quantity", "module count", "modules", "quantity", "qty"),
 }
 _DEFAULT_STRING_PATTERNS = (
-    r"(?ix)^(?:[a-z]{1,8}\d{0,3}[-_/ ]\d{1,4}(?:\(\d+\))?|"
+    r"(?ix)^(?:(?:\d+\#?)?[a-z]{1,8}\d{0,3}[-_/ ]\d{1,4}(?:\(\d+\))?|"
     r"(?:pv|inv|mppt|mttp|str|string|s)[-_ /]?\d{1,4}(?:\(\d+\))?|\d{1,2}pv\d{1,4})$",
 )
 _DEFAULT_CAD_ACCESS_HEADER_PATTERNS = (
@@ -202,7 +202,7 @@ def string_id_for(text: str, group: str | None = None, profile: SemanticProfile 
 
 def is_device_value(text: str, profile: SemanticProfile | None = None) -> bool:
     value = normalize("NFKC", str(text)).strip()
-    return bool(re.fullmatch(r"(?ix)^[a-z]{1,8}[-_# ]?\d{1,4}$", value)) and header_field(value, profile) is None
+    return bool(re.fullmatch(r"(?i)(?:\d+#?)?[a-z]{1,8}[-_# ]?\d{1,4}", value)) and header_field(value, profile) is None
 
 
 def is_mppt_value(text: str, profile: SemanticProfile | None = None) -> bool:

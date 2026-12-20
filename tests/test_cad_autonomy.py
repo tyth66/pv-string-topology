@@ -185,18 +185,22 @@ def missing_wiring(doc, *, fault=None):
     return model
 
 
-def test_missing_wiring_number_reconciles_grid_and_neighboring_cables(tmp_path):
+@pytest.mark.parametrize("group", ["INV7", "3PCS12"])
+def test_missing_wiring_number_reconciles_grid_and_neighboring_cables(tmp_path, group):
     doc = ezdxf.new()
-    missing_wiring(doc)
+    model = missing_wiring(doc)
+    for entity in model.query("TEXT"):
+        entity.dxf.text = entity.dxf.text.replace("INV7", group)
     result, spy = run_document(tmp_path, doc)
     assert result.delivery and not spy.calls
     snapshot = result.delivery.snapshot
     check = snapshot.report["reverse_check"]
     assert check["labels_matched"] == 2 and check["label_bindings_supported"] == 3
+    assert check["access_labels_matched"] == 3
     inferred, = [s for s in snapshot.topology["strings"] if s.get("label_status") == "inferred"]
-    assert inferred["original_code"] == "INV7-01" and "接线处无印刷编号" in inferred["label_basis"]
+    assert inferred["original_code"] == f"{group}-01" and "接线处无印刷编号" in inferred["label_basis"]
     proof = check["cad_inferred_binding"]
-    assert proof["evidence"]["anchor_codes"] == ["INV7-02", "INV7-03"]
+    assert proof["evidence"]["anchor_codes"] == [f"{group}-02", f"{group}-03"]
     assert proof["label_ref"]["bbox"][3] < 0
     assert proof["label_ref"]["entity_handles"] != [proof["evidence"]["cable"]]
     audit = json.loads(next(tmp_path.glob("runs/*/repairs/state.json")).read_text())

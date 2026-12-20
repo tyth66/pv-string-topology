@@ -99,8 +99,8 @@ def _read_grid(header, words, horizontal, vertical, ink, semantics=None):
     rows, blanks = [], []
     for high, low in pairwise(tracks[1:]):
         group_rows = [r for r in numbered if r[0] <= high + eps and r[1] >= low - eps]
-        inputs = cells(2, high, low)
-        if not group_rows or not inputs or not all(cad_mppt(t, semantics) for t, _ in inputs):
+        inputs = [(cad_mppt(t, semantics), h) for t, h in cells(2, high, low)]
+        if not group_rows or not inputs or not all(t for t, _ in inputs):
             return
         if any(r[2] for r in group_rows):
             if len(inputs) != 1:
