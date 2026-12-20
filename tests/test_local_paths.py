@@ -127,6 +127,15 @@ def test_short_text_stroke_cannot_supply_its_own_endpoint_evidence():
     assert not _paths([module(0, 0), module(10, 0)], [LineString([(3.7, 0), (10, 0)])])
 
 
+def test_internal_stroke_inside_nested_borders_does_not_connect_two_modules():
+    frames = [(0, 0, 40, 40), (1, .5, 39.5, 39.5)]
+    mark = LineString([(30, 33), (30, 9), (10.2, 9), (10.2, 33)])
+    assert not _paths(frames, [mark])
+    row = [frames[0], (42, 0, 82, 40)]
+    path, = _paths(row, [LineString([(20, 20), (62, 20)])])
+    assert path["outlines"] == [list(r) for r in row]
+
+
 def test_crossing_resolved_only_with_unique_centered_evidence():
     left, right = module(0, 0), module(30, 0)
     middle, below, above = module(10, 6), module(10, 30), module(10, -20)

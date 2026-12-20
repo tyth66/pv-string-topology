@@ -220,6 +220,10 @@ def _paths(rectangles, lines):
         if len(outlines) < 2 or not size[0]:
             continue
         for index, sequence in local_sequences(outlines, tree, size[0]):
+            if len(sequence) == 2:
+                a, b = (box(*r) for r in sequence)
+                if (a.covers(b) or b.covers(a)) and a.covers(lines[index]) and b.covers(lines[index]):
+                    continue
             paths.append({"bbox": list(lines[index].bounds), "outlines": sequence,
                           "axis": list(lines[index].coords)})
     return paths
@@ -279,7 +283,7 @@ def _original_observations(plan, cache):
             else:
                 build = lambda: _observe(path, [unit])[uid]
             observed[uid] = cache.compute("validation.original_paths", deps, build,
-                                          version=22 if ref.get("layout") else 27)
+                                          version=23 if ref.get("layout") else 28)
     return observed
 
 
