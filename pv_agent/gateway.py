@@ -19,6 +19,8 @@ from opentelemetry import trace
 from pv_topology import tools
 from pv_topology.tools.survey import initialize_survey, investigation
 from pv_topology.tools.evidence import _reference_unit
+from pv_topology.tools.review import measured_access_disputes
+from pv_topology.workflow.review import build_review_groups
 from pv_topology.workspace.io import read_json, write_json_atomic
 
 from . import coverage, review_context
@@ -774,6 +776,8 @@ class Gateway:
                 self._record_tool_commit(name, args, data, effective_progress=effective_progress)
             self.record(actor, name, args=args, seconds=monotonic() - start)
             if automatic:
+                if name == "review_evidence":
+                    return json.loads(reply.content[0].text)
                 return data
             if data is not None:
                 if name == "query_primitives" and args.get("kind") == "text" and not detail:
@@ -947,6 +951,60 @@ class Gateway:
             self.record("lead", "run_python", **audit)
         return result
 
+    def _access_review(self, reverse):
+        trial = read_json(self.client.report)
+        topology = self.store.read_artifact(self.task, "topology")
+        topology.pop("schema_version", None)
+        document = self.store.read_artifact(self.task, "issues")
+        if (trial["topology"] != topology
+                or document["issues"] != topology["unresolved"]
+                or trial["problems"] != self.store.read_artifact(self.task, "manifest")["unresolved"]):
+            return None
+        reasons = measured_access_disputes(topology, reverse, trial["problems"])
+        if reasons:
+            groups = [g["review_group_id"] for g in build_review_groups(document)["groups"]]
+            return reasons, groups, topology
+
+    async def _review_access_disputes(self, result):
+        review = await self.client.run(self._access_review, result["reverse_check"])
+        if not review:
+            return result
+        reasons, groups, before = review
+        refs = {key: [] for key in reasons}
+        page = 1
+        while page:
+            meta = await self.invoke("lead", "review_evidence", {"groups": groups, "page": page},
+                                     self.units, automatic=True)
+            if "error" in meta:
+                self.gaps = [{"type": "review_evidence", "detail": meta["error"]}]
+                return result
+            if meta["overview_tiles"]:
+                return result
+            for tile in meta["tiles"]:
+                for key in tile["issue_ids"]:
+                    refs[key].append(tile["source_ref"])
+            page = meta["next_page"]
+        corrections = [dict(type="unresolved", issue_id=key, checked_refs=refs[key], reason=reason)
+                       for key, reason in reasons.items()]
+        reviewed = await self.invoke("lead", "extract", {"config": {"corrections": corrections}},
+                                     self.units, automatic=True)
+        if "error" in reviewed:
+            self.gaps = [{"type": "extract", "detail": reviewed["error"]}]
+            return result
+        after = await self.client.run(self.store.read_artifact, self.task, "topology")
+        if (reviewed["status"] == "completed_with_unresolved" and not reviewed["open_issues"]
+                and reviewed["unresolved_issues"] == result["open_issues"] == len(reasons)
+                and reviewed["reverse_check"] == result["reverse_check"]
+                and reviewed["topology_summary"] == result["topology_summary"]
+                and all(after[k] == before[k] for k in ("modules", "strings", "devices", "connection_observations"))
+                and after["relations"]["series"] == before["relations"]["series"]
+                and {i["issue_id"] for i in after["unresolved"] if i["status"] == "unresolved"} == reasons.keys()):
+            await self.request_delivery("全册试算与提取一致，组件归属和编号经原图反核，"
+                                        "接入表与多视图的差异按原图证据保留未决。", automatic=True)
+        else:
+            self.gaps = [{"type": "access_review", "detail": "接入表未决登记前后的拓扑或问题范围发生变化。"}]
+        return reviewed
+
     async def extract_automatically(self) -> dict:
         """Save the working draft before model calls. Only a complete scope can enter release checks."""
         trial = None if self.booklet["investigation"]["pending"] else await self.client.compare(wait=True)
@@ -961,14 +1019,20 @@ class Gateway:
                                                 "access_not_measured", "wiring_review") if trial[k]}
         measured = trial["summary"]
         count = reverse["strings"]
-        trial_agrees = (not scope_gaps and not trial["problem_count"] and measured
+        trial_agrees = (not scope_gaps and measured
                         and all(measured[k] == summary[k] for k in ("module_count", "string_count")))
         all_bound = (count > 0 and count == reverse["membership_supported"] == reverse["label_bindings_supported"]
                      and not reverse["unmatched_modules"] and result["module_check"]["consistent"] is not False)
-        if (trial_agrees and all_bound and result["status"] in {"completed", "completed_with_unresolved"}
-                and not result["open_issues"] and not result["unresolved_issues"]):
-            await self.request_delivery("全册自动分类，试算范围与数量一致，组件集合及串号绑定均通过原图反核。",
-                                        automatic=True)
+        if trial_agrees and all_bound:
+            if (not trial["problem_count"] and result["status"] in {"completed", "completed_with_unresolved"}
+                    and not result["open_issues"] and not result["unresolved_issues"]):
+                await self.request_delivery("全册自动分类，试算范围与数量一致，组件集合及串号绑定均通过原图反核。",
+                                            automatic=True)
+            elif (trial["problem_count"] and reverse.get("verified_access_views") and result["open_issues"]
+                  and isinstance(self.client, LocalTools) and summary["assigned_module_count"] == summary["module_count"]):
+                result = await self._review_access_disputes(result)
+                reverse = result["reverse_check"]
+                count = reverse["strings"]
         return dict(status=result["status"], strings=count, membership_supported=reverse["membership_supported"],
                     label_bindings_supported=reverse["label_bindings_supported"], review=result["review"],
                     trial_scope=scope_gaps, trial_problems=trial["problem_groups"], measured=measured,

@@ -1,7 +1,10 @@
 """Exercise the public runner with real survey, extraction, replay and receipt persistence."""
 
 import asyncio
+from copy import deepcopy
 import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pymupdf
 import pytest
@@ -71,6 +74,46 @@ def test_automatic_conflict_hands_existing_result_to_agent(tmp_path, count, expe
     prompt = str(model.calls[0]["messages"])
     assert "程序已完成提取" in prompt and "直接调用 extract" not in prompt
     assert (tmp_path / "selection.json").exists()
+
+
+@pytest.mark.parametrize("change", ["none", "members", "terminal", "issue", "overview", "error"])
+def test_automatic_dispute_review_preserves_members_connections_and_issues(change):
+    from pv_agent.gateway import Gateway
+
+    before = dict(modules=["m1", "m2"], strings=[["m1"], ["m2"]], devices=["D"],
+                  connection_observations=[{"terminal": None}], relations={"series": ["A", "B"]})
+    after = deepcopy(before)
+    after["unresolved"] = [dict(issue_id=i, status="unresolved") for i in ("a", "b")]
+    if change == "members":
+        after["strings"].reverse()
+    elif change == "terminal":
+        after["connection_observations"][0]["terminal"] = "1"
+    elif change == "issue":
+        after["unresolved"][0]["issue_id"] = "z"
+    result = dict(open_issues=2, reverse_check={"strings": 2}, topology_summary={"module_count": 2})
+    reviewed = dict(result, status="completed_with_unresolved", open_issues=0, unresolved_issues=2)
+    steps = [dict(overview_tiles=int(change == "overview"), next_page=2,
+                  tiles=[dict(issue_ids=["a", "b"], source_ref={"page": 2})]),
+             dict(overview_tiles=0, next_page=None, tiles=[dict(issue_ids=["a"], source_ref={"page": 1}),
+                                                         dict(issue_ids=["b"], source_ref={"page": 3})]),
+             {"error": "replay failed"} if change == "error" else reviewed]
+    gateway = SimpleNamespace(
+        client=SimpleNamespace(run=AsyncMock(side_effect=[({"a": "reason A", "b": "reason B"}, ["g"], before), after])),
+        _access_review=None, task="task", units=set(), store=SimpleNamespace(read_artifact=None),
+        invoke=AsyncMock(side_effect=steps), request_delivery=AsyncMock(), gaps=[])
+    selected = asyncio.run(Gateway._review_access_disputes(gateway, result))
+    assert selected == (result if change in {"overview", "error"} else reviewed)
+    if change == "none":
+        assert gateway.request_delivery.await_args.kwargs["automatic"]
+        corrections = gateway.invoke.await_args.args[2]["config"]["corrections"]
+        assert [[r["page"] for r in item["checked_refs"]] for item in corrections] == [[2, 1], [2, 3]]
+        assert all(item["type"] == "unresolved" for item in corrections)
+    else:
+        gateway.request_delivery.assert_not_awaited()
+        if change == "overview":
+            gateway.invoke.assert_awaited_once()
+        else:
+            assert gateway.gaps
 
 
 @pytest.mark.parametrize("heading", [False, True])

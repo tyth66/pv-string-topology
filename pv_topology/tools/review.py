@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from copy import deepcopy
 import hashlib
 from math import isfinite
@@ -187,6 +188,106 @@ def _adjacent_counts(left, right):
                and a.get("region_id") == b.get("region_id") != left["region_id"]
                and _boxes_overlap(a["bbox"], b["bbox"])
                for a in left["source_refs"] for b in right["source_refs"])
+
+
+def _count_traces(issue, proof, raw):
+    """Match the individual printed row and one distinct source trace per measured view."""
+    if (set(raw) != {"pdf_plan_count", "access_table_count_conflict"}
+            or len(raw["access_table_count_conflict"]) != 1
+            or len(raw["pdf_plan_count"]) != len(proof["units"])):
+        return {}
+    table, = raw["access_table_count_conflict"]
+    declared, traced = proof["count"], proof["traced_count"]
+    if (declared == traced or issue["declared_count"] != declared or issue["traced_count"] != traced
+            or table["candidate_counts"] != issue["candidate_counts"] or issue["candidate_counts"] != [declared]
+            or table["traced_count"] != traced):
+        return {}
+    traces = {}
+    for item in raw["pdf_plan_count"]:
+        ref, route = item["source_ref"], item["route_source_ref"]
+        if (item["declared_count"] != declared or item["traced_count"] != traced
+                or ref["page"] != route["page"] or ref["region_id"] != route["region_id"]):
+            return {}
+        traces[ref["unit_id"]] = route
+    return traces if set(traces) == set(proof["units"]) else {}
+
+
+def _paired_code_fields(issue, peer, raw):
+    if issue["reason"] == "missing_access_code":
+        return set(raw) == {"access_row_missing"} and len(raw["access_row_missing"]) == 1
+    if set(raw) != {"access_table_conflict"} or len(raw["access_table_conflict"]) != 2:
+        return False
+    expected = {"candidate_mppts": sorted([issue["plan_mppt"], peer["plan_mppt"]]),
+                "candidate_terminals": sorted(issue["candidate_terminals"] + peer["candidate_terminals"])}
+    for item in raw["access_table_conflict"]:
+        fields = [k for k in item if k.startswith("candidate_")]
+        if len(fields) != 1 or "drawing_value" in item or expected.pop(fields[0], None) != item[fields[0]]:
+            return False
+    return not expected
+
+
+def measured_access_disputes(topology, reverse, problems):
+    """Defer only paired discrepancies completely accounted for by the original drawings."""
+    proofs = reverse.get("verified_access_views", {})
+    issues = topology["unresolved"]
+    if not proofs or not issues or any(i["status"] != "open" or not i["can_defer"] for i in issues):
+        return {}
+    raw = defaultdict(lambda: defaultdict(list))
+    for item in problems:
+        raw[item.get("string_id")][item.get("type") or item.get("reason")].append(item)
+    by_code = {i.get("string_id"): i for i in issues}
+    if len(by_code) != len(issues) or by_code.keys() != proofs.keys() or raw.keys() != proofs.keys():
+        return {}
+    links = {row["string_id"]: row for row in topology["connection_observations"]}
+    cross = reverse["cross_page"]
+    if (reverse["access_conflicts"] or reverse["unexplained_access_cells"]
+            or cross["columns"] != reverse["access_labels_matched"] or cross["columns"] != len(links)
+            or cross["codes"] != len(links) or not proofs.keys() <= links.keys()
+            or cross["matched"] + 2 * cross.get("paired_code_conflicts", 0) != len(links)):
+        return {}
+    traces = {sid: _count_traces(i, proofs[sid], raw[sid]) for sid, i in by_code.items()
+              if i["type"] == "access_table_count_conflict" and i["reason"] == "plan_table_agree_trace_differs"}
+    if not all(traces.values()):
+        return {}
+    reasons = {}
+    for sid, issue in by_code.items():
+        proof, link = proofs[sid], links[sid]
+        if (len(set(proof["units"])) < 2 or link["inverter_status"] != "confirmed"
+                or link["mppt_status"] != "confirmed" or link["mppt"] != proof["mppt"]):
+            return {}
+        if sid in traces:
+            peers = [code for code, other in traces.items() if code != sid
+                     and links[code]["inverter_id"] == link["inverter_id"] and links[code]["mppt"] == link["mppt"]
+                     and traces[sid].keys() == other.keys() and _adjacent_counts(issue, by_code[code])
+                     and all(r["region_id"] == other[uid]["region_id"] and _boxes_overlap(r["bbox"], other[uid]["bbox"])
+                             for uid, r in traces[sid].items())]
+            if len(peers) != 1 or link["terminal_status"] != "confirmed":
+                return {}
+            reason = (f'程序核对总图、分图和接入表。{sid} 各视图的走线均经过 {issue["traced_count"]} 块，'
+                      f'标注和表格均为 {proof["count"]} 块，与相邻串 {peers[0]} 合计一致。'
+                      '保留实测归属，标注与走线的数量差异未决。')
+        elif issue["type"] == "cross_page_review" and issue.get("related_code"):
+            other = issue["related_code"]
+            peer = by_code.get(other)
+            if (not peer or peer.get("related_code") != sid or proofs[other]["units"] != proof["units"]
+                    or links[other]["inverter_id"] != link["inverter_id"]
+                    or {issue["reason"], peer["reason"]} != {"missing_access_code", "duplicate_access_code"}
+                    or issue["plan_mppt"] != proof["mppt"] or proof["count"] != proof["traced_count"]
+                    or issue["plan_count"] != proof["count"] or issue["disputed_fields"] != ["terminal"]
+                    or len(issue["candidate_terminals"]) != 1 or not _paired_code_fields(issue, peer, raw[sid])
+                    or link["terminal"] is not None or link["terminal_status"] != "unresolved"):
+                return {}
+            reason = (f'程序核对总图、分图和接入表。{sid} 各视图均支持 {link["inverter_id"]} 的 {link["mppt"]}。'
+                      f'接入表与 {other} 存在成对重号和缺号，保留候选端子，端子归属未决。')
+        else:
+            return {}
+        reasons[issue["issue_id"]] = reason
+    allowed = {"missing_access_code": ["mppt"], "duplicate_access_code": ["count"]}
+    gaps = reverse.get("unverified_access_fields", {})
+    if (sum(map(len, gaps.values())) != reverse["access_fields_unverified"]
+            or any(sid not in by_code or fields != allowed.get(by_code[sid]["reason"]) for sid, fields in gaps.items())):
+        return {}
+    return reasons if len(reasons) == len(issues) else {}
 
 
 def review_focus(document, issues_document, ledger, regions):

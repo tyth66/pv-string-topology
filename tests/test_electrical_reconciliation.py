@@ -4,6 +4,7 @@ import pytest
 
 from pv_topology.extract.access.pdf_tables import read_page_access
 from pv_topology.tools.cross_page import check_cross_page, consolidate_access_checks
+from pv_topology.tools.review import measured_access_disputes
 from pv_topology.tools.validation import _reviewed_connections
 from test_access_calibration import _table_pdf
 
@@ -70,6 +71,98 @@ def test_pair_confirms_only_mppt():
     conflict = dict(type="access_table_conflict", string_id="AB12-02", candidate_mppts=["MPPT1", "MPPT2"])
     extra = dict(conflict, candidate_mppts=["MPPT1", "MPPT3"])
     assert consolidate_access_checks(checks + [conflict, extra], topology) == checks + [extra]
+
+
+@pytest.mark.parametrize("change", ["none", "terminal", "other_mppt", "same_field", "wrong_column",
+                                    "extra", "one_view", "other_gap", "unrelated", "duplicate_id"])
+def test_automatic_review_keeps_only_a_proven_pair_of_missing_and_duplicate_codes(change):
+    plan, observations, work = _paired_case()
+    checks = []
+    report = check_cross_page(plan, observations, work, checks)
+    for issue in checks:
+        issue.update(status="open", can_defer=True, issue_id=issue["string_id"])
+    topology = _reviewed_connections(work, checks)
+    topology["unresolved"] = checks
+    links = topology["connection_observations"]
+    proofs = {c["string_id"]: dict(units=["P1", "P2"], mppt=c["mppt"], count=14, traced_count=14)
+              for c in links}
+    report.update(verified_access_views=proofs, access_conflicts=0, unexplained_access_cells=0,
+                  access_labels_matched=2, access_fields_unverified=1, unverified_access_fields={"AB12-01": ["mppt"]})
+    problems = [dict(reason="access_row_missing", string_id="AB12-01"),
+                dict(reason="access_table_conflict", string_id="AB12-02", candidate_mppts=["MPPT1", "MPPT2"]),
+                dict(reason="access_table_conflict", string_id="AB12-02", candidate_terminals=["1", "2"])]
+    if change == "terminal":
+        links[0].update(terminal="1", terminal_status="confirmed")
+    elif change == "other_mppt":
+        links[1]["mppt"] = "MPPT3"
+    elif change == "same_field":
+        problems[2] = problems[1]
+    elif change == "wrong_column":
+        problems[2]["candidate_terminals"] = ["1", "3"]
+    elif change == "extra":
+        problems.append(dict(reason="missing_label", string_id="AB12-01"))
+    elif change == "one_view":
+        proofs["AB12-01"]["units"].pop()
+    elif change == "other_gap":
+        report["unverified_access_fields"] = {"AB12-02": ["terminal"]}
+    elif change == "unrelated":
+        checks[1]["related_code"] = "AB12-03"
+    elif change == "duplicate_id":
+        checks[1]["issue_id"] = checks[0]["issue_id"]
+    reasons = measured_access_disputes(topology, report, problems)
+    if change == "none":
+        assert set(reasons) == set(proofs) and all("端子归属未决" in text for text in reasons.values())
+        assert all(link["terminal"] is None for link in links)
+    else:
+        assert reasons == {}
+
+
+@pytest.mark.parametrize("change", ["none", "different_pair", "one_disjoint", "one_repeated", "same_delta",
+                                    "different_count", "wrong_table", "extra", "unmeasured", "unknown_column"])
+def test_automatic_count_review_needs_two_adjacent_traces_and_consistent_raw_counts(change):
+    issues, problems, proofs, links = [], [], {}, []
+    for index, count in enumerate((11, 13)):
+        code = f"Z-{index}"
+        proofs[code] = dict(units=["P2", "P4"], mppt="M1", count=12, traced_count=count)
+        links.append(dict(string_id=code, mppt="M1", inverter_id="Z", inverter_status="confirmed",
+                          mppt_status="confirmed", terminal_status="confirmed", terminal=str(index)))
+        refs = []
+        for page in (2, 4):
+            ref = dict(unit_id=f"P{page}", page=page, region_id=f"P{page}-R1", coordinate_frame="pdf_display_pt",
+                       bbox=[5, 10*index, 30, 10*index+10])
+            refs.append(ref)
+            problems.append(dict(reason="pdf_plan_count", string_id=code, declared_count=12, traced_count=count,
+                                 source_ref=ref, route_source_ref=dict(ref)))
+        problems.append(dict(reason="access_table_count_conflict", string_id=code, candidate_counts=[12],
+                             traced_count=count))
+        issues.append(dict(status="open", can_defer=True, issue_id=code, string_id=code, region_id="P3-R1",
+                           source_refs=refs, candidate_counts=[12], declared_count=12, traced_count=count,
+                           type="access_table_count_conflict", reason="plan_table_agree_trace_differs"))
+    report = dict(verified_access_views=proofs, access_conflicts=0, unexplained_access_cells=0, access_fields_unverified=0,
+                  access_labels_matched=2, cross_page=dict(codes=2, columns=2, matched=2))
+    if change == "different_pair":
+        links[1]["inverter_id"] = "W"
+    elif change == "one_disjoint":
+        problems[0]["route_source_ref"]["bbox"] = [100, 5, 140, 45]
+    elif change == "one_repeated":
+        problems[1] = problems[0]
+    elif change == "same_delta":
+        issues[1]["traced_count"] = 11
+    elif change == "different_count":
+        problems[1]["traced_count"] = 10
+    elif change == "wrong_table":
+        problems[2]["candidate_counts"] = [13]
+    elif change == "extra":
+        problems.append(dict(reason="missing_label", string_id="Z-1"))
+    elif change == "unmeasured":
+        proofs["Z-0"]["traced_count"] = 12
+    elif change == "unknown_column":
+        report["unexplained_access_cells"] = 1
+    reasons = measured_access_disputes(dict(unresolved=issues, connection_observations=links), report, problems)
+    if change == "none":
+        assert set(reasons) == set(proofs) and "11 块" in reasons["Z-0"] and "13 块" in reasons["Z-1"]
+    else:
+        assert reasons == {}
 
 
 @pytest.mark.parametrize("case", ["single", "different_book", "same_parent", "count", "corrected", "disagree"])
