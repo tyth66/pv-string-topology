@@ -636,3 +636,34 @@ def test_model_error_without_usage_is_not_reported_as_zero_cost(tmp_path: Path) 
     assert summary["output_tokens"] is None
     assert summary["total_tokens"] is None
     assert summary["token_usage_unavailable_reason"] == "model_error_without_usage"
+
+
+def test_audit_separates_this_run_from_retries_and_program_views(tmp_path: Path) -> None:
+    audit = runtime.AgentAudit(tmp_path)
+    audit.record("runtime", "run_start")
+    audit.record("runtime", "model_error")
+    audit.record("lead", "view_unit", args={"unit_id": "P9"})
+    runtime._record_run_end(audit, status="incomplete")
+    audit.record("runtime", "run_start")
+    audit.record("runtime", "extract", args={})
+    audit.record("runtime", "review_evidence", args={"groups": ["a"]})
+    audit.record("runtime", "request_delivery", problems=0)
+    runtime._record_run_end(audit, status="delivered")
+    first, second = [e["audit"] for e in _actions(tmp_path) if e["tool"] == "run_end"]
+    assert first["view_calls"] == 1 and first["model_requests"] == 1 and first["total_tokens"] is None
+    assert second["view_calls"] == second["tool_calls"] == second["model_requests"] == second["total_tokens"] == 0
+    assert second["automatic_view_calls"] == 1
+    assert second["automatic_tool_calls"] == 3
+
+
+def test_audit_includes_failed_and_delivery_tools_but_only_returned_views(tmp_path: Path) -> None:
+    audit = runtime.AgentAudit(tmp_path)
+    audit.record("lead", "view_unit", error="ValueError")
+    audit.record("reviewer", "view_unit", args={"unit_id": "P1"})
+    audit.record("lead", "request_delivery", problems=0)
+    audit.record("runtime", "model_call", input_tokens=15, output_tokens=2, total_tokens=17)
+    audit.record("runtime", "model_error")
+    summary = audit.summary()
+    assert summary["tool_calls"] == 3
+    assert summary["view_calls"] == summary["unique_view_calls"] == 1
+    assert summary["model_requests"] == 2 and summary["total_tokens"] is None

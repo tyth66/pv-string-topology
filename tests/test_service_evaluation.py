@@ -1150,6 +1150,7 @@ def test_summarize_actions_offline_and_in_report(tmp_path: Path) -> None:
     assert unpriced["events"] == 13 and unpriced["invalid_lines"] == 2
     assert unpriced["model_calls"] == 2 and unpriced["model_errors"] == 1
     assert unpriced["model_attempts"] == 3 and unpriced["model_error_recoveries"] == 1
+    assert unpriced["token_usage_complete"] is False
     assert unpriced["model_seconds"] == pytest.approx(4.0)
     assert unpriced["input_tokens"] == 3000 and unpriced["output_tokens"] == 1500 and unpriced["total_tokens"] == 4500
     assert unpriced["tool_calls"] == 9 and unpriced["tool_errors"] == 1
@@ -1200,6 +1201,7 @@ def test_summarize_actions_offline_and_in_report(tmp_path: Path) -> None:
     assert report["actions"]["continuations"] == unpriced["continuations"]
     assert report["actions"]["delegations"] == unpriced["delegations"]
     assert report["actions"]["cost"]["total"] == pytest.approx(0.015)
+    assert report["actions"]["token_usage_complete"] is False
 
     missing = _run(
         _success_stub(), {"booklets": [_booklet(tmp_path, actions="missing-actions.jsonl")]}, tmp_path,
@@ -1369,6 +1371,21 @@ def test_summarize_actions_isolates_roles_and_reports_observable_model_signals(
     assert "SECRET_UNIT_ID" not in rendered
     assert "SECRET_HISTORY" not in rendered
     assert "secret.invalid" not in rendered
+
+
+def test_automatic_delivery_needs_complete_run_evidence_for_zero_cost(tmp_path: Path) -> None:
+    path = tmp_path / "actions.jsonl"
+    events = [{"role": "runtime", "tool": "run_start"},
+              {"role": "runtime", "tool": "review_evidence", "args": {"groups": ["g"]}},
+              {"role": "runtime", "tool": "run_end", "status": "delivered", "audit": {"model_requests": 0}}]
+    pricing = TokenPricing(input_per_million=1, output_per_million=2, currency="CNY")
+    path.write_text("".join(json.dumps(e) + "\n" for e in events))
+    summary = evaluation.summarize_actions(path, pricing=pricing)
+    assert summary["token_usage_complete"] and summary["total_tokens"] == summary["cost"]["total"] == 0
+    assert summary["tool_calls"] == 0
+    path.write_text(path.read_text() + json.dumps(events[0]))
+    incomplete = evaluation.summarize_actions(path, pricing=pricing)
+    assert not incomplete["token_usage_complete"] and incomplete["cost"] is None
 
 
 def test_summarize_actions_without_usage_keeps_tokens_and_cost_null(tmp_path: Path) -> None:

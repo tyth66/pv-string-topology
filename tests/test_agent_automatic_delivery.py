@@ -58,6 +58,9 @@ def test_ordinary_booklet_delivers_and_recovers_without_model(tmp_path, monkeypa
     assert {event["role"] for event in events} == {"runtime"}
     actions = [event["tool"] for event in events]
     assert actions.count("extract") == actions.count("request_delivery") == 1
+    first_run, recovered = [event["audit"] for event in events if event["tool"] == "run_end"]
+    assert first_run["tool_calls"] == recovered["tool_calls"] == 0
+    assert first_run["automatic_tool_calls"] == 2 and recovered["automatic_tool_calls"] == 0
     from pv_topology.contracts.integrity import validate_references
     series[0]["label_binding_status"] = "insufficient"
     with pytest.raises(ValueError, match="label bindings"):

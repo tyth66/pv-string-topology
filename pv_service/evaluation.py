@@ -372,7 +372,8 @@ def summarize_actions(path: str | Path, *, pricing: TokenPricing | Mapping[str, 
     and unrecognized roles as ``other``. Each same-role ``model_call`` recovers
     at most one earlier same-role ``model_error``, so successes from another role
     or before an error never offset it. Tool requests, truncations, tokens and
-    durations only reflect explicit audit fields; missing usage stays null.
+    durations only reflect explicit audit fields. Partial token and price
+    subtotals are marked with token_usage_complete=False.
     Delegation starts are counted from each event's own explicit ``agent_role``,
     ``graph_reused`` and ``history_inherited`` fields without adding to model or
     tool call totals; legacy continuation events without a role stay ``unknown``.
@@ -502,6 +503,15 @@ def summarize_actions(path: str | Path, *, pricing: TokenPricing | Mapping[str, 
                 delivery_problems.append(int(problems))
     sums = {key: sum(values) if values else None for key, values in times.items()}
     token_totals = {key: sum(values) if values else None for key, values in tokens.items()}
+    attempts = counts["model_calls"] + counts["model_errors"]
+    usage_complete = not invalid_lines and all(len(values) == attempts for values in tokens.values())
+    if not attempts:
+        runs = [event.get("audit") for event in events if event.get("tool") == "run_end"]
+        usage_complete = (usage_complete and bool(runs)
+                          and len(runs) == sum(event.get("tool") == "run_start" for event in events)
+                          and all(isinstance(audit, dict) and audit.get("model_requests") == 0 for audit in runs))
+        if usage_complete:
+            token_totals = dict.fromkeys(tokens, 0)
     if token_totals["total"] is None and token_totals["input"] is not None and token_totals["output"] is not None:
         token_totals["total"] = token_totals["input"] + token_totals["output"]
     model_by_role: dict[str, dict[str, Any]] = {}
@@ -553,7 +563,7 @@ def summarize_actions(path: str | Path, *, pricing: TokenPricing | Mapping[str, 
     return {
         "events": len(events), "invalid_lines": invalid_lines,
         "model_calls": counts["model_calls"], "model_errors": counts["model_errors"],
-        "model_attempts": counts["model_calls"] + counts["model_errors"],
+        "model_attempts": attempts, "token_usage_complete": usage_complete,
         "model_seconds": sums["model"], "model_error_recoveries": counts["model_error_recoveries"],
         "model_errors_unrecovered": sum(pending_model.values()), "model_by_role": model_by_role,
         "continuations": continuations,
@@ -592,6 +602,7 @@ def _aggregate_actions(summaries: Sequence[Mapping[str, Any] | None]) -> dict[st
     if not items:
         return None
     result: dict[str, Any] = {"booklets": len(items)}
+    result["token_usage_complete"] = all(item.get("token_usage_complete") is True for item in items)
     result.update({key: sum(int(item.get(key) or 0) for item in items) for key in _ACTION_SUM_KEYS})
     names: Counter[str] = Counter()
     for item in items:

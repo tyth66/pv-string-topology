@@ -42,7 +42,7 @@ from pv_topology.tools.candidate_versions import freeze_candidate_selection
 from . import delivery as delivery_module
 from .budget import TaskBudget, TaskBudgetExceeded, format_budget_note
 from .delivery import DeliveryReceipt, Review
-from .gateway import Gateway, client_for
+from .gateway import Gateway, WRITE_TOOLS, client_for
 from .history import _HistoryImageFilesystemMiddleware, _compact_image_message
 from .model import build_model
 from .model_errors import (
@@ -213,17 +213,23 @@ class AgentAudit:
                 stream.write(line)
 
     def summary(self) -> dict[str, Any]:
+        """Summarize this run. The task budget and the append-only log span retries."""
+        events = []
         with self._lock:
-            if not self.path.is_file():
-                events = []
-            else:
-                events = [json.loads(line) for line in self.path.read_text(encoding="utf-8").splitlines() if line]
+            if self.path.is_file():
+                with self.path.open(encoding="utf-8") as stream:
+                    for line in stream:
+                        if line.strip():
+                            event = json.loads(line)
+                            if event["tool"] == "run_start":
+                                events.clear()
+                            events.append(event)
         model_calls = [event for event in events if event.get("tool") == "model_call"]
         model_errors = [event for event in events if event.get("tool") == "model_error"]
         model_events = [*model_calls, *model_errors]
         usage_fields = ("input_tokens", "output_tokens", "total_tokens")
         usage_complete = not model_events or all(
-            all(field in event and isinstance(event[field], int) and event[field] >= 0
+            all(type(event.get(field)) is int and event[field] >= 0
                 for field in usage_fields)
             for event in model_events
         )
@@ -231,8 +237,12 @@ class AgentAudit:
             field: (sum(event[field] for event in model_events) if usage_complete else None)
             for field in usage_fields
         }
-        view_events = [event for event in events if event.get("tool") in {"view_unit", "review_evidence"}
-                       and isinstance(event.get("args"), dict)]
+        agent_tools = [event for event in events if event["role"] != "runtime"]
+        automatic_tools = [event for event in events if event["role"] == "runtime"
+                           and (event["tool"] in WRITE_TOOLS or event["tool"] == "request_delivery")]
+        views = [event for event in events if event["tool"] in {"view_unit", "review_evidence"}
+                 and isinstance(event.get("args"), dict)]
+        view_events = [event for event in views if event["role"] != "runtime"]
         view_keys = {
             json.dumps({"tool": event["tool"], "args": event["args"]}, ensure_ascii=False, sort_keys=True)
             for event in view_events
@@ -247,8 +257,9 @@ class AgentAudit:
                 ("model_error_without_usage" if model_errors else "model_call_without_usage")
             ),
             **usage,
-            "tool_calls": sum("args" in event for event in events
-                               if event.get("tool") not in {"model_call", "model_error"}),
+            "tool_calls": len(agent_tools),
+            "automatic_tool_calls": len(automatic_tools),
+            "automatic_view_calls": len(views) - len(view_events),
             "view_calls": len(view_events),
             "unique_view_calls": len(view_keys),
         }
