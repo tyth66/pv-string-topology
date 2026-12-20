@@ -1817,8 +1817,9 @@ async def run_booklet(
                             if "error" in automatic_result:
                                 start_prompt += "自动提取失败，请根据错误核对原图和参数。"
                             else:
-                                start_prompt += ("全册已自动分类，程序已完成提取。先按以下疑点核对已有结果，"
-                                                 "无需重复提取，修订后再复算。")
+                                start_prompt += "全册已自动分类，程序已完成提取。核对以下疑点，修订后再复算。"
+                                if automatic_result["review"].get("focus"):
+                                    start_prompt += "按 review.focus 各项的 groups 调 review_evidence。"
                             start_prompt += json.dumps(automatic_result, ensure_ascii=False, separators=(",", ":"))
                         elif scope:
                             start_prompt += _investigation_prompt(scope)

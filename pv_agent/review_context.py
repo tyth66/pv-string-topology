@@ -3,13 +3,20 @@
 from collections import Counter
 
 
+def review_summary(review):
+    if review.get("focus"):
+        return {k: v for k, v in review.items() if k != "groups_ready"}
+    return review
+
+
 def extraction_summary(data):
     regions = {key: {k: v for k, v in region.items() if k != "parameters"}
                for key, region in data["region_results"].items()}
     issues = data["issue_groups"]
     groups = [{k: v for k, v in group.items() if k not in ("example", "locators")}
               for group in issues["groups"]]
-    return {**data, "region_results": regions, "issue_groups": {**issues, "groups": groups},
+    return {**data, "region_results": regions, "review": review_summary(data["review"]),
+            "issue_groups": {**issues, "groups": groups},
             "detail": "read_artifact(role='result') for parameters, role='issues' with group and page for sources"}
 
 

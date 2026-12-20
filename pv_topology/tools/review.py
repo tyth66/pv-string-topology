@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from copy import deepcopy
 import hashlib
 from math import isfinite
@@ -56,6 +56,12 @@ def _issue_refs(issue):
             for child in value:
                 collect(child)
     collect(issue)
+    if issue["type"] == "pdf_plan_count" and (route := issue.get("route_source_ref")) and "unit_id" not in route:
+        label = issue["source_ref"]
+        if (label.get("unit_id") and all(label.get(k) is not None and label[k] == route.get(k)
+                                        for k in ("page", "region_id", "coordinate_frame"))
+                and route.get("source_id", label.get("source_id")) == label.get("source_id")):
+            collect(dict(route, unit_id=label["unit_id"], source_id=label.get("source_id")))
     unique = {}
     for ref in refs:
         unique.setdefault(_ref_key(ref), ref)
@@ -174,9 +180,21 @@ def _priority(issue):
         return 2
     if issue["type"] in review_workflow.TABLE_ISSUE_TYPES or issue.get("table_handle"):
         return 3
-    if issue["type"] in {"original_path_boundary", "module_membership_unresolved", "unexplained_wiring"}:
+    if issue["type"] in {"original_path_boundary", "pdf_plan_count", "count_mismatch"}:
         return 4
-    return 5
+    if issue["type"] in {"module_membership_unresolved", "original_label_review", "pdf_label_route_match",
+                         "missing_label"}:
+        return 5
+    if (issue.get("reason") == "reference_caption_review"
+            or issue["type"] == "missing_inverter" and issue.get("reason") == "interchangeable_inverters"):
+        return 6
+    if issue["type"] in {"duplicate_label", "code_conflict"}:
+        return 7
+    if issue["type"] == "missing_inverter":
+        return 8
+    if issue["type"] in {"missing_mppt", "missing_terminal"}:
+        return 10
+    return 9
 
 
 def _adjacent_counts(left, right):
@@ -290,6 +308,30 @@ def measured_access_disputes(topology, reverse, problems):
     return reasons if len(reasons) == len(issues) else {}
 
 
+def _focus_example(issue):
+    fields = ("type", "reason", "region_id", "string_id", "declared_count", "traced_count",
+              "declared_module_count", "module_count", "related_code", "printed_code", "missing", "observed",
+              "access_group", "mppt", "inverter_id", "original_string_id", "candidate_string_id")
+    example = {k: issue[k] for k in fields if issue.get(k) is not None}
+    for key in ("module_ids", "candidate_group_ids"):
+        if issue.get(key):
+            example[key] = issue[key][:2]
+    if issue["type"] == "original_path_boundary":
+        example["string_ids"] = issue["string_ids"][:2]
+    if issue["type"] == "module_membership_unresolved":
+        example["module_count"] = len(issue["module_ids"])
+    if "inverter_choices" in issue:
+        example["inverter_pair"] = sorted(issue["inverter_choices"]["orders"][0])
+    if issue.get("reason") == "inverter_capacity_disagreement":
+        conflicts = issue["capacities"]
+        example.update({k: conflicts[0][k] for k in ("inverter_id", "design_kwp", "system_kwp")})
+        example["capacity_conflicts"] = len(conflicts)
+    if issue.get("reason") == "system_label_counts":
+        for key in ("extra_on_plan", "extra_in_notes"):
+            example[key] = dict(list(issue[key].items())[:3])
+    return example
+
+
 def review_focus(document, issues_document, ledger, regions):
     """Plan representative crops without registering any original views."""
     issues = {issue["issue_id"]: issue for issue in issues_document["issues"]}
@@ -299,7 +341,9 @@ def review_focus(document, issues_document, ledger, regions):
             lead = min((issues[m["issue_id"]] for m in group["members"] if m["status"] != "unresolved"),
                        key=_priority)
             ready.append((group, lead))
-    ready.sort(key=lambda item: _priority(item[1]))
+    wiring = {uid for uid, decision in ledger.get("decisions", {}).items() if "wiring" in decision["roles"]}
+    ready.sort(key=lambda item: (_priority(item[1]), (item[1].get("source_ref") or {}).get("unit_id") not in wiring))
+    counts = Counter((i["type"], i.get("reason")) for _, i in ready)
     focus = []
     seen = set()
     for group, lead in ready:
@@ -321,11 +365,28 @@ def review_focus(document, issues_document, ledger, regions):
                     break
         requested = [(g["review_group_id"], g) for g, _ in batch]
         specs = _tile_specs(issues, requested, ledger, regions)
-        fields = ("type", "reason", "region_id", "string_id", "declared_count", "traced_count",
-                  "related_code", "printed_code", "missing", "observed", "access_group", "mppt")
-        focus.append({"groups": [gid for gid, _ in requested], "blocking": not lead["can_defer"],
-                      "examples": [{k: i[k] for k in fields if i.get(k) is not None} for _, i in batch[:2]],
-                      "tiles": len(specs), "first_units": [s["unit_id"] for s in specs[:REVIEW_TILES_PER_PAGE]]})
+        if lead["type"] == "pdf_plan_count" and len(specs) == 1:
+            # Share a single local crop, keeping ownership and count decisions independent.
+            for other, issue in ready:
+                if issue["type"] != "module_membership_unresolved":
+                    continue
+                together = [*requested, (other["review_group_id"], other)]
+                combined = _tile_specs(issues, together, ledger, regions)
+                if len(combined) == 1 and len(combined[0]["group_ids"]) == 2:
+                    batch.append((other, issue))
+                    requested, specs = together, combined
+                    seen.add((issue["type"], issue.get("reason")))
+                    break
+        examples = [_focus_example(i) for _, i in batch[:2]]
+        if lead["type"] == "original_order_conflict":
+            examples.extend(_focus_example(issues[m["issue_id"]]) for m in group["members"]
+                            if m["type"] == "original_path_boundary" and m["status"] != "unresolved")
+        entry = {"groups": [gid for gid, _ in requested], "blocking": not lead["can_defer"],
+                 "examples": examples[:2], "tiles": len(specs),
+                 "first_units": [s["unit_id"] for s in specs[:REVIEW_TILES_PER_PAGE]]}
+        if counts[cause] > 1:
+            entry["same_cause_groups"] = counts[cause]
+        focus.append(entry)
         if len(focus) == 3:
             break
     return focus

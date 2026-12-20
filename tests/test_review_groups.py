@@ -22,6 +22,75 @@ def issue(issue_id, kind, *, string_id=None, region_id=None, status="open", **ex
 
 
 class ReviewGroupTests(unittest.TestCase):
+    def test_count_focus_includes_trace_and_nearby_unassigned_modules_without_joining_groups(self):
+        from pv_topology.tools.review import _tile_specs, review_focus
+
+        label = dict(unit_id="P1", source_id="main", page=1, region_id="W", bbox=[20, 20, 28, 24],
+                     coordinate_frame="pdf_display_pt")
+        route = dict(page=1, region_id="W", bbox=[17, 26, 65, 32], coordinate_frame="pdf_display_pt")
+        module = dict(label, bbox=[66, 24, 72, 32])
+        items = [issue("a", "missing_mppt", string_id="A", source_ref=label),
+                 issue("b", "unexplained_wiring"),
+                 issue("c", "pdf_plan_count", string_id="A", source_ref=label, route_source_ref=route,
+                       declared_count=9, traced_count=8),
+                 issue("d", "module_membership_unresolved", module_ids=["m"], source_ref=module, source_refs=[module])]
+        doc = {"issues": items}
+        groups = review_workflow.build_review_groups(doc)
+        focus = review_focus(groups, doc, {}, {})
+        batch = focus[0]
+        self.assertEqual([i["type"] for i in batch["examples"]], ["pdf_plan_count", "module_membership_unresolved"])
+        self.assertEqual(batch["examples"][1]["module_ids"], ["m"])
+        self.assertEqual((len(batch["groups"]), batch["tiles"]), (2, 1))
+        self.assertEqual([f["examples"][0]["type"] for f in focus[1:]], ["unexplained_wiring"])
+        requested = [(g["review_group_id"], g) for g in groups["groups"] if g["review_group_id"] in batch["groups"]]
+        tile, = _tile_specs({i["issue_id"]: i for i in items}, requested, {}, {})
+        self.assertLess(tile["bbox"][0], 17)
+        self.assertGreater(tile["bbox"][2], 72)
+        self.assertNotIn("unit_id", route)
+        for key, value in (("page", 2), ("region_id", "other"), ("coordinate_frame", "drawing_xy"),
+                           ("source_id", "another")):
+            with self.subTest(key=key):
+                items[2]["route_source_ref"] = dict(route, **{key: value})
+                separate = review_focus(groups, doc, {}, {})
+                self.assertEqual(len(separate[0]["groups"]), 1)
+                self.assertEqual(separate[1]["examples"][0]["type"], "module_membership_unresolved")
+
+    def test_focus_prefers_actual_equipment_conflicts_and_keeps_examples_small(self):
+        from pv_topology.tools.review import review_focus
+
+        base = issue("a", "duplicate_label", string_id="A")
+        pair = issue("b", "missing_inverter", string_id="A", reason="interchangeable_inverters",
+                     inverter_choices={"orders": [["I1", "I2"], ["I2", "I1"]], "zones": []},
+                     source_refs=[base["source_ref"]])
+        capacity = issue("c", "original_access_conflict", reason="inverter_capacity_disagreement",
+                         capacities=[dict(inverter_id=f"I{k}", design_kwp=120, system_kwp=100, system_refs=[])
+                                     for k in range(9)])
+        doc = {"issues": [base, dict(pair, type="missing_mppt", issue_id="aa"), pair, capacity,
+                          issue("d", "missing_terminal", string_id="B"),
+                          issue("e", "original_label_review", string_id="C"),
+                          issue("f", "unexplained_wiring")]}
+        focus = review_focus(review_workflow.build_review_groups(doc), doc, {}, {})
+        a, b, c = [f["examples"][0] for f in focus]
+        self.assertEqual((a["inverter_id"], a["design_kwp"], a["system_kwp"], a["capacity_conflicts"]),
+                         ("I0", 120, 100, 9))
+        self.assertNotIn("capacities", a)
+        self.assertEqual(b["type"], "original_label_review")
+        self.assertEqual(c["type"], "missing_inverter")
+        self.assertEqual(c["inverter_pair"], ["I1", "I2"])
+        self.assertNotIn("inverter_choices", c)
+
+    def test_same_cause_prefers_wiring_page_and_counts_other_groups(self):
+        from pv_topology.tools.review import review_focus
+
+        a, b = issue("a", "unexplained_wiring"), issue("b", "unexplained_wiring")
+        b["source_ref"]["unit_id"] = "P2"
+        doc = {"issues": [a, b]}
+        groups = review_workflow.build_review_groups(doc)
+        for uid in ("P1", "P2"):
+            focus, = review_focus(groups, doc, {"decisions": {uid: {"roles": ["wiring"]}}}, {})
+            self.assertEqual(focus["same_cause_groups"], 2)
+            self.assertEqual(focus["first_units"], [uid])
+
     def test_groups_follow_explicit_object_relations(self):
         document = {"issues": [
             issue("a", "missing_mppt", string_id="S1", region_id="R1"),

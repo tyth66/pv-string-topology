@@ -1034,7 +1034,8 @@ class Gateway:
                 reverse = result["reverse_check"]
                 count = reverse["strings"]
         return dict(status=result["status"], strings=count, membership_supported=reverse["membership_supported"],
-                    label_bindings_supported=reverse["label_bindings_supported"], review=result["review"],
+                    label_bindings_supported=reverse["label_bindings_supported"],
+                    review=review_context.review_summary(result["review"]),
                     trial_scope=scope_gaps, trial_problems=trial["problem_groups"], measured=measured,
                     delivery_problems=self.gaps[:3])
 

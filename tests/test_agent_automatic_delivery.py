@@ -76,6 +76,9 @@ def test_automatic_conflict_hands_existing_result_to_agent(tmp_path, count, expe
     assert model.calls
     prompt = str(model.calls[0]["messages"])
     assert "程序已完成提取" in prompt and "直接调用 extract" not in prompt
+    if count == 5:
+        assert '"focus":' in prompt and '"groups_ready":' not in prompt
+        assert "review_evidence" in prompt
     assert (tmp_path / "selection.json").exists()
 
 

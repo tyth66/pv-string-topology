@@ -991,7 +991,9 @@ def test_review_focus_is_lazy_and_agent_can_recover_full_evidence(tmp_path):
             assert saved["region_results"]["P1-R1"]["parameters"]
             focus = result["review"]["focus"][0]
             assert focus["tiles"] and focus["first_units"] == ["P1"]
+            assert "groups_ready" not in result["review"]
             index = json.loads(await lead["read_artifact"].ainvoke({"role": "review_groups"}))
+            assert result["review"]["groups_ready_count"] == index["group_count"]
             full = json.loads(await lead["read_artifact"].ainvoke({"role": "review_groups", "detail": True}))
             assert "members" not in index["groups"][0]
             assert full["groups"][0]["members"]
