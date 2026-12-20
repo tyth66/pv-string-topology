@@ -65,6 +65,7 @@ def test_label_and_count_checked_at_original_coordinates(tmp_path):
     store, task, _ = booklet(tmp_path, [("Q1-01", 3)])
     result = tools.extract(store, task, wiring_config())
     assert result["reverse_check"]["labels_matched"] == 1
+    assert result["reverse_check"]["access_fields_unverified"] == 0
     work = store.read_artifact(task, "topology")
     work["strings"][0].update(label_text="Q1-02(4)", declared_module_count=4)
     problems, report = reverse_check(tools.prepare_plan(store, task), work)
@@ -267,6 +268,22 @@ def test_cached_path_matches_recheck_ownership_and_read_changed_drawing(tmp_path
         assert observe.call_count == 1
         assert changed[1]["observed_modules"] == 0
     assert changed == reverse_check(plan, work)
+
+
+def test_missing_count_locator_only_affects_the_corresponding_access_row():
+    from types import SimpleNamespace
+    from pv_topology.tools.original_text import check_access
+
+    plan = SimpleNamespace(ledger={"units": []})
+    topology = dict(
+        strings=[dict(string_uid=sid, declared_module_count=12) for sid in ("A", "B", "C")],
+        connection_observations=[dict(string_uid=sid, string_id=sid, mppt=None, terminal=None)
+                                 for sid in ("A", "B", "C")],
+    )
+    rows = [dict(string_id="A", source_ref={}, count=12), dict(string_id="B", source_ref={}, count=None)]
+    report = check_access(plan, topology, {}, rows, [])
+    assert report["access_fields_unverified"] == 1
+    assert report["access_fields_matched"] == 0
 
 
 def test_cad_count_cell_verifies_units_and_detects_contradictions():

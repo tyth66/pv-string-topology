@@ -161,10 +161,13 @@ def check_access(plan, topology, observed, access_rows, issues):
             else:
                 cells[uid, tuple(value["bbox"])] = value["text"]
     claimed = defaultdict(set)
+    counted_rows = set()
     counts = Counter()
     for row in access_rows:
         if row.get("reserved") or row.get("blank"):
             continue
+        if row.get("count") is not None:
+            counted_rows.add(row["string_id"])
         ref = row.get("label_source_ref") or row["source_ref"]
         if ref.get("bbox"):
             unit, bounds = ref.get("unit_id"), tuple(ref["bbox"])
@@ -219,6 +222,9 @@ def check_access(plan, topology, observed, access_rows, issues):
             if value is None:
                 continue
             ref = link.get(field + "_source_ref") or {}
+            # Wiring label counts are verified by check_label, outside the access table.
+            if field == "count" and not ref and link["string_id"] not in counted_rows:
+                continue
             uid = ref.get("unit_id")
             raw = cells.get((uid, tuple(ref.get("bbox") or ())))
             if len(ref.get("entity_handles") or []) == 1:
