@@ -258,7 +258,9 @@ def test_station_runtime_runs_each_booklet_and_returns_one_delivery(tmp_path: Pa
     assert result.delivery.snapshot.report["summary"]["booklet_count"] == 2
 
 
-def test_station_runtime_reviews_originals_compiles_registration_and_reuses_confirmation(tmp_path: Path):
+def test_station_runtime_reviews_originals_compiles_registration_and_reuses_confirmation(
+    tmp_path: Path, monkeypatch
+):
     root = tmp_path / "station"
     root.mkdir()
     for name in ("dc.pdf", "ac.pdf"):
@@ -287,6 +289,24 @@ def test_station_runtime_reviews_originals_compiles_registration_and_reuses_conf
         ],
     }
     booklet_calls = []
+    review_configs = []
+
+    from pv_agent.runtime import AgentFactory
+
+    original_build = AgentFactory.build
+
+    def capture_review_config(self, *args, **kwargs):
+        agent = original_build(self, *args, **kwargs)
+        original_invoke = agent.ainvoke
+
+        async def invoke(inputs, config=None, **invoke_kwargs):
+            review_configs.append(config)
+            return await original_invoke(inputs, config=config, **invoke_kwargs)
+
+        agent.ainvoke = invoke
+        return agent
+
+    monkeypatch.setattr(AgentFactory, "build", capture_review_config)
 
     async def booklet_runtime(booklet_root, source, references, settings, expected, thread_id, checkpointer, progress, **kwargs):
         booklet_calls.append(Path(source).stem)
@@ -334,6 +354,8 @@ def test_station_runtime_reviews_originals_compiles_registration_and_reuses_conf
     assert second.delivery.version == first.delivery.version
     assert confirmation_path.read_bytes() == saved_confirmation
     assert booklet_calls == ["dc", "ac", "dc", "ac"]
+    assert review_configs[0]["configurable"]["thread_id"] == "job-1:station-review"
+    assert review_configs[0]["metadata"]["pv_agent_role"] == "station-reviewer"
 
 
 def test_station_runtime_recovers_completed_booklet_after_later_booklet_failure(tmp_path: Path, monkeypatch):

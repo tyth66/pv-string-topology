@@ -92,6 +92,10 @@ def _registration_targets(snapshot):
     return [row["uid"] for row in snapshot.topology.get("cross_file_registrations", [])]
 
 
+def _station_review_thread_id(station_id: str) -> str:
+    return f"{station_id}:station-review"
+
+
 def _copy_station_review_inputs(root: Path, review_root: Path, document: Mapping[str, Any]) -> None:
     review_root.mkdir(parents=True, exist_ok=True)
     for booklet in document["booklets"]:
@@ -187,7 +191,16 @@ def _apply_registration_decisions(snapshot, document, gateway, station_id):
     return registrations, list(evidence_rows.values())
 
 
-async def _review_station_registrations(root, document, snapshot, settings, model, progress, checkpointer):
+async def _review_station_registrations(
+    root,
+    document,
+    snapshot,
+    settings,
+    model,
+    progress,
+    checkpointer,
+    station_thread_id,
+):
     if not snapshot.topology.get("cross_file_registrations"):
         return [], [], None
     review_root = root / "station-review"
@@ -265,6 +278,7 @@ async def _review_station_registrations(root, document, snapshot, settings, mode
             "runtime",
             "run_start",
             agent_role="station-reviewer",
+            thread_id=station_thread_id,
             checkpointer=type(checkpointer).__name__ if checkpointer is not None else None,
         )
         agent = AgentFactory(
@@ -285,7 +299,15 @@ async def _review_station_registrations(root, document, snapshot, settings, mode
         )
         await agent.ainvoke(
             {"messages": [HumanMessage(content=prompt)]},
-            config={"recursion_limit": settings.recursion_limit},
+            config={
+                "configurable": {"thread_id": station_thread_id},
+                "recursion_limit": settings.recursion_limit,
+                "metadata": {
+                    "pv_task_id": document["job_id"],
+                    "pv_agent_kind": "main",
+                    "pv_agent_role": "station-reviewer",
+                },
+            },
         )
         try:
             document_record, summary = station_confirmations.validate_complete(
@@ -427,8 +449,16 @@ async def run_station(
         active_model = build_model(settings)
     if active_model is not None and snapshot.topology.get("cross_file_registrations"):
         _record_progress(root, station_state, progress, "station_registration_review")
+        station_thread_id = _station_review_thread_id(document["job_id"])
         registrations, registration_evidence, review = await _review_station_registrations(
-            root, document, snapshot, settings, active_model, progress, checkpointer
+            root,
+            document,
+            snapshot,
+            settings,
+            active_model,
+            progress,
+            checkpointer,
+            station_thread_id,
         )
         if isinstance(review, dict) and review.get("type"):
             _record_progress(root, station_state, progress, "failed", detail=review)
