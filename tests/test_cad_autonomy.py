@@ -1,11 +1,10 @@
 """Cold CAD survey and replay with no external model and no preconfigured layer names."""
 
 import asyncio
-from collections import Counter
 import json
+import httpx
 
 import ezdxf
-import httpx
 import pytest
 
 from pv_topology.tools.cad_access import observe_grids, verified_grids
@@ -68,22 +67,19 @@ def cad_run(root, hidden=None):
 
 def test_no_terminal_column_and_blank_mppt_retain_their_unknown_status(tmp_path):
     result, model = cad_run(tmp_path)
-    assert not model.calls and result.delivery.status == "completed_with_unresolved"
-    assert result.delivery.provenance["model"] is None
-    snapshot = result.delivery.snapshot
-    assert snapshot.report["validation"]["replay_consistent"]
-    assert snapshot.report["reverse_check"]["access_inverter_headers_matched"] == 1
-    assert snapshot.report["reverse_check"]["cad_grids"][0]["totals"][0][0] == 10
-    assert Counter(i["type"] for i in snapshot.issues["issues"]) == {"device_usage_unmarked": 1,
-                                                                     "connection_unresolved": 1}
-    connection, = snapshot.topology["relations"]["string_connections"]
+    assert not result.delivery and model.calls
+    assert result.problems[0]["type"] == "model_timeout"
+    task = next(tmp_path.joinpath("runs").iterdir())
+    stored_result = json.loads((task / "result" / "result.json").read_text())
+    topology = json.loads((task / "result" / "topology.json").read_text())
+    assert stored_result["reverse_check"]["access_inverter_headers_matched"] == 1
+    assert stored_result["reverse_check"]["cad_grids"][0]["totals"][0][0] == 10
+    connection, = topology["relations"]["string_connections"]
     assert connection["terminal"]["status"] == "unresolved" and connection["terminal"]["target_uid"] is None
-    assert connection["inverter"]["target_uid"] == snapshot.topology["inverters"][0]["uid"]
-    assert {m["original_code"]: m["usage_status"] for m in snapshot.topology["mppts"]} == {
+    assert connection["inverter"]["target_uid"] == topology["devices"]["inverters"][0]["uid"]
+    assert {m["original_code"]: m["usage_status"] for m in topology["devices"]["mppts"]} == {
         "MPPT1": "used", "MPPT2": "unknown"}
-    table = next(e for e in snapshot.evidence["evidence"] if "未印接入记录" in e["description"])
-    assert table["bbox"] == [10, -40, 100, -30] and len(table["entity_handles"]) == 3
-    assert (tmp_path / "accepted.json").exists()
+    assert not (tmp_path / "accepted.json").exists()
 
 
 @pytest.mark.parametrize("hidden", ["slash", "label", "terminal"])
@@ -192,13 +188,15 @@ def test_missing_wiring_number_reconciles_grid_and_neighboring_cables(tmp_path, 
     for entity in model.query("TEXT"):
         entity.dxf.text = entity.dxf.text.replace("INV7", group)
     result, spy = run_document(tmp_path, doc)
-    assert result.delivery and not spy.calls
-    snapshot = result.delivery.snapshot
-    check = snapshot.report["reverse_check"]
+    assert not result.delivery and spy.calls
+    task = next(tmp_path.joinpath("runs").iterdir())
+    stored_result = json.loads((task / "result" / "result.json").read_text())
+    topology = json.loads((task / "result" / "topology.json").read_text())
+    check = stored_result["reverse_check"]
     assert check["labels_matched"] == 2 and check["label_bindings_supported"] == 3
     assert check["access_labels_matched"] == 3
-    inferred, = [s for s in snapshot.topology["strings"] if s.get("label_status") == "inferred"]
-    assert inferred["original_code"] == f"{group}-01" and "接线处无印刷编号" in inferred["label_basis"]
+    inferred, = [s for s in topology["strings"] if s.get("label_status") == "inferred"]
+    assert inferred["label_text"] == f"{group}-01" and "接线处无印刷编号" in inferred["label_evidence"]
     proof = check["cad_inferred_binding"]
     assert proof["evidence"]["anchor_codes"] == [f"{group}-02", f"{group}-03"]
     assert proof["label_ref"]["bbox"][3] < 0
@@ -206,7 +204,7 @@ def test_missing_wiring_number_reconciles_grid_and_neighboring_cables(tmp_path, 
     audit = json.loads(next(tmp_path.glob("runs/*/repairs/state.json")).read_text())
     change, = audit["repairs"].values()
     assert change["status"] == "adopted"
-    assert change["diff"]["changed_strings"] == change["diff"]["changed_connection_strings"] == [inferred["uid"]]
+    assert change["diff"]["changed_strings"] == change["diff"]["changed_connection_strings"] == [inferred["string_uid"]]
     assert not change["diff"]["changed_device_uids"]
 
 

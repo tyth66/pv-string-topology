@@ -38,33 +38,19 @@ def run(root, *, expected=None, model=None, saver=None):
                                            saver, lambda *_: None, model=model))
 
 
-def test_ordinary_booklet_delivers_and_recovers_without_model(tmp_path, monkeypatch):
+def test_ordinary_booklet_requires_model_confirmation(tmp_path, monkeypatch):
     booklet(tmp_path / "book.pdf")
     saver = InMemorySaver()
-    monkeypatch.setattr(runtime, "build_model", lambda *_: pytest.fail("started a model"))
-    monkeypatch.setattr(runtime, "build_booklet_agent", lambda *_a, **_kw: pytest.fail("started an agent"))
-    first = run(tmp_path, saver=saver)
-    assert not first.problems
-    delivery = first.delivery
-    assert delivery.status == "completed"
-    assert delivery.provenance["model"] is None
-    series = delivery.snapshot.topology["relations"]["series"]
-    assert len(series) == 2 and all(s["label_binding_status"] == "supported" for s in series)
-    assert all(len(s["module_uids"]) == 4 for s in series)
-    receipt = json.loads((tmp_path / "accepted.json").read_text())
-    assert run(tmp_path, saver=saver).delivery.version == receipt["version"] == delivery.version
-    assert json.loads((tmp_path / "task_budget.json").read_text())["used"] == {"model_calls": 0, "tool_calls": 0}
+    model = RecordingModel(responses=["需要先完成模型确认。"])
+    first = run(tmp_path, saver=saver, model=model)
+    assert first.delivery is None
+    assert first.problems[0]["type"] == "incomplete"
     events = [json.loads(line) for line in (tmp_path / "actions.jsonl").read_text().splitlines()]
-    assert {event["role"] for event in events} == {"runtime"}
     actions = [event["tool"] for event in events]
-    assert actions.count("extract") == actions.count("request_delivery") == 1
-    first_run, recovered = [event["audit"] for event in events if event["tool"] == "run_end"]
-    assert first_run["tool_calls"] == recovered["tool_calls"] == 0
-    assert first_run["automatic_tool_calls"] == 2 and recovered["automatic_tool_calls"] == 0
-    from pv_topology.contracts.integrity import validate_references
-    series[0]["label_binding_status"] = "insufficient"
-    with pytest.raises(ValueError, match="label bindings"):
-        validate_references(delivery.snapshot.bodies())
+    assert actions.count("extract") == 1
+    assert "request_delivery" not in actions
+    assert "confirm_booklet" in model.calls[0]["tool_names"]
+    assert json.loads((tmp_path / "task_budget.json").read_text())["used"]["model_calls"] == 1
 
 
 @pytest.mark.parametrize("count,expected", [(5, None), (4, 3)])
@@ -110,7 +96,7 @@ def test_automatic_dispute_review_preserves_members_connections_and_issues(chang
     selected = asyncio.run(Gateway._review_access_disputes(gateway, result))
     assert selected == (result if change in {"overview", "error"} else reviewed)
     if change == "none":
-        assert gateway.request_delivery.await_args.kwargs["automatic"]
+        gateway.request_delivery.assert_not_awaited()
         corrections = gateway.invoke.await_args.args[2]["config"]["corrections"]
         assert [[r["page"] for r in item["checked_refs"]] for item in corrections] == [[2, 1], [2, 3]]
         assert all(item["type"] == "unresolved" for item in corrections)

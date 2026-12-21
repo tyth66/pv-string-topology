@@ -23,7 +23,7 @@ from pv_topology.tools.review import measured_access_disputes
 from pv_topology.workflow.review import build_review_groups
 from pv_topology.workspace.io import read_json, write_json_atomic
 
-from . import coverage, review_context
+from . import confirmations, coverage, review_context
 from .budget import workspace_revisions
 from .delivery import DELIVERY_RULES_VERSION, inspect_delivery, recover_delivery
 from .sandbox import analyze
@@ -272,6 +272,10 @@ class Gateway:
         self.revision, self.effective_revision = workspace_revisions(self.root)
         self._view_keys = None
         self._review_view_keys = {}
+        self.require_model_confirmation = False
+
+    def enable_model_confirmation(self):
+        self.require_model_confirmation = True
 
     def _progress(self, status, data):
         try:
@@ -396,6 +400,42 @@ class Gateway:
                 )
             except OSError as exc:
                 raise WorkspacePersistenceError("Independent review evidence save failed") from exc
+
+    async def confirm_booklet(self, *, unit_ids, region_ids, source_refs, observation, decisions):
+        """Persist one model confirmation batch backed by original drawing views."""
+        async with self.lock:
+            if self._task_frozen():
+                return {"error": "Task is frozen; modifications are not allowed"}
+            try:
+                batch = confirmations.record_batch(
+                    self.store,
+                    self.task,
+                    unit_ids=unit_ids,
+                    region_ids=region_ids,
+                    source_refs=source_refs,
+                    observation=observation,
+                    decisions=decisions,
+                    model=self.settings.vlm_model,
+                )
+            except (OSError, TypeError, ValueError, KeyError) as exc:
+                self.record("lead", "confirm_booklet", error=type(exc).__name__)
+                return {"error": str(exc)[:1500]}
+            self._commit_workspace(status="running", detail={
+                "confirmation_id": batch["confirmation_id"],
+                "confirmed_units": len(batch["unit_ids"]),
+                "confirmation_batches": batch["summary"]["batch_count"],
+            })
+            self.record(
+                "lead",
+                "confirm_booklet",
+                confirmation_id=batch["confirmation_id"],
+                unit_ids=batch["unit_ids"],
+                region_ids=batch["region_ids"],
+                source_refs=batch["source_refs"],
+                decisions=batch["decisions"],
+                summary=batch["summary"],
+            )
+            return batch
 
     def _input_file(self, name, label):
         if not isinstance(name, str) or not name or "\x00" in name:
@@ -999,8 +1039,7 @@ class Gateway:
                 and all(after[k] == before[k] for k in ("modules", "strings", "devices", "connection_observations"))
                 and after["relations"]["series"] == before["relations"]["series"]
                 and {i["issue_id"] for i in after["unresolved"] if i["status"] == "unresolved"} == reasons.keys()):
-            await self.request_delivery("全册试算与提取一致，组件归属和编号经原图反核，"
-                                        "接入表与多视图的差异按原图证据保留未决。", automatic=True)
+            self.gaps = []
         else:
             self.gaps = [{"type": "access_review", "detail": "接入表未决登记前后的拓扑或问题范围发生变化。"}]
         return reviewed
@@ -1026,8 +1065,7 @@ class Gateway:
         if trial_agrees and all_bound:
             if (not trial["problem_count"] and result["status"] in {"completed", "completed_with_unresolved"}
                     and not result["open_issues"] and not result["unresolved_issues"]):
-                await self.request_delivery("全册自动分类，试算范围与数量一致，组件集合及串号绑定均通过原图反核。",
-                                            automatic=True)
+                self.gaps = []
             elif (trial["problem_count"] and reverse.get("verified_access_views") and result["open_issues"]
                   and isinstance(self.client, LocalTools) and summary["assigned_module_count"] == summary["module_count"]):
                 result = await self._review_access_disputes(result)
@@ -1045,6 +1083,21 @@ class Gateway:
         async with self.lock:
             if self.delivery:
                 return {"accepted": self.delivery.version}
+            confirmation_summary = None
+            confirmation_document = None
+            relation_confirmation_summary = None
+            if self.require_model_confirmation:
+                try:
+                    confirmation_summary = confirmations.validate_complete(self.store, self.task, self.units)
+                    confirmation_document = confirmations.load_document(self.store, self.task)
+                except (OSError, TypeError, ValueError, KeyError) as exc:
+                    self.gaps = [{
+                        "type": "model_confirmation_required",
+                        "detail": str(exc)[:1000],
+                    }]
+                    self.record(actor, "request_delivery", decision=decision, problems=1)
+                    self._progress("correcting", {"gaps": self.gaps[:20]})
+                    return {"count": 1, "problems": self.gaps[:20]}
             if self._task_frozen():
                 accepted, problems = await asyncio.to_thread(
                     recover_delivery, self.root, self.task, self.expected, self.settings
@@ -1076,6 +1129,20 @@ class Gateway:
                 self.record(actor, "request_delivery", decision=decision, problems=1)
                 self._progress("correcting", {"gaps": self.gaps[:20]})
                 return {"count": 1, "problems": self.gaps[:20]}
+            if self.require_model_confirmation:
+                try:
+                    topology = self.store.read_artifact(self.task, "topology")
+                    relation_confirmation_summary = confirmations.validate_relation_coverage(
+                        confirmation_document, topology
+                    )
+                except (OSError, TypeError, ValueError, KeyError) as exc:
+                    self.gaps = [{
+                        "type": "model_relation_confirmation_required",
+                        "detail": str(exc)[:1000],
+                    }]
+                    self.record(actor, "request_delivery", decision=decision, problems=1)
+                    self._progress("correcting", {"gaps": self.gaps[:20]})
+                    return {"count": 1, "problems": self.gaps[:20]}
             try:
                 plan = await asyncio.to_thread(tools.prepare_plan, self.store, self.task)
             except (OSError, ValueError, TypeError, KeyError) as exc:
@@ -1101,6 +1168,12 @@ class Gateway:
                 "model": None if automatic else self.settings.vlm_model,
                 "rules": DELIVERY_RULES_VERSION,
             }
+            if confirmation_summary is not None:
+                provenance["model_confirmation"] = confirmation_summary
+            if relation_confirmation_summary is not None:
+                provenance["model_relation_confirmation"] = relation_confirmation_summary
+            if confirmation_document is not None:
+                provenance["model_confirmation_record"] = confirmation_document
             delivery = None
             try:
                 review = await asyncio.to_thread(inspect_delivery, self.store, self.task, self.expected,

@@ -39,7 +39,7 @@ from typing_extensions import NotRequired
 from pv_topology import tools
 from pv_topology.tools.candidate_versions import freeze_candidate_selection
 
-from . import delivery as delivery_module
+from . import confirmations, delivery as delivery_module
 from .budget import TaskBudget, TaskBudgetExceeded, format_budget_note
 from .delivery import DeliveryReceipt, Review
 from .gateway import Gateway, WRITE_TOOLS, client_for
@@ -95,10 +95,11 @@ LEAD_PROMPT = """你是整册光伏电气拓扑任务的主智能体，对全册
 4. 独立复核调用 independent_review(unit_ids=[...])。只传结构化单元标识，不要把候选、预测或分析结论传给它；收到独立观察后自行对照。
 5. 工具返回错误、校验问题或超时后读取具体失败信息，修正范围或参数并重试。保留失败调查记录，不要静默跳过。
 6. 多个候选都通过确定性校验时，先用 list_candidates 和 diff_candidates 比较差异，再回到原图核对；使用已查看的非叠加 view_unit source_ref 调用 select_candidate 或 commit_candidate(rationale=..., evidence_refs=[...]) 记录择优依据。只有一份有效候选时可直接 commit_candidate。需要结构化修订时通过 extract(extraction_config={"revisions": [...]}) 提交，保留 revision_id、action、target、change、basis 和 source_ref；若结果或 request_delivery 返回 invalidations，重新核对随附的原图（最多两处），其余位置用 view_unit 查看。根据原图用新 revision_id 和 replaces 指向失效记录，提交 supersede 或 revoke，复算后再申请交付。
-7. 按疑点核对组件属于哪条组串。成员反核通过且仅缺串联顺序时无需查图，无需分析正负极。清点空闲设备。提取遗漏或无编号设备可通过 device_inventory 数组补录，每项含稳定 key、kind（inverter/mppt/terminal）、非叠加 source_ref、basis，可给 original_code、parent_key、candidate_keys、usage_status（used/unused/unknown）。部分串联路径使用 route 修正的 member_ids 和 confirmed_segments。原图声明通过 declared_totals 与 source_ref 单独记录，外部 expected 由任务传入，排查遗漏页、重复图框、续接和接入表后，再对 declared_total_mismatch 和 module_membership_unresolved 逐项提交带 checked_refs 和 reason 的未决复核。`unresolved` 或 `unresolved_group` 只能引用 `read_artifact(role="issues")` 返回的现有 issue 或 group。不要把没有对应 issue 的缺失逆变器、MPPT、端子字段写入电气修订，也不要用未决修订直接改写 issues artifact。调用 `record_string_count` 后必须立即重新调用 `extract`，再进行候选选择或交付。申请交付前，所有 unresolved 关系都必须已有对应的 unresolved issue，所有 open issue 必须先按准确的 issue/group 提交复核，不能带着 open issue 反复申请交付。若返回 problems，按问题位置继续调查、修正并重新申请；不要声称未通过校验的版本已交付。
-8. 不要尝试读取其他任务、宿主凭据或未授权路径。
-9. 任务预算按图册复杂度分配并随有效进展调整。每次模型调用会提供余量、硬截止剩余时间、无进展反馈和已记录预期组串数；结合这些信息自主决定并行调查、调整策略或收敛交付。30 分钟是软目标，硬截止独立执行；接近硬截止时停止无效重复调用并申请已具备条件的交付。
-10. 控制单次输出，推理保持简短，直接调用工具分小步调查和提取，避免把长篇分析或完整方案写进回复。收到长度截断或“只给阶段说明”的续行反馈时，立即调用工具继续当前任务，每次处理少量单元并将结果落到工作产物，具备条件时调用 request_delivery(decision=...)。"""
+7. 按疑点核对组件属于哪条组串，并保留组件在组串中的串联顺序。成员反核通过且仅缺串联顺序时无需查图，无需分析正负极。清点空闲设备。提取遗漏或无编号设备可通过 device_inventory 数组补录，每项含稳定 key、kind（inverter/mppt/terminal）、非叠加 source_ref、basis，可给 original_code、parent_key、candidate_keys、usage_status（used/unused/unknown）。部分串联路径使用 route 修正的 member_ids 和 confirmed_segments。原图声明通过 declared_totals 与 source_ref 单独记录，外部 expected 由任务传入，排查遗漏页、重复图框、续接和接入表后，再对 declared_total_mismatch 和 module_membership_unresolved 逐项提交带 checked_refs 和 reason 的未决复核。`unresolved` 或 `unresolved_group` 只能引用 `read_artifact(role="issues")` 返回的现有 issue 或 group。不要把没有对应 issue 的缺失逆变器、MPPT、端子字段写入电气修订，也不要用未决修订直接改写 issues artifact。调用 `record_string_count` 后必须立即重新调用 `extract`，再进行候选选择或交付。申请交付前，所有 unresolved 关系都必须已有对应的 unresolved issue，所有 open issue 必须先按准确的 issue/group 提交复核，不能带着 open issue 反复申请交付。若返回 problems，按问题位置继续调查、修正或提交确认批次后重新申请；不要声称未通过校验的版本已交付。
+8. 无论程序的确定性提取是否完整，每册都必须先调用 `confirm_booklet`。每个确认批次必须明确列出 unit_ids、原图 source_refs、观察和 decisions。source_refs 必须来自已查看的非叠加原图，批次可以覆盖同页组或重复视图。每个 decision 必须给出 target_object、field、status、evidence_class 和简短 reason。`target_object` 必须使用 topology artifact 中关系对象的精确 uid，`field` 必须覆盖每条组串的 membership、order，每条组串连接的 inverter、mppt、terminal，以及 terminal_mppts 和 mppt_inverters 的 target。直接观察使用 evidence_class="direct"，高可信推断使用 status="inferred"、evidence_class="inferred"，未决关系使用 status="unresolved"、evidence_class="unresolved"。确认必须覆盖全册所有单元和上述每个关系，再调用 request_delivery。
+9. 不要尝试读取其他任务、宿主凭据或未授权路径。
+10. 任务预算按图册复杂度分配并随有效进展调整。每次模型调用会提供余量、硬截止剩余时间、无进展反馈和已记录预期组串数；结合这些信息自主决定并行调查、调整策略或收敛交付。30 分钟是软目标，硬截止独立执行；接近硬截止时停止无效重复调用并申请已具备条件的交付。
+11. 控制单次输出，推理保持简短，直接调用工具分小步调查和提取，避免把长篇分析或完整方案写进回复。收到长度截断或“只给阶段说明”的续行反馈时，立即调用工具继续当前任务，每次处理少量单元并将结果落到工作产物，具备条件时调用 confirm_booklet 和 request_delivery(decision=...)。"""
 
 GENERAL_PROMPT = """你是只读调查子智能体，只查看分配任务所需的本册原图和已有只读证据。
 你可以使用 view_unit、query_primitives、calibrate_region、plan_regions、read_trial、trial_glyphs、read_candidate、list_candidates 和 diff_candidates。
@@ -138,6 +139,22 @@ class RunPythonInput(_StrictModel):
 
 class RequestDeliveryInput(_StrictModel):
     decision: str = Field(min_length=1, description="选择当前工作版本并申请确定性交付校验的理由")
+
+
+class ConfirmationDecisionInput(_StrictModel):
+    target_object: str = Field(min_length=1, description="被确认的拓扑对象或关系")
+    field: str = Field(min_length=1, description="被确认的字段，例如 membership 或 series_order")
+    status: Literal["confirmed", "inferred", "unresolved"]
+    evidence_class: Literal["direct", "inferred", "unresolved"]
+    reason: str = Field(min_length=1, description="基于原图观察的简短原因")
+
+
+class ConfirmBookletInput(_StrictModel):
+    unit_ids: list[str] = Field(min_length=1, description="本批次明确确认的整册单元范围")
+    region_ids: list[str] = Field(default_factory=list, description="本批次涉及的区域范围，可为空")
+    source_refs: list[dict[str, Any]] = Field(min_length=1, description="已查看的非叠加原图 source_ref")
+    observation: str = Field(min_length=1, description="本批次原图观察摘要")
+    decisions: list[ConfirmationDecisionInput] = Field(min_length=1, description="逐对象逐字段确认判断")
 
 
 class TaskDelegationInput(_StrictModel):
@@ -823,6 +840,34 @@ def _request_delivery_tool(gateway: Gateway) -> StructuredTool:
     )
 
 
+def _confirm_booklet_tool(gateway: Gateway) -> StructuredTool:
+    async def confirm_booklet(
+        unit_ids: list[str],
+        region_ids: list[str],
+        source_refs: list[dict[str, Any]],
+        observation: str,
+        decisions: list[ConfirmationDecisionInput],
+    ):
+        result = await gateway.confirm_booklet(
+            unit_ids=unit_ids,
+            region_ids=region_ids,
+            source_refs=source_refs,
+            observation=observation,
+            decisions=[item.model_dump(mode="json") for item in decisions],
+        )
+        return json.dumps(result, ensure_ascii=False)
+
+    return StructuredTool.from_function(
+        coroutine=confirm_booklet,
+        name="confirm_booklet",
+        description=(
+            "记录模型对明确单元范围的原图确认。每个 unit_id 必须出现在 source_refs 中，"
+            "source_refs 必须来自已查看的非叠加原图。每个 decision 必须区分直接证据、推断和未决关系。"
+        ),
+        args_schema=ConfirmBookletInput,
+    )
+
+
 def _run_python_tool(gateway: Gateway) -> StructuredTool:
     async def run_python(code: str, data: dict[str, Any], artifacts: list[str] | None = None) -> str:
         result = await gateway.run_python(code, data, artifacts)
@@ -1361,6 +1406,7 @@ def build_booklet_agent(
     tools: list[Any] = list(gateway.available("lead"))
     tools.extend([
         _run_python_tool(gateway),
+        _confirm_booklet_tool(gateway),
         _request_delivery_tool(gateway),
         _independent_review_tool(
             gateway,
@@ -1688,6 +1734,9 @@ async def run_booklet(
                     progress("running", {"phase": "bind", "model": settings.vlm_model})
                     async with client_for(root) as client:
                         gateway = Gateway(root, client, settings, expected, progress)
+                        enable_model_confirmation = getattr(gateway, "enable_model_confirmation", None)
+                        if enable_model_confirmation is not None:
+                            enable_model_confirmation()
                         await gateway.bind(source, references)
                         budget.configure_booklet(gateway.booklet)
                         budget.ensure_open()
@@ -1711,6 +1760,17 @@ async def run_booklet(
                             expected,
                             settings,
                         )
+                        if accepted is not None and getattr(gateway, "require_model_confirmation", False):
+                            try:
+                                confirmations.validate_complete(
+                                    tools.TaskStore(root), gateway.task, gateway.units
+                                )
+                            except (OSError, TypeError, ValueError, KeyError) as exc:
+                                accepted = None
+                                accepted_issues = [
+                                    *accepted_issues,
+                                    {"type": "model_confirmation_required", "detail": str(exc)[:1000]},
+                                ]
                         budget.ensure_open()
 
                         automatic_result = None
