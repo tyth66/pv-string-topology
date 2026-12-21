@@ -717,6 +717,70 @@ def _middleware(
     ]
 
 
+class AgentFactory:
+    """Create role-specific agents with one shared runtime policy."""
+
+    def __init__(
+        self,
+        root: Path,
+        gateway: Gateway,
+        settings: AgentSettings,
+        model: BaseChatModel,
+        *,
+        checkpointer: Any | None = None,
+        budget: TaskBudget | None = None,
+        audit: AgentAudit | None = None,
+        callbacks: list[BaseCallbackHandler] | None = None,
+    ) -> None:
+        self.root = Path(root).resolve()
+        self.gateway = gateway
+        self.settings = settings
+        self.model = model
+        self.checkpointer = checkpointer
+        self.budget = budget or TaskBudget(self.root, settings, gateway.booklet)
+        self.audit = audit
+        self.callbacks = list(callbacks or [])
+
+    def build(
+        self,
+        *,
+        role: str,
+        tools: list[Any],
+        system_prompt: str,
+        name: str,
+        permissions: list[FilesystemPermission] | None = None,
+        backend: Any | None = None,
+        checkpointer: Any | None = None,
+        subagents: list[Any] | None = None,
+        show_budget: bool = False,
+    ) -> Any:
+        active_permissions = permissions or _read_only_permissions()
+        active_backend = backend or _backend(self.root, self.settings)
+        active_checkpointer = self.checkpointer if checkpointer is None else checkpointer
+        return create_deep_agent(
+            model=self.model,
+            tools=tools,
+            system_prompt=system_prompt,
+            middleware=[
+                *_middleware(
+                    active_backend,
+                    self.settings,
+                    active_permissions,
+                    budget=self.budget,
+                    agent_role=role,
+                    show_budget=show_budget,
+                    audit=self.audit,
+                ),
+                _SubagentReplacementMiddleware(),
+            ],
+            subagents=subagents,
+            permissions=active_permissions,
+            backend=active_backend,
+            checkpointer=active_checkpointer,
+            name=name,
+        )
+
+
 def _safe_experience_path(path: Any) -> str | None:
     if not isinstance(path, str) or not path.startswith(SKILL_SOURCE) or "\x00" in path or "\\" in path:
         return None

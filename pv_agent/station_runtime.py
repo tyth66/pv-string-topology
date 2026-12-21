@@ -9,8 +9,6 @@ from pathlib import Path, PurePosixPath
 import shutil
 from typing import Any
 
-from deepagents import create_deep_agent
-from deepagents.backends import StateBackend
 from langchain_core.messages import HumanMessage
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, ConfigDict, Field
@@ -25,7 +23,9 @@ from . import station_confirmations
 from .delivery import AcceptedStation, Review
 from .gateway import Gateway, client_for
 from .model import build_model
+from .runtime import AgentAudit, AgentFactory
 from .settings import AgentSettings
+from .station_state import StationReviewStateStore
 
 
 class StationRegistrationDecisionInput(BaseModel):
@@ -75,6 +75,16 @@ def _record_progress(root: Path, state: dict[str, Any], progress, phase: str, bo
     if booklet_id is not None:
         state["booklets"][booklet_id] = {"status": phase, **detail}
     _save_station_progress(root, state)
+    state_phase = {
+        "merging": "compiling",
+        "station_registration_review": "station_review",
+        "merged": "ready_to_publish",
+    }.get(phase, phase)
+    StationReviewStateStore(root, list(state["booklets"])).transition(
+        phase=state_phase,
+        booklet_id=booklet_id,
+        detail=detail,
+    )
     progress("running", {"phase": phase, "booklet_id": booklet_id, "booklets": state["booklets"], **detail})
 
 
@@ -177,7 +187,7 @@ def _apply_registration_decisions(snapshot, document, gateway, station_id):
     return registrations, list(evidence_rows.values())
 
 
-async def _review_station_registrations(root, document, snapshot, settings, model, progress):
+async def _review_station_registrations(root, document, snapshot, settings, model, progress, checkpointer):
     if not snapshot.topology.get("cross_file_registrations"):
         return [], [], None
     review_root = root / "station-review"
@@ -250,14 +260,27 @@ async def _review_station_registrations(root, document, snapshot, settings, mode
             + "\n站级原图单元如下：\n"
             + json.dumps(gateway.booklet["units"], ensure_ascii=False)
         )
-        agent = create_deep_agent(
-            model=model,
+        audit = AgentAudit(review_root)
+        audit.record(
+            "runtime",
+            "run_start",
+            agent_role="station-reviewer",
+            checkpointer=type(checkpointer).__name__ if checkpointer is not None else None,
+        )
+        agent = AgentFactory(
+            review_root,
+            gateway,
+            settings,
+            model,
+            checkpointer=checkpointer,
+            audit=audit,
+        ).build(
+            role="station-reviewer",
             tools=[*gateway.available("reviewer"), confirm_tool],
             system_prompt=(
                 "你是站级跨册注册复核智能体。只根据本次任务的原图和候选关系判断，"
                 "不得直接修改拓扑。完成所有关系判断后调用 confirm_station_registration。"
             ),
-            backend=StateBackend(),
             name="pv-station-registration-reviewer",
         )
         await agent.ainvoke(
@@ -317,6 +340,8 @@ async def run_station(
 
     booklet_ids = [booklet["booklet_id"] for booklet in document["booklets"]]
     station_state = _load_station_progress(root, booklet_ids)
+    StationReviewStateStore(root, booklet_ids).load()
+    StationReviewStateStore(root, booklet_ids).transition(phase="booklet_processing")
     accepted = []
     problems = []
     booklet_expected = expected if len(document["booklets"]) == 1 else None
@@ -382,11 +407,14 @@ async def run_station(
         accepted.append((booklet_id, delivery.snapshot))
 
     if problems:
+        _record_progress(root, station_state, progress, "failed", problem_count=len(problems))
         return Review(problems)
     station_inputs_path = root / ".station-inputs.json"
     inputs = json.loads(station_inputs_path.read_text(encoding="utf-8"))
     if not isinstance(inputs, dict):
         raise ValueError("Station input contract must be an object")
+    _record_progress(root, station_state, progress, "booklet_barrier")
+    _record_progress(root, station_state, progress, "candidate_generation")
     _record_progress(root, station_state, progress, "merging")
     snapshot = merge_station_snapshots(
         document["job_id"], document["project"], accepted, expected=document["expected"]
@@ -400,7 +428,7 @@ async def run_station(
     if active_model is not None and snapshot.topology.get("cross_file_registrations"):
         _record_progress(root, station_state, progress, "station_registration_review")
         registrations, registration_evidence, review = await _review_station_registrations(
-            root, document, snapshot, settings, active_model, progress
+            root, document, snapshot, settings, active_model, progress, checkpointer
         )
         if isinstance(review, dict) and review.get("type"):
             _record_progress(root, station_state, progress, "failed", detail=review)
