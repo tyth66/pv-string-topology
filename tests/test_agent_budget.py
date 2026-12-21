@@ -1091,3 +1091,132 @@ def test_call_reservations_survive_snapshot_rollback_and_reject_stale_attempt(tm
         assert restored.snapshot()["used"] == {"model_calls": 2, "tool_calls": 1}
     finally:
         CALL_LEDGER.reset(token)
+
+
+def test_station_shared_budget_carries_sql_totals_across_twelve_booklets(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from pv_agent.budget import CALL_LEDGER
+    from pv_agent.delivery import Review
+    from pv_agent.station_runtime import run_station
+    from pv_service.database import Repository
+
+    station_root = tmp_path / "station"
+    station_root.mkdir()
+    booklets = []
+    for index in range(12):
+        name = f"booklet-{index}.pdf"
+        (station_root / name).write_bytes(b"input")
+        booklets.append({"booklet_id": f"booklet-{index}", "source": name, "references": []})
+    station_job = {
+        "schema_version": 1,
+        "job_id": "station-budget",
+        "project": "site",
+        "expected": None,
+        "booklets": booklets,
+    }
+    repository = Repository(SimpleNamespace(database_url="sqlite://"))
+    repository.create("user", "project", "station-budget", {}, None)
+    repository.claim("station-budget", "attempt-1")
+    calls = []
+
+    async def booklet_runtime(
+        booklet_root, source, references, settings, expected, thread_id, checkpointer, progress, **kwargs
+    ):
+        calls.append(booklet_root.name)
+        budget = TaskBudget(booklet_root, settings)
+        for _ in range(3):
+            budget.begin_model_call("lead")
+        return Review([{"type": "scripted_booklet_stop", "source": source}])
+
+    settings = _settings(
+        max_model_calls=36,
+        max_tool_calls=120,
+        model_retries=0,
+    )
+    token = CALL_LEDGER.set(
+        lambda previous, **kwargs: repository.call_budget(
+            "station-budget", "attempt-1", previous, **kwargs
+        )
+    )
+    try:
+        result = asyncio.run(run_station(
+            station_root,
+            station_job,
+            settings,
+            None,
+            "station-budget",
+            None,
+            lambda status, data: None,
+            booklet_runtime=booklet_runtime,
+        ))
+    finally:
+        CALL_LEDGER.reset(token)
+
+    assert calls == [f"booklet-{index}" for index in range(12)]
+    assert [problem["type"] for problem in result.problems] == ["scripted_booklet_stop"] * 12
+    assert repository.call_budget("station-budget", "attempt-1", {})["lead"]["model_calls"] == 36
+    saved = json.loads((station_root / "booklets" / "booklet-11" / "task_budget.json").read_text(
+        encoding="utf-8"
+    ))
+    assert saved["shared_hard_limits"] is True
+    assert saved["limits"] == {"model_calls": 36, "tool_calls": 120}
+    assert saved["used"] == {"model_calls": 36, "tool_calls": 0}
+
+
+def test_station_shared_budget_persisted_retry_keeps_hard_limits_and_sql_counts(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from pv_agent.budget import CALL_LEDGER, station_shared_budget
+    from pv_service.database import Repository
+
+    repository = Repository(SimpleNamespace(database_url="sqlite://"))
+    repository.create("user", "project", "station-retry", {}, None)
+    repository.claim("station-retry", "attempt-1")
+    settings = _settings(
+        max_model_calls=36,
+        max_tool_calls=120,
+        model_retries=0,
+    )
+    token = CALL_LEDGER.set(
+        lambda previous, **kwargs: repository.call_budget(
+            "station-retry", "attempt-1", previous, **kwargs
+        )
+    )
+    try:
+        with station_shared_budget():
+            budget = TaskBudget(
+                tmp_path,
+                settings,
+                _booklet(8, 2, {"label_count": 40, "access_headings": 8}),
+            )
+            assert budget.snapshot()["limits"] == {"model_calls": 36, "tool_calls": 120}
+            budget.configure_booklet(_booklet(1, 0, {}))
+            assert budget.snapshot()["limits"] == {"model_calls": 36, "tool_calls": 120}
+            budget.begin_model_call("lead")
+            stale = budget.path.read_bytes()
+            budget.begin_model_call("lead")
+            budget.reserve_tool_call("analyst")
+            budget.path.write_bytes(stale)
+    finally:
+        CALL_LEDGER.reset(token)
+
+    repository.claim("station-retry", "attempt-2")
+    token = CALL_LEDGER.set(
+        lambda previous, **kwargs: repository.call_budget(
+            "station-retry", "attempt-2", previous, **kwargs
+        )
+    )
+    try:
+        with station_shared_budget():
+            restored = TaskBudget(tmp_path, settings, _booklet(1, 0, {}))
+            snapshot = restored.snapshot()
+            assert snapshot["used"] == {"model_calls": 2, "tool_calls": 1}
+            assert snapshot["limits"] == {"model_calls": 36, "tool_calls": 120}
+            restored.begin_model_call("lead")
+            assert restored.snapshot()["used"] == {"model_calls": 3, "tool_calls": 1}
+    finally:
+        CALL_LEDGER.reset(token)
+    saved = json.loads((tmp_path / "task_budget.json").read_text(encoding="utf-8"))
+    assert saved["shared_hard_limits"] is True
+    assert saved["limits"] == {"model_calls": 36, "tool_calls": 120}

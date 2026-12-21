@@ -3,8 +3,7 @@
 from collections import Counter
 
 from .devices import LEVELS
-from .entity_candidates import validate_entity_candidate_graph
-from .registration import validate_cross_file_registration
+from .registration import validate_cross_file_registrations
 from .snapshot import series_edges
 from .station_registry import validate_station_entity_registry
 
@@ -51,6 +50,7 @@ def validate_references(bodies):
 
     booklet_rows = topology.get("booklets", [])
     booklet_ids = {row["booklet_id"] for row in booklet_rows}
+    scoped_booklets = booklet_ids if booklet_rows else None
     if booklet_rows:
         require(len(booklet_ids) == len(booklet_rows) and all(booklet_ids), "Invalid booklet records")
         for row in booklet_rows:
@@ -58,12 +58,12 @@ def validate_references(bodies):
     registry = topology.get("station_entity_registry")
     source_origins = {}
     if registry is not None:
-        validated_registry = validate_station_entity_registry(registry, evidence_ids=evidence_ids)
-        graph = validate_entity_candidate_graph(
-            validated_registry["candidate_graph"],
-            booklet_ids=booklet_ids if booklet_rows else None,
+        validated_registry = validate_station_entity_registry(
+            registry,
+            booklet_ids=scoped_booklets,
             evidence_ids=evidence_ids,
         )
+        graph = validated_registry["candidate_graph"]
         for node in graph["nodes"]:
             source_origins[node["object_uid"]] = node["booklet_id"]
         for source_uid, station_uid in validated_registry["source_to_station_uid"].items():
@@ -72,12 +72,12 @@ def validate_references(bodies):
         for entity in validated_registry["entities"]:
             require(entity["uid"] in ids, "Station registry entity is missing from topology")
         ids.update(validated_registry["source_to_station_uid"])
-    for registration in topology.get("cross_file_registrations", []):
-        validate_cross_file_registration(
-            registration,
-            booklet_ids=booklet_ids if booklet_rows else None,
-            evidence_ids=evidence_ids,
-        )
+    registrations = validate_cross_file_registrations(
+        topology.get("cross_file_registrations", []),
+        booklet_ids=scoped_booklets,
+        evidence_ids=evidence_ids,
+    )
+    for registration in registrations:
         for endpoint in (registration["left"], registration["right"]):
             if endpoint["unit_uid"] is not None:
                 require(endpoint["unit_uid"] in units, "Cross-file registration refers to an unknown unit")

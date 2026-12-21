@@ -42,6 +42,12 @@ def _uids(value, label, *, required=False):
     return result
 
 
+def _id_set(values):
+    if values is None or isinstance(values, frozenset):
+        return values
+    return frozenset(values)
+
+
 def _normalize_endpoint(value, label):
     if not isinstance(value, Mapping) or set(value) != {"node_uid", "booklet_id", "object_uid", "unit_uid"}:
         raise ValueError(f"{label} has an invalid shape")
@@ -53,7 +59,7 @@ def _normalize_endpoint(value, label):
     }
 
 
-def validate_entity_node(document, *, booklet_ids=None, evidence_ids=None):
+def _validate_entity_node(document, *, booklet_ids, evidence_ids):
     if not isinstance(document, Mapping) or set(document) != NODE_FIELDS:
         raise ValueError("entity candidate node has an invalid shape")
     result = {
@@ -69,14 +75,22 @@ def validate_entity_node(document, *, booklet_ids=None, evidence_ids=None):
         raise ValueError("entity node has an invalid entity_kind")
     if result["code"] is not None:
         result["code"] = _text(result["code"], "entity node code")
-    if booklet_ids is not None and result["booklet_id"] not in set(booklet_ids):
+    if booklet_ids is not None and result["booklet_id"] not in booklet_ids:
         raise ValueError("entity node refers to an unknown booklet")
-    if evidence_ids is not None and not set(result["evidence_uids"]) <= set(evidence_ids):
+    if evidence_ids is not None and not evidence_ids.issuperset(result["evidence_uids"]):
         raise ValueError("entity node refers to unknown drawing evidence")
     return result
 
 
-def validate_entity_candidate(document, *, node_ids=None, booklet_ids=None, evidence_ids=None):
+def validate_entity_node(document, *, booklet_ids=None, evidence_ids=None):
+    return _validate_entity_node(
+        document,
+        booklet_ids=_id_set(booklet_ids),
+        evidence_ids=_id_set(evidence_ids),
+    )
+
+
+def _validate_entity_candidate(document, *, node_ids, booklet_ids, evidence_ids):
     if not isinstance(document, Mapping) or set(document) != CANDIDATE_FIELDS:
         raise ValueError("entity candidate has an invalid shape")
     left = _normalize_endpoint(document["left"], "entity candidate left")
@@ -88,12 +102,16 @@ def validate_entity_candidate(document, *, node_ids=None, booklet_ids=None, evid
     status = _text(document["status"], "entity candidate status")
     if status not in MATCH_STATUSES:
         raise ValueError("entity candidate has an invalid status")
-    if booklet_ids is not None and not {left["booklet_id"], right["booklet_id"]} <= set(booklet_ids):
+    if booklet_ids is not None and (
+        left["booklet_id"] not in booklet_ids or right["booklet_id"] not in booklet_ids
+    ):
         raise ValueError("entity candidate refers to an unknown booklet")
-    if node_ids is not None and not {left["node_uid"], right["node_uid"]} <= set(node_ids):
+    if node_ids is not None and (
+        left["node_uid"] not in node_ids or right["node_uid"] not in node_ids
+    ):
         raise ValueError("entity candidate refers to an unknown node")
     evidence_uids = _uids(document["evidence_uids"], "entity candidate evidence_uids", required=True)
-    if evidence_ids is not None and not set(evidence_uids) <= set(evidence_ids):
+    if evidence_ids is not None and not evidence_ids.issuperset(evidence_uids):
         raise ValueError("entity candidate refers to unknown drawing evidence")
     blocking_basis = _uids(document["blocking_basis"], "entity candidate blocking_basis", required=True)
     return {
@@ -106,7 +124,16 @@ def validate_entity_candidate(document, *, node_ids=None, booklet_ids=None, evid
     }
 
 
-def validate_match_decision(document, *, candidate_ids=None, evidence_ids=None):
+def validate_entity_candidate(document, *, node_ids=None, booklet_ids=None, evidence_ids=None):
+    return _validate_entity_candidate(
+        document,
+        node_ids=_id_set(node_ids),
+        booklet_ids=_id_set(booklet_ids),
+        evidence_ids=_id_set(evidence_ids),
+    )
+
+
+def _validate_match_decision(document, *, candidate_ids, evidence_ids):
     if not isinstance(document, Mapping) or set(document) != DECISION_FIELDS:
         raise ValueError("entity match decision has an invalid shape")
     candidate_id = _text(document["candidate_id"], "match decision candidate_id")
@@ -126,13 +153,13 @@ def validate_match_decision(document, *, candidate_ids=None, evidence_ids=None):
         raise ValueError("unresolved match decision must have uncertain judgment")
     if status != "unresolved" and judgment not in {"matched", "not_matched"}:
         raise ValueError("resolved match decision must have matched or not_matched judgment")
-    if candidate_ids is not None and candidate_id not in set(candidate_ids):
+    if candidate_ids is not None and candidate_id not in candidate_ids:
         raise ValueError("match decision refers to an unknown candidate")
     basis = _uids(document["basis"], "match decision basis", required=True)
     if any(item not in DECISION_BASIS for item in basis):
         raise ValueError("match decision has an invalid basis")
     evidence_uids = _uids(document["evidence_uids"], "match decision evidence_uids", required=True)
-    if evidence_ids is not None and not set(evidence_uids) <= set(evidence_ids):
+    if evidence_ids is not None and not evidence_ids.issuperset(evidence_uids):
         raise ValueError("match decision refers to unknown drawing evidence")
     return {
         "candidate_id": candidate_id,
@@ -145,25 +172,56 @@ def validate_match_decision(document, *, candidate_ids=None, evidence_ids=None):
     }
 
 
+def validate_match_decision(document, *, candidate_ids=None, evidence_ids=None):
+    return _validate_match_decision(
+        document,
+        candidate_ids=_id_set(candidate_ids),
+        evidence_ids=_id_set(evidence_ids),
+    )
+
+
+def validate_match_decisions(documents, *, candidate_ids=None, evidence_ids=None):
+    prepared_candidates = _id_set(candidate_ids)
+    prepared_evidence = _id_set(evidence_ids)
+    return [
+        _validate_match_decision(
+            row,
+            candidate_ids=prepared_candidates,
+            evidence_ids=prepared_evidence,
+        )
+        for row in documents
+    ]
+
+
 def validate_entity_candidate_graph(document, *, booklet_ids=None, evidence_ids=None):
     if not isinstance(document, Mapping) or set(document) != GRAPH_FIELDS:
         raise ValueError("entity candidate graph has an invalid shape")
     if document["schema_version"] != 1:
         raise ValueError("unsupported entity candidate graph schema")
-    nodes = [validate_entity_node(row, booklet_ids=booklet_ids, evidence_ids=evidence_ids)
-             for row in document["nodes"]]
+    prepared_booklets = _id_set(booklet_ids)
+    prepared_evidence = _id_set(evidence_ids)
+    nodes = [
+        _validate_entity_node(row, booklet_ids=prepared_booklets, evidence_ids=prepared_evidence)
+        for row in document["nodes"]
+    ]
     node_ids = {row["uid"] for row in nodes}
-    object_ids = [row["object_uid"] for row in nodes]
-    if len(node_ids) != len(nodes) or len(set(object_ids)) != len(object_ids):
+    object_ids = {row["object_uid"] for row in nodes}
+    if len(node_ids) != len(nodes) or len(object_ids) != len(nodes):
         raise ValueError("entity candidate graph has repeated node identifiers")
-    candidates = [validate_entity_candidate(
-        row, node_ids=node_ids, booklet_ids=booklet_ids, evidence_ids=evidence_ids,
-    ) for row in document["candidates"]]
+    candidates = [
+        _validate_entity_candidate(
+            row,
+            node_ids=node_ids,
+            booklet_ids=prepared_booklets,
+            evidence_ids=prepared_evidence,
+        )
+        for row in document["candidates"]
+    ]
     candidate_ids = {row["uid"] for row in candidates}
     if len(candidate_ids) != len(candidates):
         raise ValueError("entity candidate graph has repeated candidate identifiers")
     uncovered_nodes = _uids(document["uncovered_nodes"], "entity candidate graph uncovered_nodes")
-    if not set(uncovered_nodes) <= node_ids:
+    if not node_ids.issuperset(uncovered_nodes):
         raise ValueError("entity candidate graph refers to an unknown uncovered node")
     return {
         "schema_version": 1,

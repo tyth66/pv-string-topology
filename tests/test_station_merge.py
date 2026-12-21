@@ -194,6 +194,31 @@ def test_station_merge_rejects_cross_file_registration_with_wrong_unit_booklet()
         validate_references(merged.bodies())
 
 
+def test_station_merge_builds_candidate_graph_once_for_registry(monkeypatch):
+    import pv_topology.contracts.station_merge as station_merge
+    import pv_topology.contracts.station_registry as station_registry
+
+    original = station_merge.build_entity_candidate_graph
+    calls = []
+
+    def counted_graph(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    def unexpected_rebuild(*args, **kwargs):
+        raise AssertionError("candidate graph should be reused")
+
+    monkeypatch.setattr(station_merge, "build_entity_candidate_graph", counted_graph)
+    monkeypatch.setattr(station_registry, "build_entity_candidate_graph", unexpected_rebuild)
+
+    merged = station_merge.merge_station_snapshots(
+        "job-1", "site", [("dc", _snapshot("dc")), ("ac", _snapshot("ac"))],
+    )
+
+    assert len(calls) == 1
+    assert merged.topology["station_entity_registry"]["candidate_graph"] == merged.topology["entity_candidate_graph"]
+
+
 def test_station_runtime_runs_each_booklet_and_returns_one_delivery(tmp_path: Path):
     root = tmp_path / "station"
     root.mkdir()

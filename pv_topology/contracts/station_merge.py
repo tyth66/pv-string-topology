@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Mapping
 from copy import deepcopy
 from itertools import combinations
 
@@ -11,9 +12,9 @@ from .integrity import validate_references
 from .registration import (
     build_cross_file_registration,
     registration_metrics,
-    validate_cross_file_registration,
+    validate_cross_file_registrations,
 )
-from .snapshot import StationSnapshot
+from .snapshot import StationSnapshot, series_edges
 from .station_registry import (
     apply_station_entity_registry,
     build_entity_candidate_graph,
@@ -80,6 +81,127 @@ def _copy_claim(claim, snapshot, station_uid):
 def _rewrite_compiled_reference(value, source_to_station_uid, relation_uid_mapping):
     localized = source_to_station_uid.get(value, value)
     return relation_uid_mapping.get(localized, localized)
+
+
+def _merge_issues(issues):
+    grouped = {}
+    order = []
+    for issue in issues:
+        key = (issue["target_uid"], issue["field"], issue["type"])
+        if key not in grouped:
+            grouped[key] = []
+            order.append(key)
+        grouped[key].append(issue)
+    merged = []
+    for key in order:
+        group = grouped[key]
+        if len(group) == 1:
+            merged.append(group[0])
+            continue
+        result = deepcopy(group[0])
+        for field in ("related_uids", "candidate_uids", "evidence_uids"):
+            values = []
+            seen = set()
+            for row in group:
+                for item in row.get(field, []):
+                    if item not in seen:
+                        seen.add(item)
+                        values.append(item)
+            result[field] = values
+        reasons = []
+        for row in group:
+            reason = row.get("reason")
+            if isinstance(reason, str) and reason and reason not in reasons:
+                reasons.append(reason)
+        if reasons:
+            result["reason"] = "；".join(reasons)
+        merged.append(result)
+    return merged
+
+
+_COMPUTED_REVERSE_FIELDS = frozenset({
+    "strings", "supported", "conflict", "insufficient", "ambiguous",
+    "membership_supported", "membership_insufficient", "membership_ambiguous",
+    "label_bindings_supported", "label_bindings_conflict", "label_bindings_insufficient",
+    "checked_edges", "unsupported_edges",
+})
+
+
+def _merge_reverse_value(left, right):
+    if isinstance(left, Mapping) and isinstance(right, Mapping):
+        result = deepcopy(dict(left))
+        for key, value in right.items():
+            result[key] = (
+                _merge_reverse_value(result[key], value)
+                if key in result else deepcopy(value)
+            )
+        return result
+    if isinstance(left, list) and isinstance(right, list):
+        return [*deepcopy(left), *deepcopy(right)]
+    if isinstance(left, bool) and isinstance(right, bool):
+        return left or right
+    if isinstance(left, int) and not isinstance(left, bool) \
+            and isinstance(right, int) and not isinstance(right, bool):
+        return left + right
+    return deepcopy(left)
+
+
+def _merge_reverse_metadata(reports):
+    result = {}
+    for report in reports:
+        verification = report.get("reverse_check")
+        if not isinstance(verification, Mapping):
+            continue
+        for key, value in verification.items():
+            if key in _COMPUTED_REVERSE_FIELDS:
+                continue
+            result[key] = (
+                _merge_reverse_value(result[key], value)
+                if key in result else deepcopy(value)
+            )
+    return result
+
+
+def _station_reverse_check(series_rows, reports, string_count):
+    sources = [
+        report["reverse_check"]
+        for report in reports
+        if isinstance(report.get("reverse_check"), Mapping)
+    ]
+    has_series_status = any(
+        field in row
+        for row in series_rows
+        for field in ("reverse_status", "membership_reverse_status", "label_binding_status")
+    )
+    if not sources and not has_series_status:
+        return None
+    verification = _merge_reverse_metadata(reports)
+    verification.setdefault("access_conflicts", 0)
+    verification["strings"] = string_count
+    reverse_counts = Counter(row.get("reverse_status") for row in series_rows)
+    for key in ("supported", "conflict", "insufficient", "ambiguous"):
+        verification[key] = reverse_counts.get(key, 0)
+    if any("membership_reverse_status" in row for row in series_rows) or "membership_supported" in verification:
+        membership = Counter(row.get("membership_reverse_status") for row in series_rows)
+        verification["membership_supported"] = membership.get("supported", 0)
+        verification["membership_insufficient"] = membership.get("insufficient", 0)
+        verification["membership_ambiguous"] = membership.get("ambiguous", 0)
+    if any("label_binding_status" in row for row in series_rows) or "label_bindings_supported" in verification:
+        bindings = Counter(row.get("label_binding_status") for row in series_rows)
+        verification["label_bindings_supported"] = bindings.get("supported", 0)
+        verification["label_bindings_conflict"] = bindings.get("conflict", 0)
+        verification["label_bindings_insufficient"] = bindings.get("insufficient", 0)
+    checked_edges = 0
+    unsupported_edges = 0
+    for row in series_rows:
+        if "edge_observations" not in row:
+            continue
+        edge_rows = [*row["edge_observations"], *row.get("unresolved_edges", [])]
+        checked_edges += len(edge_rows)
+        unsupported_edges += sum(not edge.get("evidence_uids") for edge in edge_rows)
+    verification["checked_edges"] = checked_edges
+    verification["unsupported_edges"] = unsupported_edges
+    return verification
 
 
 def _anchor_evidence(station_id, booklet_id, snapshot):
@@ -175,9 +297,13 @@ def merge_station_snapshots(
         evidence["station_confirmation"] = deepcopy(station_confirmation)
 
     known_evidence = {row["uid"] for row in evidence["evidence"]}
-    explicit = [validate_cross_file_registration(row, booklet_ids=seen_booklets, evidence_ids=known_evidence)
-                for row in registrations]
+    explicit = validate_cross_file_registrations(
+        registrations,
+        booklet_ids=seen_booklets,
+        evidence_ids=known_evidence,
+    )
     candidate_graph = build_entity_candidate_graph(station_id, localized_booklets)
+    candidate_ids = {row["uid"] for row in candidate_graph["candidates"]}
     candidate_registrations = []
     for candidate in candidate_graph["candidates"]:
         candidate_registrations.append(build_cross_file_registration(
@@ -207,7 +333,7 @@ def merge_station_snapshots(
     topology["cross_file_registrations"].extend(all_registrations)
     booklet_uids = {row["booklet_id"]: row["uid"] for row in topology["booklets"]}
     for registration in all_registrations:
-        if registration["status"] != "unresolved":
+        if registration["status"] != "unresolved" or registration["uid"] in candidate_ids:
             continue
         issues.append({
             "uid": uid("issue", registration["uid"], "match"),
@@ -259,12 +385,13 @@ def merge_station_snapshots(
         localized_booklets,
         all_registrations,
         additional_evidence_ids=known_evidence,
+        candidate_graph=candidate_graph,
     )
-    topology["entity_candidate_graph"] = deepcopy(registry["candidate_graph"])
-    topology["station_entity_registry"] = deepcopy(registry)
     topology, source_to_station_uid, registry_conflicts, relation_uid_mapping = apply_station_entity_registry(
         topology, registry,
     )
+    topology["entity_candidate_graph"] = deepcopy(registry["candidate_graph"])
+    topology["station_entity_registry"] = deepcopy(registry)
     for issue in issues:
         issue["target_uid"] = _rewrite_compiled_reference(
             issue["target_uid"], source_to_station_uid, relation_uid_mapping,
@@ -279,11 +406,16 @@ def merge_station_snapshots(
         claim["target_uid"] = _rewrite_compiled_reference(
             claim["target_uid"], source_to_station_uid, relation_uid_mapping,
         )
-    existing_issue_keys = {(item["target_uid"], item["field"]) for item in issues}
-    candidate_by_id = {row["uid"]: row for row in registry["candidate_graph"]["candidates"]}
+    issues = _merge_issues(issues)
+    existing_issue_keys = {
+        (item["target_uid"], item["field"], item["type"]) for item in issues
+    }
+    candidate_by_id = {row["uid"]: row for row in candidate_graph["candidates"]}
     for decision in registry["unresolved_decisions"]:
         candidate = candidate_by_id[decision["candidate_id"]]
-        issue_key = (decision["candidate_id"], "identity_match")
+        issue_key = (
+            decision["candidate_id"], "identity_match", "cross_file_entity_match_unresolved",
+        )
         if issue_key in existing_issue_keys:
             continue
         issues.append({
@@ -297,9 +429,10 @@ def merge_station_snapshots(
             "candidate_uids": [],
             "evidence_uids": decision["evidence_uids"],
         })
+        existing_issue_keys.add(issue_key)
     for conflict in registry_conflicts:
         relation_uid = conflict["relation_uid"]
-        issue_key = (relation_uid, conflict["field"])
+        issue_key = (relation_uid, conflict["field"], "cross_file_relation_conflict")
         if issue_key in existing_issue_keys:
             continue
         issues.append({
@@ -308,29 +441,43 @@ def merge_station_snapshots(
             "status": "unresolved",
             "target_uid": relation_uid,
             "field": conflict["field"],
-            "reason": "跨册来源对同一拓扑关系给出了不同目标。",
+            "reason": conflict.get("reason") or "跨册来源对同一拓扑关系给出了不同目标。",
             "related_uids": [],
             "candidate_uids": conflict["candidate_uids"],
             "evidence_uids": conflict["evidence_uids"],
         })
+        existing_issue_keys.add(issue_key)
 
     report_summary = Counter()
     coverage = Counter()
     for report in reports:
         report_summary.update({key: value for key, value in report.get("summary", {}).items() if isinstance(value, int)})
         coverage.update({key: value for key, value in report.get("coverage", {}).items() if isinstance(value, int)})
-    if expected is not None and report_summary.get("string_count", 0) != expected:
+    series_rows = topology["relations"].get("series", [])
+    summary = {**dict(report_summary)}
+    summary.update(
+        module_count=len(topology["modules"]),
+        assigned_module_count=len({
+            module_uid for row in series_rows for module_uid in row.get("module_uids", [])
+        }),
+        string_count=len(topology["strings"]),
+        series_edge_count=sum(1 for row in series_rows for _ in series_edges(row)),
+        inverter_count=len(topology["inverters"]),
+        mppt_count=len(topology["mppts"]),
+        terminal_count=len(topology["terminals"]),
+    )
+    if expected is not None and summary["string_count"] != expected:
         evidence_uids = [row["uid"] for row in evidence["evidence"][:1]]
         if not evidence_uids:
             raise ValueError("Station count mismatch has no original drawing evidence")
-        actual = report_summary.get("string_count", 0)
+        actual = summary["string_count"]
         issues.append({
             "uid": uid("issue", station_id, "station-string-count"),
             "type": "station_string_count_mismatch",
             "status": "unresolved",
             "target_uid": station_uid,
             "field": "string_count",
-            "reason": f"站级期望组串数为 {expected}，册级合计提取 {actual}，差异尚未根据原图确认。",
+            "reason": f"站级期望组串数为 {expected}，合并后得到 {actual}，差异尚未根据原图确认。",
             "related_uids": [],
             "candidate_uids": [],
             "evidence_uids": evidence_uids,
@@ -349,9 +496,10 @@ def merge_station_snapshots(
         key: booklet_confirmation_counts.get(key, 0) + registration_summary.get(key, 0)
         for key in ("direct", "inferred", "unresolved")
     }
+    reverse_check = _station_reverse_check(series_rows, reports, summary["string_count"])
     report = {
         "status": "completed_with_unresolved" if issues else "completed",
-        "summary": {**dict(report_summary), "booklet_count": len(booklets),
+        "summary": {**summary, "booklet_count": len(booklets),
                     "cross_file_registration_count": len(topology["cross_file_registrations"])},
         "claims": claims,
         "counts": {"booklets": len(booklets)},
@@ -375,6 +523,8 @@ def merge_station_snapshots(
         },
         "evidence_summary": evidence_summary,
     }
+    if reverse_check is not None:
+        report["reverse_check"] = reverse_check
     snapshot = StationSnapshot(topology, evidence, {"issues": issues}, report)
     validate_references(snapshot.bodies())
     return snapshot

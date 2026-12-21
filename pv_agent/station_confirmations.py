@@ -89,6 +89,12 @@ def validate_document(document, *, expected_ids=None, ledger=None):
         raise ValueError("station confirmation batches must be a list")
     seen = set()
     seen_registrations = set()
+    expected = set(expected_ids) if expected_ids is not None else None
+    known_units = (
+        {row["unit_id"] for row in ledger.get("units") or []}
+        if ledger is not None
+        else None
+    )
     for batch in batches:
         if not isinstance(batch, dict) or set(batch) != {
             "confirmation_id", "unit_ids", "source_refs", "observation", "decisions", "model"
@@ -101,25 +107,24 @@ def validate_document(document, *, expected_ids=None, ledger=None):
         unit_ids = batch["unit_ids"]
         if not isinstance(unit_ids, list) or not unit_ids or len(set(unit_ids)) != len(unit_ids):
             raise ValueError("station confirmation unit_ids must be unique and non-empty")
-        if ledger is not None:
-            known = {row["unit_id"] for row in ledger.get("units") or []}
-            if not set(unit_ids) <= known:
-                raise ValueError("station confirmation refers to an unknown unit")
+        batch_unit_ids = set(unit_ids)
+        if known_units is not None and not batch_unit_ids <= known_units:
+            raise ValueError("station confirmation refers to an unknown unit")
         source_refs = batch["source_refs"]
         if not isinstance(source_refs, list) or not source_refs:
             raise ValueError("station confirmation needs original source_refs")
         covered = set()
         for source_ref in source_refs:
             if ledger is not None:
-                _validate_source_ref(ledger, set(unit_ids), source_ref)
+                _validate_source_ref(ledger, batch_unit_ids, source_ref)
             covered.add(source_ref["unit_id"])
-        if covered != set(unit_ids):
+        if covered != batch_unit_ids:
             raise ValueError("station confirmation must provide original evidence for every unit")
         _text(batch["observation"], "station confirmation observation")
         decisions = batch["decisions"]
         if not isinstance(decisions, list) or not decisions:
             raise ValueError("station confirmation needs decisions")
-        if expected_ids is not None:
+        if expected is not None:
             identifiers = [decision.get("registration_id") for decision in decisions]
             if len(set(identifiers)) != len(identifiers):
                 raise ValueError("station confirmation batch contains duplicate registrations")
@@ -127,7 +132,7 @@ def validate_document(document, *, expected_ids=None, ledger=None):
             if repeated:
                 raise ValueError(f"station confirmation contains repeated registrations: {sorted(repeated)}")
             for decision in decisions:
-                _validate_decision(decision, set(expected_ids))
+                _validate_decision(decision, expected)
             seen_registrations.update(identifiers)
         _text(batch["model"], "station confirmation model")
 
@@ -154,8 +159,6 @@ def record_batch(store, root, task_id, *, unit_ids, source_refs, observation, de
             "decisions": list(decisions),
             "model": model,
         }
-        validate_document({"schema_version": SCHEMA_VERSION, "batches": [batch], "digest": _digest([batch])},
-                         expected_ids=expected_ids, ledger=ledger)
         updated = {**document, "batches": [*document["batches"], batch]}
         updated["digest"] = _digest(updated["batches"])
         validate_document(updated, expected_ids=expected_ids, ledger=ledger)

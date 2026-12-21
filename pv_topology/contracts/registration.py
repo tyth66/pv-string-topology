@@ -39,7 +39,13 @@ def _endpoint(value, label):
     return result
 
 
-def validate_cross_file_registration(document, *, booklet_ids=None, evidence_ids=None):
+def _id_set(values):
+    if values is None or isinstance(values, frozenset):
+        return values
+    return frozenset(values)
+
+
+def _validate_cross_file_registration(document, *, booklet_ids, evidence_ids):
     if not isinstance(document, Mapping) or set(document) != REGISTRATION_FIELDS:
         raise ValueError("cross-file registration has an invalid shape")
     identifier = _text(document["uid"], "registration uid")
@@ -73,9 +79,11 @@ def validate_cross_file_registration(document, *, booklet_ids=None, evidence_ids
     evidence_uids = sorted(set(evidence_uids))
     if not set(basis_uids) <= set(evidence_uids):
         raise ValueError("cross-file registration basis is missing from evidence_uids")
-    if evidence_ids is not None and not set(evidence_uids) <= set(evidence_ids):
+    if evidence_ids is not None and not evidence_ids.issuperset(evidence_uids):
         raise ValueError("cross-file registration refers to unknown drawing evidence")
-    if booklet_ids is not None and not {left["booklet_id"], right["booklet_id"]} <= set(booklet_ids):
+    if booklet_ids is not None and (
+        left["booklet_id"] not in booklet_ids or right["booklet_id"] not in booklet_ids
+    ):
         raise ValueError("cross-file registration refers to an unknown booklet")
     reason = _text(document["reason"], "cross-file registration reason")
     return {
@@ -89,6 +97,27 @@ def validate_cross_file_registration(document, *, booklet_ids=None, evidence_ids
         "evidence_uids": evidence_uids,
         "reason": reason,
     }
+
+
+def validate_cross_file_registration(document, *, booklet_ids=None, evidence_ids=None):
+    return _validate_cross_file_registration(
+        document,
+        booklet_ids=_id_set(booklet_ids),
+        evidence_ids=_id_set(evidence_ids),
+    )
+
+
+def validate_cross_file_registrations(documents, *, booklet_ids=None, evidence_ids=None):
+    prepared_booklets = _id_set(booklet_ids)
+    prepared_evidence = _id_set(evidence_ids)
+    return [
+        _validate_cross_file_registration(
+            row,
+            booklet_ids=prepared_booklets,
+            evidence_ids=prepared_evidence,
+        )
+        for row in documents
+    ]
 
 
 def build_cross_file_registration(

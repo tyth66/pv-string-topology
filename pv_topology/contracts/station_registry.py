@@ -9,10 +9,9 @@ from itertools import combinations
 
 from .drawing import uid
 from .entity_candidates import (
-    build_match_decision,
     candidate_uid,
     validate_entity_candidate_graph,
-    validate_match_decision,
+    validate_match_decisions,
 )
 
 
@@ -37,27 +36,46 @@ def _normalized_code(row):
     return value.strip().casefold() if isinstance(value, str) and value.strip() else None
 
 
-def _source_units(snapshot, evidence_uids):
-    evidence_by_uid = {row["uid"]: row for row in snapshot.evidence.get("evidence", [])}
-    return sorted({evidence_by_uid[item]["unit_uid"] for item in evidence_uids if item in evidence_by_uid})
+def _booklet_entity_index(booklet_id, snapshot):
+    evidence_units = {
+        row["uid"]: row["unit_uid"]
+        for row in snapshot.evidence.get("evidence", [])
+    }
+    nodes = []
+    for entity_kind, collection in ENTITY_COLLECTIONS:
+        for row in snapshot.topology.get(collection, []):
+            evidence_uids = sorted(set(row.get("evidence_uids") or []))
+            object_uid = row["uid"]
+            nodes.append({
+                "uid": uid("entity-node", booklet_id, entity_kind, object_uid),
+                "booklet_id": booklet_id,
+                "object_uid": object_uid,
+                "entity_kind": entity_kind,
+                "code": row.get("code") or row.get("original_code"),
+                "unit_uids": sorted({
+                    evidence_units[item] for item in evidence_uids if item in evidence_units
+                }),
+                "evidence_uids": evidence_uids,
+            })
+
+    strings = {row["uid"]: row for row in snapshot.topology.get("strings", [])}
+    hierarchy = defaultdict(set)
+    for series in snapshot.topology.get("relations", {}).get("series", []):
+        string = strings.get(series.get("string_uid"))
+        string_code = _normalized_code(string) if string is not None else None
+        if not string_code:
+            continue
+        module_uids = series.get("ordered_module_uids") or series.get("module_uids") or []
+        for index, module_uid in enumerate(module_uids):
+            hierarchy[module_uid].add(("module", "hierarchy", string_code, index))
+    return nodes, hierarchy
 
 
 def collect_entity_nodes(localized_booklets):
     nodes = []
     for booklet_id, snapshot in localized_booklets:
-        for entity_kind, collection in ENTITY_COLLECTIONS:
-            for row in snapshot.topology.get(collection, []):
-                evidence_uids = sorted(set(row.get("evidence_uids") or []))
-                object_uid = row["uid"]
-                nodes.append({
-                    "uid": uid("entity-node", booklet_id, entity_kind, object_uid),
-                    "booklet_id": booklet_id,
-                    "object_uid": object_uid,
-                    "entity_kind": entity_kind,
-                    "code": row.get("code") or row.get("original_code"),
-                    "unit_uids": _source_units(snapshot, evidence_uids),
-                    "evidence_uids": evidence_uids,
-                })
+        booklet_nodes, _hierarchy = _booklet_entity_index(booklet_id, snapshot)
+        nodes.extend(booklet_nodes)
     return nodes
 
 
@@ -88,7 +106,8 @@ def _candidate(left, right, station_id, *, hierarchy=False):
     }
     evidence_uids = sorted(set(left["evidence_uids"]) | set(right["evidence_uids"]))
     basis = ["kind"]
-    if _normalized_code(left) and _normalized_code(left) == _normalized_code(right):
+    left_code = _normalized_code(left)
+    if left_code and left_code == _normalized_code(right):
         basis.append("number")
     if hierarchy:
         basis.append("hierarchy")
@@ -102,24 +121,14 @@ def _candidate(left, right, station_id, *, hierarchy=False):
     }
 
 
-def _module_hierarchy_keys(localized_booklets):
-    keys = defaultdict(set)
-    for _booklet_id, snapshot in localized_booklets:
-        strings = {row["uid"]: row for row in snapshot.topology.get("strings", [])}
-        for series in snapshot.topology.get("relations", {}).get("series", []):
-            string = strings.get(series.get("string_uid"))
-            string_code = _normalized_code(string) if string is not None else None
-            if not string_code:
-                continue
-            module_uids = series.get("ordered_module_uids") or series.get("module_uids") or []
-            for index, module_uid in enumerate(module_uids):
-                keys[module_uid].add(("module", "hierarchy", string_code, index))
-    return keys
-
-
 def build_entity_candidate_graph(station_id, localized_booklets):
-    nodes = collect_entity_nodes(localized_booklets)
-    hierarchy_keys = _module_hierarchy_keys(localized_booklets)
+    nodes = []
+    hierarchy_keys = defaultdict(set)
+    for booklet_id, snapshot in localized_booklets:
+        booklet_nodes, hierarchy = _booklet_entity_index(booklet_id, snapshot)
+        nodes.extend(booklet_nodes)
+        for module_uid, keys in hierarchy.items():
+            hierarchy_keys[module_uid].update(keys)
     grouped = defaultdict(list)
     for node in nodes:
         code = _normalized_code(node)
@@ -194,19 +203,20 @@ def _decision_map(graph, registrations, additional_evidence_ids=()):
     for candidate in graph["candidates"]:
         registration = by_id.get(candidate["uid"])
         if registration is None:
-            decisions.append(build_match_decision(
-                candidate,
-                judgment="uncertain",
-                status="unresolved",
-                basis=["kind"],
-                evidence_uids=candidate["evidence_uids"],
-                reason="候选实体尚未完成站级原图确认。",
-            ))
+            decisions.append({
+                "candidate_id": candidate["uid"],
+                "judgment": "uncertain",
+                "status": "unresolved",
+                "evidence_class": "unresolved",
+                "basis": ["kind"],
+                "evidence_uids": candidate["evidence_uids"],
+                "reason": "候选实体尚未完成站级原图确认。",
+            })
             continue
         if registration["left"].get("object_uid") != candidate["left"]["object_uid"] \
                 or registration["right"].get("object_uid") != candidate["right"]["object_uid"]:
             raise ValueError(f"Registration {candidate['uid']} endpoints do not match the entity candidate")
-        decision = {
+        decisions.append({
             "candidate_id": candidate["uid"],
             "judgment": registration["judgment"],
             "status": registration["status"],
@@ -214,9 +224,12 @@ def _decision_map(graph, registrations, additional_evidence_ids=()):
             "basis": [field for field, refs in registration["basis"].items() if refs] or ["kind"],
             "evidence_uids": registration["evidence_uids"] or candidate["evidence_uids"],
             "reason": registration["reason"],
-        }
-        decisions.append(validate_match_decision(decision, candidate_ids={candidate["uid"]}, evidence_ids=evidence_ids))
-    return decisions
+        })
+    return validate_match_decisions(
+        decisions,
+        candidate_ids={candidate["uid"] for candidate in graph["candidates"]},
+        evidence_ids=evidence_ids,
+    )
 
 
 def build_station_entity_registry(
@@ -225,8 +238,11 @@ def build_station_entity_registry(
     registrations=(),
     *,
     additional_evidence_ids=(),
+    candidate_graph=None,
 ):
-    graph = build_entity_candidate_graph(station_id, localized_booklets)
+    graph = candidate_graph if candidate_graph is not None else build_entity_candidate_graph(
+        station_id, localized_booklets,
+    )
     decisions = _decision_map(graph, registrations, additional_evidence_ids)
     nodes = {row["uid"]: row for row in graph["nodes"]}
     parent, find, union = _union_find(nodes)
@@ -281,29 +297,35 @@ def build_station_entity_registry(
     }
 
 
-def validate_station_entity_registry(document, *, evidence_ids=None):
+def validate_station_entity_registry(document, *, booklet_ids=None, evidence_ids=None):
     required = {"schema_version", "entities", "source_to_station_uid", "candidate_graph", "decisions", "unresolved_decisions"}
     if not isinstance(document, Mapping) or set(document) != required:
         raise ValueError("station entity registry has an invalid shape")
     if document["schema_version"] != 1:
         raise ValueError("unsupported station entity registry schema")
-    graph = validate_entity_candidate_graph(document["candidate_graph"], evidence_ids=evidence_ids)
+    prepared_booklets = None if booklet_ids is None else frozenset(booklet_ids)
+    prepared_evidence = None if evidence_ids is None else frozenset(evidence_ids)
+    graph = validate_entity_candidate_graph(
+        document["candidate_graph"],
+        booklet_ids=prepared_booklets,
+        evidence_ids=prepared_evidence,
+    )
     candidate_ids = {row["uid"] for row in graph["candidates"]}
-    decisions = [validate_match_decision(
-        row,
+    decisions = validate_match_decisions(
+        document["decisions"],
         candidate_ids=candidate_ids,
-        evidence_ids=evidence_ids,
-    ) for row in document["decisions"]]
+        evidence_ids=prepared_evidence,
+    )
     if len({row["candidate_id"] for row in decisions}) != len(decisions):
         raise ValueError("station entity registry has repeated decisions")
     mappings = document["source_to_station_uid"]
     if not isinstance(mappings, Mapping) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in mappings.items()):
         raise ValueError("station entity registry has invalid source mappings")
-    unresolved = [validate_match_decision(
-        row,
+    unresolved = validate_match_decisions(
+        document["unresolved_decisions"],
         candidate_ids=candidate_ids,
-        evidence_ids=evidence_ids,
-    ) for row in document["unresolved_decisions"]]
+        evidence_ids=prepared_evidence,
+    )
     if unresolved != [row for row in decisions if row["status"] == "unresolved"]:
         raise ValueError("station entity registry unresolved decisions are inconsistent")
     return {
@@ -322,19 +344,6 @@ def _rewrite(value, mapping):
     if isinstance(value, list):
         return [_rewrite(item, mapping) for item in value]
     return mapping.get(value, value) if isinstance(value, str) else value
-
-
-def _merge_unique(values):
-    result = []
-    seen = set()
-    for value in values:
-        if isinstance(value, list):
-            for item in value:
-                marker = repr(item)
-                if marker not in seen:
-                    seen.add(marker)
-                    result.append(deepcopy(item))
-    return result
 
 
 def _merge_assessment(rows):
@@ -403,39 +412,220 @@ def _merge_target(rows, field, conflicts):
     if result is None:
         return None
     selected = next((target for target in targets if target.get("status") == "confirmed"), targets[0])
-    for key in ("target_uid", "observed_code", "candidates"):
+    for key in ("target_uid", "observed_code"):
         if key in selected:
             result[key] = deepcopy(selected[key])
-    result.setdefault("candidates", [])
+    if result.get("status") == "confirmed":
+        result["candidates"] = []
+    else:
+        result["candidates"] = sorted({
+            item for target in targets for item in target.get("candidates", [])
+        })
     return result
 
 
-def _merge_series(rows, relation_uid):
+REVERSE_STATUS_PRECEDENCE = ("conflict", "ambiguous", "insufficient", "supported")
+MEMBERSHIP_REVERSE_PRECEDENCE = ("ambiguous", "insufficient", "supported")
+LABEL_BINDING_PRECEDENCE = ("conflict", "insufficient", "supported")
+
+
+def _aggregate_status(rows, field, precedence):
+    if not any(field in row for row in rows):
+        return None
+    values = [row.get(field, "insufficient") for row in rows]
+    for status in precedence:
+        if status in values:
+            return status
+    return values[0]
+
+
+def _adjacent_edges(module_uids):
+    return {frozenset(pair) for pair in zip(module_uids, module_uids[1:])}
+
+
+def _segment_signature(segments):
+    return tuple(sorted(
+        min(segment, segment[::-1])
+        for segment in (tuple(row) for row in segments)
+        if segment
+    ))
+
+
+def _edge_entries(rows):
+    entries = {}
+    for row in rows:
+        for edge in (*row.get("edge_observations", []), *row.get("unresolved_edges", [])):
+            key = frozenset(edge["module_uids"])
+            entry = entries.setdefault(key, {
+                "module_uids": list(edge["module_uids"]),
+                "evidence_uids": set(),
+                "extra": {},
+            })
+            entry["evidence_uids"].update(edge.get("evidence_uids") or [])
+            for name, value in edge.items():
+                if name not in ("module_uids", "evidence_uids") and name not in entry["extra"]:
+                    entry["extra"][name] = deepcopy(value)
+    return entries
+
+
+def _edge_row(entry, module_uids=None):
+    return {
+        **deepcopy(entry["extra"]),
+        "module_uids": list(module_uids or entry["module_uids"]),
+        "evidence_uids": sorted(entry["evidence_uids"]),
+    }
+
+
+def _merge_series(rows, relation_uid, conflicts):
+    if len(rows) == 1:
+        result = deepcopy(rows[0])
+        result["uid"] = relation_uid
+        result["module_uids"] = sorted(set(result.get("module_uids", [])))
+        return result
     result = deepcopy(rows[0])
     result["uid"] = relation_uid
     result["module_uids"] = sorted({item for row in rows for item in row.get("module_uids", [])})
-    orders = [tuple(row["ordered_module_uids"]) for row in rows if row.get("ordered_module_uids")]
-    if orders and len(set(orders)) == 1:
-        result["ordered_module_uids"] = list(orders[0])
-    else:
-        result["ordered_module_uids"] = None
-    result["confirmed_segments"] = _merge_unique([row.get("confirmed_segments", []) for row in rows])
-    for field in ("membership", "order"):
-        assessment = _merge_assessment([row.get(field) for row in rows])
-        if assessment is not None:
-            result[field] = assessment
-    if len(set(orders)) > 1:
-        evidence_uids = sorted({item for row in rows for item in row.get("order", {}).get("evidence_uids", [])})
+    membership = _merge_assessment([row.get("membership") for row in rows])
+    membership_reverse = _aggregate_status(
+        rows, "membership_reverse_status", MEMBERSHIP_REVERSE_PRECEDENCE,
+    )
+    if membership_reverse is not None:
+        result["membership_reverse_status"] = membership_reverse
+    membership_unconfirmed = any(
+        isinstance(row.get("membership"), Mapping)
+        and row["membership"].get("status") != "confirmed"
+        for row in rows
+    ) or membership_reverse not in (None, "supported")
+    if membership is not None:
+        if membership_unconfirmed:
+            membership = {**membership, "status": "unresolved"}
+        result["membership"] = membership
+
+    complete_orders = [
+        tuple(row["ordered_module_uids"])
+        for row in rows if row.get("ordered_module_uids")
+    ]
+    order_signatures = {min(order, order[::-1]) for order in complete_orders}
+    segment_groups = [
+        row.get("confirmed_segments") or []
+        for row in rows if row.get("confirmed_segments")
+    ]
+    segment_signatures = {_segment_signature(segments) for segments in segment_groups}
+    order_conflict = len(order_signatures) > 1 or len(segment_signatures) > 1
+    chosen_order = list(complete_orders[0]) if len(order_signatures) == 1 else None
+    chosen_segments = (
+        deepcopy(segment_groups[0])
+        if chosen_order is None and len(segment_signatures) == 1
+        else []
+    )
+    if chosen_order is not None:
+        if set(chosen_order) != set(result["module_uids"]):
+            order_conflict = True
+        allowed_edges = _adjacent_edges(chosen_order)
+        for segments in segment_groups:
+            segment_edges = {
+                edge for segment in segments for edge in _adjacent_edges(segment)
+            }
+            if not allowed_edges.issuperset(segment_edges):
+                order_conflict = True
+                break
+    if membership_unconfirmed and chosen_order is not None:
+        order_conflict = True
+    order_statuses = [
+        row["order"].get("status") for row in rows
+        if isinstance(row.get("order"), Mapping)
+    ]
+    mixed_order_status = (
+        "confirmed" in order_statuses
+        and any(status != "confirmed" for status in order_statuses)
+    )
+    if mixed_order_status and (chosen_order is not None or chosen_segments):
+        order_conflict = True
+    if order_conflict:
+        chosen_order = None
+        chosen_segments = []
+
+    order_assessment = _merge_assessment([row.get("order") for row in rows])
+    if order_assessment is not None:
+        result["order"] = order_assessment
+    edge_entries = _edge_entries(rows)
+    if order_conflict:
+        order_refs = sorted({
+            evidence
+            for row in rows
+            for evidence in (row.get("order") or {}).get("evidence_uids", [])
+        })
+        if not order_refs:
+            order_refs = sorted({
+                evidence
+                for entry in edge_entries.values()
+                for evidence in entry["evidence_uids"]
+            })
+        reason = (
+            "跨册合并后的成员归属未确认，串联顺序不能确认。"
+            if membership_unconfirmed
+            else "跨册来源对同一组串的串联顺序存在冲突。"
+        )
         result["order"] = {
             "status": "unresolved",
             "method": "reasoned",
-            "basis": "跨册来源对同一组串的串联顺序存在冲突",
-            "evidence_uids": evidence_uids,
+            "basis": reason,
+            "evidence_uids": order_refs,
         }
+        conflicts.append({
+            "relation_uid": relation_uid,
+            "field": "order",
+            "evidence_uids": order_refs,
+            "candidate_uids": [],
+            "reason": reason,
+        })
+
+    if order_conflict:
+        result["ordered_module_uids"] = None
         result["confirmed_segments"] = []
-    unresolved_edges = _merge_unique([row.get("unresolved_edges", []) for row in rows])
-    if unresolved_edges:
-        result["unresolved_edges"] = unresolved_edges
+        confirmed_pairs = []
+    elif chosen_order is not None:
+        result["ordered_module_uids"] = chosen_order
+        result["confirmed_segments"] = []
+        confirmed_pairs = list(zip(chosen_order, chosen_order[1:]))
+    else:
+        result["ordered_module_uids"] = None
+        result["confirmed_segments"] = deepcopy(chosen_segments)
+        confirmed_pairs = [
+            pair for segment in chosen_segments for pair in zip(segment, segment[1:])
+        ]
+
+    confirmed_keys = {frozenset(pair) for pair in confirmed_pairs}
+    has_observations = any("edge_observations" in row for row in rows)
+    if has_observations:
+        observations = []
+        for pair in confirmed_pairs:
+            entry = edge_entries.get(frozenset(pair))
+            observations.append(
+                _edge_row(entry, pair) if entry is not None
+                else {"module_uids": list(pair), "evidence_uids": []}
+            )
+        result["edge_observations"] = observations
+    else:
+        result.pop("edge_observations", None)
+    remaining = [
+        _edge_row(entry)
+        for key, entry in edge_entries.items()
+        if key not in confirmed_keys
+    ]
+    if remaining:
+        result["unresolved_edges"] = remaining
+    else:
+        result.pop("unresolved_edges", None)
+
+    reverse_status = _aggregate_status(rows, "reverse_status", REVERSE_STATUS_PRECEDENCE)
+    if reverse_status is not None:
+        if order_conflict and reverse_status in {"supported", "insufficient"}:
+            reverse_status = "ambiguous"
+        result["reverse_status"] = reverse_status
+    label_binding = _aggregate_status(rows, "label_binding_status", LABEL_BINDING_PRECEDENCE)
+    if label_binding is not None:
+        result["label_binding_status"] = label_binding
     return result
 
 
@@ -452,7 +642,7 @@ def _merge_relation_rows(name, rows, conflicts, relation_mapping):
         for original_uid in original_uids:
             relation_mapping[original_uid] = relation_uid
         if name == "series":
-            result.append(_merge_series(group, relation_uid))
+            result.append(_merge_series(group, relation_uid, conflicts))
             continue
         merged = deepcopy(group[0])
         merged["uid"] = relation_uid

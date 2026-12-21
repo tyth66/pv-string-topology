@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import json
 import math
 import threading
@@ -19,6 +20,7 @@ from .settings import AgentSettings
 
 
 CALL_LEDGER = ContextVar("task_call_ledger", default=None)
+STATION_SHARED_BUDGET = ContextVar("station_shared_budget", default=False)
 BUDGET_FILE = "task_budget.json"
 WORKSPACE_REVISION_FILE = "workspace_revision.json"
 SOFT_TARGET_SECONDS = 30 * 60.0
@@ -34,6 +36,16 @@ def _utc_iso(timestamp: float | None) -> str | None:
     if timestamp is None:
         return None
     return datetime.fromtimestamp(timestamp, tz=timezone.utc).isoformat()
+
+
+@contextmanager
+def station_shared_budget():
+    """Use station-wide hard call limits for TaskBudget instances created in this context."""
+    token = STATION_SHARED_BUDGET.set(True)
+    try:
+        yield
+    finally:
+        STATION_SHARED_BUDGET.reset(token)
 
 
 class TaskBudgetExceeded(RuntimeError):
@@ -74,6 +86,35 @@ class TaskBudgetExceeded(RuntimeError):
             "used": self.used,
             "detail": self.detail,
         }
+
+
+def _timeout_exceeded(timeout: float, started_at: float, now: float) -> TaskBudgetExceeded:
+    elapsed = max(0.0, now - started_at)
+    return TaskBudgetExceeded(
+        "task_timeout",
+        limit=timeout,
+        used=round(elapsed, 3),
+        started_at=started_at,
+        deadline_at=started_at + timeout,
+        detail=f"task timeout reached after {elapsed:.3f}s (limit {timeout:.3f}s)",
+    )
+
+
+def task_timeout(
+    settings: AgentSettings,
+    *,
+    started_at: float | None = None,
+    now: float | None = None,
+) -> TaskBudgetExceeded | None:
+    """Return the shared task timeout error once the deadline has been reached."""
+    started = settings.job_started_at if started_at is None else started_at
+    if started is None:
+        return None
+    timeout = float(settings.task_timeout_seconds)
+    current = time() if now is None else float(now)
+    if timeout <= 0 or max(0.0, current - float(started)) >= timeout:
+        return _timeout_exceeded(timeout, float(started), current)
+    return None
 
 
 def _nonnegative_int(value: Any) -> bool:
@@ -190,12 +231,16 @@ class TaskBudget:
         booklet: Mapping[str, Any] | None = None,
         *,
         clock: Callable[[], float] | None = None,
+        shared_hard_limits: bool | None = None,
     ) -> None:
         self.root = Path(root).resolve()
         self.path = self.root / BUDGET_FILE
         self.settings = settings
         self._clock = clock or time
         self._lock = threading.RLock()
+        self._shared_hard_limits = (
+            STATION_SHARED_BUDGET.get() if shared_hard_limits is None else bool(shared_hard_limits)
+        )
         self._fresh = not self.path.is_file()
         self._state = self._load_or_create(booklet)
         self._ledger = CALL_LEDGER.get()
@@ -215,19 +260,35 @@ class TaskBudget:
             job_started_at = self.settings.job_started_at
             if job_started_at is not None:
                 state["started_at"] = min(state["started_at"], float(job_started_at))
-            for key, hard_limit in (
-                ("model_calls", self.settings.max_model_calls),
-                ("tool_calls", self.settings.max_tool_calls),
-            ):
-                state["initial_limits"][key] = max(1, min(state["initial_limits"][key], hard_limit))
-                state["limits"][key] = max(1, min(state["limits"][key], hard_limit))
+            if self._shared_hard_limits or state.get("shared_hard_limits") is True:
+                self._shared_hard_limits = True
+                hard_limits = {
+                    "model_calls": self.settings.max_model_calls,
+                    "tool_calls": self.settings.max_tool_calls,
+                }
+                state["shared_hard_limits"] = True
+                state["initial_limits"] = dict(hard_limits)
+                state["limits"] = dict(hard_limits)
+            else:
+                for key, hard_limit in (
+                    ("model_calls", self.settings.max_model_calls),
+                    ("tool_calls", self.settings.max_tool_calls),
+                ):
+                    state["initial_limits"][key] = max(1, min(state["initial_limits"][key], hard_limit))
+                    state["limits"][key] = max(1, min(state["limits"][key], hard_limit))
             return state
 
         complexity = booklet_complexity(booklet)
-        limits = _initial_limits(self.settings, complexity)
+        if self._shared_hard_limits:
+            limits = {
+                "model_calls": self.settings.max_model_calls,
+                "tool_calls": self.settings.max_tool_calls,
+            }
+        else:
+            limits = _initial_limits(self.settings, complexity)
         started_at = float(self.settings.job_started_at) if self.settings.job_started_at is not None else now
         workspace_revision, effective_revision = workspace_revisions(self.root)
-        return {
+        state = {
             "schema_version": 1,
             "started_at": started_at,
             "complexity": complexity,
@@ -249,6 +310,9 @@ class TaskBudget:
             "string_count_changes": 0,
             "budget_adjustments": 0,
         }
+        if self._shared_hard_limits:
+            state["shared_hard_limits"] = True
+        return state
 
     def _load_state(self) -> dict[str, Any]:
         data = read_json(self.path)
@@ -296,6 +360,9 @@ class TaskBudget:
             raise ValueError("task_budget.json last_progress_at must be a Unix timestamp")
         if not isinstance(data.get("turn_progress"), bool):
             raise ValueError("task_budget.json turn_progress must be a boolean")
+        shared_hard_limits = data.get("shared_hard_limits", False)
+        if not isinstance(shared_hard_limits, bool):
+            raise ValueError("task_budget.json shared_hard_limits must be a boolean")
         expected_count = data.get("expected_string_count")
         if expected_count is not None and not _nonnegative_int(expected_count):
             raise ValueError("task_budget.json expected_string_count is invalid")
@@ -322,10 +389,11 @@ class TaskBudget:
             if not self._fresh or any(self._state["used"].values()):
                 return
             complexity = booklet_complexity(booklet)
-            limits = _initial_limits(self.settings, complexity)
             self._state["complexity"] = complexity
-            self._state["initial_limits"] = dict(limits)
-            self._state["limits"] = dict(limits)
+            if not self._shared_hard_limits:
+                limits = _initial_limits(self.settings, complexity)
+                self._state["initial_limits"] = dict(limits)
+                self._state["limits"] = dict(limits)
             self._save_locked()
 
     def remaining_seconds(self) -> float:
@@ -471,15 +539,7 @@ class TaskBudget:
     def _timeout_exceeded_locked(self, now: float) -> TaskBudgetExceeded:
         timeout = float(self.settings.task_timeout_seconds)
         started_at = float(self._state["started_at"])
-        elapsed = max(0.0, now - started_at)
-        return TaskBudgetExceeded(
-            "task_timeout",
-            limit=timeout,
-            used=round(elapsed, 3),
-            started_at=started_at,
-            deadline_at=started_at + timeout,
-            detail=f"task timeout reached after {elapsed:.3f}s (limit {timeout:.3f}s)",
-        )
+        return _timeout_exceeded(timeout, started_at, now)
 
     def _reserve_locked(self, counter: str, agent_role: str) -> None:
         used = self._state["used"][counter]
@@ -495,9 +555,15 @@ class TaskBudget:
             )
         bucket = "lead" if agent_role == "lead" else "subagent"
         if self._ledger is not None:
-            self._ledger(self._state["role_calls"], role=bucket, counter=counter)
-        self._state["used"][counter] = used + 1
-        self._state["role_calls"][bucket][counter] += 1
+            roles = self._ledger(self._state["role_calls"], role=bucket, counter=counter)
+            self._state["role_calls"] = roles
+            self._state["used"] = {
+                key: sum(row[key] for row in roles.values())
+                for key in self._state["used"]
+            }
+        else:
+            self._state["used"][counter] = used + 1
+            self._state["role_calls"][bucket][counter] += 1
 
     def _snapshot_locked(self, now: float, agent_role: str) -> dict[str, Any]:
         timeout = float(self.settings.task_timeout_seconds)
