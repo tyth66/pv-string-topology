@@ -146,7 +146,7 @@ HTTP 仅支持 2.0。省略版本或发送 `Accept: application/json;version=2.0
 
 多册任务的 `GET /jobs/{job_id}` 在 `progress` 中增加 `total_booklets`、`completed_booklets`、`failed_booklets`、`current_booklet`、`station_phase` 和 `booklets`。每个 `booklets[booklet_id]` 至少包含 `status`，完成册包含 `version`，失败册包含 `problem_count` 或 `detail`。
 
-正式 `manifest.json` 的 `booklets` 数组保存站级册 UID、`booklet_id`、该册全部来源 UID 和册级状态。`evidence.json` 额外保存每册的 `model_confirmation` 记录和站级 `station_confirmation` 记录。站级跨册匹配最终编译到 `topology.json.cross_file_registrations`，未决匹配同时进入 `issues.json`。
+正式 `manifest.json` 的 `booklets` 数组保存站级册 UID、`booklet_id`、该册全部来源 UID 和册级状态。`evidence.json` 额外保存每册的 `model_confirmation` 记录和站级 `station_confirmation` 记录。站级实体匹配由 `topology.json.station_entity_registry` 保存候选、决策、来源映射和未决决策，`topology.json.cross_file_registrations` 作为兼容投影保留跨册关系和页面锚点，未决匹配同时进入 `issues.json`。
 
 ## 预算、续行与恢复
 
