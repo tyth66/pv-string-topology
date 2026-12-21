@@ -9,9 +9,7 @@ import sys
 from unicodedata import normalize
 
 from ezdxf import bbox as dxf_bbox
-from ezdxf import recover
-
-from pv_topology.extract.sources import source_info
+from pv_topology.extract.sources import load_dxf_document, source_info
 from pv_topology.extract.semantics import cad_access_header, cad_count, cad_mppt, is_sequence_header, string_id_for
 from pv_topology.extract.semantics import resolve_profile
 
@@ -638,7 +636,7 @@ def parser_for():
 def run(options):
     if not isfinite(options.line_tolerance) or options.line_tolerance <= 0:
         raise SystemExit(2)
-    doc, _ = recover.readfile(options.drawing)
+    doc, _ = load_dxf_document(options.drawing)
     layout = doc.layout(options.layout)
     tables, issues = extract_tables(layout, options.table_layer, {options.table_layer, *options.text_layer},
                                     options.line_tolerance)

@@ -16,13 +16,17 @@ from pv_topology.contracts import (
     validate_artifact,
 )
 
+from .cache import BoundedCache
 from .io import read_json, write_json_atomic
 
 _TASK_ID = re.compile(r"[0-9a-f]{32}")
 _LOCKS: dict[str, threading.RLock] = {}
+_LOCK_USERS: dict[str, int] = {}
 _LOCKS_GUARD = threading.Lock()
 _HELD = threading.local()
 _RESULT_ROLES = tuple(role for role, relative in ARTIFACT_PATHS.items() if relative.startswith("result/"))
+_STATION_CACHE_ENTRIES = 8
+_STATION_CACHE_BYTES = 64 * 1024 * 1024
 
 
 def invalidate_result_files(directory: str | Path) -> None:
@@ -37,24 +41,36 @@ def invalidate_result_files(directory: str | Path) -> None:
 def _task_lock(directory: Path) -> Iterator[None]:
     key = str(directory.resolve())
     with _LOCKS_GUARD:
-        lock = _LOCKS.setdefault(key, threading.RLock())
-    with lock:
-        # Independent MCP servers may share a task. Nested calls in the same thread
-        # reuse the directory lock, since flock on a second descriptor would block.
-        held = vars(_HELD).setdefault("directories", set())
-        if os.name != "posix" or key in held:
-            yield
-            return
-        import fcntl
+        lock = _LOCKS.get(key)
+        if lock is None:
+            lock = _LOCKS[key] = threading.RLock()
+        _LOCK_USERS[key] = _LOCK_USERS.get(key, 0) + 1
+    try:
+        with lock:
+            # Independent MCP servers may share a task. Nested calls in the same thread
+            # reuse the directory lock, since flock on a second descriptor would block.
+            held = vars(_HELD).setdefault("directories", set())
+            if os.name != "posix" or key in held:
+                yield
+                return
+            import fcntl
 
-        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-            held.add(key)
-            yield
-        finally:
-            held.discard(key)
-            os.close(descriptor)
+            descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX)
+                held.add(key)
+                yield
+            finally:
+                held.discard(key)
+                os.close(descriptor)
+    finally:
+        with _LOCKS_GUARD:
+            users = _LOCK_USERS[key] - 1
+            if users:
+                _LOCK_USERS[key] = users
+            else:
+                del _LOCK_USERS[key]
+                _LOCKS.pop(key, None)
 
 
 DRAWING_MEDIA = {".pdf": "application/pdf", ".dwg": "image/vnd.dwg", ".dxf": "image/vnd.dxf"}
@@ -80,8 +96,13 @@ class TaskStore:
 
     def __init__(self, root: str | Path, *, runs: str | Path | None = None) -> None:
         self.root = Path(root).resolve()
-        self.stations = {}
         self.runs = Path(runs).resolve() if runs is not None else self.root / "runs"
+        runs_path = self.runs
+        self.stations = BoundedCache(
+            max_entries=_STATION_CACHE_ENTRIES,
+            max_bytes=_STATION_CACHE_BYTES,
+            is_valid=lambda task_id: (runs_path / task_id).is_dir(),
+        )
 
     def station_inputs(self, task_id, task):
         path = self.root / _STATION_INPUTS

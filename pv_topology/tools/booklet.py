@@ -1,12 +1,18 @@
 """Booklet discovery, original views and evidence-backed unit decisions."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 import json
+import os
 import re
 import shutil
+import signal
 import subprocess
-from math import isfinite
+import threading
+from math import ceil, isfinite, sqrt
 from pathlib import Path
+from time import monotonic
 
 from pv_topology.contracts import ARTIFACT_PATHS as ROLES
 from pv_topology.contracts.geometry import same_bbox
@@ -26,6 +32,24 @@ from .evidence import _access_table_source_error
 
 
 DRAWINGS = {".pdf", ".dxf", ".dwg"}
+PDF_RENDER_MAX_PIXELS = 4_000_000
+_DWG_POLL_SECONDS = 0.05
+_DWG_STOP_GRACE_SECONDS = 1.0
+_DISCOVERY_DEADLINE = ContextVar("pv_discovery_deadline", default=None)
+_DISCOVERY_CANCEL = ContextVar("pv_discovery_cancel", default=None)
+
+
+@contextmanager
+def _discovery_budget(deadline):
+    cancellation = threading.Event()
+    deadline_token = _DISCOVERY_DEADLINE.set(deadline)
+    cancel_token = _DISCOVERY_CANCEL.set(cancellation)
+    try:
+        yield cancellation
+    finally:
+        cancellation.set()
+        _DISCOVERY_CANCEL.reset(cancel_token)
+        _DISCOVERY_DEADLINE.reset(deadline_token)
 
 
 def _source_path(store, value):
@@ -37,13 +61,70 @@ def _source_path(store, value):
     return path
 
 
-def _convert_dwg(source, directory):
+def _stop_process(process):
+    if os.name == "posix":
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        try:
+            process.wait(timeout=_DWG_STOP_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                return
+            process.wait()
+        return
+    if process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=_DWG_STOP_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+def _convert_dwg(source, directory, *, timeout=None, cancel_event=None):
     if shutil.which("dwg2dxf") is None:
         raise ValueError("DWG input requires dwg2dxf from LibreDWG; convert the drawing to DXF instead.")
+    if timeout is None:
+        deadline = _DISCOVERY_DEADLINE.get()
+        timeout = None if deadline is None else deadline - monotonic()
+    if cancel_event is None:
+        cancel_event = _DISCOVERY_CANCEL.get()
+    if timeout is not None and timeout <= 0:
+        raise TimeoutError("DWG conversion deadline has elapsed")
+    if cancel_event is not None and cancel_event.is_set():
+        raise TimeoutError("DWG conversion cancelled")
     target = directory / "converted.dxf"
+    command = ["dwg2dxf", "--as", "r2004", "-o", str(target), str(source)]
     with (directory / "conversion.log").open("w", encoding="utf-8") as stream:
-        subprocess.run(["dwg2dxf", "--as", "r2004", "-o", str(target), str(source)],
-                       stdout=stream, stderr=subprocess.STDOUT, check=True)
+        process = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT,
+                                   start_new_session=os.name == "posix")
+        deadline = None if timeout is None else monotonic() + timeout
+        try:
+            if deadline is None and cancel_event is None:
+                process.wait()
+            else:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise TimeoutError("DWG conversion cancelled")
+                    remaining = None if deadline is None else deadline - monotonic()
+                    if remaining is not None and remaining <= 0:
+                        raise TimeoutError("DWG conversion timed out")
+                    wait = _DWG_POLL_SECONDS if remaining is None else min(_DWG_POLL_SECONDS, remaining)
+                    try:
+                        process.wait(timeout=wait)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+            if process.returncode:
+                raise subprocess.CalledProcessError(process.returncode, command)
+        except BaseException:
+            _stop_process(process)
+            raise
     return target
 
 
@@ -213,6 +294,7 @@ def render_unit(store: TaskStore, task_id: str, unit_id: str, bbox=None, scale=2
         rect = pymupdf.Rect(bbox) & page.rect if bbox is not None else page.rect
         if rect.is_empty:
             raise ValueError("Crop does not intersect the page.")
+        effective_scale = _bounded_pdf_scale(rect, scale)
         if shapes:
             shape = page.new_shape()
             for item in shapes:
@@ -223,11 +305,31 @@ def render_unit(store: TaskStore, task_id: str, unit_id: str, bbox=None, scale=2
                     shape.draw_rect(pymupdf.Rect(item["bbox"]) * page.derotation_matrix)
                     shape.finish(color=(0, .4, 1), width=.6)
             shape.commit(overlay=True)
-        pixmap = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=rect, colorspace=pymupdf.csRGB)
+        pixmap = page.get_pixmap(matrix=pymupdf.Matrix(effective_scale, effective_scale),
+                                 clip=rect, colorspace=pymupdf.csRGB)
     reference = source_ref({**meta, "bounds": list(rect)})
     return {"unit_id": unit_id, "data": pixmap.tobytes("png"),
             "source_ref": reference,
-            "meta": {**meta, "bbox": reference["bbox"], "scale": scale, "source_ref": reference}}
+            "meta": {**meta, "bbox": reference["bbox"], "scale": effective_scale, "source_ref": reference}}
+
+
+def _bounded_pdf_scale(rect, scale):
+    width, height = rect.width, rect.height
+    target = min(scale, sqrt(PDF_RENDER_MAX_PIXELS / (width * height)))
+
+    def pixels(candidate):
+        return max(1, ceil(width * candidate)) * max(1, ceil(height * candidate))
+
+    if pixels(target) <= PDF_RENDER_MAX_PIXELS:
+        return target
+    low, high = 0.0, target
+    for _ in range(48):
+        middle = (low + high) / 2
+        if pixels(middle) <= PDF_RENDER_MAX_PIXELS:
+            low = middle
+        else:
+            high = middle
+    return low
 
 
 def read_artifact(store: TaskStore, task_id: str, role: str):

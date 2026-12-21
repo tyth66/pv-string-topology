@@ -405,6 +405,7 @@ def _render_tiles(store, task_id, specs, mode):
                 scale = max(scale, min(8.0, 600 / max(x1 - x0, y1 - y0)))
             scale = max(REVIEW_MIN_SCALE, scale * factor)
             record = render_unit(store, task_id, spec["unit_id"], spec["bbox"], scale, overlay)
+            scale = record["meta"].get("scale", scale)
             overview = scale < 1.0
             meta = {**record["meta"], "full": False, "overlay": overlay, "overview": overview,
                     "clarity": "overview" if overview else "detail",

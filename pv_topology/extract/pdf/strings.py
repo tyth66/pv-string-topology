@@ -19,7 +19,7 @@ from pv_topology.topology.compile import write_json
 from pv_topology.extract.pdf.inverter_symbols import inverter_symbols
 from pv_topology.extract.pdf.string_legend import string_legend
 from pv_topology.extract.pdf.linework import extract, triangle_chains, triangle_width_bands
-from pv_topology.extract.sources import load_pdf_page, source_info
+from pv_topology.extract.sources import _load_pdf_page_readonly, source_info
 from pv_topology.extract.pdf.regions import pdf_regions
 from pv_topology.extract.linework_chains import interior_passages
 from pv_topology.extract.access.pdf_tables import access_page, attach_pdf_access, parse_access_page, pdf_access_specs
@@ -504,7 +504,7 @@ def read_access_tables(source_path, config, *, tables_only=False):
             number = table["page"]
             if not 1 <= number <= len(table_doc):
                 raise ValueError(f"Access-table page must be in 1..{len(table_doc)}: {number}")
-            tables.append(parse_access_page(access_page(load_pdf_page(table_path, number, detailed=True)),
+            tables.append(parse_access_page(access_page(_load_pdf_page_readonly(table_path, number, detailed=True)),
                                             table["data_x_bounds_pt"], table["row_tolerance_pt"],
                                             table["column_tolerance_pt"], table.get("inverter_id_pattern"),
                                             table.get("title", "逆变器接入表格"), table_source,
@@ -530,9 +530,9 @@ def prepare(source_path, config, output, *, quiet=False):
             if not 1 <= number <= len(document):
                 raise ValueError(f"Page must be in 1..{len(document)}: {number}")
             if number not in pages:
-                page = load_pdf_page(source_path, number, detailed=True)
+                page = _load_pdf_page_readonly(source_path, number, detailed=True)
                 if number in outline_crops:
-                    page["text_outline_paths"] = text_outline_paths(document[number - 1], outline_crops[number])
+                    page = {**page, "text_outline_paths": text_outline_paths(document[number - 1], outline_crops[number])}
                 pages[number] = page, offset
                 offset += page["display_bbox_pt"][2] + 48
             page, page_offset = pages[number]

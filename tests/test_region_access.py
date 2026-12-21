@@ -193,27 +193,24 @@ class RegionAccessTests(unittest.TestCase):
         self.assertEqual(review["table_bounds"], [10.0, 0.0, 30.0, 20.0])
         self.assertEqual(review["selected_bounds"], [10.06, 0.02, 29.98, 30])
 
-    def test_layout_regions_reuse_an_explicit_same_extract_document_cache(self):
+    def test_layout_regions_reuse_shared_document_cache_until_file_changes(self):
         drawing = access_table_dxf(self.root / "table.dxf")
-        cache = {}
         with patch("ezdxf.recover.readfile", wraps=ezdxf.recover.readfile) as readfile:
-            first = read_region_access(drawing, self.region(drawing), document_cache=cache)
+            first = read_region_access(drawing, self.region(drawing))
             second = read_region_access(
-                drawing, self.region(drawing, region_id="L2-R2"), document_cache=cache)
+                drawing, self.region(drawing, region_id="L2-R2"))
             self.assertEqual(readfile.call_count, 1)
-            self.assertEqual(len(cache), 1)
 
             access_table_dxf(drawing, group="INV2", mppt="MPPT2", count="3")
             changed = read_region_access(
-                drawing, self.region(drawing, region_id="L2-R3"), document_cache=cache)
+                drawing, self.region(drawing, region_id="L2-R3"))
             self.assertEqual(readfile.call_count, 2)
-            self.assertEqual(len(cache), 2)
         self.assertEqual([row["string_id"] for row in first["rows"]], ["INV1-01"])
         self.assertEqual([row["string_id"] for row in second["rows"]], ["INV1-01"])
         self.assertEqual([row["string_id"] for row in changed["rows"]], ["INV2-01"])
         self.assertEqual(changed["rows"][0]["count"], 3)
 
-    def test_regions_share_one_document_per_extract_and_isolate_another_extract(self):
+    def test_regions_share_one_document_across_extracts(self):
         drawing = access_table_dxf(self.root / "table.dxf")
         digest = source_info(drawing)["sha256"]
         task = {"sources": {"main": {"source": str(drawing), "drawing": str(drawing), "sha256": digest}}}
@@ -225,7 +222,7 @@ class RegionAccessTests(unittest.TestCase):
         with patch("ezdxf.recover.readfile", wraps=ezdxf.recover.readfile) as readfile:
             first = run_regions(self.root / "extract-1", task, ledger, regions, {})[2]
             second = run_regions(self.root / "extract-2", task, ledger, regions, {})[2]
-        self.assertEqual(readfile.call_count, 2)
+        self.assertEqual(readfile.call_count, 1)
         self.assertEqual({entry["status"] for entry in first.values()}, {"done"})
         self.assertEqual({entry["status"] for entry in second.values()}, {"done"})
 

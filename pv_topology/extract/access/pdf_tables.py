@@ -271,7 +271,7 @@ def clip_to_bounds(page, bounds):
 def read_page_access(drawing, spec, source_id=None, region_id=None, bounds=None, *, semantics=None):
     import pymupdf
 
-    from pv_topology.extract.sources import load_pdf_page
+    from pv_topology.extract.sources import _load_pdf_page_readonly
 
     source = {"file": str(drawing), "source_id": source_id, "region_id": region_id}
     with pymupdf.open(drawing) as document:
@@ -279,7 +279,7 @@ def read_page_access(drawing, spec, source_id=None, region_id=None, bounds=None,
         if not 1 <= number <= len(document):
             raise ValueError(f"Access-table page must be in 1..{len(document)}: {number}")
         target = document[number - 1]
-        page = access_page(load_pdf_page(drawing, number, detailed=True))
+        page = access_page(_load_pdf_page_readonly(drawing, number, detailed=True))
         region = list(bounds) if bounds is not None else page["display_bbox_pt"]
         raster = raster_region_fraction(target, region)
     if bounds is not None:

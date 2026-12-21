@@ -211,6 +211,22 @@ class CadRenderTests(unittest.TestCase):
                 "unit_id": "L1", "source_ref": meta["source_ref"], "full": False, "overlay": False,
             }])
 
+    def test_render_layout_closes_figure_when_saving_raises(self):
+        import matplotlib.figure
+        import matplotlib.pyplot as plt
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "failure.dxf"
+            document = ezdxf.new()
+            document.modelspace().add_line((0, 0), (10, 5))
+            document.saveas(path)
+            with mock.patch.object(matplotlib.figure.Figure, "savefig",
+                                   side_effect=RuntimeError("render failed")), \
+                    mock.patch.object(plt, "close", wraps=plt.close) as close:
+                with self.assertRaisesRegex(RuntimeError, "render failed"):
+                    render_layout(path, "Model")
+            self.assertEqual(close.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -58,6 +58,57 @@ class SourceCacheTests(unittest.TestCase):
                 self.assertEqual(parse.call_count, 2)
                 self.assertNotEqual(changed["word_count"], second["word_count"])
 
+    def test_internal_pdf_readonly_path_shares_cache_without_deep_copy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "page.pdf"
+            write_pdf(path, "first")
+            with pymupdf.open(path) as document:
+                document[0].draw_line((0, 0), (30, 20))
+                document.saveIncr()
+            with patch("pv_topology.extract.sources.pdf_page", wraps=inspect_source.pdf_page) as parse:
+                first = inspect_source._load_pdf_page_readonly(path, 1, detailed=True)
+                second = inspect_source._load_pdf_page_readonly(path, 1, detailed=True)
+                public = inspect_source.load_pdf_page(path, 1, detailed=True)
+                self.assertEqual(parse.call_count, 1)
+                self.assertIs(first, second)
+                self.assertIsNot(public, first)
+                public["words"][0]["bbox_pt"][0] = -999
+                public["paths"][0]["items"][0][1][0] = -999
+                untouched = inspect_source._load_pdf_page_readonly(path, 1, detailed=True)
+                self.assertNotEqual(untouched["words"][0]["bbox_pt"][0], -999)
+                self.assertNotEqual(untouched["paths"][0]["items"][0][1][0], -999)
+
+    def test_pdf_and_dxf_caches_bound_resident_entries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pdfs = [root / f"page-{index}.pdf" for index in range(3)]
+            for index, path in enumerate(pdfs):
+                write_pdf(path, f"page {index}")
+            for path in pdfs:
+                inspect_source._load_pdf_page_readonly(path, 1, detailed=True)
+            self.assertEqual(inspect_source._pdf_page_cached.cache_info().maxsize, 2)
+            self.assertEqual(inspect_source._pdf_page_cached.cache_info().currsize, 2)
+            with patch("pv_topology.extract.sources.pdf_page", wraps=inspect_source.pdf_page) as parse:
+                inspect_source._load_pdf_page_readonly(pdfs[2], 1, detailed=True)
+                self.assertEqual(parse.call_count, 0)
+                inspect_source._load_pdf_page_readonly(pdfs[0], 1, detailed=True)
+                self.assertEqual(parse.call_count, 1)
+
+            drawings = [root / f"drawing-{index}.dxf" for index in range(2)]
+            for index, path in enumerate(drawings):
+                document = ezdxf.new()
+                document.modelspace().add_line((0, 0), (index + 1, 0))
+                document.saveas(path)
+            inspect_source.load_dxf_document(drawings[0])
+            inspect_source.load_dxf_document(drawings[1])
+            self.assertEqual(inspect_source._dxf_document_cached.cache_info().maxsize, 1)
+            self.assertEqual(inspect_source._dxf_document_cached.cache_info().currsize, 1)
+            with patch("ezdxf.recover.readfile", wraps=ezdxf.recover.readfile) as readfile:
+                inspect_source.load_dxf_document(drawings[1])
+                self.assertEqual(readfile.call_count, 0)
+                inspect_source.load_dxf_document(drawings[0])
+                self.assertEqual(readfile.call_count, 1)
+
     def test_source_info_cache_hashes_once_until_file_changes(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "source.pdf"

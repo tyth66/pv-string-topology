@@ -88,7 +88,7 @@ def pdf_page(page, detailed, *, drawings=None):
     return result
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=2)
 def _pdf_page_cached(resolved, identity, number, detailed):
     import pymupdf
 
@@ -96,15 +96,19 @@ def _pdf_page_cached(resolved, identity, number, detailed):
         return pdf_page(document[number - 1], detailed)
 
 
-def load_pdf_page(path, number, detailed=True):
-    """Return a cached detailed PDF page record, isolated from caller mutation."""
+def _load_pdf_page_readonly(path, number, detailed=True):
+    """Return the shared cached page record; callers must treat it as read-only."""
     path = Path(path)
     stat = path.stat()
-    return deepcopy(_pdf_page_cached(str(path.resolve()), _file_identity(stat),
-                                     int(number), bool(detailed)))
+    return _pdf_page_cached(str(path.resolve()), _file_identity(stat), int(number), bool(detailed))
 
 
-@lru_cache(maxsize=4)
+def load_pdf_page(path, number, detailed=True):
+    """Return a cached detailed PDF page record, isolated from caller mutation."""
+    return deepcopy(_load_pdf_page_readonly(path, number, detailed))
+
+
+@lru_cache(maxsize=1)
 def _dxf_document_cached(resolved, identity):
     from ezdxf import recover
 
@@ -173,9 +177,7 @@ def cad_entity(entity):
 
 
 def inspect_dxf(path, layout_name, layers, types, text_pattern=None):
-    from ezdxf import recover
-
-    doc, audit = recover.readfile(path)
+    doc, audit = load_dxf_document(path)
     result = {
         "coordinate_frame": "cad_wcs",
         "dxf_version": doc.dxfversion,

@@ -99,7 +99,8 @@ def test_auto_calibration_ignores_unrelated_native_title(monkeypatch):
         source = pdf_page(page, True)
     ink = outlined_page("8#NB4-01(3块)")["paths"]
     source["paths"].extend(dict(g, seqno=i) for i, g in enumerate(ink, 10))
-    monkeypatch.setattr("pv_topology.extract.sources.load_pdf_page", lambda *args, **kwargs: source)
+    monkeypatch.setattr("pv_topology.extract.sources._load_pdf_page_readonly",
+                        lambda *args, **kwargs: source)
     config, = candidates("book.pdf", dict(page=1))
     assert config["label"]["style"] == "counted_outlines"
     label, = region_labels(source, dict(config, region_id="r"), source["display_bbox_pt"])

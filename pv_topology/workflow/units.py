@@ -13,6 +13,7 @@ from pv_topology.extract.access import merge_access_tiles
 from pv_topology.extract.discovery import module_size_like
 from pv_topology.contracts.geometry import clamp_bbox, same_bbox
 from pv_topology.extract.access.pdf_tables import explicit_access_rows, region_spec
+from pv_topology.extract.sources import _dxf_document_cached, load_dxf_document
 from pv_topology.contracts.units import UNIT_DECISIONS as DECISIONS, UNIT_ROLES as ROLES
 
 
@@ -355,18 +356,17 @@ def _visible_texts(texts, bounds):
     return [entry for entry in _visible_points(texts, bounds) if entry[2]]
 
 
-@lru_cache(maxsize=1)
-def _read_last_drawing(path, mtime_ns, size):
-    from ezdxf import recover
-
-    document, _ = recover.readfile(path)
+def _read_last_drawing(path, mtime_ns=None, size=None):
+    document, _ = load_dxf_document(path)
     return document
 
 
+_read_last_drawing.cache_clear = _dxf_document_cached.cache_clear
+_read_last_drawing.cache_info = _dxf_document_cached.cache_info
+
+
 def _drawing_document(drawing):
-    path = Path(drawing).resolve()
-    stat = path.stat()
-    return _read_last_drawing(str(path), stat.st_mtime_ns, stat.st_size)
+    return load_dxf_document(drawing)[0]
 
 
 @lru_cache(maxsize=1)
@@ -543,72 +543,75 @@ def render_layout(drawing, layout_name, bounds=None, module_layer=None, overlay=
         bounds = [min(xs) - pad, min(ys) - pad, max(xs) + pad, max(ys) + pad]
     x0, y0, x1, y1 = bounds
     figure, axes = plt.subplots(figsize=(12, 8), dpi=110)
-    axes.set_xlim(x0, x1)
-    axes.set_ylim(y0, y1)
-    axes.set_aspect("equal")
-    axes.axis("off")
-    figure.subplots_adjust(left=0, right=1, bottom=0, top=1)
-    for (layer, clip), layer_segments in segments.items():
-        visible = [segment for segment in layer_segments
-                   if not (max(point[0] for point in segment) < x0 or min(point[0] for point in segment) > x1
-                           or max(point[1] for point in segment) < y0 or min(point[1] for point in segment) > y1)]
-        if not visible:
-            continue
-        if layer == module_layer:
-            color = "#9aa0a6"
-        elif layer in document.layers:
-            aci = document.layers.get(layer).color
-            rgb = aci2rgb(aci) if aci not in (7, 256) else (0, 0, 0)
-            color = tuple(value / 255 for value in rgb)
-        else:
-            color = (0, 0, 0)
-        collection = LineCollection(visible, colors=[color], linewidths=.35)
-        axes.add_collection(collection)
-        if clip is not None:
-            rectangle = plt.Rectangle((clip[0], clip[1]), clip[2] - clip[0], clip[3] - clip[1],
-                                      facecolor="none", edgecolor="none")
-            axes.add_patch(rectangle)
-            collection.set_clip_path(rectangle)
-    font = _cjk_font()
-    font_size = min(8, max(3, 180 / max(x1 - x0, y1 - y0)))
-    visible_texts = _visible_texts(texts, bounds)
-    rendered_texts = 0
-    points_per_unit = 72 * min(12 / (x1 - x0), 8 / (y1 - y0))
-    for x, y, text, entity in visible_texts:
-        safe_text = text.encode("utf-8", "ignore").decode("utf-8").strip()
-        if not safe_text:
-            continue
-        size = font_size
-        ha, va = "left", "baseline"
-        if cropped and entity is not None:
-            if entity.dxftype() == "MTEXT":
-                height = entity.dxf.char_height
-                row, col = divmod(entity.dxf.attachment_point - 1, 3)
-                ha = ("left", "center", "right")[col]
-                va = ("top", "center", "bottom")[row]
+    try:
+        axes.set_xlim(x0, x1)
+        axes.set_ylim(y0, y1)
+        axes.set_aspect("equal")
+        axes.axis("off")
+        figure.subplots_adjust(left=0, right=1, bottom=0, top=1)
+        for (layer, clip), layer_segments in segments.items():
+            visible = [segment for segment in layer_segments
+                       if not (max(point[0] for point in segment) < x0 or min(point[0] for point in segment) > x1
+                               or max(point[1] for point in segment) < y0 or min(point[1] for point in segment) > y1)]
+            if not visible:
+                continue
+            if layer == module_layer:
+                color = "#9aa0a6"
+            elif layer in document.layers:
+                aci = document.layers.get(layer).color
+                rgb = aci2rgb(aci) if aci not in (7, 256) else (0, 0, 0)
+                color = tuple(value / 255 for value in rgb)
             else:
-                height = entity.dxf.height
-            size = max(font_size, min(14, points_per_unit * height * .8))
-        axes.text(x, y, safe_text[:40], fontsize=size, ha=ha, va=va, color="black", fontproperties=font, clip_on=True)
-        rendered_texts += 1
-    visible_inserts = _visible_points(inserts, bounds)
-    if visible_inserts:
-        axes.plot([x for x, _ in visible_inserts], [y for _, y in visible_inserts],
-                  linestyle="none", marker=".", markersize=1, color="#c0392b")
-    for shape, color in overlay_shapes:
-        if (max(point[0] for point in shape) < x0 or min(point[0] for point in shape) > x1
-                or max(point[1] for point in shape) < y0 or min(point[1] for point in shape) > y1):
-            continue
-        axes.add_collection(LineCollection([shape], colors=[color], linewidths=1.0))
-    buffer = io.BytesIO()
-    figure.savefig(buffer, format="png", bbox_inches="tight" if cropped else None, pad_inches=.02)
-    plt.close(figure)
-    return buffer.getvalue(), {"layout": layout_name, "bounds": list(bounds),
-                               "layers": len({layer for layer, _ in segments}),
-                               "viewports": len(viewports), "overlays": len(overlay_shapes),
-                               "texts_visible": len(visible_texts), "texts_rendered": rendered_texts,
-                               "texts_omitted": len(visible_texts) - rendered_texts,
-                               "blocks_expanded": blocks_expanded}
+                color = (0, 0, 0)
+            collection = LineCollection(visible, colors=[color], linewidths=.35)
+            axes.add_collection(collection)
+            if clip is not None:
+                rectangle = plt.Rectangle((clip[0], clip[1]), clip[2] - clip[0], clip[3] - clip[1],
+                                          facecolor="none", edgecolor="none")
+                axes.add_patch(rectangle)
+                collection.set_clip_path(rectangle)
+        font = _cjk_font()
+        font_size = min(8, max(3, 180 / max(x1 - x0, y1 - y0)))
+        visible_texts = _visible_texts(texts, bounds)
+        rendered_texts = 0
+        points_per_unit = 72 * min(12 / (x1 - x0), 8 / (y1 - y0))
+        for x, y, text, entity in visible_texts:
+            safe_text = text.encode("utf-8", "ignore").decode("utf-8").strip()
+            if not safe_text:
+                continue
+            size = font_size
+            ha, va = "left", "baseline"
+            if cropped and entity is not None:
+                if entity.dxftype() == "MTEXT":
+                    height = entity.dxf.char_height
+                    row, col = divmod(entity.dxf.attachment_point - 1, 3)
+                    ha = ("left", "center", "right")[col]
+                    va = ("top", "center", "bottom")[row]
+                else:
+                    height = entity.dxf.height
+                size = max(font_size, min(14, points_per_unit * height * .8))
+            axes.text(x, y, safe_text[:40], fontsize=size, ha=ha, va=va, color="black", fontproperties=font, clip_on=True)
+            rendered_texts += 1
+        visible_inserts = _visible_points(inserts, bounds)
+        if visible_inserts:
+            axes.plot([x for x, _ in visible_inserts], [y for _, y in visible_inserts],
+                      linestyle="none", marker=".", markersize=1, color="#c0392b")
+        for shape, color in overlay_shapes:
+            if (max(point[0] for point in shape) < x0 or min(point[0] for point in shape) > x1
+                    or max(point[1] for point in shape) < y0 or min(point[1] for point in shape) > y1):
+                continue
+            axes.add_collection(LineCollection([shape], colors=[color], linewidths=1.0))
+        buffer = io.BytesIO()
+        figure.savefig(buffer, format="png", bbox_inches="tight" if cropped else None, pad_inches=.02)
+        data = buffer.getvalue()
+    finally:
+        plt.close(figure)
+    return data, {"layout": layout_name, "bounds": list(bounds),
+                  "layers": len({layer for layer, _ in segments}),
+                  "viewports": len(viewports), "overlays": len(overlay_shapes),
+                  "texts_visible": len(visible_texts), "texts_rendered": rendered_texts,
+                  "texts_omitted": len(visible_texts) - rendered_texts,
+                  "blocks_expanded": blocks_expanded}
 
 
 def classify_units(directory, decisions):

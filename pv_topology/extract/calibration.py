@@ -122,11 +122,11 @@ def _rectangle_sides(corners):
 
 
 def pdf_overlap_review(drawing, pages):
-    from pv_topology.extract.sources import load_pdf_page
+    from pv_topology.extract.sources import _load_pdf_page_readonly
 
     counts, label_counts = {}, {}
     for unit_id, number in pages.items():
-        page = load_pdf_page(drawing, number, detailed=True)
+        page = _load_pdf_page_readonly(drawing, number, detailed=True)
         modules = _pdf_modules(page["paths"], page["display_bbox_pt"])
         if not modules:
             return None
@@ -151,12 +151,12 @@ def pdf_overlap_review(drawing, pages):
 
 
 def _pdf_candidates(drawing, region):
-    from pv_topology.extract.sources import load_pdf_page
+    from pv_topology.extract.sources import _load_pdf_page_readonly
 
     if region.get("raster_candidate"):
         return [region["raster_candidate"]]
     number = region.get("page") or 1
-    page = load_pdf_page(drawing, number, detailed=True)
+    page = _load_pdf_page_readonly(drawing, number, detailed=True)
     bounds = [float(value) for value in
               (region.get("bounds_pt") or region.get("bounds") or page["display_bbox_pt"])]
     modules = _pdf_modules(page["paths"], bounds)

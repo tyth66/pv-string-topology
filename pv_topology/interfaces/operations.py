@@ -171,6 +171,10 @@ def _fit_views(task_id, unit_ids, bbox, scale, overlay):
     records = _render_views(task_id, unit_ids, bbox, scale, overlay)
     for _ in range(12):
         size = _image_size(records)
+        rendered_scales = [record["meta"].get("scale", scale)
+                           for record in records if "data" in record]
+        if rendered_scales:
+            scale = min(scale, min(rendered_scales))
         if size <= VIEW_IMAGE_BUDGET or scale <= VIEW_MIN_SCALE:
             break
         next_scale = max(VIEW_MIN_SCALE, scale * (VIEW_IMAGE_BUDGET / size) ** .5)

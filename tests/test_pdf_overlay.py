@@ -18,10 +18,10 @@ MODULES = [
 ROUTES = [{"source_polyline_pt": [[10, 40], [80, 40], [80, 80]]}]
 
 
-def _task(tmp_path, modules=MODULES, routes=ROUTES):
+def _task(tmp_path, modules=MODULES, routes=ROUTES, page_size=(100, 140)):
     pdf = tmp_path / "book.pdf"
     with pymupdf.open() as document:
-        page = document.new_page(width=100, height=140)
+        page = document.new_page(width=page_size[0], height=page_size[1])
         page.set_rotation(270)
         page.draw_rect(pymupdf.Rect(20, 20, 60, 40) * page.derotation_matrix,
                        color=(.2, .6, .2), width=1)
@@ -146,3 +146,29 @@ def test_view_unit_keeps_overlay_and_original_view_records(tmp_path):
         {"unit_id": "P1", "source_ref": original_meta["source_ref"], "full": True, "overlay": False},
         {"unit_id": "P1", "source_ref": crop_meta["source_ref"], "full": False, "overlay": True},
     ]
+
+
+def test_pdf_render_caps_pixels_before_rendering_and_keeps_overview_out_of_evidence(tmp_path):
+    from pv_agent.coverage import _check_source_ref
+
+    store, task_id, _ = _task(tmp_path, page_size=(4000, 3000))
+    matrices = []
+    original = pymupdf.Page.get_pixmap
+
+    def capture_pixmap(page, *args, **kwargs):
+        matrices.append(kwargs["matrix"])
+        return original(page, *args, **kwargs)
+
+    with patch.object(pymupdf.Page, "get_pixmap", capture_pixmap):
+        image, meta = booklet.view_unit(store, task_id, "P1", scale=2.0)
+
+    rendered = _rgb(image)
+    assert rendered.width * rendered.height <= booklet.PDF_RENDER_MAX_PIXELS
+    assert meta["scale"] < 1.0
+    assert len(matrices) == 1 and matrices[0].a == pytest.approx(meta["scale"])
+    ledger = store.read_artifact(task_id, "units")
+    assert ledger["views"][-1]["full"] is True
+    assert ledger["views"][-1]["overlay"] is False
+    assert ledger["views"][-1]["overview"] is True
+    with pytest.raises(ValueError, match="viewed non-overlay source_ref"):
+        _check_source_ref(ledger, "P1", meta["source_ref"])

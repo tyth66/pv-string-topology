@@ -367,15 +367,14 @@ class DxfExtractionTests(unittest.TestCase):
             doc.saveas(drawing)
             hints = cad_candidates(drawing)
             self.assertEqual(readfile.call_count, 1)
-            document_cache = {}
             adopted = []
             for index, candidate in enumerate(hints["layouts"][0]["access_table_candidates"], 1):
                 adopted.append(read_region_access(drawing, {
                     "source_id": "main", "region_id": f"access-{index}", "layout": "Model",
                     "bounds": candidate["bbox"],
                     "access": {"access_table_layer": "grid", "access_text_layer": ["counts", "grid"]},
-                }, document_cache=document_cache))
-            self.assertEqual(readfile.call_count, 2)
+                }))
+            self.assertEqual(readfile.call_count, 1)
         layout, = [item for item in hints["layouts"] if item["layout"] == "Model"]
         self.assertEqual([candidate["header_text"] for candidate in layout["access_table_candidates"]],
                          ["A1逆变器接入组串参数", "A2逆变器接入组串参数"])

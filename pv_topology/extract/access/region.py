@@ -129,23 +129,13 @@ def _table_bounds_review(table, region, source_id, region_id, layout, tolerance=
     }
 
 
-def _read_layout_region(drawing, region, document_cache=None, semantics=None):
-    from ezdxf import recover
-
+def _read_layout_region(drawing, region, semantics=None):
     from pv_topology.extract.access.dxf_tables import access_rows as layout_access_rows
     from pv_topology.extract.access.dxf_tables import extract_tables, region_options
+    from pv_topology.extract.sources import load_dxf_document
 
     table_layer, text_layers, tolerance, groups = region_options(region)
-    if document_cache is None:
-        document, _ = recover.readfile(drawing)
-    else:
-        path = Path(drawing).resolve()
-        stat = path.stat()
-        key = (str(path), stat.st_mtime_ns, stat.st_size)
-        document = document_cache.get(key)
-        if document is None:
-            document, _ = recover.readfile(drawing)
-            document_cache[key] = document
+    document, _ = load_dxf_document(drawing)
     layout = document.layout(region["layout"])
     tables, issues = extract_tables(layout, table_layer, {table_layer, *text_layers}, tolerance,
                                     region.get("bounds"), semantics=semantics)
@@ -202,7 +192,7 @@ def read_region_access(drawing, region, document_cache=None, *, semantics=None):
     if "page" in region:
         body = _read_page_region(drawing, region, semantics)
     elif "layout" in region:
-        body = _read_layout_region(drawing, region, document_cache, semantics)
+        body = _read_layout_region(drawing, region, semantics)
     else:
         raise ValueError("An access region needs page or layout.")
 

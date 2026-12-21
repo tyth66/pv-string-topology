@@ -119,7 +119,6 @@ def run_regions(directory, task, ledger, regions, config, *,
                 cache_root=None, cache_roots=None, use_cache=True,
                 reuse_records=None, collected_records=None):
     problems = []
-    document_cache = {}
     cache_roots = tuple(cache_roots or ())
     reuse_records = reuse_records or {}
     signals = {unit["unit_id"]: unit["signals"] for unit in ledger["units"]}
@@ -145,8 +144,7 @@ def run_regions(directory, task, ledger, regions, config, *,
                 extracted["reused"] = True
             else:
                 extracted = extract_region(directory, drawing, region, config, info["sha256"],
-                                           document_cache=document_cache, cache_root=cache_root,
-                                           cache_roots=cache_roots, use_cache=use_cache,
+                                           cache_root=cache_root, cache_roots=cache_roots, use_cache=use_cache,
                                            drawing_digest=info.get("drawing_sha256"))
         except GlyphBindingError:
             raise
