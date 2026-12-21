@@ -117,6 +117,7 @@ HTTP 仅支持 2.0。省略版本或发送 `Accept: application/json;version=2.0
 | 接口 | 用途 |
 |---|---|
 | `POST /jobs` | 以 multipart 提交 `project`、`source`、可重复的 `references` 和可选外部预期 `expected`，返回 `202`、任务标识和 `Location` |
+| `POST /station-jobs` | 以 multipart 提交 `project`、`manifest` 和全部 `drawings`。manifest 声明每册 `booklet_id`、主图 `source` 与参考图 `references`，返回 `202`、任务标识和 `Location` |
 | `GET /jobs/{job_id}` | 查询任务状态、进度、预览可见性与版本字段、正式版本和清单摘要 |
 | `POST /jobs/{job_id}/cancel` | 取消尚无发布索引的任务，后续旧 attempt 写入被拒绝 |
 | `GET /jobs/{job_id}/results?page=1&page_size=50` | 分页读取已发布版本的组串、连接和原图证据 |
@@ -131,6 +132,21 @@ HTTP 仅支持 2.0。省略版本或发送 `Accept: application/json;version=2.0
 有效分类变化和正式发布都会使当前预览失效。此时 `/preview` 与 `/preview/download` 返回 `409`。已提交版本的对象缺失或摘要校验失败返回 `502`，分页参数错误返回 `400` 或 `422`。
 
 `/results` 与 `/download` 只读取通过交付校验并发布的版本。未发布、`incomplete`、`failed` 或 `cancelled` 返回 `409`。只有 `completed` 或 `completed_with_unresolved` 提供正式结果。
+
+多册任务的 `manifest` 使用以下结构，上传文件名必须覆盖每个 `source` 和 `references`，同一文件只能属于一册。
+
+```json
+{
+  "booklets": [
+    {"booklet_id": "dc", "source": "dc-main.pdf", "references": ["dc-table.pdf"]},
+    {"booklet_id": "ac", "source": "ac-main.dxf", "references": []}
+  ]
+}
+```
+
+多册任务的 `GET /jobs/{job_id}` 在 `progress` 中增加 `total_booklets`、`completed_booklets`、`failed_booklets`、`current_booklet`、`station_phase` 和 `booklets`。每个 `booklets[booklet_id]` 至少包含 `status`，完成册包含 `version`，失败册包含 `problem_count` 或 `detail`。
+
+正式 `manifest.json` 的 `booklets` 数组保存站级册 UID、`booklet_id`、该册全部来源 UID 和册级状态。`evidence.json` 额外保存每册的 `model_confirmation` 记录和站级 `station_confirmation` 记录。站级跨册匹配最终编译到 `topology.json.cross_file_registrations`，未决匹配同时进入 `issues.json`。
 
 ## 预算、续行与恢复
 
