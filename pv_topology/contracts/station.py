@@ -426,6 +426,9 @@ def compile_station(job_id, data, inputs, *, preview) -> StationSnapshot:
         units=list(drawing.units.values()),
         evidence=list(drawing.evidence.values()),
     )
+    model_confirmation = data.get("provenance", {}).get("model_confirmation_record")
+    if isinstance(model_confirmation, dict):
+        evidence["model_confirmation"] = model_confirmation
     summary = dict(
         module_count=len(modules),
         assigned_module_count=assigned_count,

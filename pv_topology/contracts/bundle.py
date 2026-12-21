@@ -25,6 +25,15 @@ def build_bundle(job_id, snapshot: StationSnapshot, created_at):
         job_id=job_id,
         created_at=created_at,
         source_uids=[s["uid"] for s in bodies["evidence"]["sources"]],
+        booklets=[
+            {
+                "uid": row["uid"],
+                "booklet_id": row["booklet_id"],
+                "source_uids": list(row["source_uids"]),
+                "status": row["status"],
+            }
+            for row in bodies["topology"].get("booklets", [])
+        ],
         artifacts=artifacts,
     )
     return bundle
@@ -62,6 +71,8 @@ def read_bundle(bundle, *, preview=False):
         raise ValueError("Snapshot version mismatch")
     if manifest["source_uids"] != [s["uid"] for s in bodies["evidence"]["sources"]]:
         raise ValueError("Source list mismatch")
+    if manifest.get("booklets", []) != bodies["topology"].get("booklets", []):
+        raise ValueError("Booklet list mismatch")
     report = bodies["report"]
     if preview:
         if report["status"] != "preview" or bundle.get("version", version) != version:

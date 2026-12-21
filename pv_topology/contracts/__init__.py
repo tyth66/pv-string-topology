@@ -23,6 +23,13 @@ from .issues import (
     validate_unresolved_candidates,
 )
 from .units import EXTRACTION_ROLES, UNIT_DECISIONS, UNIT_ROLES
+from .station_job import build_station_job, legacy_station_job, validate_station_job
+from .registration import (
+    build_cross_file_registration,
+    registration_metrics,
+    validate_cross_file_registration,
+)
+from .station_merge import merge_station_snapshots
 
 __all__ = [
     "ARTIFACT_PATHS",
@@ -41,6 +48,13 @@ __all__ = [
     "NON_DEFERRABLE_ISSUE_TYPES",
     "UNIT_DECISIONS",
     "UNIT_ROLES",
+    "build_station_job",
+    "legacy_station_job",
+    "validate_station_job",
+    "build_cross_file_registration",
+    "registration_metrics",
+    "validate_cross_file_registration",
+    "merge_station_snapshots",
     "issue_can_defer",
     "validate_unresolved_candidates",
     "stamp_artifact",

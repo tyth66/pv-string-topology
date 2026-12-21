@@ -3,6 +3,7 @@
 from collections import Counter
 
 from .devices import LEVELS
+from .registration import validate_cross_file_registration
 from .snapshot import series_edges
 
 
@@ -13,8 +14,9 @@ def validate_references(bodies):
     station = topology["station"]
     issues = bodies["issues"]["issues"]
     objects = [station, *issues]
-    for name in ("modules", "strings", "inverters", "mppts", "terminals", "coordinate_frames", "coordinate_transforms"):
-        objects.extend(topology[name])
+    for name in ("booklets", "modules", "strings", "inverters", "mppts", "terminals", "coordinate_frames", "coordinate_transforms",
+                 "cross_file_registrations"):
+        objects.extend(topology.get(name, []))
     for rows in (*relations.values(), evidence["sources"], evidence["units"], evidence["evidence"]):
         objects.extend(rows)
     ids = {obj["uid"] for obj in objects}
@@ -26,7 +28,7 @@ def validate_references(bodies):
             raise ValueError(message)
 
     sources = {s["uid"] for s in evidence["sources"]}
-    require(sum(s["role"] == "main" for s in evidence["sources"]) == 1, "Missing main drawing")
+    require(sum(s["role"] == "main" for s in evidence["sources"]) >= 1, "Missing main drawing")
     frames = {f["uid"] for f in topology["coordinate_frames"]}
     units = {u["uid"]: u for u in evidence["units"]}
     for unit in units.values():
@@ -44,6 +46,24 @@ def validate_references(bodies):
             "Evidence does not point to its original frame",
         )
     evidence_ids = {row["uid"] for row in evidence["evidence"]}
+
+    booklet_rows = topology.get("booklets", [])
+    booklet_ids = {row["booklet_id"] for row in booklet_rows}
+    if booklet_rows:
+        require(len(booklet_ids) == len(booklet_rows) and all(booklet_ids), "Invalid booklet records")
+        for row in booklet_rows:
+            require(set(row["source_uids"]) <= sources, "Booklet refers to an unknown source")
+    for registration in topology.get("cross_file_registrations", []):
+        validate_cross_file_registration(
+            registration,
+            booklet_ids=booklet_ids if booklet_rows else None,
+            evidence_ids=evidence_ids,
+        )
+        for endpoint in (registration["left"], registration["right"]):
+            if endpoint["unit_uid"] is not None:
+                require(endpoint["unit_uid"] in units, "Cross-file registration refers to an unknown unit")
+            if endpoint["object_uid"] is not None:
+                require(endpoint["object_uid"] in ids, "Cross-file registration refers to an unknown object")
 
     def check_evidence(obj):
         refs = obj["evidence_uids"]

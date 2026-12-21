@@ -64,8 +64,11 @@ _STATION_INPUTS = ".station-inputs.json"
 
 
 def station_inputs(job_id, inputs):
-    return {"job_id": job_id, "expected": inputs["expected"], "project": inputs.get("project"),
-            "files": inputs["files"], "created_at": inputs["created_at"]}
+    result = {"job_id": job_id, "expected": inputs["expected"], "project": inputs.get("project"),
+              "files": inputs["files"], "created_at": inputs["created_at"]}
+    if "station_job" in inputs:
+        result["station_job"] = inputs["station_job"]
+    return result
 
 
 def bind_station(root, job_id, inputs):
