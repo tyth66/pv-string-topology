@@ -116,11 +116,13 @@ def isolated_services(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any
             ((
                 "run", "--rm", "-d", "--name", mongo_name,
                 "--label", "pv-service-integration=1", "--publish", "127.0.0.1::27017",
+                "--tmpfs", "/data/db",
                 MONGO_IMAGE, "--bind_ip_all", "--quiet",
             ), MONGO_IMAGE),
             ((
                 "run", "--rm", "-d", "--name", redis_name,
                 "--label", "pv-service-integration=1", "--publish", "127.0.0.1::6379",
+                "--tmpfs", "/data",
                 REDIS_IMAGE, "redis-server", "--appendonly", "no",
             ), REDIS_IMAGE),
         ):
@@ -132,6 +134,7 @@ def isolated_services(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any
         started = _docker(
             "run", "--rm", "-d", "--name", minio_name,
             "--label", "pv-service-integration=1", "--publish", "127.0.0.1::9000",
+            "--tmpfs", "/data",
             "--env", f"MINIO_ROOT_USER={access_key}",
             "--env", f"MINIO_ROOT_PASSWORD={secret_key}",
             minio_image, "server", "/data", "--console-address", ":9001",
@@ -218,7 +221,7 @@ def isolated_services(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any
                 pass
             mongo_client.close()
         for container in reversed(containers):
-            _docker("rm", "-f", container, check=False)
+            _docker("rm", "-f", "-v", container, check=False)
 
 
 def _tool_call(name: str, args: dict[str, Any], index: int) -> AIMessage:
