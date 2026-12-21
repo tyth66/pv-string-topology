@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+import json
 import mimetypes
 from pathlib import Path
 import secrets
@@ -202,6 +203,17 @@ def _job_view(job: Mapping[str, Any]) -> dict[str, Any]:
     phase = job["status"] if job["status"] in {"recovering", "validating", "correcting"} else progress.get("phase")
     execution = "running" if job["status"] in {"recovering", "validating", "correcting"} else job["status"]
     coverage = snapshot.get("coverage", {})
+    booklet_progress = progress.get("booklets") if isinstance(progress.get("booklets"), Mapping) else {}
+    completed_booklets = sum(
+        value.get("status") == "completed"
+        for value in booklet_progress.values()
+        if isinstance(value, Mapping)
+    )
+    failed_booklets = sum(
+        value.get("status") == "failed"
+        for value in booklet_progress.values()
+        if isinstance(value, Mapping)
+    )
     return {
         "job_id": job["id"], "version": published.get("version"),
         "execution_status": execution, "phase": phase,
@@ -217,6 +229,12 @@ def _job_view(job: Mapping[str, Any]) -> dict[str, Any]:
             "classified_units": coverage.get("classified_units", progress.get("classified_units", 0)),
             "open_issues": snapshot.get("open_issues", progress.get("open_issues", 0)),
             "detail": progress.get("error") if execution == "failed" else progress.get("detail"),
+            "total_booklets": len(booklet_progress),
+            "completed_booklets": completed_booklets,
+            "failed_booklets": failed_booklets,
+            "current_booklet": progress.get("booklet_id"),
+            "station_phase": progress.get("phase"),
+            "booklets": booklet_progress,
         },
     }
 
@@ -301,6 +319,83 @@ async def _discard_inputs(storage: Any, job_id: str) -> None:
         return
 
 
+async def _persist_uploaded_job(
+    request: Request,
+    *,
+    project: str,
+    expected: int | None,
+    files: dict[str, bytes],
+    filenames: dict[str, str],
+    booklets: list[dict[str, Any]],
+    owner: str,
+) -> JSONResponse:
+    services = _services(request)
+    repo = await run_in_threadpool(services.repository_instance)
+    file_store = await run_in_threadpool(services.storage_instance)
+    job_id = uuid.uuid4().hex
+    try:
+        from datetime import datetime, timezone
+        from pv_topology.contracts import build_station_job
+
+        contract = {
+            "schema_version": "2.0",
+            "project": project,
+            "expected": expected,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "filenames": filenames,
+            "station_job": build_station_job(job_id, project, expected, booklets),
+        }
+        hashes = await run_in_threadpool(file_store.put_inputs, job_id, files, contract=contract)
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid input files") from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Input storage is unavailable",
+        ) from exc
+    if not isinstance(hashes, Mapping) or set(hashes) != set(files) or not all(
+        isinstance(value, str) for value in hashes.values()
+    ):
+        await _discard_inputs(file_store, job_id)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Input storage returned an invalid index",
+        )
+
+    try:
+        await run_in_threadpool(repo.create, owner, project, job_id, dict(hashes), expected)
+    except Exception:
+        await _discard_inputs(file_store, job_id)
+        raise
+    try:
+        await run_in_threadpool(services.enqueue_callable(), job_id)
+    except HTTPException as exc:
+        if exc.status_code == status.HTTP_503_SERVICE_UNAVAILABLE:
+            await _abort_enqueue(repo, job_id, owner)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"message": "Job was saved but could not be queued", "job_id": job_id},
+            ) from exc
+        raise
+    except Exception as exc:
+        await _abort_enqueue(repo, job_id, owner)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"message": "Job was saved but could not be queued", "job_id": job_id},
+        ) from exc
+
+    job = await run_in_threadpool(repo.get, job_id, owner=owner)
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Job could not be read")
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content=jsonable_encoder(_job_view(job)),
+        headers={"Location": f"/jobs/{job_id}"},
+    )
+
+
 async def _abort_enqueue(repo: Any, job_id: str, owner: str) -> None:
     abort = getattr(repo, "abort_enqueue", None)
     if not callable(abort):
@@ -360,68 +455,84 @@ def create_app(
             files[f"ref{position}{suffix}"] = await _read_upload(
                 reference, label, max_bytes=settings.max_upload_bytes
             )
+        return await _persist_uploaded_job(
+            request,
+            project=project_name,
+            expected=expected,
+            files=files,
+            filenames={name: Path(upload.filename or name).name
+                       for name, upload in zip(files, [source, *reference_files])},
+            booklets=[{
+                "booklet_id": "booklet-1",
+                "source": f"main{source_suffix}",
+                "references": [f"ref{index}{Path(upload.filename or '').suffix.lower()}"
+                               for index, upload in enumerate(reference_files, start=1)],
+            }],
+            owner=owner,
+        )
 
-        repo = await run_in_threadpool(services.repository_instance)
-        file_store = await run_in_threadpool(services.storage_instance)
-        job_id = uuid.uuid4().hex
-
+    @app.post("/station-jobs", status_code=status.HTTP_202_ACCEPTED)
+    async def create_station_job(
+        request: Request,
+        project: str = Form(..., min_length=1, max_length=255),
+        manifest: UploadFile = File(...),
+        drawings: list[UploadFile] | None = File(default=None),
+        expected: int | None = Form(default=None, ge=0),
+        owner: str = Depends(_current_user),
+    ) -> JSONResponse:
+        services = _services(request)
+        settings = services._require_settings()
+        project_name = project.strip()
+        if not project_name:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Project is required")
+        raw_manifest = await _read_upload(manifest, "station manifest", max_bytes=settings.max_upload_bytes)
         try:
-            from datetime import datetime, timezone
+            parsed = json.loads(raw_manifest)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Station manifest is invalid JSON") from exc
+        if not isinstance(parsed, Mapping) or set(parsed) != {"booklets"}:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Station manifest must contain booklets")
+        try:
+            from pv_topology.contracts import validate_station_job
 
-            contract = {
-                "schema_version": "2.0", "project": project_name, "expected": expected,
-                "created_at": datetime.now(timezone.utc).isoformat(),
-                "filenames": {name: Path(upload.filename.replace(chr(92), "/")).name
-                              for name, upload in zip(files, [source, *reference_files])},
-            }
-            hashes = await run_in_threadpool(file_store.put_inputs, job_id, files, contract=contract)
-        except HTTPException:
-            raise
-        except ValueError as exc:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid input files") from exc
-        except Exception as exc:
+            booklet_specs = validate_station_job({
+                "schema_version": 1,
+                "job_id": uuid.uuid4().hex,
+                "project": project_name,
+                "expected": expected,
+                "booklets": parsed["booklets"],
+            })["booklets"]
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Station manifest is invalid") from exc
+        drawing_files = list(drawings or [])
+        if len(drawing_files) > settings.max_station_files:
             raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Input storage is unavailable",
-            ) from exc
-        if not isinstance(hashes, Mapping) or set(hashes) != set(files) or not all(
-            isinstance(value, str) for value in hashes.values()
-        ):
-            await _discard_inputs(file_store, job_id)
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="Input storage returned an invalid index",
+                status_code=413,
+                detail=f"Too many station files: maximum is {settings.max_station_files}",
             )
-
-        try:
-            await run_in_threadpool(repo.create, owner, project_name, job_id, dict(hashes), expected)
-        except Exception:
-            await _discard_inputs(file_store, job_id)
-            raise
-        try:
-            await run_in_threadpool(services.enqueue_callable(), job_id)
-        except HTTPException as exc:
-            if exc.status_code == status.HTTP_503_SERVICE_UNAVAILABLE:
-                await _abort_enqueue(repo, job_id, owner)
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail={"message": "Job was saved but could not be queued", "job_id": job_id},
-                ) from exc
-            raise
-        except Exception as exc:
-            await _abort_enqueue(repo, job_id, owner)
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail={"message": "Job was saved but could not be queued", "job_id": job_id},
-            ) from exc
-
-        job = await run_in_threadpool(repo.get, job_id, owner=owner)
-        if job is None:
-            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Job could not be read")
-        return JSONResponse(
-            status_code=status.HTTP_202_ACCEPTED,
-            content=jsonable_encoder(_job_view(job)),
-            headers={"Location": f"/jobs/{job_id}"},
+        expected_names = {item["source"] for item in booklet_specs}
+        expected_names.update(name for item in booklet_specs for name in item["references"])
+        files: dict[str, bytes] = {}
+        filenames: dict[str, str] = {}
+        for upload in drawing_files:
+            filename = Path(upload.filename or "").name
+            if filename in files:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Duplicate station file name")
+            suffix = _file_suffix(upload, f"station file {filename or 'unknown'}")
+            files[filename] = await _read_upload(upload, f"station file {filename}", max_bytes=settings.max_upload_bytes)
+            filenames[filename] = filename
+            if not filename.endswith(suffix):
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid station file name")
+        if set(files) != expected_names:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Station manifest files do not match uploads")
+        return await _persist_uploaded_job(
+            request,
+            project=project_name,
+            expected=expected,
+            files=files,
+            filenames=filenames,
+            booklets=booklet_specs,
+            owner=owner,
         )
 
     @app.get("/jobs/{job_id}")

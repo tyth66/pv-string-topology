@@ -440,6 +440,11 @@ class Storage:
             raise ValueError("files must be a non-empty mapping")
         if contract["schema_version"] != "2.0" or set(contract["filenames"]) != set(files):
             raise ValueError("Expected a 2.0 contract covering all input files")
+        station_job = contract.get("station_job")
+        if station_job is not None:
+            from pv_topology.contracts import validate_station_job
+
+            station_job = validate_station_job(station_job, expected_job_id=job_id)
 
         prepared: list[tuple[str, bytes, str, str]] = []
         hashes: dict[str, str] = {}
@@ -484,6 +489,8 @@ class Storage:
         }
         for key in ("schema_version", "created_at", "project", "expected"):
             document[key] = contract[key]
+        if station_job is not None:
+            document["station_job"] = station_job
         for name, filename in contract["filenames"].items():
             document["files"][name]["filename"] = filename
         try:
@@ -669,7 +676,9 @@ class Storage:
         if backup is not None:
             shutil.rmtree(backup)
 
-    def restore(self, job_id: str, inputs: dict[str, str], root: Path, *, recovery_digest: str | None = None) -> None:
+    def restore(
+        self, job_id: str, inputs: dict[str, str], root: Path, *, recovery_digest: str | None = None
+    ) -> dict[str, Any]:
         """Restore inputs and the saved workspace to the same absolute task root after verification."""
         self._ensure_open()
         job_id = _validate_identifier(job_id, "job_id")
@@ -747,6 +756,7 @@ class Storage:
         finally:
             if staging is not None:
                 shutil.rmtree(staging, ignore_errors=True)
+        return input_document
 
     # -- official LangGraph checkpoint persistence ----------------------------
 

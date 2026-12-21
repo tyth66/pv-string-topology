@@ -240,9 +240,33 @@ def _validate_job_id(job_id: str) -> str:
     return job_id
 
 
-def _booklet_sources(inputs: Mapping[str, Any]) -> tuple[str, dict[str, str]]:
+def _booklet_sources(
+    inputs: Mapping[str, Any], *, station_job: Mapping[str, Any] | None = None,
+    expected_job_id: str | None = None,
+) -> tuple[str, dict[str, str]]:
     if not isinstance(inputs, Mapping) or not inputs:
         raise PermanentJobError("Job inputs are missing")
+    if station_job is not None:
+        from pv_topology.contracts import validate_station_job
+
+        try:
+            station_job = validate_station_job(station_job, expected_job_id=expected_job_id)
+        except ValueError as exc:
+            raise PermanentJobError(str(exc)) from exc
+        if len(station_job["booklets"]) != 1:
+            raise PermanentJobError(
+                "Multiple booklets require the station executor; the booklet worker accepts one booklet"
+            )
+        booklet = station_job["booklets"][0]
+        source = booklet["source"]
+        references = {
+            f"ref{index}": name for index, name in enumerate(booklet["references"], start=1)
+        }
+        expected_names = {source, *references.values()}
+        if set(inputs) != expected_names:
+            raise PermanentJobError("Station job files do not match stored task inputs")
+        return source, references
+
     names = list(inputs)
     if not all(isinstance(name, str) for name in names):
         raise PermanentJobError("Job input names must be strings")
@@ -701,7 +725,6 @@ def _run_claimed(
     can_retry: bool,
 ) -> dict[str, Any]:
     inputs = job.get("inputs")
-    source, references = _booklet_sources(inputs)
     root = _job_root(settings, job_id)
     progress = job.get("progress") if isinstance(job.get("progress"), Mapping) else {}
     preview = progress.get("preview") if isinstance(progress.get("preview"), Mapping) else None
@@ -740,9 +763,21 @@ def _run_claimed(
     if expired():
         return _finish_incomplete(publisher, [timeout()], save=False)
     try:
-        storage.restore(job_id, inputs, root, recovery_digest=previous)
+        input_document = storage.restore(job_id, inputs, root, recovery_digest=previous)
     except ValueError as exc:
         raise PermanentJobError(_safe_error(exc, settings)) from None
+    station_job = input_document.get("station_job") if isinstance(input_document, Mapping) else None
+    if station_job is not None:
+        from pv_topology.contracts import validate_station_job
+
+        try:
+            station_job = validate_station_job(station_job, expected_job_id=job_id)
+        except ValueError as exc:
+            raise PermanentJobError(str(exc)) from exc
+    if station_job is None or len(station_job["booklets"]) == 1:
+        source, references = _booklet_sources(inputs, station_job=station_job, expected_job_id=job_id)
+    else:
+        source, references = None, {}
     if expired():
         return _finish_incomplete(publisher, [timeout()], save=True)
     publisher.mark("running", {}, save=False)
@@ -761,17 +796,33 @@ def _run_claimed(
     checkpointer = storage.checkpointer()
     token = CALL_LEDGER.set(call_budget)
     try:
-        review = _run_runtime(
-            runtime,
-            root,
-            source,
-            references,
-            runtime_settings,
-            job.get("expected"),
-            job_id,
-            checkpointer,
-            publisher,
-        )
+        if station_job is not None and len(station_job["booklets"]) > 1:
+            from pv_agent.station_runtime import run_station
+
+            review = _run_runtime(
+                run_station,
+                root,
+                station_job,
+                runtime_settings,
+                job.get("expected"),
+                job_id,
+                checkpointer,
+                publisher,
+                booklet_runtime=runtime,
+                freeze_after_delivery=False,
+            )
+        else:
+            review = _run_runtime(
+                runtime,
+                root,
+                source,
+                references,
+                runtime_settings,
+                job.get("expected"),
+                job_id,
+                checkpointer,
+                publisher,
+            )
     except TimeoutError:
         if expired():
             return _finish_incomplete(publisher, [timeout()], save=True)
@@ -922,10 +973,11 @@ def _load_storage(settings: Any) -> Any:
     return Storage(settings)
 
 
-def _load_runtime(*args: Any) -> Any:
+def _load_runtime(*args: Any, **kwargs: Any) -> Any:
     from pv_agent.runtime import run_booklet
 
-    return run_booklet(*args, freeze_after_delivery=False)
+    kwargs.setdefault("freeze_after_delivery", False)
+    return run_booklet(*args, **kwargs)
 
 
 def _redis_client(url: str) -> Any:

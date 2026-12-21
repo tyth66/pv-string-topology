@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import json
 import os
 import threading
 
@@ -20,7 +21,7 @@ from pydantic import SecretStr
 from sqlalchemy import inspect, select
 
 from pv_service.api import app as module_app
-from pv_service.api import create_app
+from pv_service.api import _job_view, create_app
 from pv_service.database import Project, ProjectPermission, Repository, User
 from pv_service.settings import ServiceSettings
 
@@ -46,6 +47,31 @@ def _settings(tmp_path, tokens: dict[str, str] | None = None, **overrides) -> Se
     }
     values.update(overrides)
     return ServiceSettings(_env_file=None, **values)
+
+
+def test_job_view_exposes_station_booklet_progress():
+    view = _job_view({
+        "id": "station-job",
+        "project": "site",
+        "status": "running",
+        "expected": None,
+        "created_at": "2026-12-20T00:00:00+00:00",
+        "updated_at": "2026-12-20T00:01:00+00:00",
+        "progress": {
+            "phase": "running",
+            "booklet_id": "ac",
+            "booklets": {
+                "dc": {"status": "completed", "version": "v-dc"},
+                "ac": {"status": "running"},
+            },
+        },
+    })
+
+    assert view["progress"]["total_booklets"] == 2
+    assert view["progress"]["completed_booklets"] == 1
+    assert view["progress"]["failed_booklets"] == 0
+    assert view["progress"]["current_booklet"] == "ac"
+    assert view["progress"]["station_phase"] == "running"
 
 
 class FakeStorage:
@@ -815,3 +841,39 @@ def test_real_mysql_concurrent_initialization_and_claim(tmp_path):
             with admin_engine.begin() as connection:
                 connection.execute(text(f"DROP DATABASE IF EXISTS `{database_name}`"))
         admin_engine.dispose()
+
+
+def test_station_job_upload_persists_multiple_booklet_contract(tmp_path):
+    settings = _settings(tmp_path)
+    repo = Repository(settings)
+    storage = FakeStorage()
+    queue = FakeQueue()
+    app = create_app(settings, repository=repo, storage=storage, enqueue=queue)
+    manifest = json.dumps({
+        "booklets": [
+            {"booklet_id": "dc", "source": "dc.pdf", "references": []},
+            {"booklet_id": "ac", "source": "ac.dxf", "references": ["ac-table.pdf"]},
+        ],
+    }).encode()
+    files = [
+        ("manifest", ("station.json", manifest, "application/json")),
+        ("drawings", ("dc.pdf", b"dc", "application/pdf")),
+        ("drawings", ("ac.dxf", b"ac", "image/vnd.dxf")),
+        ("drawings", ("ac-table.pdf", b"table", "application/pdf")),
+    ]
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/station-jobs",
+            headers=ALICE_HEADERS,
+            data={"project": "station-a", "expected": "12"},
+            files=files,
+        )
+
+    assert response.status_code == 202, response.text
+    job_id = response.json()["job_id"]
+    assert queue.jobs == [job_id]
+    assert set(storage.inputs[job_id]) == {"dc.pdf", "ac.dxf", "ac-table.pdf"}
+    stored = repo.get(job_id, owner="alice")
+    assert stored is not None
+    assert set(stored["inputs"]) == set(storage.inputs[job_id])

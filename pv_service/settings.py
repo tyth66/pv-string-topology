@@ -21,4 +21,5 @@ class ServiceSettings(AgentSettings):
     api_tokens: dict[str, str]
     max_upload_bytes: int = Field(default=64 * 1024 * 1024, ge=1)
     max_references: int = Field(default=16, ge=0)
+    max_station_files: int = Field(default=64, ge=1)
     max_page_size: int = Field(default=200, ge=1)
