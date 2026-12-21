@@ -1670,6 +1670,13 @@ class _ApiStorage:
         self.snapshot = snapshot
         return {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
 
+    def put_input_files(self, job_id, files, *, contract):
+        return self.put_inputs(
+            job_id,
+            {name: Path(path).read_bytes() for name, path in files.items()},
+            contract=contract,
+        )
+
     def index(self, preview):
         from pv_topology.contracts.drawing import encode
 

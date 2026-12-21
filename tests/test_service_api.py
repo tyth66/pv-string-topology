@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
+from pathlib import Path
 import threading
 
 import pytest
@@ -90,6 +91,13 @@ class FakeStorage:
         assert contract["schema_version"] == "2.0"
         self.inputs[job_id] = {name: bytes(data) for name, data in files.items()}
         return {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+
+    def put_input_files(self, job_id: str, files, *, contract) -> dict[str, str]:
+        return self.put_inputs(
+            job_id,
+            {name: Path(path).read_bytes() for name, path in files.items()},
+            contract=contract,
+        )
 
     def delete_inputs(self, job_id: str) -> None:
         self.inputs.pop(job_id, None)

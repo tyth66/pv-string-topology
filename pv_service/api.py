@@ -9,6 +9,7 @@ import mimetypes
 from pathlib import Path
 import secrets
 import threading
+import tempfile
 from typing import Any
 from urllib.parse import quote
 import uuid
@@ -260,26 +261,33 @@ def _file_suffix(upload: UploadFile, label: str) -> str:
     return suffix
 
 
-async def _read_upload(upload: UploadFile, label: str, *, max_bytes: int) -> bytes:
-    chunks: list[bytes] = []
+async def _spool_upload(upload: UploadFile, label: str, *, max_bytes: int, directory: Path) -> Path:
+    path = directory / (secrets.token_hex(16) + ".upload")
     total = 0
-    while True:
-        chunk = await upload.read(1024 * 1024)
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > max_bytes:
-            raise HTTPException(
-                status_code=413,
-                detail=f"{label} exceeds the {max_bytes}-byte limit",
-            )
-        chunks.append(chunk)
-    if not chunks:
+    with path.open("wb") as stream:
+        while True:
+            chunk = await upload.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"{label} exceeds the {max_bytes}-byte limit",
+                )
+            stream.write(chunk)
+    if total == 0:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"{label} is empty",
         )
-    return b"".join(chunks)
+    return path
+
+
+async def _read_upload(upload: UploadFile, label: str, *, max_bytes: int) -> bytes:
+    with tempfile.TemporaryDirectory(prefix="pv-upload-") as directory:
+        path = await _spool_upload(upload, label, max_bytes=max_bytes, directory=Path(directory))
+        return path.read_bytes()
 
 
 def _download_metadata(job_id: str, index: Mapping[str, Any]) -> tuple[str, str]:
@@ -324,7 +332,7 @@ async def _persist_uploaded_job(
     *,
     project: str,
     expected: int | None,
-    files: dict[str, bytes],
+    files: Mapping[str, Path],
     filenames: dict[str, str],
     booklets: list[dict[str, Any]],
     owner: str,
@@ -345,7 +353,7 @@ async def _persist_uploaded_job(
             "filenames": filenames,
             "station_job": build_station_job(job_id, project, expected, booklets),
         }
-        hashes = await run_in_threadpool(file_store.put_inputs, job_id, files, contract=contract)
+        hashes = await run_in_threadpool(file_store.put_input_files, job_id, files, contract=contract)
     except HTTPException:
         raise
     except ValueError as exc:
@@ -444,32 +452,34 @@ def create_app(
                 detail=f"Too many reference files: maximum is {settings.max_references}",
             )
 
-        files: dict[str, bytes] = {}
-        source_suffix = _file_suffix(source, "source")
-        files[f"main{source_suffix}"] = await _read_upload(
-            source, "source", max_bytes=settings.max_upload_bytes
-        )
-        for position, reference in enumerate(reference_files, start=1):
-            label = f"reference {position}"
-            suffix = _file_suffix(reference, label)
-            files[f"ref{position}{suffix}"] = await _read_upload(
-                reference, label, max_bytes=settings.max_upload_bytes
+        with tempfile.TemporaryDirectory(prefix="pv-upload-") as directory:
+            upload_dir = Path(directory)
+            files: dict[str, Path] = {}
+            source_suffix = _file_suffix(source, "source")
+            files[f"main{source_suffix}"] = await _spool_upload(
+                source, "source", max_bytes=settings.max_upload_bytes, directory=upload_dir
             )
-        return await _persist_uploaded_job(
-            request,
-            project=project_name,
-            expected=expected,
-            files=files,
-            filenames={name: Path(upload.filename or name).name
-                       for name, upload in zip(files, [source, *reference_files])},
-            booklets=[{
-                "booklet_id": "booklet-1",
-                "source": f"main{source_suffix}",
-                "references": [f"ref{index}{Path(upload.filename or '').suffix.lower()}"
-                               for index, upload in enumerate(reference_files, start=1)],
-            }],
-            owner=owner,
-        )
+            for position, reference in enumerate(reference_files, start=1):
+                label = f"reference {position}"
+                suffix = _file_suffix(reference, label)
+                files[f"ref{position}{suffix}"] = await _spool_upload(
+                    reference, label, max_bytes=settings.max_upload_bytes, directory=upload_dir
+                )
+            return await _persist_uploaded_job(
+                request,
+                project=project_name,
+                expected=expected,
+                files=files,
+                filenames={name: Path(upload.filename or name).name
+                           for name, upload in zip(files, [source, *reference_files])},
+                booklets=[{
+                    "booklet_id": "booklet-1",
+                    "source": f"main{source_suffix}",
+                    "references": [f"ref{index}{Path(upload.filename or '').suffix.lower()}"
+                                   for index, upload in enumerate(reference_files, start=1)],
+                }],
+                owner=owner,
+            )
 
     @app.post("/station-jobs", status_code=status.HTTP_202_ACCEPTED)
     async def create_station_job(
@@ -512,28 +522,32 @@ def create_app(
             )
         expected_names = {item["source"] for item in booklet_specs}
         expected_names.update(name for item in booklet_specs for name in item["references"])
-        files: dict[str, bytes] = {}
-        filenames: dict[str, str] = {}
-        for upload in drawing_files:
-            filename = Path(upload.filename or "").name
-            if filename in files:
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Duplicate station file name")
-            suffix = _file_suffix(upload, f"station file {filename or 'unknown'}")
-            files[filename] = await _read_upload(upload, f"station file {filename}", max_bytes=settings.max_upload_bytes)
-            filenames[filename] = filename
-            if not filename.endswith(suffix):
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid station file name")
-        if set(files) != expected_names:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Station manifest files do not match uploads")
-        return await _persist_uploaded_job(
-            request,
-            project=project_name,
-            expected=expected,
-            files=files,
-            filenames=filenames,
-            booklets=booklet_specs,
-            owner=owner,
-        )
+        with tempfile.TemporaryDirectory(prefix="pv-upload-") as directory:
+            upload_dir = Path(directory)
+            files: dict[str, Path] = {}
+            filenames: dict[str, str] = {}
+            for upload in drawing_files:
+                filename = Path(upload.filename or "").name
+                if filename in files:
+                    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Duplicate station file name")
+                suffix = _file_suffix(upload, f"station file {filename or 'unknown'}")
+                files[filename] = await _spool_upload(
+                    upload, f"station file {filename}", max_bytes=settings.max_upload_bytes, directory=upload_dir
+                )
+                filenames[filename] = filename
+                if not filename.endswith(suffix):
+                    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid station file name")
+            if set(files) != expected_names:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Station manifest files do not match uploads")
+            return await _persist_uploaded_job(
+                request,
+                project=project_name,
+                expected=expected,
+                files=files,
+                filenames=filenames,
+                booklets=booklet_specs,
+                owner=owner,
+            )
 
     @app.get("/jobs/{job_id}")
     def get_job(job_id: str, request: Request, owner: str = Depends(_current_user)) -> dict[str, Any]:

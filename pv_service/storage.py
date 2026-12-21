@@ -504,6 +504,78 @@ class Storage:
             raise ValueError("Inputs for this job are already fixed to different content or contract")
         return hashes
 
+    def put_input_files(self, job_id: str, files: Mapping[str, Path], *, contract: dict) -> dict[str, str]:
+        """Store immutable task inputs from local files without collecting them in memory."""
+        self._ensure_open()
+        job_id = _validate_identifier(job_id, "job_id")
+        if not isinstance(files, Mapping) or not files:
+            raise ValueError("files must be a non-empty mapping")
+        if contract["schema_version"] != "2.0" or set(contract["filenames"]) != set(files):
+            raise ValueError("Expected a 2.0 contract covering all input files")
+        station_job = contract.get("station_job")
+        if station_job is not None:
+            from pv_topology.contracts import validate_station_job
+
+            station_job = validate_station_job(station_job, expected_job_id=job_id)
+
+        prepared: list[tuple[str, Path, str, int, str]] = []
+        hashes: dict[str, str] = {}
+        for raw_name, raw_path in files.items():
+            name = _validate_input_name(raw_name)
+            path = Path(raw_path)
+            if not path.is_file():
+                raise FileNotFoundError(f"Input file is missing: {path}")
+            digest, size = _sha256_file(path)
+            if size == 0:
+                raise ValueError("Input files must not be empty")
+            key = f"jobs/{job_id}/inputs/{digest}/{name}"
+            prepared.append((name, path, digest, size, key))
+            hashes[name] = digest
+
+        self._prepare()
+        existing = self._find_one(self._inputs, {"_id": job_id})
+        if existing is not None:
+            existing_hashes = {
+                name: row["sha256"] for name, row in (existing.get("files") or {}).items()
+            }
+            if existing_hashes != hashes:
+                raise ValueError("Inputs for this job are already fixed to different content")
+
+        for name, path, digest, size, key in prepared:
+            content_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
+            self._put_file(key, path, digest, size, content_type=content_type)
+
+        document = {
+            "_id": job_id,
+            "job_id": job_id,
+            "files": {
+                name: {
+                    "sha256": digest,
+                    "size": size,
+                    "object_key": key,
+                    "content_type": mimetypes.guess_type(name)[0] or "application/octet-stream",
+                }
+                for name, _path, digest, size, key in prepared
+            },
+            "sha256": _sha256_bytes(_canonical_json(hashes)),
+        }
+        for key in ("schema_version", "created_at", "project", "expected"):
+            document[key] = contract[key]
+        if station_job is not None:
+            document["station_job"] = station_job
+        for name, filename in contract["filenames"].items():
+            document["files"][name]["filename"] = filename
+        try:
+            _retry_call(lambda: self._inputs.update_one(
+                {"_id": job_id}, {"$setOnInsert": document}, upsert=True
+            ))
+        except DuplicateKeyError:
+            pass
+        stored = self._find_one(self._inputs, {"_id": job_id})
+        if stored != document:
+            raise ValueError("Inputs for this job are already fixed to different content or contract")
+        return hashes
+
     def delete_inputs(self, job_id: str) -> None:
         """Remove stored task inputs and their immutable objects when job creation fails."""
         self._ensure_open()
