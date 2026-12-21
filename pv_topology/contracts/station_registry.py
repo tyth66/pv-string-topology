@@ -61,7 +61,7 @@ def collect_entity_nodes(localized_booklets):
     return nodes
 
 
-def _candidate(left, right, station_id):
+def _candidate(left, right, station_id, *, hierarchy=False):
     left_endpoint = {
         "node_uid": left["uid"],
         "booklet_id": left["booklet_id"],
@@ -90,6 +90,8 @@ def _candidate(left, right, station_id):
     basis = ["kind"]
     if _normalized_code(left) and _normalized_code(left) == _normalized_code(right):
         basis.append("number")
+    if hierarchy:
+        basis.append("hierarchy")
     return {
         "uid": candidate_uid(station_id, left_registration_endpoint, right_registration_endpoint),
         "left": left_endpoint,
@@ -100,16 +102,42 @@ def _candidate(left, right, station_id):
     }
 
 
+def _module_hierarchy_keys(localized_booklets):
+    keys = defaultdict(set)
+    for _booklet_id, snapshot in localized_booklets:
+        strings = {row["uid"]: row for row in snapshot.topology.get("strings", [])}
+        for series in snapshot.topology.get("relations", {}).get("series", []):
+            string = strings.get(series.get("string_uid"))
+            string_code = _normalized_code(string) if string is not None else None
+            if not string_code:
+                continue
+            module_uids = series.get("ordered_module_uids") or series.get("module_uids") or []
+            for index, module_uid in enumerate(module_uids):
+                keys[module_uid].add(("module", "hierarchy", string_code, index))
+    return keys
+
+
 def build_entity_candidate_graph(station_id, localized_booklets):
     nodes = collect_entity_nodes(localized_booklets)
+    hierarchy_keys = _module_hierarchy_keys(localized_booklets)
     grouped = defaultdict(list)
     for node in nodes:
-        grouped[node["entity_kind"], _normalized_code(node)].append(node)
+        code = _normalized_code(node)
+        if code:
+            grouped["code", node["entity_kind"], code].append(node)
+            continue
+        keys = hierarchy_keys.get(node["object_uid"], ()) if node["entity_kind"] == "module" else ()
+        if keys:
+            for key in keys:
+                grouped[key].append(node)
+        else:
+            grouped["unidentified", node["entity_kind"], None].append(node)
 
     candidates = []
+    candidate_by_uid = {}
     covered = set()
-    for (entity_kind, code), group in grouped.items():
-        if code is None:
+    for group_key, group in grouped.items():
+        if group_key[0] == "unidentified":
             booklet_counts = defaultdict(int)
             for node in group:
                 booklet_counts[node["booklet_id"]] += 1
@@ -117,13 +145,16 @@ def build_entity_candidate_graph(station_id, localized_booklets):
             pairs = combinations(groups, 2)
         else:
             pairs = combinations(group, 2)
+        hierarchy = group_key[1] == "hierarchy"
         for left, right in pairs:
             if left["booklet_id"] == right["booklet_id"]:
                 continue
             if left["booklet_id"] > right["booklet_id"]:
                 left, right = right, left
-            candidates.append(_candidate(left, right, station_id))
+            candidate = _candidate(left, right, station_id, hierarchy=hierarchy)
+            candidate_by_uid[candidate["uid"]] = candidate
             covered.update((left["uid"], right["uid"]))
+    candidates.extend(candidate_by_uid.values())
 
     booklet_ids = [booklet_id for booklet_id, _ in localized_booklets]
     graph = {

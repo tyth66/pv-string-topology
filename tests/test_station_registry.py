@@ -246,3 +246,41 @@ def test_station_merge_accepts_new_station_review_evidence_for_entity_decisions(
 
     assert not accepted.topology["station_entity_registry"]["unresolved_decisions"]
     assert all(row["status"] == "confirmed" for row in accepted.topology["station_entity_registry"]["decisions"])
+
+
+def test_entity_candidate_graph_uses_string_hierarchy_for_unlabeled_modules():
+    localized = []
+    for name in ("dc", "access"):
+        snapshot = _snapshot(name)
+        topology = deepcopy(snapshot.topology)
+        string_uid = f"string-{name}"
+        module_uids = [f"module-{name}-1", f"module-{name}-2"]
+        topology["strings"] = [{
+            "uid": string_uid,
+            "code": "S01",
+            "original_code": "S01",
+            "evidence_uids": [f"ev-{name}"],
+        }]
+        topology["modules"] = [{
+            "uid": module_uid,
+            "code": None,
+            "original_code": None,
+            "evidence_uids": [f"ev-{name}"],
+        } for module_uid in module_uids]
+        topology["relations"]["series"] = [{
+            "uid": f"series-{name}",
+            "string_uid": string_uid,
+            "module_uids": module_uids,
+            "ordered_module_uids": module_uids,
+        }]
+        localized.append((name, _namespace_snapshot(type(snapshot)(topology, snapshot.evidence, snapshot.issues, snapshot.report), "job-1", name)))
+
+    graph = build_entity_candidate_graph("job-1", localized)
+
+    module_uids = {row["object_uid"] for row in graph["nodes"] if row["entity_kind"] == "module"}
+    module_candidates = [
+        row for row in graph["candidates"]
+        if {row["left"]["object_uid"], row["right"]["object_uid"]} <= module_uids
+    ]
+    assert len(module_candidates) == 2
+    assert all(row["blocking_basis"] == ["hierarchy", "kind"] for row in module_candidates)
