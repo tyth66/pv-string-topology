@@ -18,12 +18,22 @@ class StationStateConflict(ValueError):
     """The caller attempted to overwrite a newer station state revision."""
 
 
+_LOCKS: dict[Path, threading.RLock] = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+def _lock_for(path: Path) -> threading.RLock:
+    key = path.resolve()
+    with _LOCKS_GUARD:
+        return _LOCKS.setdefault(key, threading.RLock())
+
+
 class StationReviewStateStore:
     def __init__(self, root: str | Path, booklet_ids: list[str]) -> None:
         self.root = Path(root)
         self.path = self.root / "station_review_state.json"
         self.booklet_ids = list(booklet_ids)
-        self._lock = threading.Lock()
+        self._lock = _lock_for(self.path)
 
     def load(self) -> dict:
         if not self.path.is_file():

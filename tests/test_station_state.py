@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import threading
+import time
+
 import pytest
 
 from pv_agent.station_state import StationReviewStateStore, StationStateConflict
@@ -29,3 +33,34 @@ def test_station_review_state_rejects_stale_revision(tmp_path):
 
     with pytest.raises(StationStateConflict, match="revision changed"):
         store.save(stale, expected_revision=current["revision"])
+
+
+def test_station_review_state_serializes_independent_store_instances(tmp_path, monkeypatch):
+    first = StationReviewStateStore(tmp_path, ["dc"])
+    second = StationReviewStateStore(tmp_path, ["dc"])
+    first.load()
+    barrier = threading.Barrier(2)
+
+    from pv_agent import station_state
+
+    original_write = station_state.write_json_atomic
+
+    def delayed_write(path, data):
+        if str(path).endswith("station_review_state.json"):
+            time.sleep(0.05)
+        return original_write(path, data)
+
+    monkeypatch.setattr(station_state, "write_json_atomic", delayed_write)
+
+    def transition(store, phase):
+        barrier.wait()
+        return store.transition(phase=phase)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(transition, first, "booklet_processing"),
+            executor.submit(transition, second, "candidate_generation"),
+        ]
+        [future.result() for future in futures]
+
+    assert first.load()["revision"] == 2
