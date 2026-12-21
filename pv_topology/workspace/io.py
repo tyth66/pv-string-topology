@@ -2,11 +2,29 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Any
+
+
+def link_drawing(source: Path, destination: Path) -> None:
+    """Share an immutable source drawing between workspaces on the same volume."""
+    if source.is_symlink() or destination.is_symlink():
+        raise ValueError("Drawing inputs must not be symbolic links")
+    if destination.exists():
+        if destination.samefile(source):
+            return
+        destination.unlink()
+    try:
+        destination.hardlink_to(source)
+    except OSError as error:
+        if error.errno not in (errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP, errno.EMLINK):
+            raise
+        shutil.copy2(source, destination)
 
 
 def read_json(path: str | Path) -> Any:

@@ -29,6 +29,20 @@ class ToolSpec:
     input_schema: dict
 
 
+async def _wait_until_done(awaitable):
+    """Keep waiting through caller cancellation until an executor task has stopped."""
+    future = asyncio.ensure_future(awaitable)
+    interrupted = False
+    while True:
+        try:
+            await asyncio.shield(future)
+            return interrupted
+        except asyncio.CancelledError:
+            if future.done() and future.cancelled():
+                raise
+            interrupted = True
+
+
 class LocalTools:
     def __init__(self, root):
         self.store = TaskStore(root)
@@ -50,12 +64,16 @@ class LocalTools:
         return self
 
     async def __aexit__(self, *exc):
+        interrupted = False
         if self.trial is not None:
             self.trial.cancel()
-            await asyncio.gather(self.trial, return_exceptions=True)
-        await asyncio.to_thread(self.executor.shutdown)
+            interrupted |= await _wait_until_done(asyncio.gather(self.trial, return_exceptions=True))
+        interrupted |= await _wait_until_done(
+            asyncio.to_thread(self.executor.shutdown, wait=True, cancel_futures=True))
         if self.trial is not None:
             self.temp.cleanup()
+        if interrupted:
+            raise asyncio.CancelledError
 
     async def run(self, fn, *args, **kwargs):
         call = partial(fn, *args, **kwargs)

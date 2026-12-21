@@ -6,7 +6,6 @@ from collections.abc import Callable, Mapping
 import inspect
 import json
 from pathlib import Path, PurePosixPath
-import shutil
 from typing import Any
 
 from langchain_core.messages import HumanMessage
@@ -15,17 +14,23 @@ from pydantic import BaseModel, ConfigDict, Field
 from typing import Literal
 
 from pv_topology.contracts import merge_station_snapshots, validate_station_job
+from pv_topology.contracts.station_job import booklet_inputs
 from pv_topology.extract.region_extraction import fingerprint
-from pv_topology.workspace.io import read_json, write_json_atomic
-from pv_topology.workspace.store import station_inputs
+from pv_topology.workspace.io import link_drawing, read_json, write_json_atomic
+from pv_topology.workspace.store import bind_station, station_inputs
 
 from . import station_confirmations
+from .budget import TaskBudgetExceeded, station_shared_budget, task_timeout
 from .delivery import AcceptedStation, Review
 from .gateway import Gateway, client_for
 from .model import build_model
 from .runtime import AgentAudit, AgentFactory
 from .settings import AgentSettings
 from .station_state import StationReviewStateStore
+
+
+STATION_REVIEW_MAX_CANDIDATES = 4
+STATION_REVIEW_MAX_UNITS = 8
 
 
 class StationRegistrationDecisionInput(BaseModel):
@@ -103,44 +108,89 @@ def _copy_station_review_inputs(root: Path, review_root: Path, document: Mapping
             source = root.joinpath(*PurePosixPath(name).parts)
             destination = review_root.joinpath(*PurePosixPath(name).parts)
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, destination)
+            link_drawing(source, destination)
 
 
-def _station_review_source_refs(gateway: Gateway) -> dict[str, dict[str, Any]]:
+def _station_review_inputs(document: Mapping[str, Any]):
+    booklets = document["booklets"]
+    references = {}
+    source_booklets = {"main": booklets[0]["booklet_id"]}
+    for index, booklet in enumerate(booklets[1:], start=1):
+        alias = f"ref{index}"
+        references[alias] = booklet["source"]
+        source_booklets[alias] = booklet["booklet_id"]
+    return booklets[0]["source"], references, source_booklets
+
+
+def _station_review_index(gateway: Gateway, snapshot, source_booklets: Mapping[str, str]):
+    ledger_units = [
+        row for row in gateway.store.read_artifact(gateway.task, "units").get("units") or []
+        if isinstance(row, Mapping) and isinstance(row.get("unit_id"), str)
+    ]
+    unit_rows = {row["unit_id"]: row for row in ledger_units}
+    main_sources = {}
+    for source in snapshot.evidence.get("sources", []):
+        if source.get("role") == "main" and isinstance(source.get("booklet_id"), str):
+            main_sources.setdefault(source["booklet_id"], []).append(source.get("uid"))
+    station_units_by_key = {}
+    station_units = {}
+    for unit in snapshot.evidence.get("units", []):
+        booklet_id = unit.get("booklet_id")
+        owners = main_sources.get(booklet_id, [])
+        station_units[unit["uid"]] = unit
+        if len(owners) == 1 and unit.get("source_uid") == owners[0]:
+            key = (booklet_id, owners[0], unit.get("page"), unit.get("layout"))
+            station_units_by_key.setdefault(key, []).append(unit)
+    by_review_unit = {}
+    errors = {}
+    review_units_by_booklet = {}
+    for review_unit_id, row in unit_rows.items():
+        unit_ref = row.get("source_ref") or {}
+        source_id = unit_ref.get("source_id", "main")
+        source_booklet = source_booklets.get(source_id)
+        if source_booklet is None:
+            errors[review_unit_id] = f"Station review source does not map to a booklet: {source_id}"
+            continue
+        owners = main_sources.get(source_booklet, [])
+        if len(owners) != 1:
+            errors[review_unit_id] = f"Booklet {source_booklet} must have exactly one main source"
+            continue
+        key = (source_booklet, owners[0], unit_ref.get("page"), unit_ref.get("layout"))
+        candidates = station_units_by_key.get(key, [])
+        if len(candidates) != 1:
+            detail = "no matching page" if not candidates else "multiple matching pages"
+            errors[review_unit_id] = (
+                f"Station review source does not map to exactly one unit in {source_booklet}: {detail}"
+            )
+            continue
+        by_review_unit[review_unit_id] = candidates[0]
+        review_units_by_booklet.setdefault(source_booklet, []).append(review_unit_id)
+    station_to_review = {}
+    for review_unit_id, unit in by_review_unit.items():
+        station_to_review.setdefault(unit["uid"], []).append(review_unit_id)
+    for identifiers in station_to_review.values():
+        identifiers.sort()
+    for identifiers in review_units_by_booklet.values():
+        identifiers.sort()
     return {
-        entry["unit_id"]: entry["source_ref"]
-        for entry in gateway.store.read_artifact(gateway.task, "units")["units"]
+        "by_review_unit": by_review_unit,
+        "errors": errors,
+        "frames": {row["uid"]: row for row in snapshot.topology["coordinate_frames"]},
+        "station_to_review": station_to_review,
+        "review_units_by_booklet": review_units_by_booklet,
+        "evidence_by_uid": {row["uid"]: row for row in snapshot.evidence.get("evidence", [])},
+        "station_units": station_units,
     }
 
 
-def _map_review_ref(source_ref, gateway, snapshot, station_id):
-    unit_ref = _station_review_source_refs(gateway).get(source_ref["unit_id"])
-    if unit_ref is None:
-        raise ValueError(f"Unknown station review unit: {source_ref.get('unit_id')}")
-    source_id = unit_ref.get("source_id", "main")
-    booklet_ids = [row["booklet_id"] for row in snapshot.topology.get("booklets", [])]
-    source_booklet = booklet_ids[0] if source_id == "main" else source_id
-    if source_booklet not in booklet_ids:
-        raise ValueError(f"Station review source does not map to a booklet: {source_id}")
-    main_sources = [
-        row for row in snapshot.evidence.get("sources", [])
-        if row.get("booklet_id") == source_booklet and row.get("role") == "main"
-    ]
-    if len(main_sources) != 1:
-        raise ValueError(f"Booklet {source_booklet} must have exactly one main source")
-    main_source_uid = main_sources[0]["uid"]
-    candidates = [
-        row for row in snapshot.evidence.get("units", [])
-        if row.get("booklet_id") == source_booklet
-        and row.get("source_uid") == main_source_uid
-        and row.get("page") == unit_ref.get("page")
-        and row.get("layout") == unit_ref.get("layout")
-    ]
-    if len(candidates) != 1:
-        detail = "no matching page" if not candidates else "multiple matching pages"
-        raise ValueError(f"Station review source does not map to exactly one unit in {source_booklet}: {detail}")
-    unit = candidates[0]
-    frame = next(row for row in snapshot.topology["coordinate_frames"] if row["uid"] == unit["frame_uid"])
+def _map_review_ref(source_ref, review_index, station_id):
+    review_unit_id = source_ref.get("unit_id")
+    if review_unit_id in review_index["errors"]:
+        raise ValueError(review_index["errors"][review_unit_id])
+    unit = review_index["by_review_unit"].get(review_unit_id)
+    if unit is None:
+        raise ValueError(f"Unknown station review unit: {review_unit_id}")
+    frame = review_index["frames"][unit["frame_uid"]]
     bbox = source_ref.get("bbox") or frame["bounds"]
     evidence_uid = fingerprint({"station_id": station_id, "source_ref": source_ref})[:32]
     return {
@@ -152,11 +202,59 @@ def _map_review_ref(source_ref, gateway, snapshot, station_id):
     }
 
 
-def _apply_registration_decisions(snapshot, document, gateway, station_id):
+def _registration_review_units(registration, review_index):
+    review_unit_ids = []
+
+    def add(identifiers):
+        for identifier in identifiers:
+            if identifier not in review_unit_ids:
+                review_unit_ids.append(identifier)
+
+    for side in ("left", "right"):
+        endpoint = registration.get(side)
+        if not isinstance(endpoint, Mapping):
+            continue
+        mapped = review_index["station_to_review"].get(endpoint.get("unit_uid"), [])
+        if mapped:
+            add(mapped)
+        else:
+            fallback = review_index["review_units_by_booklet"].get(endpoint.get("booklet_id"), [])
+            add(fallback[:1])
+    if not review_unit_ids:
+        for evidence_uid in registration.get("evidence_uids") or []:
+            evidence = review_index["evidence_by_uid"].get(evidence_uid) or {}
+            mapped = review_index["station_to_review"].get(evidence.get("unit_uid"), [])
+            if mapped:
+                add(mapped)
+                break
+    if not review_unit_ids and review_index["by_review_unit"]:
+        add([min(review_index["by_review_unit"])])
+    return review_unit_ids[:STATION_REVIEW_MAX_UNITS]
+
+
+def _next_station_review_batch(registrations, units_by_registration):
+    selected = []
+    selected_units = []
+    for registration in registrations:
+        registration_units = units_by_registration.get(registration["uid"], [])
+        combined = list(dict.fromkeys([*selected_units, *registration_units]))
+        if selected and (
+            len(selected) >= STATION_REVIEW_MAX_CANDIDATES
+            or len(combined) > STATION_REVIEW_MAX_UNITS
+        ):
+            break
+        selected.append(registration)
+        selected_units = combined
+        if len(selected) >= STATION_REVIEW_MAX_CANDIDATES or len(selected_units) >= STATION_REVIEW_MAX_UNITS:
+            break
+    return selected, selected_units
+
+
+def _apply_registration_decisions(snapshot, document, review_index, station_id):
     decisions = {}
     evidence_by_registration = {}
     for batch in document["batches"]:
-        refs = [_map_review_ref(source_ref, gateway, snapshot, station_id) for source_ref in batch["source_refs"]]
+        refs = [_map_review_ref(source_ref, review_index, station_id) for source_ref in batch["source_refs"]]
         for decision in batch["decisions"]:
             registration_id = decision["registration_id"]
             if registration_id in decisions and decisions[registration_id] != decision:
@@ -191,6 +289,21 @@ def _apply_registration_decisions(snapshot, document, gateway, station_id):
     return registrations, list(evidence_rows.values())
 
 
+def _station_timeout_problem(settings) -> dict[str, Any] | None:
+    if not isinstance(settings, AgentSettings):
+        return None
+    exceeded = task_timeout(settings)
+    return exceeded.problem() if exceeded is not None else None
+
+
+def _confirmed_registration_ids(document):
+    return {
+        decision["registration_id"]
+        for batch in document.get("batches", [])
+        for decision in batch.get("decisions", [])
+    }
+
+
 async def _review_station_registrations(
     root,
     document,
@@ -203,31 +316,37 @@ async def _review_station_registrations(
 ):
     if not snapshot.topology.get("cross_file_registrations"):
         return [], [], None
+    timeout = _station_timeout_problem(settings)
+    if timeout is not None:
+        return [], [], timeout
     review_root = root / "station-review"
     _copy_station_review_inputs(root, review_root, document)
-    first = document["booklets"][0]
-    references = {
-        booklet["booklet_id"]: booklet["source"]
-        for booklet in document["booklets"][1:]
-    }
+    source, references, source_booklets = _station_review_inputs(document)
     async with client_for(review_root) as client:
         gateway = Gateway(review_root, client, settings, None, progress)
-        await gateway.bind(first["source"], references)
+        await gateway.bind(source, references)
         expected_ids = _registration_targets(snapshot)
-        pending_registration_ids = set(expected_ids)
+        review_index = _station_review_index(gateway, snapshot, source_booklets)
+        document_record = None
+        submitted_ids = set()
+        review_registrations = snapshot.topology["cross_file_registrations"]
+        units_by_registration = {
+            row["uid"]: _registration_review_units(row, review_index)
+            for row in review_registrations
+        }
 
         if station_confirmations.record_path(review_root).is_file():
-            document_record = None
             try:
                 document_record = station_confirmations._load_document(review_root)
                 document_record, summary = station_confirmations.validate_complete(
                     gateway.store, review_root, gateway.task, expected_ids
                 )
             except ValueError as exc:
-                if "missing registrations" not in str(exc):
+                missing_detail = str(exc)
+                if "missing registrations" not in missing_detail:
                     return [], [], {
                         "type": "station_model_confirmation_required",
-                        "detail": str(exc)[:1000],
+                        "detail": missing_detail[:1000],
                     }
             except (OSError, TypeError, KeyError) as exc:
                 return [], [], {
@@ -236,100 +355,171 @@ async def _review_station_registrations(
                 }
             else:
                 registrations, evidence_rows = _apply_registration_decisions(
-                    snapshot, document_record, gateway, document["job_id"]
+                    snapshot, document_record, review_index, document["job_id"]
                 )
                 return registrations, evidence_rows, {"summary": summary, "document": document_record}
-            pending_registration_ids -= {
-                decision["registration_id"]
-                for batch in document_record["batches"]
-                for decision in batch["decisions"]
-            }
+            submitted_ids = _confirmed_registration_ids(document_record)
 
-        review_registrations = [
-            row for row in snapshot.topology["cross_file_registrations"]
-            if row["uid"] in pending_registration_ids
-        ]
-
-        async def confirm_station_registration(
-            unit_ids, source_refs, observation, decisions
-        ):
-            batch = station_confirmations.record_batch(
-                gateway.store,
-                review_root,
-                gateway.task,
-                unit_ids=unit_ids,
-                source_refs=source_refs,
-                observation=observation,
-                decisions=[item.model_dump(mode="json") for item in decisions],
-                model=settings.vlm_model,
-                expected_ids=expected_ids,
-            )
-            return json.dumps(batch, ensure_ascii=False)
-
-        confirm_tool = StructuredTool.from_function(
-            coroutine=confirm_station_registration,
-            name="confirm_station_registration",
-            description=(
-                "提交跨册注册判断。先使用 view_unit 查看每个相关原图单元，再为传入的 registration_id "
-                "逐项提交 matched、not_matched 或 uncertain，区分 confirmed、inferred、unresolved，"
-                "并列出 title、number、geometry 证据类别。"
-            ),
-            args_schema=ConfirmStationRegistrationInput,
-        )
-        prompt = (
-            "这是一个电站多册图纸的跨文件匹配复核。你只能通过原图工具观察，程序负责最终编译。\n"
-            "必须查看与判断相关的原图，再调用 confirm_station_registration。每个 registration_id 只能提交一次，"
-            "所有 registration_id 都必须覆盖。直接证据用 confirmed/direct，高可信推断用 inferred/inferred，"
-            "无法确定用 unresolved/unresolved。\n"
-            "跨册关系候选如下：\n"
-            + json.dumps(review_registrations, ensure_ascii=False)
-            + "\n站级原图单元如下：\n"
-            + json.dumps(gateway.booklet["units"], ensure_ascii=False)
-        )
+        pending_registration_ids = set(expected_ids) - submitted_ids
         audit = AgentAudit(review_root)
-        audit.record(
-            "runtime",
-            "run_start",
-            agent_role="station-reviewer",
-            thread_id=station_thread_id,
-            checkpointer=type(checkpointer).__name__ if checkpointer is not None else None,
-        )
-        agent = AgentFactory(
+        factory = AgentFactory(
             review_root,
             gateway,
             settings,
             model,
             checkpointer=checkpointer,
             audit=audit,
-        ).build(
-            role="station-reviewer",
-            tools=[*gateway.available("reviewer"), confirm_tool],
-            system_prompt=(
-                "你是站级跨册注册复核智能体。只根据本次任务的原图和候选关系判断，"
-                "不得直接修改拓扑。完成所有关系判断后调用 confirm_station_registration。"
-            ),
-            name="pv-station-registration-reviewer",
         )
-        await agent.ainvoke(
-            {"messages": [HumanMessage(content=prompt)]},
-            config={
-                "configurable": {"thread_id": station_thread_id},
-                "recursion_limit": settings.recursion_limit,
-                "metadata": {
-                    "pv_task_id": document["job_id"],
-                    "pv_agent_kind": "main",
-                    "pv_agent_role": "station-reviewer",
-                },
-            },
-        )
-        try:
-            document_record, summary = station_confirmations.validate_complete(
-                gateway.store, review_root, gateway.task, expected_ids
+        booklet_units = {
+            row["unit_id"]: row
+            for row in gateway.booklet.get("units") or []
+            if isinstance(row, Mapping) and isinstance(row.get("unit_id"), str)
+        }
+        while pending_registration_ids:
+            timeout = _station_timeout_problem(settings)
+            if timeout is not None:
+                return [], [], timeout
+            pending_rows = [
+                row for row in review_registrations
+                if row["uid"] in pending_registration_ids
+            ]
+            batch_registrations, batch_unit_ids = _next_station_review_batch(
+                pending_rows, units_by_registration
             )
-        except (OSError, TypeError, ValueError, KeyError) as exc:
-            return [], [], {"type": "station_model_confirmation_required", "detail": str(exc)[:1000]}
+            if not batch_registrations:
+                return [], [], {
+                    "type": "station_model_confirmation_required",
+                    "detail": "Station review has pending registrations without a schedulable batch",
+                }
+            batch_registration_ids = {row["uid"] for row in batch_registrations}
+            batch_unit_set = set(batch_unit_ids)
+
+            async def confirm_station_registration(
+                unit_ids, source_refs, observation, decisions
+            ):
+                if set(unit_ids) != batch_unit_set:
+                    raise ValueError("station confirmation must cover the current review batch units")
+                decision_ids = {item.registration_id for item in decisions}
+                if not decision_ids <= batch_registration_ids:
+                    raise ValueError("station confirmation contains registrations outside the current review batch")
+                batch = station_confirmations.record_batch(
+                    gateway.store,
+                    review_root,
+                    gateway.task,
+                    unit_ids=unit_ids,
+                    source_refs=source_refs,
+                    observation=observation,
+                    decisions=[item.model_dump(mode="json") for item in decisions],
+                    model=settings.vlm_model,
+                    expected_ids=expected_ids,
+                )
+                gateway._commit_workspace(status="running", detail={
+                    "phase": "station_registration_review",
+                    "confirmation_id": batch["confirmation_id"],
+                    "confirmed_units": len(batch["unit_ids"]),
+                    "confirmed_registrations": len(batch["decisions"]),
+                    "confirmation_batches": batch["summary"]["batch_count"],
+                })
+                return json.dumps(batch, ensure_ascii=False)
+
+            confirm_tool = StructuredTool.from_function(
+                coroutine=confirm_station_registration,
+                name="confirm_station_registration",
+                description=(
+                    "提交当前批次跨册注册判断。先使用 view_unit 查看本批每个相关原图单元，再为本批每个 "
+                    "registration_id 逐项提交 matched、not_matched 或 uncertain，区分 confirmed、inferred、"
+                    "unresolved，并列出 title、number、geometry 证据类别。"
+                ),
+                args_schema=ConfirmStationRegistrationInput,
+            )
+            prompt = (
+                "这是一个电站多册图纸的跨文件匹配复核。你只能通过原图工具观察，程序负责最终编译。\n"
+                "必须查看本批候选涉及的原图单元，再调用 confirm_station_registration。每个 registration_id 只能提交一次，"
+                "所有本批 registration_id 都必须覆盖。直接证据用 confirmed/direct，高可信推断用 inferred/inferred，"
+                "无法确定用 unresolved/unresolved。\n"
+                "跨册关系候选如下：\n"
+                + json.dumps(batch_registrations, ensure_ascii=False)
+                + "\n站级原图单元如下：\n"
+                + json.dumps([booklet_units.get(unit_id, {"unit_id": unit_id}) for unit_id in batch_unit_ids], ensure_ascii=False)
+            )
+            batch_number = len(document_record["batches"]) + 1 if document_record is not None else 1
+            thread_id = (
+                station_thread_id
+                if batch_number == 1
+                else f"{station_thread_id}:batch-{batch_number}"
+            )
+            audit.record(
+                "runtime",
+                "run_start",
+                agent_role="station-reviewer",
+                thread_id=thread_id,
+                checkpointer=type(checkpointer).__name__ if checkpointer is not None else None,
+            )
+            agent = factory.build(
+                role="station-reviewer",
+                tools=[*gateway.available("reviewer"), confirm_tool],
+                system_prompt=(
+                    "你是站级跨册注册复核智能体。只根据本次任务的原图和候选关系判断，"
+                    "不得直接修改拓扑。完成本批关系判断后调用 confirm_station_registration。"
+                ),
+                name="pv-station-registration-reviewer",
+            )
+            try:
+                await agent.ainvoke(
+                    {"messages": [HumanMessage(content=prompt)]},
+                    config={
+                        "configurable": {"thread_id": thread_id},
+                        "recursion_limit": settings.recursion_limit,
+                        "metadata": {
+                            "pv_task_id": document["job_id"],
+                            "pv_agent_kind": "main",
+                            "pv_agent_role": "station-reviewer",
+                        },
+                    },
+                )
+            except TaskBudgetExceeded as exc:
+                return [], [], exc.problem()
+            previous_ids = set(submitted_ids)
+            validation_detail = "Station review produced no new registration confirmation"
+            try:
+                next_document, summary = station_confirmations.validate_complete(
+                    gateway.store, review_root, gateway.task, expected_ids
+                )
+            except ValueError as exc:
+                validation_detail = str(exc)
+                if "missing registrations" not in str(exc):
+                    return [], [], {
+                        "type": "station_model_confirmation_required",
+                        "detail": validation_detail[:1000],
+                    }
+                try:
+                    document_record = station_confirmations._load_document(review_root)
+                except (OSError, TypeError, ValueError, KeyError) as load_exc:
+                    return [], [], {
+                        "type": "station_model_confirmation_required",
+                        "detail": str(load_exc)[:1000],
+                    }
+            except (OSError, TypeError, KeyError) as exc:
+                return [], [], {
+                    "type": "station_model_confirmation_required",
+                    "detail": str(exc)[:1000],
+                }
+            else:
+                document_record = next_document
+                break
+            submitted_ids = _confirmed_registration_ids(document_record)
+            if not submitted_ids - previous_ids:
+                return [], [], {
+                    "type": "station_model_confirmation_required",
+                    "detail": validation_detail[:1000],
+                }
+            pending_registration_ids = set(expected_ids) - submitted_ids
+
+        document_record, summary = station_confirmations.validate_complete(
+            gateway.store, review_root, gateway.task, expected_ids
+        )
         registrations, evidence_rows = _apply_registration_decisions(
-            snapshot, document_record, gateway, document["job_id"]
+            snapshot, document_record, review_index, document["job_id"]
         )
         return registrations, evidence_rows, {"summary": summary, "document": document_record}
 
@@ -341,7 +531,7 @@ def _copy_booklet_inputs(root: Path, booklet_root: Path, booklet: Mapping[str, A
             raise FileNotFoundError(f"Booklet input is missing: {name}")
         destination = booklet_root.joinpath(*PurePosixPath(name).parts)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, destination)
+        link_drawing(source, destination)
 
 
 def _booklet_problem(booklet_id: str, problem: Any) -> dict[str, Any]:
@@ -364,8 +554,51 @@ async def run_station(
     model: Any | None = None,
 ) -> Review:
     """Run every booklet, then compile one station snapshot from accepted booklet snapshots."""
+    with station_shared_budget():
+        return await _run_station(
+            root,
+            station_job,
+            settings,
+            expected,
+            thread_id,
+            checkpointer,
+            progress,
+            booklet_runtime=booklet_runtime,
+            freeze_after_delivery=freeze_after_delivery,
+            model=model,
+        )
+
+
+async def _run_station(
+    root: Path,
+    station_job: Mapping[str, Any],
+    settings: Any,
+    expected: int | None,
+    thread_id: str,
+    checkpointer: Any | None,
+    progress: Callable[[str, Mapping[str, Any]], Any],
+    *,
+    booklet_runtime: Callable[..., Any] | None = None,
+    freeze_after_delivery: bool = False,
+    model: Any | None = None,
+) -> Review:
     root = Path(root).resolve()
     document = validate_station_job(station_job)
+    input_path = root / ".station-inputs.json"
+    if input_path.is_file():
+        inputs = read_json(input_path)
+        if not isinstance(inputs, dict) or inputs.get("job_id") != document["job_id"]:
+            raise ValueError("Station input contract does not belong to this job")
+        has_input_contract = True
+    else:
+        inputs = {
+            "job_id": document["job_id"],
+            "project": document["project"],
+            "expected": document["expected"],
+            "created_at": "1970-01-01T00:00:00+00:00",
+            "files": {},
+        }
+        has_input_contract = False
     if document["job_id"] != thread_id and not thread_id.startswith(document["job_id"] + ":"):
         raise ValueError("station runtime thread_id does not belong to the station job")
     if booklet_runtime is None:
@@ -381,10 +614,25 @@ async def run_station(
     problems = []
     booklet_expected = expected if len(document["booklets"]) == 1 else None
     for booklet in document["booklets"]:
+        timeout_problem = _station_timeout_problem(settings)
+        if timeout_problem is not None:
+            _record_progress(root, station_state, progress, "failed", detail=timeout_problem)
+            return Review([*problems, timeout_problem])
         booklet_id = booklet["booklet_id"]
         booklet_root = root / "booklets" / booklet_id
         booklet_root.mkdir(parents=True, exist_ok=True)
         _copy_booklet_inputs(root, booklet_root, booklet)
+        if has_input_contract:
+            bind_station(booklet_root, document["job_id"], booklet_inputs(
+                inputs, booklet, expected=booklet_expected
+            ))
+        timeout_problem = _station_timeout_problem(settings)
+        if timeout_problem is not None:
+            _record_progress(root, station_state, progress, "failed", booklet_id,
+                             problem_count=1, detail=timeout_problem)
+            problems.append(_booklet_problem(booklet_id, timeout_problem))
+            _record_progress(root, station_state, progress, "failed", problem_count=len(problems))
+            return Review(problems)
         references = {f"ref{index}": name for index, name in enumerate(booklet["references"], start=1)}
         delivery = None
         booklet_problems = []
@@ -401,23 +649,35 @@ async def run_station(
         except (OSError, TypeError, ValueError, KeyError):
             delivery = None
         if delivery is None:
+            timeout_problem = _station_timeout_problem(settings)
+            if timeout_problem is not None:
+                _record_progress(root, station_state, progress, "failed", booklet_id,
+                                 problem_count=1, detail=timeout_problem)
+                problems.append(_booklet_problem(booklet_id, timeout_problem))
+                _record_progress(root, station_state, progress, "failed", problem_count=len(problems))
+                return Review(problems)
             _record_progress(root, station_state, progress, "running", booklet_id)
             kwargs = {"freeze_after_delivery": freeze_after_delivery}
             if model is not None:
                 kwargs["model"] = model
-            result = booklet_runtime(
-                booklet_root,
-                booklet["source"],
-                references,
-                settings,
-                booklet_expected,
-                f"{thread_id}:{booklet_id}",
-                checkpointer,
-                progress,
-                **kwargs,
-            )
-            if inspect.isawaitable(result):
-                result = await result
+            def booklet_progress(status, detail, current=booklet_id):
+                progress(status, {**detail, "booklet_id": current})
+            try:
+                result = booklet_runtime(
+                    booklet_root,
+                    booklet["source"],
+                    references,
+                    settings,
+                    booklet_expected,
+                    f"{thread_id}:{booklet_id}",
+                    checkpointer,
+                    booklet_progress,
+                    **kwargs,
+                )
+                if inspect.isawaitable(result):
+                    result = await result
+            except TaskBudgetExceeded as exc:
+                result = Review([exc.problem()])
             delivery = result.delivery
             booklet_problems = list(result.problems)
         if delivery is None:
@@ -426,6 +686,13 @@ async def run_station(
             problems.extend(_booklet_problem(booklet_id, problem) for problem in booklet_problems)
             if not booklet_problems:
                 problems.append(_booklet_problem(booklet_id, "Booklet did not produce an accepted delivery"))
+            if any(
+                isinstance(problem, Mapping)
+                and problem.get("type") in {"budget_exceeded", "task_timeout"}
+                for problem in booklet_problems
+            ):
+                _record_progress(root, station_state, progress, "failed", problem_count=len(problems))
+                return Review(problems)
             continue
         confirmation = delivery.snapshot.evidence.get("model_confirmation")
         if not isinstance(confirmation, dict) or not isinstance(confirmation.get("batches"), list):
@@ -444,10 +711,6 @@ async def run_station(
     if problems:
         _record_progress(root, station_state, progress, "failed", problem_count=len(problems))
         return Review(problems)
-    station_inputs_path = root / ".station-inputs.json"
-    inputs = json.loads(station_inputs_path.read_text(encoding="utf-8"))
-    if not isinstance(inputs, dict):
-        raise ValueError("Station input contract must be an object")
     _record_progress(root, station_state, progress, "booklet_barrier")
     _record_progress(root, station_state, progress, "candidate_generation")
     _record_progress(root, station_state, progress, "merging")
@@ -461,6 +724,10 @@ async def run_station(
     if active_model is None and isinstance(settings, AgentSettings):
         active_model = build_model(settings)
     if active_model is not None and snapshot.topology.get("cross_file_registrations"):
+        timeout_problem = _station_timeout_problem(settings)
+        if timeout_problem is not None:
+            _record_progress(root, station_state, progress, "failed", detail=timeout_problem)
+            return Review([timeout_problem])
         _record_progress(root, station_state, progress, "station_registration_review")
         station_thread_id = _station_review_thread_id(document["job_id"])
         registrations, registration_evidence, review = await _review_station_registrations(

@@ -166,7 +166,10 @@ class InMemoryMongoCollection:
     def _matches(document: dict[str, Any], query: dict[str, Any]) -> bool:
         for key, expected in query.items():
             value = document.get(key)
-            if isinstance(expected, dict) and "$lt" in expected:
+            if isinstance(expected, dict) and "$in" in expected:
+                if value not in expected["$in"]:
+                    return False
+            elif isinstance(expected, dict) and "$lt" in expected:
                 if not isinstance(value, str) or not value < expected["$lt"]:
                     return False
             elif value != expected:

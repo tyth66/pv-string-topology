@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from contextvars import copy_context
@@ -19,7 +20,7 @@ import time
 from typing import Any, Callable, Mapping
 from uuid import uuid4
 
-from celery import Celery
+from celery import Celery, signals
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from redis import Redis
 
@@ -38,6 +39,7 @@ _JOB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}")
 _MAIN_SOURCE = re.compile(r"main\.[A-Za-z0-9][A-Za-z0-9._-]*")
 _REFERENCE_SOURCE = re.compile(r"ref([1-9][0-9]*)\.[A-Za-z0-9][A-Za-z0-9._-]*")
 _COMPACT_PROGRESS_KEYS = ("coverage", "open_issues", "topology_summary")
+_STATION_PROGRESS_KEYS = ("booklets", "station_phase", "booklet_id")
 _URL_CREDENTIALS = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s@]+@")
 _NAMED_SECRET = re.compile(r"(?i)((?:password|passwd|secret|token|api[_-]?key)\s*[=:]\s*)[^\s,;]+")
 _TASK_ID = re.compile(r"[0-9a-f]{32}")
@@ -293,10 +295,11 @@ def _booklet_sources(
     return primary[0], {role: name for _, role, name in references}
 
 
-def _job_root(settings: Any, job_id: str) -> Path:
+def _job_root(settings: Any, job_id: str, *, create: bool = True) -> Path:
     base = Path(settings.work_root).expanduser().resolve()
     candidate = base / job_id
-    candidate.mkdir(parents=True, exist_ok=True)
+    if create:
+        candidate.mkdir(parents=True, exist_ok=True)
     root = candidate.resolve()
     if root != candidate or root.parent != base:
         raise PermanentJobError("Job workspace escaped the configured work root")
@@ -433,6 +436,7 @@ class _ProgressPublisher:
         self.root = root
         self._preview = deepcopy(dict(preview)) if isinstance(preview, Mapping) else None
         self._compact_progress = _compact_progress(progress, self._preview)
+        self._station = {key: deepcopy(progress[key]) for key in _STATION_PROGRESS_KEYS if progress and key in progress}
         self.last_status: str | None = None
         self._last_saved_status: str | None = None
         self._last_saved_data: dict[str, Any] | None = None
@@ -442,6 +446,10 @@ class _ProgressPublisher:
     def _should_save(self, status: str, payload: dict[str, Any]) -> bool:
         if "workspace_revision" in payload:
             return True
+        if "booklets" in payload:
+            return payload["phase"] in {"completed", "failed"}
+        if "phase" in payload and not ("checkpoint" in payload or "coverage" in payload):
+            return time.monotonic() - self._last_saved_at >= self._save_interval
         if status in {"recovering", "validating", "correcting"} and status != self._last_saved_status:
             return True
         if payload and payload != self._last_saved_data:
@@ -456,7 +464,13 @@ class _ProgressPublisher:
         preview: Mapping[str, Any] | None = None,
         compact: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        data = dict(payload)
+        if "booklets" in payload:
+            self._station = {
+                "booklets": deepcopy(payload["booklets"]),
+                "station_phase": payload["phase"],
+                "booklet_id": payload.get("booklet_id"),
+            }
+        data = {**self._station, **payload}
         state = self._preview if preview is None else preview
         if isinstance(state, Mapping) and state.get("available") is True:
             retained = self._compact_progress if compact is None else compact
@@ -484,9 +498,11 @@ class _ProgressPublisher:
         self._last_saved_data = deepcopy(dict(payload))
         self._last_saved_at = time.monotonic()
 
-    def _save_work(self, *, preview_task_id: str | None = None) -> Any:
+    def _save_work(self, *, preview_task_id: str | None = None, booklet_id: str | None = None) -> Any:
+        scope = {"preview_booklet_id": booklet_id} if booklet_id is not None else {}
         return self.storage.save_work(
             self.job_id, self.root, preview_task_id=preview_task_id, recovery_writer=self.recovery_writer,
+            **scope,
         )
 
     def _invalidate_preview(self) -> None:
@@ -555,7 +571,7 @@ class _ProgressPublisher:
         }
         self._emit_progress(status, guard_payload)
         self.lease.ensure_owned()
-        index = self._save_work(preview_task_id=preview_task_id)
+        index = self._save_work(preview_task_id=preview_task_id, booklet_id=payload.get("booklet_id"))
         self.lease.ensure_owned()
         if not isinstance(index, Mapping) or not index:
             raise RuntimeError("Storage returned an invalid preview index")
@@ -586,7 +602,7 @@ class _ProgressPublisher:
         self.mark(self.last_status or "running", data, save=True)
 
     def finish_data(self, data: Mapping[str, Any]) -> dict[str, Any]:
-        payload = dict(data)
+        payload = {**self._station, **data}
         if self._preview is not None:
             payload["preview"] = deepcopy(self._preview)
             for key, value in _compact_progress(self._compact_progress, self._preview).items():
@@ -594,8 +610,8 @@ class _ProgressPublisher:
         return payload
 
 
-def _run_runtime(runtime: Callable[..., Any], *args: Any) -> Any:
-    result = runtime(*args)
+def _run_runtime(runtime: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    result = runtime(*args, **kwargs)
     if not inspect.isawaitable(result):
         return result
     try:
@@ -623,12 +639,14 @@ def _stored_progress(repository: Any, job_id: str) -> dict[str, Any]:
     current = repository.get(job_id)
     progress = current.get("progress") if isinstance(current, Mapping) else None
     preview = progress.get("preview") if isinstance(progress, Mapping) else None
+    station = {key: progress[key] for key in _STATION_PROGRESS_KEYS if progress and key in progress}
     if isinstance(preview, Mapping):
         return {
+            **station,
             "preview": deepcopy(dict(preview)),
             **_compact_progress(progress, preview),
         }
-    return {}
+    return station
 
 
 def _finish_failed(
@@ -642,7 +660,7 @@ def _finish_failed(
 ) -> dict[str, Any]:
     """Close the current attempt as failed without overwriting a newer decision."""
     try:
-        data = {"error": safe_error, **_stored_progress(repository, job_id)}
+        data = {"error": safe_error, "cleanup_pending": True, **_stored_progress(repository, job_id)}
         accepted = repository.finish(job_id, attempt, "failed", data, index=None)
     except Exception as exc:
         error = JobExecutionError(_safe_error(exc, settings))
@@ -669,7 +687,7 @@ def _timeout_problem(started_at: float, timeout_seconds: float, deadline: float)
         "timeout_seconds": timeout_seconds,
         "started_at": datetime.fromtimestamp(started_at, tz=timezone.utc).isoformat(),
         "deadline_at": datetime.fromtimestamp(deadline, tz=timezone.utc).isoformat(),
-        "detail": "Task exceeded its configured deadline; partial preview and working results were preserved.",
+        "detail": "Task exceeded its configured deadline. Any published preview is still available.",
     }
 
 
@@ -692,7 +710,7 @@ def _finish_incomplete(
         publisher.job_id,
         publisher.attempt,
         "incomplete",
-        publisher.finish_data({"problems": problems}),
+        publisher.finish_data({"problems": problems, "cleanup_pending": True}),
         index=None,
     )
     if not accepted:
@@ -700,15 +718,23 @@ def _finish_incomplete(
     return {"job_id": publisher.job_id, "status": "incomplete", "problem_count": len(problems)}
 
 
-def _cleanup_delivery(storage, repository, lease, root, job_id, index):
+def _cleanup_terminal(storage, repository, lease, settings, job):
     import shutil
 
+    job_id = job["id"]
+    index = job.get("index")
+    root = _job_root(settings, job_id, create=False)
     lease.ensure_owned()
-    storage.cleanup_delivery(job_id, index)
+    if index is not None:
+        storage.cleanup_delivery(job_id, index)
+    else:
+        preview = job["progress"].get("preview") or {}
+        storage.cleanup_unpublished(job_id, preview.get("index") if preview.get("available") else None)
     lease.ensure_owned()
     if root.is_dir():
         shutil.rmtree(root)
-    repository.cleanup_complete(job_id, index["version"])
+    lease.ensure_owned()
+    repository.cleanup_complete(job_id, index["version"] if index else None)
 
 
 def _run_claimed(
@@ -855,10 +881,12 @@ def _run_claimed(
     if expired():
         return _finish_incomplete(publisher, _with_timeout_problem(problems, timeout()), save=False)
     lease.ensure_owned()
-    preview = publisher.finish_data({}).get("preview", {})
-    progress = {"version": version, "cleanup_pending": True,
-                "preview": {"available": False, **{k: preview[k] for k in
-                            ("first_available_at", "first_version") if k in preview}}}
+    final = publisher.finish_data({})
+    preview = final.get("preview", {})
+    progress = {key: final[key] for key in _STATION_PROGRESS_KEYS if key in final}
+    progress.update(version=version, cleanup_pending=True,
+                    preview={"available": False, **{k: preview[k] for k in
+                             ("first_available_at", "first_version") if k in preview}})
     accepted = repository.finish(
         job_id,
         attempt,
@@ -868,10 +896,6 @@ def _run_claimed(
     )
     if not accepted:
         return _job_summary(repository, job_id)
-    try:
-        _cleanup_delivery(storage, repository, lease, root, job_id, index)
-    except Exception as exc:
-        raise RetryableJobError(JobExecutionError(_safe_error(exc, settings))) from None
     return {"job_id": job_id, "status": status, "version": version}
 
 
@@ -919,7 +943,7 @@ def _run_claimed_guarded(
             settings=settings,
             can_retry=False,
         )
-    except PermanentJobError as exc:
+    except (PermanentJobError, TypeError, KeyError, ValueError) as exc:
         safe_error = _safe_error(exc, settings)
         return _finish_failed(
             repository=repository,
@@ -961,10 +985,40 @@ def _load_settings() -> Any:
     return ServiceSettings()
 
 
+_repository_lock = threading.Lock()
+_repository = None
+_repository_pid = None
+
+
+@signals.worker_process_shutdown.connect
+@signals.worker_shutdown.connect
+@atexit.register
+def _close_repository(**kwargs: Any) -> None:
+    global _repository
+    with _repository_lock:
+        if _repository is not None:
+            if _repository_pid == os.getpid():
+                _repository.close()
+            _repository = None
+
+
 def _load_repository(settings: Any) -> Any:
+    """Keep the SQL pool local to a worker process, including celery prefork workers."""
+    global _repository, _repository_pid
     from pv_service.database import Repository
 
-    return Repository(settings)
+    with _repository_lock:
+        pid = os.getpid()
+        if _repository is not None and pid != _repository_pid:
+            _repository.engine.dispose(close=False)
+            _repository = None
+        if _repository is not None and _repository.database_url != str(settings.database_url):
+            _repository.close()
+            _repository = None
+        if _repository is None:
+            _repository = Repository(settings)
+            _repository_pid = pid
+        return _repository
 
 
 def _load_storage(settings: Any) -> Any:
@@ -1025,11 +1079,11 @@ def execute_job(
             job = repository.claim(job_id, attempt)
             if job is None:
                 current = repository.get(job_id)
-                if current and (current.get("progress") or {}).get("cleanup_pending"):
+                if (current and current["status"] in TERMINAL_STATUSES
+                        and (current.get("progress") or {}).get("cleanup_pending")):
                     storage = deps.storage_factory(settings)
-                    _cleanup_delivery(storage, repository, lease, _job_root(settings, job_id),
-                                      job_id, current["index"])
-                return _job_summary(repository, job_id)
+                    _cleanup_terminal(storage, repository, lease, settings, current)
+                return _summary(job_id, current)
         except RetryableJobError:
             raise
         except Exception as exc:
@@ -1051,7 +1105,7 @@ def execute_job(
                 can_retry=False,
             )
 
-        return _run_claimed_guarded(
+        result = _run_claimed_guarded(
             job=job,
             settings=settings,
             repository=repository,
@@ -1063,6 +1117,17 @@ def execute_job(
             attempt=attempt,
             can_retry=can_retry,
         )
+        if result["status"] in TERMINAL_STATUSES:
+            try:
+                current = repository.get(job_id)
+                if current["progress"].get("cleanup_pending"):
+                    _cleanup_terminal(storage, repository, lease, settings, current)
+            except LeaseLost:
+                if can_retry:
+                    raise RetryableJobError(JobExecutionError("job lock lost before cleanup")) from None
+            except Exception as exc:
+                raise RetryableJobError(JobExecutionError(_safe_error(exc, settings))) from None
+        return result
     finally:
         if storage is not None:
             try:

@@ -7,7 +7,7 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import re
-from time import monotonic
+from time import monotonic, time
 import uuid
 
 from pv_topology.interfaces.local import LocalTools
@@ -18,6 +18,7 @@ from opentelemetry import trace
 
 from pv_topology import tools
 from pv_topology.tools.survey import initialize_survey, investigation
+from pv_topology.tools.booklet import _discovery_budget
 from pv_topology.tools.evidence import _reference_unit
 from pv_topology.tools.review import measured_access_disputes
 from pv_topology.workflow.review import build_review_groups
@@ -460,6 +461,16 @@ class Gateway:
         path = Path(source)
         return (root / path).resolve() if not path.is_absolute() else path.resolve()
 
+    def _discovery_deadline(self):
+        timeout = float(self.settings.task_timeout_seconds)
+        started_at = self.settings.job_started_at
+        budget_path = self.root / "task_budget.json"
+        if budget_path.is_file():
+            started_at = read_json(budget_path)["started_at"]
+        if started_at is None:
+            return monotonic() + timeout
+        return monotonic() + float(started_at) + timeout - time()
+
     async def bind(self, source, references):
         async with self.lock:
             source_name, source_path = self._input_file(source, "source")
@@ -492,10 +503,15 @@ class Gateway:
                 if isinstance(source_ids, list) and set(source_ids) != {"main", *names}:
                     raise ValueError("Saved booklet references do not match the task inputs")
             else:
-                result = await self.client.call_tool("discover", {
+                arguments = {
                     **({"label_pattern": self.settings.label_pattern} if self.settings.label_pattern else {}),
                     "source": str(source_name), "reference_sources": {name: references[name] for name in names},
-                })
+                }
+                if isinstance(self.client, LocalTools):
+                    with _discovery_budget(self._discovery_deadline()):
+                        result = await self.client.call_tool("discover", arguments)
+                else:
+                    result = await self.client.call_tool("discover", arguments)
                 if getattr(result, "is_error", False):
                     raise ValueError(_reply_error(result))
                 booklet = _document(result)

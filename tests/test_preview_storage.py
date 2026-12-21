@@ -42,12 +42,28 @@ class FakeCollection:
         self.docs[key] = deepcopy(document)
 
     def update_one(self, query: dict, update: dict, upsert: bool = False) -> None:
+        if "$unset" in update:
+            for document in self.docs.values():
+                if _matches(document, query):
+                    for key in update["$unset"]:
+                        document.pop(key, None)
+                    return
         if "$setOnInsert" in update:
             for document in self.docs.values():
                 if _matches(document, query):
                     return
             if upsert:
                 self.insert_one(update["$setOnInsert"])
+
+    def delete_one(self, query: dict) -> None:
+        document = self.find_one(query)
+        if document:
+            del self.docs[document["_id"]]
+
+    def delete_many(self, query: dict) -> None:
+        for key, doc in list(self.docs.items()):
+            if doc["thread_id"] in query["thread_id"]["$in"]:
+                del self.docs[key]
 
 
 class FakeDatabase:
@@ -102,6 +118,9 @@ class FakeMinio:
 
     def remove_object(self, bucket: str, key: str) -> None:
         self.objects.pop((bucket, key), None)
+
+    def list_objects(self, bucket: str, prefix: str, recursive: bool):
+        return [SimpleNamespace(object_name=key) for b, key in self.objects if b == bucket and key.startswith(prefix)]
 
 
 def _memory_storage():

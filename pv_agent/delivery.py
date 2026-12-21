@@ -27,6 +27,7 @@ from pv_topology.topology.revisions import (
 from pv_topology.workflow.units import view_matches_unit
 from pv_topology.workspace.store import station_inputs
 
+from . import confirmations
 from . import coverage as string_count_coverage
 from .settings import AgentSettings
 from .verified_delivery import VerifiedRegionCache
@@ -1322,8 +1323,18 @@ def recover_delivery(
         "rules": DELIVERY_RULES_VERSION,
     }
     try:
+        if "model_confirmation_record" in delivery.provenance:
+            document = confirmations.load_document(store, task_id)
+            ledger = store.read_artifact(task_id, "units")
+            provenance["model_confirmation"] = confirmations.validate_document(
+                document, ledger, {unit["unit_id"] for unit in ledger["units"]}
+            )
+            provenance["model_relation_confirmation"] = confirmations.validate_relation_coverage(
+                document, store.read_artifact(task_id, "topology")
+            )
+            provenance["model_confirmation_record"] = document
         review = inspect_delivery(store, task_id, expected, delivery.decision, provenance)
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError, KeyError) as exc:
         return None, [{"type": "validation_error", "detail": str(exc)[:1000]}]
     if review.delivery is not None:
         if (review.delivery.version != delivery.version

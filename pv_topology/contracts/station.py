@@ -7,6 +7,7 @@ from .devices import build_devices, entity, number
 from .drawing import Drawing, assessment, uid
 from .integrity import validate_references
 from .snapshot import StationSnapshot, series_edges
+from .station_job import booklet_inputs
 
 
 REVIEW_TYPES = {
@@ -340,6 +341,9 @@ def _counts(data, inputs, drawing, station, strings, modules, issues, claims, pr
 
 
 def compile_station(job_id, data, inputs, *, preview) -> StationSnapshot:
+    if "station_job" in inputs:
+        booklet, = inputs["station_job"]["booklets"]
+        inputs = booklet_inputs(inputs, booklet, expected=inputs["expected"])
     if not preview:
         if data["input_hashes"] != {
             Path(k).stem: v["sha256"] for k, v in inputs["files"].items()
@@ -426,6 +430,9 @@ def compile_station(job_id, data, inputs, *, preview) -> StationSnapshot:
         units=list(drawing.units.values()),
         evidence=list(drawing.evidence.values()),
     )
+    if preview and "booklet_id" in inputs:
+        for row in (*evidence["sources"], *evidence["units"]):
+            row["booklet_id"] = inputs["booklet_id"]
     model_confirmation = data.get("provenance", {}).get("model_confirmation_record")
     if isinstance(model_confirmation, dict):
         evidence["model_confirmation"] = model_confirmation

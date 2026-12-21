@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import json
 import mimetypes
@@ -225,6 +226,7 @@ def _job_view(job: Mapping[str, Any]) -> dict[str, Any]:
         "preview_first_available_at": first_available_at,
         "preview_first_version": first_version,
         "preview_version": index["version"] if index else None,
+        "preview_booklet_id": index.get("booklet_id") if index else None,
         "progress": {
             "total_units": coverage.get("total_units", progress.get("total_units", 0)),
             "classified_units": coverage.get("classified_units", progress.get("classified_units", 0)),
@@ -234,7 +236,7 @@ def _job_view(job: Mapping[str, Any]) -> dict[str, Any]:
             "completed_booklets": completed_booklets,
             "failed_booklets": failed_booklets,
             "current_booklet": progress.get("booklet_id"),
-            "station_phase": progress.get("phase"),
+            "station_phase": progress.get("station_phase", progress.get("phase")),
             "booklets": booklet_progress,
         },
     }
@@ -422,14 +424,30 @@ def create_app(
     enqueue: Callable[[str], Any] | None = None,
     api_tokens: Mapping[str, Any] | None = None,
 ) -> FastAPI:
-    app = FastAPI(title="PV String Topology Service", version="0.1.0")
-    app.state.services = _Services(
+    services = _Services(
         settings=settings,
         api_tokens=api_tokens,
         repository=repository,
         storage=storage,
         enqueue=enqueue,
     )
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        try:
+            yield
+        finally:
+            try:
+                if storage is None and services.storage is not None:
+                    owned_storage, services.storage = services.storage, None
+                    await run_in_threadpool(owned_storage.close)
+            finally:
+                if repository is None and services.repository is not None:
+                    owned_repository, services.repository = services.repository, None
+                    await run_in_threadpool(owned_repository.close)
+
+    app = FastAPI(title="PV String Topology Service", version="0.1.0", lifespan=lifespan)
+    app.state.services = services
 
     @app.post("/jobs", status_code=status.HTTP_202_ACCEPTED)
     async def create_job(

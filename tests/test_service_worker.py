@@ -107,6 +107,8 @@ class FakeRepository:
     def cancel(self, job_id, owner):
         if self.job is not None and self.job.get("owner") == owner:
             self.job["status"] = "cancelled"
+            if self.job.get("attempt"):
+                self.job["progress"]["cleanup_pending"] = True
             self.job["attempt"] = None
 
     def progress(self, job_id, attempt, status, data):
@@ -194,6 +196,9 @@ class FakeStorage:
 
     def cleanup_delivery(self, job_id, index):
         assert self.repository.get(job_id)["index"] == index
+
+    def cleanup_unpublished(self, job_id, preview):
+        assert self.repository.get(job_id)["index"] is None
 
     def checkpointer(self):
         self.events.append("checkpointer")
@@ -372,7 +377,7 @@ def test_incomplete_review_saves_work_without_publishing(tmp_path):
     assert repository.job["index"] is None
     assert not storage.publish_calls
     assert repository.finish_calls[-1][1] == "incomplete"
-    assert repository.finish_calls[-1][2] == {"problems": problems}
+    assert repository.finish_calls[-1][2] == {"problems": problems, "cleanup_pending": True}
     assert repository.finish_calls[-1][3] is None
     assert storage.save_calls
     assert storage.closed == 1
@@ -420,7 +425,7 @@ def test_terminal_progress_preserves_compact_fields_for_valid_preview(tmp_path, 
     else:
         assert final["preview"]["available"] is True
         assert {key: final[key] for key in compact} == compact
-        assert repository.finish_calls[-1][2] == final
+        assert repository.finish_calls[-1][2] == {**final, "cleanup_pending": True}
     if outcome == "timeout":
         assert any(item.get("type") == "task_timeout" for item in final["problems"])
 
@@ -961,7 +966,7 @@ def test_final_storage_factory_failure_marks_claimed_job_failed(tmp_path):
     assert "password=***" in result["error"]
     assert repository.job["status"] == "failed"
     assert repository.finish_calls[-1][0] == repository.claim_attempts[-1]
-    assert repository.finish_calls[-1][1:] == ("failed", {"error": result["error"]}, None)
+    assert repository.finish_calls[-1][1:] == ("failed", {"error": result["error"], "cleanup_pending": True}, None)
     assert worker.lock_key(job_id) not in redis_client.values
     assert redis_client.closed
 

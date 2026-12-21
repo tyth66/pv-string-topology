@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 import hashlib
 import io
 import json
@@ -34,6 +35,8 @@ from pymongo.errors import (
 from urllib3.exceptions import HTTPError as Urllib3HTTPError
 
 from pv_agent.delivery import AcceptedStation, public_delivery_data
+from pv_topology.contracts.station_job import booklet_inputs
+from pv_topology.workspace.io import link_drawing
 from pv_topology.workspace.store import bind_station
 
 if TYPE_CHECKING:
@@ -73,6 +76,19 @@ def _sha256_file(path: Path) -> tuple[str, int]:
             digest.update(block)
             size += len(block)
     return digest.hexdigest(), size
+
+
+def _file_identity(info: os.stat_result):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@dataclass
+class _WorkSnapshot:
+    job_id: str
+    root: Path
+    digests: dict[tuple[int, ...], str]
+    objects: dict[str, dict]
+    manifest_digest: str | None
 
 
 def _canonical_json(value: Any) -> bytes:
@@ -194,6 +210,8 @@ class _HashingReader:
 class Storage:
     """Persist one authorized task's inputs, workspace, checkpoints and published versions."""
 
+    _work_snapshot: _WorkSnapshot | None = None
+
     def __init__(self, settings: ServiceSettings) -> None:
         self.settings = settings
         self._lock = threading.RLock()
@@ -201,6 +219,12 @@ class Storage:
         self._bucket_ready = False
         self._saver: MongoDBSaver | None = None
         self._bucket = str(settings.minio_bucket)
+        self._minio = Minio(
+            settings.minio_endpoint,
+            access_key=settings.minio_access_key,
+            secret_key=_secret_value(settings.minio_secret_key),
+            secure=bool(settings.minio_secure),
+        )
         self._mongo = MongoClient(
             settings.mongodb_uri,
             serverSelectionTimeoutMS=5000,
@@ -209,16 +233,12 @@ class Storage:
             retryWrites=True,
             retryReads=True,
         )
-        database_name = getattr(settings, "mongodb_database", "pv_topology")
-        self._db = self._mongo[database_name]
-        self._minio = Minio(
-            settings.minio_endpoint,
-            access_key=settings.minio_access_key,
-            secret_key=_secret_value(settings.minio_secret_key),
-            secure=bool(settings.minio_secure),
-        )
-
-        self._inputs = self._db["service_inputs"]
+        try:
+            self._db = self._mongo[settings.mongodb_database]
+            self._inputs = self._db["service_inputs"]
+        except Exception:
+            self.close()
+            raise
     # -- lifecycle and indexes -------------------------------------------------
 
     def _ensure_open(self) -> None:
@@ -249,7 +269,11 @@ class Storage:
                 return
             self._closed = True
             self._saver = None
-            self._mongo.close()
+            self._work_snapshot = None
+            try:
+                self._mongo.close()
+            finally:
+                self._minio._http.clear()
 
     # -- low-level PyMongo and MinIO helpers ---------------------------------
 
@@ -434,146 +458,87 @@ class Storage:
 
     def put_inputs(self, job_id: str, files: dict[str, bytes], *, contract: dict) -> dict[str, str]:
         """Store immutable task inputs and return their SHA-256 index."""
-        self._ensure_open()
-        job_id = _validate_identifier(job_id, "job_id")
-        if not isinstance(files, Mapping) or not files:
-            raise ValueError("files must be a non-empty mapping")
-        if contract["schema_version"] != "2.0" or set(contract["filenames"]) != set(files):
-            raise ValueError("Expected a 2.0 contract covering all input files")
-        station_job = contract.get("station_job")
-        if station_job is not None:
-            from pv_topology.contracts import validate_station_job
-
-            station_job = validate_station_job(station_job, expected_job_id=job_id)
-
-        prepared: list[tuple[str, bytes, str, str]] = []
-        hashes: dict[str, str] = {}
-        for raw_name, raw_data in files.items():
-            name = _validate_input_name(raw_name)
-            if not isinstance(raw_data, (bytes, bytearray)):
-                raise TypeError("Input file contents must be bytes")
-            data = bytes(raw_data)
-            if not data:
-                raise ValueError("Input files must not be empty")
-            digest = _sha256_bytes(data)
-            key = f"jobs/{job_id}/inputs/{digest}/{name}"
-            prepared.append((name, data, digest, key))
-            hashes[name] = digest
-
-        self._prepare()
-        existing = self._find_one(self._inputs, {"_id": job_id})
-        if existing is not None:
-            existing_hashes = {
-                name: row["sha256"] for name, row in (existing.get("files") or {}).items()
-            }
-            if existing_hashes != hashes:
-                raise ValueError("Inputs for this job are already fixed to different content")
-
-        for name, data, digest, key in prepared:
-            content_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
-            self._put_bytes(key, data, digest, content_type=content_type)
-
-        document = {
-            "_id": job_id,
-            "job_id": job_id,
-            "files": {
-                name: {
-                    "sha256": digest,
-                    "size": len(data),
-                    "object_key": key,
-                    "content_type": mimetypes.guess_type(name)[0] or "application/octet-stream",
-                }
-                for name, data, digest, key in prepared
-            },
-            "sha256": _sha256_bytes(_canonical_json(hashes)),
-        }
-        for key in ("schema_version", "created_at", "project", "expected"):
-            document[key] = contract[key]
-        if station_job is not None:
-            document["station_job"] = station_job
-        for name, filename in contract["filenames"].items():
-            document["files"][name]["filename"] = filename
-        try:
-            _retry_call(lambda: self._inputs.update_one(
-                {"_id": job_id}, {"$setOnInsert": document}, upsert=True
-            ))
-        except DuplicateKeyError:
-            pass
-        stored = self._find_one(self._inputs, {"_id": job_id})
-        if stored != document:
-            raise ValueError("Inputs for this job are already fixed to different content or contract")
-        return hashes
+        return self._store_inputs(job_id, files, contract, from_paths=False)
 
     def put_input_files(self, job_id: str, files: Mapping[str, Path], *, contract: dict) -> dict[str, str]:
-        """Store immutable task inputs from local files without collecting them in memory."""
+        """Store local inputs without collecting them in memory."""
+        return self._store_inputs(job_id, files, contract, from_paths=True)
+
+    def _store_inputs(self, job_id, files, contract, *, from_paths):
         self._ensure_open()
         job_id = _validate_identifier(job_id, "job_id")
         if not isinstance(files, Mapping) or not files:
             raise ValueError("files must be a non-empty mapping")
         if contract["schema_version"] != "2.0" or set(contract["filenames"]) != set(files):
             raise ValueError("Expected a 2.0 contract covering all input files")
-        station_job = contract.get("station_job")
-        if station_job is not None:
+        document = {key: contract[key] for key in ("schema_version", "created_at", "project", "expected")}
+        if contract.get("station_job") is not None:
             from pv_topology.contracts import validate_station_job
 
-            station_job = validate_station_job(station_job, expected_job_id=job_id)
-
-        prepared: list[tuple[str, Path, str, int, str]] = []
-        hashes: dict[str, str] = {}
-        for raw_name, raw_path in files.items():
-            name = _validate_input_name(raw_name)
-            path = Path(raw_path)
-            if not path.is_file():
-                raise FileNotFoundError(f"Input file is missing: {path}")
-            digest, size = _sha256_file(path)
-            if size == 0:
-                raise ValueError("Input files must not be empty")
-            key = f"jobs/{job_id}/inputs/{digest}/{name}"
-            prepared.append((name, path, digest, size, key))
-            hashes[name] = digest
-
-        self._prepare()
-        existing = self._find_one(self._inputs, {"_id": job_id})
-        if existing is not None:
-            existing_hashes = {
-                name: row["sha256"] for name, row in (existing.get("files") or {}).items()
+            station = validate_station_job(contract["station_job"], expected_job_id=job_id)
+            registered = {
+                name for booklet in station["booklets"] for name in (booklet["source"], *booklet["references"])
             }
-            if existing_hashes != hashes:
-                raise ValueError("Inputs for this job are already fixed to different content")
+            if registered != set(files):
+                raise ValueError("Station job files do not match stored task inputs")
+            document["station_job"] = station
 
-        for name, path, digest, size, key in prepared:
-            content_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
-            self._put_file(key, path, digest, size, content_type=content_type)
+        rows = {}
+        for name, value in files.items():
+            _validate_input_name(name)
+            if from_paths:
+                digest, size = _sha256_file(Path(value))
+            else:
+                if not isinstance(value, (bytes, bytearray)):
+                    raise TypeError("Input file contents must be bytes")
+                digest, size = _sha256_bytes(value), len(value)
+            if not size:
+                raise ValueError("Input files must not be empty")
+            rows[name] = {
+                "sha256": digest,
+                "size": size,
+                "object_key": f"jobs/{job_id}/inputs/{digest}/{name}",
+                "content_type": mimetypes.guess_type(name)[0] or "application/octet-stream",
+                "filename": contract["filenames"][name],
+            }
+        hashes = {name: row["sha256"] for name, row in rows.items()}
+        document.update(_id=job_id, job_id=job_id, files=rows, sha256=_sha256_bytes(_canonical_json(hashes)))
+        self._prepare()
 
-        document = {
-            "_id": job_id,
-            "job_id": job_id,
-            "files": {
-                name: {
-                    "sha256": digest,
-                    "size": size,
-                    "object_key": key,
-                    "content_type": mimetypes.guess_type(name)[0] or "application/octet-stream",
-                }
-                for name, _path, digest, size, key in prepared
-            },
-            "sha256": _sha256_bytes(_canonical_json(hashes)),
-        }
-        for key in ("schema_version", "created_at", "project", "expected"):
-            document[key] = contract[key]
-        if station_job is not None:
-            document["station_job"] = station_job
-        for name, filename in contract["filenames"].items():
-            document["files"][name]["filename"] = filename
+        # Claim the complete key set before uploading. Only this writer may roll it back.
+        identity = {"_id": job_id}
+        reservation = {**identity, "upload_id": uuid4().hex}
         try:
             _retry_call(lambda: self._inputs.update_one(
-                {"_id": job_id}, {"$setOnInsert": document}, upsert=True
+                identity, {"$setOnInsert": {**document, **reservation}}, upsert=True
             ))
         except DuplicateKeyError:
             pass
-        stored = self._find_one(self._inputs, {"_id": job_id})
-        if stored != document:
+        stored = self._find_one(self._inputs, identity)
+        owned = stored == {**document, **reservation}
+        if not owned and stored != document:
             raise ValueError("Inputs for this job are already fixed to different content or contract")
+        try:
+            for name, row in rows.items():
+                key = row["object_key"]
+                if from_paths:
+                    self._put_file(key, Path(files[name]), row["sha256"], row["size"], content_type=row["content_type"])
+                else:
+                    self._put_bytes(key, bytes(files[name]), row["sha256"], content_type=row["content_type"])
+            if owned:
+                _retry_call(lambda: self._inputs.update_one(reservation, {"$unset": {"upload_id": ""}}))
+                if self._find_one(self._inputs, identity) != document:
+                    raise StorageIntegrityError("Input registration was interrupted")
+        except Exception:
+            if owned:
+                current = self._find_one(self._inputs, identity)
+                if current == document:
+                    return hashes
+                if current == stored:
+                    for row in rows.values():
+                        self._delete_object(row["object_key"])
+                    _retry_call(lambda: self._inputs.delete_one(reservation))
+            raise
         return hashes
 
     def delete_inputs(self, job_id: str) -> None:
@@ -591,7 +556,7 @@ class Storage:
 
     def _read_inputs(self, job_id: str) -> dict[str, Any]:
         stored = self._find_one(self._inputs, {"_id": job_id})
-        if stored is None:
+        if stored is None or "upload_id" in stored:
             raise FileNotFoundError("Task inputs are not stored")
         if stored.get("schema_version") != "2.0":
             raise StorageIntegrityError("Unsupported input contract")
@@ -619,19 +584,31 @@ class Storage:
             raise ValueError(f"Workspace artifact must be a JSON object: {relative}")
         return dict(parsed)
 
-    def _capture_preview(self, job_id, root, snapshot_files, task_id, inputs):
+    def _capture_preview(self, job_id, root, snapshot_files, task_id, inputs, booklet_id):
         from pv_topology.contracts import ARTIFACT_PATHS
 
+        prefix = ""
+        if booklet_id is not None:
+            booklets = inputs["station_job"]["booklets"]
+            booklet = next((row for row in booklets if row["booklet_id"] == booklet_id), None)
+            if booklet is None:
+                raise ValueError("Preview belongs to an unknown booklet")
+            prefix = f"booklets/{_validate_input_name(booklet_id)}/"
+            inputs = booklet_inputs(inputs, booklet)
+            inputs["booklet_id"] = booklet_id
         data = {}
         for role in ("result", "topology", "issues", "manifest", "task", "units", "settings"):
             path = "settings.json" if role == "settings" else ARTIFACT_PATHS[role]
-            data[role] = self._snapshot_json(root, snapshot_files, f"runs/{task_id}/{path}")
+            data[role] = self._snapshot_json(root, snapshot_files, f"{prefix}runs/{task_id}/{path}")
         if data["result"]["task_id"] != task_id:
             raise ValueError("Preview result belongs to a different task")
         data["scope"] = data.pop("units")
         task = data.pop("task")
-        public = public_delivery_data(data, task=task, root=root)
-        return self._save_bundle(job_id, public, inputs, preview=True)
+        public = public_delivery_data(data, task=task, root=root / prefix)
+        index = self._save_bundle(job_id, public, inputs, preview=True)
+        if booklet_id is not None:
+            index["booklet_id"] = booklet_id
+        return index
 
     def save_work(
         self,
@@ -639,6 +616,7 @@ class Storage:
         root: Path,
         *,
         preview_task_id: str | None = None,
+        preview_booklet_id: str | None = None,
         recovery_writer: Callable[[str], None],
     ) -> dict[str, Any] | None:
         """Snapshot a task-exclusive working directory and its structured JSON artifacts."""
@@ -654,6 +632,18 @@ class Storage:
             raise ValueError("Workspace root must be a directory")
         self._prepare()
 
+        previous = self._work_snapshot
+        if previous is None or previous.job_id != job_id or previous.root != resolved:
+            previous = _WorkSnapshot(job_id, resolved, {}, {}, None)
+        input_document = self._read_inputs(job_id)
+        immutable = set(input_document["files"])
+        for booklet in input_document.get("station_job", {}).get("booklets", []):
+            immutable.update(
+                f"booklets/{booklet['booklet_id']}/{name}"
+                for name in (booklet["source"], *booklet["references"])
+            )
+            immutable.add(f"station-review/{booklet['source']}")
+        digests = {}
         directories: list[str] = []
         snapshot_files: dict[str, dict[str, Any]] = {}
         for directory, names, filenames in os.walk(resolved, topdown=True, followlinks=False):
@@ -662,7 +652,7 @@ class Storage:
                 path = current / name
                 if path.is_symlink():
                     raise ValueError("Workspace must not contain symbolic links")
-            if current.parent == resolved / "runs" and "first_measurement" in names:
+            if current.parent.name == "runs" and "first_measurement" in names:
                 names.remove("first_measurement")
             if ".artifacts" in names:
                 names.remove(".artifacts")
@@ -681,54 +671,59 @@ class Storage:
                         and parts[-1].startswith("prepared-cache-")
                         and parts[-1].endswith(".json")):
                     continue
-                digest, size = _sha256_file(path)
-                snapshot_files[relative] = {"sha256": digest, "size": size}
+                identity = _file_identity(stats)
+                digest = (
+                    digests.get(identity)
+                    or (previous.digests.get(identity) if relative in immutable else None)
+                )
+                if digest is None:
+                    digest, _ = _sha256_file(path)
+                    if _file_identity(path.lstat()) != identity:
+                        raise RuntimeError(f"Workspace file changed while it was saved: {relative}")
+                digests[identity] = digest
+                snapshot_files[relative] = {"sha256": digest, "size": stats.st_size}
             if current != resolved:
                 directories.append(current.relative_to(resolved).as_posix())
 
-        input_document = self._read_inputs(job_id)
         input_binding = {name: row["sha256"] for name, row in input_document["files"].items()}
         for name, digest in input_binding.items():
             if snapshot_files.get(name, {}).get("sha256") != digest:
                 raise ValueError("Workspace inputs are missing or differ from the stored inputs")
 
-        uploaded_digests: dict[str, dict[str, Any]] = {}
-        for relative, row in sorted(snapshot_files.items()):
-            if row["sha256"] in uploaded_digests:
-                continue
-            path = resolved.joinpath(*PurePosixPath(relative).parts)
-            key = f"jobs/{job_id}/work/objects/{row['sha256']}"
-            content_type = mimetypes.guess_type(relative)[0] or "application/octet-stream"
-            self._put_file(key, path, row["sha256"], row["size"], content_type=content_type)
-            uploaded_digests[row["sha256"]] = {
-                "object_key": key,
-                "size": row["size"],
-                "content_type": content_type,
-            }
-
-        files = {
-            relative: {
-                "sha256": row["sha256"],
-                "size": row["size"],
-                **uploaded_digests[row["sha256"]],
-            }
-            for relative, row in sorted(snapshot_files.items())
-        }
+        objects = {}
+        for name, row in input_document["files"].items():
+            snapshot_files[name].update(object_key=row["object_key"], content_type=row["content_type"])
+            objects[row["sha256"]] = snapshot_files[name]
+        for relative, row in snapshot_files.items():
+            digest = row["sha256"]
+            known = objects.get(digest) or previous.objects.get(digest)
+            if known is None:
+                key = f"jobs/{job_id}/work/objects/{digest}"
+                content_type = mimetypes.guess_type(relative)[0] or "application/octet-stream"
+                self._put_file(key, resolved / relative, digest, row["size"], content_type=content_type)
+                row.update(object_key=key, content_type=content_type)
+            elif relative not in input_binding:
+                row.update(object_key=known["object_key"], content_type=known["content_type"])
+            objects[digest] = row
         manifest = {
             "job_id": job_id,
             "root": str(resolved),
             "directories": sorted(directories),
-            "files": files,
+            "files": snapshot_files,
             "inputs": input_binding,
         }
         raw = _canonical_json(manifest)
         digest = _sha256_bytes(raw)
         key = f"jobs/{job_id}/work/manifests/{digest}.json"
-        self._put_bytes(key, raw, digest, content_type="application/json")
-        self._get_bytes(key, digest, len(raw))
+        if previous.manifest_digest != digest:
+            self._put_bytes(key, raw, digest, content_type="application/json")
+            self._get_bytes(key, digest, len(raw))
         recovery_writer(digest)
+        self._work_snapshot = _WorkSnapshot(job_id, resolved, digests, objects, digest)
         if preview_task_id is not None:
-            return self._capture_preview(job_id, resolved, snapshot_files, preview_task_id, input_document)
+            return self._capture_preview(
+                job_id, resolved, snapshot_files, preview_task_id, input_document, preview_booklet_id
+            )
         return None
 
     @staticmethod
@@ -792,7 +787,13 @@ class Storage:
                 "sha256": row["sha256"],
                 "size": int(row["size"]),
                 "object_key": row["object_key"],
+                "content_type": row["content_type"],
             }
+        drawings = {}
+        for booklet in input_document.get("station_job", {}).get("booklets", []):
+            for name in (booklet["source"], *booklet["references"]):
+                drawings[f"booklets/{booklet['booklet_id']}/{name}"] = name
+            drawings[f"station-review/{booklet['source']}"] = booklet["source"]
         directories: set[str] = set()
         if work is not None:
             for directory in work.get("directories") or []:
@@ -804,27 +805,44 @@ class Storage:
                     "sha256": row["sha256"],
                     "size": int(row["size"]),
                     "object_key": row["object_key"],
+                    "content_type": row["content_type"],
                 }
-                existing = files.get(normalized)
-                if existing is not None and existing["sha256"] != item["sha256"]:
-                    raise StorageIntegrityError("Workspace file conflicts with a task input")
-                files[normalized] = item
+                original = drawings.get(normalized, normalized)
+                if original in stored_inputs:
+                    if files[original]["sha256"] != item["sha256"] or files[original]["size"] != item["size"]:
+                        raise StorageIntegrityError("Workspace file conflicts with a task input")
+                    files[normalized] = files[original]
+                else:
+                    files[normalized] = item
 
         target.parent.mkdir(parents=True, exist_ok=True)
         staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.restore-", dir=target.parent))
         try:
             for directory in sorted(directories):
                 staging.joinpath(*PurePosixPath(directory).parts).mkdir(parents=True, exist_ok=True)
-            for relative, row in sorted(files.items()):
-                destination = staging.joinpath(*PurePosixPath(relative).parts)
-                self._download_to(row["object_key"], row["sha256"], row["size"], destination)
-            for name, expected in requested_inputs.items():
-                actual, _ = _sha256_file(staging / name)
-                if actual != expected:
-                    raise StorageIntegrityError("Restored input failed its digest check")
+            downloaded = {}
+            for relative, row in files.items():
+                destination = staging / relative
+                source = downloaded.get((row["sha256"], row["size"]))
+                if relative in drawings:
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    link_drawing(staging / drawings[relative], destination)
+                elif source is not None and relative not in stored_inputs:
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(source, destination)
+                else:
+                    self._download_to(row["object_key"], row["sha256"], row["size"], destination)
+                    downloaded[row["sha256"], row["size"]] = destination
             bind_station(staging, job_id, input_document)
+            identities = {
+                _file_identity((staging / relative).lstat()): row["sha256"]
+                for relative, row in files.items() if relative != ".station-inputs.json"
+            }
             self._replace_directory(staging, target)
             staging = None
+            self._work_snapshot = _WorkSnapshot(
+                job_id, target, identities, {row["sha256"]: row for row in files.values()}, digest
+            )
         finally:
             if staging is not None:
                 shutil.rmtree(staging, ignore_errors=True)
@@ -923,6 +941,8 @@ class Storage:
         bundle, snapshot = self._read_bundle(job_id, index, preview)
         if preview:
             bundle.update(preview=True, version=index["version"], status=snapshot.report["status"])
+            if "booklet_id" in index:
+                bundle["booklet_id"] = index["booklet_id"]
         return _canonical_json(bundle)
 
     def _bundle_page(self, job_id, index, preview, page, page_size):
@@ -931,16 +951,32 @@ class Storage:
             page_size = max(1, index["total"]) if preview and page is None else 50
         return {"schema_version": "2.0", "job_id": job_id, "version": index["version"],
                 "preview": preview, "status": snapshot.report["status"],
+                **({"booklet_id": index["booklet_id"]} if "booklet_id" in index else {}),
                 **snapshot.strings(1 if page is None else page, page_size)}
 
     def cleanup_delivery(self, job_id, index):
         self._read_bundle(job_id, index, False)
-        for scope in ("work", "previews"):
+        self._cleanup_work(job_id, published=index)
+
+    def cleanup_unpublished(self, job_id, preview):
+        self._prepare()
+        self._cleanup_work(job_id, preview=preview)
+
+    def _cleanup_work(self, job_id, *, published=None, preview=None):
+        job_id = _validate_identifier(job_id, "job_id")
+        self._work_snapshot = None
+        for scope, retained in (("work", None), ("previews", preview), ("published", published)):
             prefix = f"jobs/{job_id}/{scope}/"
+            keep = prefix + _validate_identifier(retained["version"], "version") + "/" if retained else None
             for item in self._minio.list_objects(self._bucket, prefix=prefix, recursive=True):
-                self._delete_object(item.object_name)
+                if keep is None or not item.object_name.startswith(keep):
+                    self._delete_object(item.object_name)
+        inputs = self._find_one(self._inputs, {"_id": job_id}) or {}
+        booklets = inputs.get("station_job", {}).get("booklets", [])
+        threads = [job_id, f"{job_id}:station-review"]
+        threads.extend(f"{job_id}:{booklet['booklet_id']}" for booklet in booklets)
         for name in ("checkpoints", "checkpoint_writes"):
-            self._db[name].delete_many({"thread_id": job_id})
+            self._db[name].delete_many({"thread_id": {"$in": threads}})
 
     def publish(self, job_id: str, delivery: AcceptedStation) -> dict:
         self._prepare()

@@ -48,13 +48,23 @@ class StationSnapshot:
     @cached_property
     def _index(self):
         relations = self.topology["relations"]
+        strings = {s["uid"]: s for s in self.topology["strings"]}
         return {
             "modules": {m["uid"]: m for m in self.topology["modules"]},
             "series": {r["string_uid"]: r for r in relations["series"]},
             "links": {r["string_uid"]: r for r in relations["string_connections"]},
             "evidence": {e["uid"]: e for e in self.evidence["evidence"]},
-            "strings": {s["uid"]: s for s in self.topology["strings"]},
+            "strings": strings,
+            "string_order": sorted(strings),
         }
+
+    @cached_property
+    def _issues_by_ref(self):
+        result = {}
+        for index, issue in enumerate(self.issues["issues"]):
+            for target in dict.fromkeys((issue["target_uid"], *issue["related_uids"])):
+                result.setdefault(target, []).append(index)
+        return result
 
     def strings(self, page, size, *, string_uid=None):
         strings = self._index["strings"]
@@ -69,7 +79,7 @@ class StationSnapshot:
         if offset and offset >= total:
             raise ValueError("Invalid station page")
         return {"total": total, "page": page, "page_size": size,
-                "items": [self._string_item(key) for key in sorted(strings)[offset:offset + size]]}
+                "items": [self._string_item(key) for key in self._index["string_order"][offset:offset + size]]}
 
     def _string_item(self, key):
         path = self._index["series"][key]
@@ -79,11 +89,10 @@ class StationSnapshot:
         related = {key, path["uid"], *path["module_uids"], *(t["target_uid"] for t in targets)}
         if link:
             related.add(link["uid"])
-        issues = [
-            i
-            for i in self.issues["issues"]
-            if i["target_uid"] in related or related.intersection(i["related_uids"])
-        ]
+        issue_indexes = {
+            index for ref in related for index in self._issues_by_ref.get(ref, ())
+        }
+        issues = [self.issues["issues"][index] for index in sorted(issue_indexes)]
         string = self._index["strings"][key]
         refs = {
             e

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from copy import deepcopy
+from pathlib import Path
 
 
 SCHEMA_VERSION = 1
@@ -83,6 +84,22 @@ def build_station_job(job_id, project, expected, booklets):
         "booklets": deepcopy(booklets),
     }
     return validate_station_job(document)
+
+
+def booklet_inputs(inputs, booklet, *, expected=None):
+    """Bind the booklet's logical roles to its registered station objects."""
+    files = {}
+    for index, name in enumerate((booklet["source"], *booklet["references"])):
+        role = "main" if index == 0 else f"ref{index}"
+        if name not in inputs["files"]:
+            raise ValueError(f"Booklet input is not registered: {name}")
+        files[role + Path(name).suffix.lower()] = {"filename": name, **inputs["files"][name]}
+    return {
+        "project": inputs.get("project"),
+        "expected": expected,
+        "created_at": inputs["created_at"],
+        "files": files,
+    }
 
 
 def legacy_station_job(job_id, project, expected, source, references):

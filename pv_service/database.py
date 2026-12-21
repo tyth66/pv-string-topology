@@ -141,7 +141,14 @@ class Repository:
         self.database_url = str(settings.database_url)
         self.engine = _make_engine(self.database_url)
         self._sqlite_lock = threading.RLock() if self.database_url.startswith("sqlite") else None
-        _initialize_schema(self.engine)
+        try:
+            _initialize_schema(self.engine)
+        except Exception:
+            self.engine.dispose()
+            raise
+
+    def close(self) -> None:
+        self.engine.dispose()
 
     @contextmanager
     def _guard(self) -> Iterator[None]:
@@ -236,9 +243,15 @@ class Repository:
                 result = session.execute(
                     update(Job)
                     .where(Job.id == job_id, Job.owner == owner, Job.status.not_in(TERMINAL_STATUSES))
-                    .values(status="cancelled", result_index=None, attempt=None, updated_at=_utcnow())
+                    .values(status="cancelled", result_index=None, updated_at=_utcnow())
                 )
-                return bool(result.rowcount)
+                if not result.rowcount:
+                    return False
+                job = session.get(Job, job_id)
+                if job.attempt is not None:
+                    job.progress = {**job.progress, "cleanup_pending": True}
+                    job.attempt = None
+                return True
 
     def claim(self, job_id: str, attempt: str) -> dict[str, Any] | None:
         if not attempt:
@@ -330,14 +343,17 @@ class Repository:
                 )
                 return bool(result.rowcount)
 
-    def cleanup_complete(self, job_id: str, version: str) -> None:
+    def cleanup_complete(self, job_id: str, version: str | None) -> None:
         with self._guard(), Session(self.engine) as session, session.begin():
             job = session.get(Job, job_id, with_for_update=True)
-            if job and job.result_index and job.result_index["version"] == version:
-                job.progress = {**job.progress, "cleanup_pending": False}
-                point = session.get(RecoveryPoint, job_id)
-                if point:
-                    session.delete(point)
+            if not job or job.status not in TERMINAL_STATUSES or not job.progress.get("cleanup_pending"):
+                return
+            if (job.result_index or {}).get("version") != version:
+                return
+            job.progress = {**job.progress, "cleanup_pending": False}
+            point = session.get(RecoveryPoint, job_id)
+            if point:
+                session.delete(point)
 
     def finish(
         self,
