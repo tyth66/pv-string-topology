@@ -152,9 +152,13 @@ def _union_find(values):
     return parent, find, union
 
 
-def _decision_map(graph, registrations):
+def _decision_map(graph, registrations, additional_evidence_ids=()):
     by_id = {row["uid"]: row for row in registrations}
-    evidence_ids = {evidence for candidate in graph["candidates"] for evidence in candidate["evidence_uids"]}
+    evidence_ids = {
+        evidence
+        for candidate in graph["candidates"]
+        for evidence in candidate["evidence_uids"]
+    } | set(additional_evidence_ids)
     decisions = []
     for candidate in graph["candidates"]:
         registration = by_id.get(candidate["uid"])
@@ -184,9 +188,15 @@ def _decision_map(graph, registrations):
     return decisions
 
 
-def build_station_entity_registry(station_id, localized_booklets, registrations=()):
+def build_station_entity_registry(
+    station_id,
+    localized_booklets,
+    registrations=(),
+    *,
+    additional_evidence_ids=(),
+):
     graph = build_entity_candidate_graph(station_id, localized_booklets)
-    decisions = _decision_map(graph, registrations)
+    decisions = _decision_map(graph, registrations, additional_evidence_ids)
     nodes = {row["uid"]: row for row in graph["nodes"]}
     parent, find, union = _union_find(nodes)
     candidates = {row["uid"]: row for row in graph["candidates"]}
@@ -240,21 +250,29 @@ def build_station_entity_registry(station_id, localized_booklets, registrations=
     }
 
 
-def validate_station_entity_registry(document):
+def validate_station_entity_registry(document, *, evidence_ids=None):
     required = {"schema_version", "entities", "source_to_station_uid", "candidate_graph", "decisions", "unresolved_decisions"}
     if not isinstance(document, Mapping) or set(document) != required:
         raise ValueError("station entity registry has an invalid shape")
     if document["schema_version"] != 1:
         raise ValueError("unsupported station entity registry schema")
-    graph = validate_entity_candidate_graph(document["candidate_graph"])
+    graph = validate_entity_candidate_graph(document["candidate_graph"], evidence_ids=evidence_ids)
     candidate_ids = {row["uid"] for row in graph["candidates"]}
-    decisions = [validate_match_decision(row, candidate_ids=candidate_ids) for row in document["decisions"]]
+    decisions = [validate_match_decision(
+        row,
+        candidate_ids=candidate_ids,
+        evidence_ids=evidence_ids,
+    ) for row in document["decisions"]]
     if len({row["candidate_id"] for row in decisions}) != len(decisions):
         raise ValueError("station entity registry has repeated decisions")
     mappings = document["source_to_station_uid"]
     if not isinstance(mappings, Mapping) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in mappings.items()):
         raise ValueError("station entity registry has invalid source mappings")
-    unresolved = [validate_match_decision(row, candidate_ids=candidate_ids) for row in document["unresolved_decisions"]]
+    unresolved = [validate_match_decision(
+        row,
+        candidate_ids=candidate_ids,
+        evidence_ids=evidence_ids,
+    ) for row in document["unresolved_decisions"]]
     if unresolved != [row for row in decisions if row["status"] == "unresolved"]:
         raise ValueError("station entity registry unresolved decisions are inconsistent")
     return {

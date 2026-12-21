@@ -254,7 +254,12 @@ def merge_station_snapshots(
                 "evidence_uids": registration["evidence_uids"],
             })
 
-    registry = build_station_entity_registry(station_id, localized_booklets, all_registrations)
+    registry = build_station_entity_registry(
+        station_id,
+        localized_booklets,
+        all_registrations,
+        additional_evidence_ids=known_evidence,
+    )
     topology["entity_candidate_graph"] = deepcopy(registry["candidate_graph"])
     topology["station_entity_registry"] = deepcopy(registry)
     topology, source_to_station_uid, registry_conflicts, relation_uid_mapping = apply_station_entity_registry(

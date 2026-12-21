@@ -216,3 +216,33 @@ def test_station_merge_compiles_confirmed_entities_into_one_topology_object():
     assert len(accepted.topology["relations"]["series"]) == 1
     assert len(accepted.topology["relations"]["string_connections"]) == 1
     assert accepted.topology["relations"]["series"][0]["ordered_module_uids"]
+
+
+def test_station_merge_accepts_new_station_review_evidence_for_entity_decisions():
+    booklets = [
+        ("dc", _mergeable_snapshot("dc")),
+        ("access", _mergeable_snapshot("access")),
+    ]
+    pending = merge_station_snapshots("job-1", "site", booklets)
+    station_evidence = deepcopy(pending.evidence["evidence"][0])
+    station_evidence["uid"] = "ev-station-registration-confirmation"
+    registrations = [{
+        **row,
+        "judgment": "matched",
+        "status": "confirmed",
+        "evidence_class": "direct",
+        "basis": {"title": [station_evidence["uid"]], "number": [], "geometry": []},
+        "evidence_uids": [station_evidence["uid"]],
+        "reason": "站级复核原图中的编号一致。",
+    } for row in pending.topology["cross_file_registrations"]]
+
+    accepted = merge_station_snapshots(
+        "job-1",
+        "site",
+        booklets,
+        registrations=registrations,
+        registration_evidence=[station_evidence],
+    )
+
+    assert not accepted.topology["station_entity_registry"]["unresolved_decisions"]
+    assert all(row["status"] == "confirmed" for row in accepted.topology["station_entity_registry"]["decisions"])

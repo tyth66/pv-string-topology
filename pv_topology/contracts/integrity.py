@@ -58,7 +58,7 @@ def validate_references(bodies):
     registry = topology.get("station_entity_registry")
     source_origins = {}
     if registry is not None:
-        validated_registry = validate_station_entity_registry(registry)
+        validated_registry = validate_station_entity_registry(registry, evidence_ids=evidence_ids)
         graph = validate_entity_candidate_graph(
             validated_registry["candidate_graph"],
             booklet_ids=booklet_ids if booklet_rows else None,
