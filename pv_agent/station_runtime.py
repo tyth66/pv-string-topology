@@ -214,9 +214,12 @@ async def _review_station_registrations(
         gateway = Gateway(review_root, client, settings, None, progress)
         await gateway.bind(first["source"], references)
         expected_ids = _registration_targets(snapshot)
+        pending_registration_ids = set(expected_ids)
 
         if station_confirmations.record_path(review_root).is_file():
+            document_record = None
             try:
+                document_record = station_confirmations._load_document(review_root)
                 document_record, summary = station_confirmations.validate_complete(
                     gateway.store, review_root, gateway.task, expected_ids
                 )
@@ -236,6 +239,16 @@ async def _review_station_registrations(
                     snapshot, document_record, gateway, document["job_id"]
                 )
                 return registrations, evidence_rows, {"summary": summary, "document": document_record}
+            pending_registration_ids -= {
+                decision["registration_id"]
+                for batch in document_record["batches"]
+                for decision in batch["decisions"]
+            }
+
+        review_registrations = [
+            row for row in snapshot.topology["cross_file_registrations"]
+            if row["uid"] in pending_registration_ids
+        ]
 
         async def confirm_station_registration(
             unit_ids, source_refs, observation, decisions
@@ -269,7 +282,7 @@ async def _review_station_registrations(
             "所有 registration_id 都必须覆盖。直接证据用 confirmed/direct，高可信推断用 inferred/inferred，"
             "无法确定用 unresolved/unresolved。\n"
             "跨册关系候选如下：\n"
-            + json.dumps(snapshot.topology["cross_file_registrations"], ensure_ascii=False)
+            + json.dumps(review_registrations, ensure_ascii=False)
             + "\n站级原图单元如下：\n"
             + json.dumps(gateway.booklet["units"], ensure_ascii=False)
         )
