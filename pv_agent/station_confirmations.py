@@ -88,6 +88,7 @@ def validate_document(document, *, expected_ids=None, ledger=None):
     if not isinstance(batches, list):
         raise ValueError("station confirmation batches must be a list")
     seen = set()
+    seen_registrations = set()
     for batch in batches:
         if not isinstance(batch, dict) or set(batch) != {
             "confirmation_id", "unit_ids", "source_refs", "observation", "decisions", "model"
@@ -122,8 +123,12 @@ def validate_document(document, *, expected_ids=None, ledger=None):
             identifiers = [decision.get("registration_id") for decision in decisions]
             if len(set(identifiers)) != len(identifiers):
                 raise ValueError("station confirmation batch contains duplicate registrations")
+            repeated = seen_registrations.intersection(identifiers)
+            if repeated:
+                raise ValueError(f"station confirmation contains repeated registrations: {sorted(repeated)}")
             for decision in decisions:
                 _validate_decision(decision, set(expected_ids))
+            seen_registrations.update(identifiers)
         _text(batch["model"], "station confirmation model")
 
 
