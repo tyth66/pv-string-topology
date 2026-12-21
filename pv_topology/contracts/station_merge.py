@@ -14,6 +14,11 @@ from .registration import (
     validate_cross_file_registration,
 )
 from .snapshot import StationSnapshot
+from .station_registry import (
+    apply_station_entity_registry,
+    build_entity_candidate_graph,
+    build_station_entity_registry,
+)
 
 
 def _uid_map(value, station_id, booklet_id, result=None):
@@ -70,6 +75,11 @@ def _copy_claim(claim, snapshot, station_uid):
         result["target_uid"], snapshot.topology["station"]["uid"], station_uid
     )
     return result
+
+
+def _rewrite_compiled_reference(value, source_to_station_uid, relation_uid_mapping):
+    localized = source_to_station_uid.get(value, value)
+    return relation_uid_mapping.get(localized, localized)
 
 
 def _anchor_evidence(station_id, booklet_id, snapshot):
@@ -167,12 +177,36 @@ def merge_station_snapshots(
     known_evidence = {row["uid"] for row in evidence["evidence"]}
     explicit = [validate_cross_file_registration(row, booklet_ids=seen_booklets, evidence_ids=known_evidence)
                 for row in registrations]
+    candidate_graph = build_entity_candidate_graph(station_id, localized_booklets)
+    candidate_registrations = []
+    for candidate in candidate_graph["candidates"]:
+        candidate_registrations.append(build_cross_file_registration(
+            station_id,
+            {
+                "booklet_id": candidate["left"]["booklet_id"],
+                "unit_uid": candidate["left"]["unit_uid"],
+                "region_id": None,
+                "object_uid": candidate["left"]["object_uid"],
+            },
+            {
+                "booklet_id": candidate["right"]["booklet_id"],
+                "unit_uid": candidate["right"]["unit_uid"],
+                "region_id": None,
+                "object_uid": candidate["right"]["object_uid"],
+            },
+            judgment="uncertain",
+            status="unresolved",
+            evidence_uids=candidate["evidence_uids"],
+            reason="候选实体尚未完成站级原图确认。",
+        ))
+    registration_by_id = {row["uid"]: row for row in [*candidate_registrations, *explicit]}
+    all_registrations = list(registration_by_id.values())
     explicit_pairs = {
-        frozenset((row["left"]["booklet_id"], row["right"]["booklet_id"])) for row in explicit
+        frozenset((row["left"]["booklet_id"], row["right"]["booklet_id"])) for row in all_registrations
     }
-    topology["cross_file_registrations"].extend(explicit)
+    topology["cross_file_registrations"].extend(all_registrations)
     booklet_uids = {row["booklet_id"]: row["uid"] for row in topology["booklets"]}
-    for registration in explicit:
+    for registration in all_registrations:
         if registration["status"] != "unresolved":
             continue
         issues.append({
@@ -219,6 +253,61 @@ def merge_station_snapshots(
                 "candidate_uids": [],
                 "evidence_uids": registration["evidence_uids"],
             })
+
+    registry = build_station_entity_registry(station_id, localized_booklets, all_registrations)
+    topology["entity_candidate_graph"] = deepcopy(registry["candidate_graph"])
+    topology["station_entity_registry"] = deepcopy(registry)
+    topology, source_to_station_uid, registry_conflicts, relation_uid_mapping = apply_station_entity_registry(
+        topology, registry,
+    )
+    for issue in issues:
+        issue["target_uid"] = _rewrite_compiled_reference(
+            issue["target_uid"], source_to_station_uid, relation_uid_mapping,
+        )
+        issue["related_uids"] = [_rewrite_compiled_reference(
+            item, source_to_station_uid, relation_uid_mapping,
+        ) for item in issue["related_uids"]]
+        issue["candidate_uids"] = [_rewrite_compiled_reference(
+            item, source_to_station_uid, relation_uid_mapping,
+        ) for item in issue["candidate_uids"]]
+    for claim in claims:
+        claim["target_uid"] = _rewrite_compiled_reference(
+            claim["target_uid"], source_to_station_uid, relation_uid_mapping,
+        )
+    existing_issue_keys = {(item["target_uid"], item["field"]) for item in issues}
+    candidate_by_id = {row["uid"]: row for row in registry["candidate_graph"]["candidates"]}
+    for decision in registry["unresolved_decisions"]:
+        candidate = candidate_by_id[decision["candidate_id"]]
+        issue_key = (decision["candidate_id"], "identity_match")
+        if issue_key in existing_issue_keys:
+            continue
+        issues.append({
+            "uid": uid("issue", decision["candidate_id"], "identity_match"),
+            "type": "cross_file_entity_match_unresolved",
+            "status": "unresolved",
+            "target_uid": decision["candidate_id"],
+            "field": "identity_match",
+            "reason": decision["reason"],
+            "related_uids": [candidate["left"]["object_uid"], candidate["right"]["object_uid"]],
+            "candidate_uids": [],
+            "evidence_uids": decision["evidence_uids"],
+        })
+    for conflict in registry_conflicts:
+        relation_uid = conflict["relation_uid"]
+        issue_key = (relation_uid, conflict["field"])
+        if issue_key in existing_issue_keys:
+            continue
+        issues.append({
+            "uid": uid("issue", relation_uid, conflict["field"]),
+            "type": "cross_file_relation_conflict",
+            "status": "unresolved",
+            "target_uid": relation_uid,
+            "field": conflict["field"],
+            "reason": "跨册来源对同一拓扑关系给出了不同目标。",
+            "related_uids": [],
+            "candidate_uids": conflict["candidate_uids"],
+            "evidence_uids": conflict["evidence_uids"],
+        })
 
     report_summary = Counter()
     coverage = Counter()

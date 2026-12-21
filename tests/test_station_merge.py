@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 import pymupdf
+import pytest
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -180,6 +181,17 @@ def test_station_merge_namespaces_booklet_uids():
 
     assert first.topology["station"]["uid"] != second.topology["station"]["uid"]
     assert first.evidence["sources"][0]["uid"] != second.evidence["sources"][0]["uid"]
+
+
+def test_station_merge_rejects_cross_file_registration_with_wrong_unit_booklet():
+    from pv_topology.contracts import merge_station_snapshots
+
+    merged = merge_station_snapshots("job-1", "site", [("dc", _snapshot("dc")), ("ac", _snapshot("ac"))])
+    registration = merged.topology["cross_file_registrations"][0]
+    registration["left"]["unit_uid"] = registration["right"]["unit_uid"]
+
+    with pytest.raises(ValueError, match="unit belongs to a different booklet"):
+        validate_references(merged.bodies())
 
 
 def test_station_runtime_runs_each_booklet_and_returns_one_delivery(tmp_path: Path):

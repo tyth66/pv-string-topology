@@ -3,8 +3,10 @@
 from collections import Counter
 
 from .devices import LEVELS
+from .entity_candidates import validate_entity_candidate_graph
 from .registration import validate_cross_file_registration
 from .snapshot import series_edges
+from .station_registry import validate_station_entity_registry
 
 
 def validate_references(bodies):
@@ -53,6 +55,23 @@ def validate_references(bodies):
         require(len(booklet_ids) == len(booklet_rows) and all(booklet_ids), "Invalid booklet records")
         for row in booklet_rows:
             require(set(row["source_uids"]) <= sources, "Booklet refers to an unknown source")
+    registry = topology.get("station_entity_registry")
+    source_origins = {}
+    if registry is not None:
+        validated_registry = validate_station_entity_registry(registry)
+        graph = validate_entity_candidate_graph(
+            validated_registry["candidate_graph"],
+            booklet_ids=booklet_ids if booklet_rows else None,
+            evidence_ids=evidence_ids,
+        )
+        for node in graph["nodes"]:
+            source_origins[node["object_uid"]] = node["booklet_id"]
+        for source_uid, station_uid in validated_registry["source_to_station_uid"].items():
+            require(source_uid in source_origins, "Station registry refers to an unknown source object")
+            require(station_uid in ids, "Station registry refers to an unknown station entity")
+        for entity in validated_registry["entities"]:
+            require(entity["uid"] in ids, "Station registry entity is missing from topology")
+        ids.update(validated_registry["source_to_station_uid"])
     for registration in topology.get("cross_file_registrations", []):
         validate_cross_file_registration(
             registration,
@@ -62,8 +81,17 @@ def validate_references(bodies):
         for endpoint in (registration["left"], registration["right"]):
             if endpoint["unit_uid"] is not None:
                 require(endpoint["unit_uid"] in units, "Cross-file registration refers to an unknown unit")
+                require(
+                    units[endpoint["unit_uid"]].get("booklet_id") == endpoint["booklet_id"],
+                    "Cross-file registration unit belongs to a different booklet",
+                )
             if endpoint["object_uid"] is not None:
                 require(endpoint["object_uid"] in ids, "Cross-file registration refers to an unknown object")
+                if endpoint["object_uid"] in source_origins:
+                    require(
+                        source_origins[endpoint["object_uid"]] == endpoint["booklet_id"],
+                        "Cross-file registration object belongs to a different booklet",
+                    )
 
     def check_evidence(obj):
         refs = obj["evidence_uids"]

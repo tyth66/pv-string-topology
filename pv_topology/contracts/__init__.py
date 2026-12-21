@@ -29,6 +29,26 @@ from .registration import (
     registration_metrics,
     validate_cross_file_registration,
 )
+from .entity_candidates import (
+    build_match_decision,
+    candidate_uid,
+    match_decision_metrics,
+    validate_entity_candidate,
+    validate_entity_candidate_graph,
+    validate_entity_node,
+    validate_match_decision,
+)
+from .station_registry import (
+    build_entity_candidate_graph,
+    build_station_entity_registry,
+    collect_entity_nodes,
+    validate_station_entity_registry,
+)
+from .station_review_state import (
+    advance_station_review_state,
+    new_station_review_state,
+    validate_station_review_state,
+)
 from .station_merge import merge_station_snapshots
 
 __all__ = [
@@ -54,6 +74,20 @@ __all__ = [
     "build_cross_file_registration",
     "registration_metrics",
     "validate_cross_file_registration",
+    "build_match_decision",
+    "candidate_uid",
+    "match_decision_metrics",
+    "validate_entity_candidate",
+    "validate_entity_candidate_graph",
+    "validate_entity_node",
+    "validate_match_decision",
+    "build_entity_candidate_graph",
+    "build_station_entity_registry",
+    "collect_entity_nodes",
+    "validate_station_entity_registry",
+    "advance_station_review_state",
+    "new_station_review_state",
+    "validate_station_review_state",
     "merge_station_snapshots",
     "issue_can_defer",
     "validate_unresolved_candidates",
