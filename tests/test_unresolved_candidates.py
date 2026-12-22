@@ -5,6 +5,7 @@ import json
 from copy import deepcopy
 
 import pytest
+pytest.importorskip("pydantic_settings")
 
 pydantic = pytest.importorskip("pydantic")
 pymupdf = pytest.importorskip("pymupdf")

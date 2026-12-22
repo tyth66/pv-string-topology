@@ -3,6 +3,8 @@ from __future__ import annotations
 from copy import deepcopy
 
 import pytest
+pytest.importorskip("langchain_core")
+pytest.importorskip("pydantic_settings")
 
 from pv_topology.contracts import (
     build_cross_file_registration,

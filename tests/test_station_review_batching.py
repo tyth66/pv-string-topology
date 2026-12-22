@@ -7,6 +7,8 @@ from typing import Any
 
 import pymupdf
 import pytest
+pytest.importorskip("langchain_core")
+pytest.importorskip("pydantic_settings")
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult

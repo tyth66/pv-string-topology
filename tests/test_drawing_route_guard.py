@@ -3,6 +3,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
+pytest.importorskip("pydantic_settings")
 
 pytest.importorskip("pydantic")
 pymupdf = pytest.importorskip("pymupdf")

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
+pytest.importorskip("pv_agent.runtime")
 
 from pv_agent import rule_ablation, runtime
 

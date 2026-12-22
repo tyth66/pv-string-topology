@@ -3,6 +3,7 @@
 import json
 
 import pytest
+pytest.importorskip("pydantic_settings")
 
 pytest.importorskip("pydantic")
 pymupdf = pytest.importorskip("pymupdf")

@@ -5,6 +5,10 @@ from pathlib import Path
 import re
 
 import pytest
+pytest.importorskip("langchain_core")
+pytest.importorskip("jsonschema")
+pytest.importorskip("opentelemetry")
+pytest.importorskip("pydantic_settings")
 
 from pv_agent.gateway import AGENT_TOOLS, ARTIFACTS, ROLE_TOOLS
 

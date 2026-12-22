@@ -1,5 +1,7 @@
 """Executable state-machine checks for job, input, lease and cleanup invariants."""
 
+import pytest
+pytest.importorskip("pv_service.lab")
 from collections import deque
 import logging
 import random

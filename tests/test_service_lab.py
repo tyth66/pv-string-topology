@@ -3,6 +3,7 @@
 import json
 
 import pytest
+pytest.importorskip("pv_service.lab")
 
 from pv_service import lab
 

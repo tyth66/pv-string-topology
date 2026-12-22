@@ -6,6 +6,7 @@ import tempfile
 from uuid import uuid4
 
 import pytest
+pytest.importorskip("pv_service.lab")
 
 hypothesis = pytest.importorskip("hypothesis")
 from hypothesis import example, given, settings, strategies as st

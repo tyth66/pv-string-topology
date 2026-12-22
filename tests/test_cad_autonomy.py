@@ -2,10 +2,11 @@
 
 import asyncio
 import json
-import httpx
 
 import ezdxf
 import pytest
+
+httpx = pytest.importorskip("httpx")
 
 from pv_topology.tools.cad_access import observe_grids, verified_grids
 from pv_topology.extract.access.region import read_region_access

@@ -3,6 +3,7 @@
 from collections import Counter
 
 import pytest
+pytest.importorskip("pydantic_settings")
 
 from pv_agent.delivery import inspect_delivery
 from pv_topology import tools

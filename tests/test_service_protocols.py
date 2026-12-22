@@ -4,6 +4,7 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
+pytest.importorskip("pv_service.lab")
 
 from pv_service import api, worker
 from pv_service.protocols import CleanupRepository, CleanupStorage

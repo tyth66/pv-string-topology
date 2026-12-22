@@ -13,7 +13,7 @@
 - [自主专业能力积累、验证与演进架构](docs/光伏电气拓扑自主专业能力积累、验证与演进架构.md)（跨任务能力验证与晋级目标）
 - [专业工具操作说明](SKILL.md)
 
-依赖方向为 `pv_service → pv_agent → pv_topology`。MySQL 保存任务、恢复指针、调用预算及发布和预览索引，MongoDB 保存输入登记和 `MongoDBSaver` 检查点，Redis 负责队列、缓存和任务锁，MinIO 保存原图、工作文件和发布对象。基础 MCP 支持 Python 3.10 及以上，服务与自主智能体支持 Python 3.11 及以上。
+依赖方向为 `pv_service → pv_agent → pv_topology`。MySQL 保存任务、恢复指针、调用预算及发布和预览索引，MongoDB 保存输入登记和 `MongoDBSaver` 检查点，Redis 负责队列、缓存和任务锁，MinIO 保存原图、工作文件和发布对象。基础 MCP 验证环境为 Python 3.14，服务与自主智能体支持 Python 3.11 及以上。
 
 ## 任务调查与核验
 
@@ -499,7 +499,7 @@ PDF `access.source_ref` 可覆盖或位于区域 `bounds` 内，供整块行共�
 
 服务缺失场景可用 `pv-service-lab` 做确定性故障注入并输出任务行、对象/登记快照、文件树和事件时间线，覆盖入队回执丢失、领取耗尽、备份删除失败和孤立输入清理；状态机不变量与 Mermaid/TLC 状态图见 [任务生命周期验证](docs/verification/job-lifecycle.md)；缓存依赖、命中与裁剪闭包见 [中间产物缓存验证](docs/verification/candidate-cache.md)；高成本提示词规则对照见 [规则消融](docs/verification/rule-ablation.md)。Ruff 选中的 `S110` 与 `tests/test_source_hygiene.py` 禁止空 `except`、`ignore_errors=True` 和 `# noqa`/`type: ignore` 等抑制注释。`tests/test_agent_contract_docs.py` 校验 `SKILL.md`、`pv-booklet`、客户端默认提示和专业 MCP 工具目录与 Gateway 工具契约一致。
 
-CI 在只安装依赖、不安装项目包的条件下运行测试；真实 `Storage`/Mongo/Redis 故障闭环可用本机 S3 兼容端点验证，见 [真实后端验证](docs/verification/real-backend.md)。Python 3.10 使用 `mcp` 额外依赖，Python 3.13/3.14 使用 `service` 额外依赖；独立集成任务启动 MySQL 与 Redis 服务容器、拉取 Mongo/Redis/基础 Alpine 镜像，并在容器内从 Go/MinIO 源码构建真实 MinIO 镜像，执行真实存储/HTTP/Worker 集成测试（可用 `PV_TEST_MONGO_IMAGE`、`PV_TEST_MINIO_IMAGE`、`PV_TEST_REDIS_IMAGE` 覆盖镜像，`PV_TEST_MYSQL_URL` 与 `PV_TEST_REDIS_URL` 指向 CI 服务）。`tests/test_service_evaluation.py` 覆盖评测清单、真值冻结、预览版本竞态、服务端计时、动作摘要、费用口径和 ASGI 生命周期；预算、续行、历史压缩、模型失败归因、子图复用、字形字符、接入校准、CAD 渲染、路线冲突、批量电气修正、PDF 极性和逐串证据状态也有专项测试。中间产物多版本缓存、staging 命中不写盘、未触碰节点保留、字典顺序与 `issue_id` 稳定、稳定 `string_uid`、串级编译与校验节点、结构化修订与失效反馈、增量重算、候选比较、择优与冻结裁剪、交付可信区域复用及冷测回退，关联复核组、原图复核图集、`review_ref` 批量未决、确定性自动修复与智能体否决，以及工作区快照排除 `.artifacts` 与 `prepared-cache-*.json` 并保留胜出 `prepared.json`，由 `tests/test_workspace_artifacts.py`、`tests/test_artifact_dependencies.py`、`tests/test_artifact_flow.py`、`tests/test_string_incremental.py`、`tests/test_structured_revisions.py`、`tests/test_candidate_versions.py`、`tests/test_incremental_delivery.py`、`tests/test_region_dependency_cache.py`、`tests/test_preview_storage.py`、`tests/test_review_groups.py` 和 `tests/test_auto_repair.py` 覆盖。
+CI 在只安装依赖、不安装项目包的条件下运行测试；真实 `Storage`/Mongo/Redis 故障闭环可用本机 S3 兼容端点验证，见 [真实后端验证](docs/verification/real-backend.md)。Python 3.14 分别使用 `mcp` 与 `service` 额外依赖，Python 3.13 使用 `service` 额外依赖；独立集成任务启动 MySQL 与 Redis 服务容器、拉取 Mongo/Redis/基础 Alpine 镜像，并在容器内从 Go/MinIO 源码构建真实 MinIO 镜像，执行真实存储/HTTP/Worker 集成测试（可用 `PV_TEST_MONGO_IMAGE`、`PV_TEST_MINIO_IMAGE`、`PV_TEST_REDIS_IMAGE` 覆盖镜像，`PV_TEST_MYSQL_URL` 与 `PV_TEST_REDIS_URL` 指向 CI 服务）。`tests/test_service_evaluation.py` 覆盖评测清单、真值冻结、预览版本竞态、服务端计时、动作摘要、费用口径和 ASGI 生命周期；预算、续行、历史压缩、模型失败归因、子图复用、字形字符、接入校准、CAD 渲染、路线冲突、批量电气修正、PDF 极性和逐串证据状态也有专项测试。中间产物多版本缓存、staging 命中不写盘、未触碰节点保留、字典顺序与 `issue_id` 稳定、稳定 `string_uid`、串级编译与校验节点、结构化修订与失效反馈、增量重算、候选比较、择优与冻结裁剪、交付可信区域复用及冷测回退，关联复核组、原图复核图集、`review_ref` 批量未决、确定性自动修复与智能体否决，以及工作区快照排除 `.artifacts` 与 `prepared-cache-*.json` 并保留胜出 `prepared.json`，由 `tests/test_workspace_artifacts.py`、`tests/test_artifact_dependencies.py`、`tests/test_artifact_flow.py`、`tests/test_string_incremental.py`、`tests/test_structured_revisions.py`、`tests/test_candidate_versions.py`、`tests/test_incremental_delivery.py`、`tests/test_region_dependency_cache.py`、`tests/test_preview_storage.py`、`tests/test_review_groups.py` 和 `tests/test_auto_repair.py` 覆盖。
 
 已实测的边界：
 

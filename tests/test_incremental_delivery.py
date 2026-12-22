@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+pytest.importorskip("pydantic_settings")
 
 pytest.importorskip("pydantic")
 pytest.importorskip("pymupdf")
