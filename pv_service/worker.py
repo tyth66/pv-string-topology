@@ -1012,10 +1012,25 @@ def _run_claimed(
     job_id: str,
     attempt: str,
     can_retry: bool,
+    association_fetcher: Callable[[str, str], dict[str, Any]] | None = None,
+    association_investigator: Callable[[Any], Mapping[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     inputs = job.get("inputs")
     if not isinstance(inputs, Mapping):
         raise PermanentJobError("Job inputs are missing or invalid")
+    if inputs.get("kind") == "association":
+        from .association import run_association
+
+        return run_association(
+            job_id,
+            attempt,
+            repository=repository,
+            storage=storage,
+            job=job,
+            lease=lease,
+            fetch_provider=association_fetcher,
+            investigator=association_investigator,
+        )
     root = _job_root(settings, job_id)
     raw_progress = job.get("progress")
     progress: Mapping[str, Any] = raw_progress if isinstance(raw_progress, Mapping) else {}
@@ -1176,6 +1191,8 @@ def _run_claimed_guarded(
     job_id: str,
     attempt: str,
     can_retry: bool,
+    association_fetcher: Callable[[str, str], dict[str, Any]] | None = None,
+    association_investigator: Callable[[Any], Mapping[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     try:
         return _run_claimed(
@@ -1189,6 +1206,8 @@ def _run_claimed_guarded(
             job_id=job_id,
             attempt=attempt,
             can_retry=can_retry,
+            association_fetcher=association_fetcher,
+            association_investigator=association_investigator,
         )
     except RetryableJobError:
         raise
@@ -1242,6 +1261,8 @@ class WorkerDependencies:
     storage_factory: Callable[[Any], Any]
     runtime: Callable[..., Any]
     redis_factory: Callable[[str], Any]
+    association_fetcher: Callable[[str, str], dict[str, Any]] | None = None
+    association_investigator: Callable[[Any], Mapping[str, Any] | None] | None = None
 
 
 def _load_settings() -> Any:
@@ -1308,12 +1329,21 @@ def _redis_client(url: str) -> Any:
     )
 
 
+def _investigate_association(context):
+    from pv_agent.association_review import investigate
+    from pv_agent.model import build_model
+
+    settings = _load_settings()
+    return investigate(context, build_model(settings), max_calls=settings.max_model_calls)
+
+
 DEFAULT_DEPENDENCIES = WorkerDependencies(
     settings_factory=_load_settings,
     repository_factory=_load_repository,
     storage_factory=_load_storage,
     runtime=_load_runtime,
     redis_factory=_redis_client,
+    association_investigator=_investigate_association,
 )
 
 
@@ -1402,6 +1432,8 @@ def execute_job(
             job_id=job_id,
             attempt=attempt,
             can_retry=can_retry,
+            association_fetcher=deps.association_fetcher,
+            association_investigator=deps.association_investigator,
         )
         if result["status"] in TERMINAL_STATUSES:
             try:
@@ -1460,6 +1492,31 @@ def extract_booklet(self: Any, job_id: str) -> dict[str, Any]:
         raise exc.error from None
 
 
+@celery_app.task(
+    bind=True,
+    name="pv_service.worker.associate_plant",
+    acks_late=True,
+    reject_on_worker_lost=True,
+)
+def associate_plant(self: Any, run_id: str) -> dict[str, Any]:
+    """Run or resume one association job, polling only while inputs are pending."""
+    retries = int(getattr(self.request, "retries", 0) or 0)
+    max_retries = _max_retries()
+    try:
+        result = execute_job(run_id, can_retry=retries < max_retries)
+    except RetryableJobError as exc:
+        if retries < max_retries:
+            return self.retry(
+                exc=exc.error,
+                countdown=_retry_delay(retries),
+                max_retries=max_retries,
+            )
+        raise exc.error from None
+    if result.get("status") == "waiting_inputs" and not getattr(self.request, "is_eager", False):
+        self.apply_async(args=[run_id], countdown=_env_float("PV_ASSOCIATION_POLL_SECONDS", 1.0))
+    return result
+
+
 @celery_app.task(name="pv_service.worker.cleanup_pending_jobs")
 def cleanup_pending_jobs_task() -> dict[str, Any]:
     """Retry terminal jobs whose storage/checkpoint cleanup was interrupted."""
@@ -1496,6 +1553,7 @@ __all__ = [
     "RetryableJobError",
     "TASK_NAME",
     "WorkerDependencies",
+    "associate_plant",
     "cache_key",
     "celery_app",
     "cleanup_pending_jobs_task",

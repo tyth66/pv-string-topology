@@ -1185,6 +1185,29 @@ class Storage:
             raise ValueError("Delivery was not verified under the registered input contract")
         return self._save_bundle(job_id, delivery, self._read_inputs(job_id))
 
+    def published_snapshot(self, job_id: str, index: Mapping[str, Any]) -> Any:
+        """Read and verify one immutable published drawing snapshot."""
+        _, snapshot = self._read_bundle(job_id, index, False)
+        return snapshot
+
+    def original_inputs(self, job_id: str) -> dict[str, bytes]:
+        """Return the retained original files after verifying their digests."""
+        self._prepare()
+        document = self._read_inputs(job_id)
+        files = document.get("files")
+        if not isinstance(files, Mapping) or not files:
+            raise StorageIntegrityError("Stored inputs have no files")
+        result = {}
+        for name, entry in files.items():
+            if not isinstance(entry, Mapping):
+                raise StorageIntegrityError("Stored input entry is invalid")
+            result[name] = self._get_bytes(
+                entry["object_key"],
+                entry["sha256"],
+                entry.get("size"),
+            )
+        return result
+
     def result(self, job_id, index, page=None, page_size=50):
         return self._bundle_page(job_id, index, False, page, page_size)
 

@@ -1718,6 +1718,15 @@ def _start_prompt(source: str, references: dict[str, str], expected: int | None)
     )
 
 
+def _revision_prompt(finding: Mapping[str, Any]) -> str:
+    clue = json.dumps(dict(finding), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return (
+        "本任务为引用来源图纸创建的修订版。先按修订线索回到本次提供的原图重新核验，"
+        "再按统一验收流程重新提取、复核并申请交付；旧版结论不能替代本次原图证据。"
+        f"修订线索：{clue}。"
+    )
+
+
 def _cleaned_problems(gaps: list[Any]) -> list[dict[str, Any]]:
     return [dict(item) if isinstance(item, dict) else {"type": "validation_error", "detail": str(item)} for item in gaps]
 
@@ -2024,6 +2033,8 @@ async def run_booklet(
                                 return resumed
 
                         start_prompt = _start_prompt(source, references, expected)
+                        if settings.revision_finding:
+                            start_prompt += _revision_prompt(settings.revision_finding)
                         if scope and scope["pending"]:
                             if automatic_result is not None and "error" in automatic_result:
                                 start_prompt += "局部提取失败，完成分类后核对错误并重新提取。" + automatic_result["error"]

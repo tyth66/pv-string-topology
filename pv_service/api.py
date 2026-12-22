@@ -6,6 +6,7 @@ from pv_topology.contracts.boundary import boundary_adapter
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+import hashlib
 import json
 import logging
 import mimetypes
@@ -23,6 +24,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from .boundary import API_BOUNDARY_ERRORS
+from .association import AssociationIdempotencyConflict, canonical_plant_id
 from .protocols import CleanupRepository
 
 
@@ -40,6 +42,7 @@ class _Services:
     repository: Any | None = None
     storage: Any | None = None
     enqueue: Callable[[str], Any] | None = None
+    association_enqueue: Callable[[str], Any] | None = None
     _lock: threading.RLock = field(default_factory=threading.RLock)
 
     def _require_settings(self) -> Any:
@@ -119,6 +122,27 @@ class _Services:
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail="Task queue is unavailable",
+                ) from exc
+
+        return enqueue
+
+    def association_enqueue_callable(self) -> Callable[[str], Any]:
+        if self.association_enqueue is not None:
+            return self.association_enqueue
+        if self.enqueue is not None:
+            return self.enqueue
+
+        def enqueue(run_id: str) -> Any:
+            try:
+                from .worker import associate_plant
+
+                return associate_plant.delay(run_id)
+            except HTTPException:
+                raise
+            except API_BOUNDARY_ERRORS as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Association queue is unavailable",
                 ) from exc
 
         return enqueue
@@ -261,6 +285,129 @@ def _preview_index(job: Mapping[str, Any]) -> dict[str, Any]:
     return dict(index)
 
 
+def _is_association_job(job: Mapping[str, Any]) -> bool:
+    inputs = job.get("inputs")
+    return isinstance(inputs, Mapping) and inputs.get("kind") == "association"
+
+
+def _idempotency_key(request: Request) -> str | None:
+    raw = request.headers.get("idempotency-key")
+    if raw is None:
+        return None
+    key = raw.strip()
+    if not key or len(key) > 255:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Idempotency-Key must be non-empty and at most 255 characters",
+        )
+    return key
+
+
+def _request_digest(payload: Mapping[str, Any]) -> str:
+    encoded = json.dumps(
+        payload,
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _file_digests(files: Mapping[str, Path]) -> dict[str, str]:
+    result = {}
+    for name, path in files.items():
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+        result[name] = digest.hexdigest()
+    return result
+
+
+def _association_view(job: Mapping[str, Any]) -> dict[str, Any]:
+    raw_inputs = job.get("inputs")
+    raw_progress = job.get("progress")
+    raw_index = job.get("index")
+    inputs = dict(raw_inputs) if isinstance(raw_inputs, Mapping) else {}
+    progress = dict(raw_progress) if isinstance(raw_progress, Mapping) else {}
+    index = dict(raw_index) if isinstance(raw_index, Mapping) else {}
+    raw_status = str(job.get("status", "queued"))
+    status_value = "waiting_inputs" if raw_status in {"queued", "waiting_inputs"} else raw_status
+    phase = status_value if status_value in TERMINAL_STATUSES else progress.get("phase", status_value)
+    return {
+        "run_id": job["id"],
+        "job_id": job["id"],
+        "plant_id": inputs.get("plant_id"),
+        "status": status_value,
+        "phase": phase,
+        "drawing_job_id": inputs.get("drawing_job_id"),
+        "drawing_version": progress.get("drawing_version") or index.get("drawing_version"),
+        "device_version": progress.get("device_version") or index.get("device_version"),
+        "mapping_id": index.get("mapping_id") or progress.get("mapping_id"),
+        "issues": progress.get("issues"),
+        "error": progress.get("error"),
+        "previous_mapping_id": progress.get("previous_mapping_id") or inputs.get("previous_mapping_id"),
+        "created_at": job.get("created_at"),
+        "updated_at": job.get("updated_at"),
+    }
+
+
+async def _station_manifest_booklets(
+    manifest: UploadFile,
+    *,
+    settings: Any,
+    project: str,
+    expected: int | None,
+) -> list[dict[str, Any]]:
+    raw_manifest = await _read_upload(manifest, "station manifest", max_bytes=settings.max_upload_bytes)
+    try:
+        parsed = json.loads(raw_manifest)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Station manifest is invalid JSON") from exc
+    if not isinstance(parsed, Mapping) or set(parsed) != {"booklets"}:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Station manifest must contain booklets")
+    try:
+        from pv_topology.contracts import validate_station_job
+
+        return list(validate_station_job({
+            "schema_version": 1,
+            "job_id": uuid.uuid4().hex,
+            "project": project,
+            "expected": expected,
+            "booklets": parsed["booklets"],
+        })["booklets"])
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Station manifest is invalid") from exc
+
+
+async def _spool_station_files(
+    drawings: list[UploadFile],
+    booklet_specs: list[dict[str, Any]],
+    *,
+    settings: Any,
+    directory: Path,
+) -> tuple[dict[str, Path], dict[str, str]]:
+    expected_names = {item["source"] for item in booklet_specs}
+    expected_names.update(name for item in booklet_specs for name in item["references"])
+    files: dict[str, Path] = {}
+    filenames: dict[str, str] = {}
+    for upload in drawings:
+        filename = Path(upload.filename or "").name
+        if filename in files:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Duplicate station file name")
+        suffix = _file_suffix(upload, f"station file {filename or 'unknown'}")
+        files[filename] = await _spool_upload(
+            upload, f"station file {filename}", max_bytes=settings.max_upload_bytes, directory=directory
+        )
+        filenames[filename] = filename
+        if not filename.endswith(suffix):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid station file name")
+    if set(files) != expected_names:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Station manifest files do not match uploads")
+    return files, filenames
+
+
 def _file_suffix(upload: UploadFile, label: str) -> str:
     suffix = Path(upload.filename or "").suffix.lower()
     if suffix not in ALLOWED_SUFFIXES:
@@ -338,20 +485,16 @@ async def _discard_inputs(storage: Any, job_id: str) -> None:
         logger.warning("Could not delete inputs for %s: %s", job_id, type(error).__name__)
 
 
-async def _persist_uploaded_job(
-    request: Request,
+async def _store_uploaded_inputs(
     *,
+    file_store: Any,
+    job_id: str,
     project: str,
     expected: int | None,
     files: Mapping[str, Path],
     filenames: dict[str, str],
     booklets: list[dict[str, Any]],
-    owner: str,
-) -> JSONResponse:
-    services = _services(request)
-    repo = await run_in_threadpool(services.repository_instance)
-    file_store = await run_in_threadpool(services.storage_instance)
-    job_id = uuid.uuid4().hex
+) -> dict[str, str]:
     try:
         from datetime import datetime, timezone
         from pv_topology.contracts import build_station_job
@@ -385,9 +528,35 @@ async def _persist_uploaded_job(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Input storage returned an invalid index",
         )
+    return dict(hashes)
+
+
+async def _persist_uploaded_job(
+    request: Request,
+    *,
+    project: str,
+    expected: int | None,
+    files: Mapping[str, Path],
+    filenames: dict[str, str],
+    booklets: list[dict[str, Any]],
+    owner: str,
+) -> JSONResponse:
+    services = _services(request)
+    repo = await run_in_threadpool(services.repository_instance)
+    file_store = await run_in_threadpool(services.storage_instance)
+    job_id = uuid.uuid4().hex
+    hashes = await _store_uploaded_inputs(
+        file_store=file_store,
+        job_id=job_id,
+        project=project,
+        expected=expected,
+        files=files,
+        filenames=filenames,
+        booklets=booklets,
+    )
 
     try:
-        await run_in_threadpool(repo.create, owner, project, job_id, dict(hashes), expected)
+        await run_in_threadpool(repo.create, owner, project, job_id, hashes, expected)
     except API_BOUNDARY_ERRORS:
         await _discard_inputs(file_store, job_id)
         raise
@@ -433,12 +602,141 @@ async def _abort_enqueue(repo: CleanupRepository, job_id: str, owner: str) -> bo
         return False
 
 
+async def _persist_association_job(
+    request: Request,
+    *,
+    owner: str,
+    plant_id: str,
+    project: str,
+    drawing_job_id: str,
+    own_drawing_job: bool,
+    previous_mapping_id: str | None = None,
+    operation: str = "create",
+    idempotency_key: str | None = None,
+    request_digest: str | None = None,
+    drawing_job: Mapping[str, Any] | None = None,
+) -> JSONResponse:
+    services = _services(request)
+    repo = await run_in_threadpool(services.repository_instance)
+    run_id = uuid.uuid4().hex
+    inputs: dict[str, Any] = {
+        "kind": "association",
+        "plant_id": plant_id,
+        "drawing_job_id": drawing_job_id,
+        "own_drawing_job": own_drawing_job,
+    }
+    if previous_mapping_id:
+        inputs["previous_mapping_id"] = previous_mapping_id
+    try:
+        stored_run_id, created = await run_in_threadpool(
+            repo.create_association_run,
+            owner,
+            project,
+            run_id,
+            inputs,
+            drawing_job=drawing_job,
+            idempotency_key=idempotency_key,
+            plant_id=plant_id,
+            operation=operation,
+            request_digest=request_digest,
+        )
+    except AssociationIdempotencyConflict as exc:
+        if drawing_job is not None:
+            await _discard_inputs(services.storage_instance(), drawing_job_id)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Idempotency-Key was already used for a different request",
+        ) from exc
+    except API_BOUNDARY_ERRORS:
+        if drawing_job is not None:
+            await _discard_inputs(services.storage_instance(), drawing_job_id)
+        raise
+    if not created:
+        if drawing_job is not None:
+            await _discard_inputs(services.storage_instance(), drawing_job_id)
+        job = await run_in_threadpool(repo.get, stored_run_id, owner=owner)
+        if job is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Association run not found")
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content=jsonable_encoder(_association_view(job)),
+            headers={
+                "Location": f"/associations/{stored_run_id}",
+                "Idempotency-Replayed": "true",
+            },
+        )
+
+    if drawing_job is not None:
+        try:
+            await run_in_threadpool(services.enqueue_callable(), drawing_job_id)
+        except HTTPException as exc:
+            await _abort_enqueue(repo, drawing_job_id, owner)
+            await _abort_enqueue(repo, run_id, owner)
+            await _discard_inputs(services.storage_instance(), drawing_job_id)
+            if exc.status_code == status.HTTP_503_SERVICE_UNAVAILABLE:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail={
+                        "message": "Drawing job was saved but could not be queued",
+                        "run_id": run_id,
+                        "drawing_job_id": drawing_job_id,
+                    },
+                ) from exc
+            raise
+        except API_BOUNDARY_ERRORS as exc:
+            await _abort_enqueue(repo, drawing_job_id, owner)
+            await _abort_enqueue(repo, run_id, owner)
+            await _discard_inputs(services.storage_instance(), drawing_job_id)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "message": "Drawing job was saved but could not be queued",
+                    "run_id": run_id,
+                    "drawing_job_id": drawing_job_id,
+                },
+            ) from exc
+
+    try:
+        await run_in_threadpool(services.association_enqueue_callable(), run_id)
+    except HTTPException as exc:
+        aborted = await _abort_enqueue(repo, run_id, owner)
+        if exc.status_code == status.HTTP_503_SERVICE_UNAVAILABLE:
+            detail: dict[str, Any] = {
+                "message": "Association run was saved but could not be queued",
+                "run_id": run_id,
+                "drawing_job_id": drawing_job_id,
+            }
+            if aborted:
+                detail["queued"] = False
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=detail) from exc
+        raise
+    except API_BOUNDARY_ERRORS as exc:
+        await _abort_enqueue(repo, run_id, owner)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "message": "Association run was saved but could not be queued",
+                "run_id": run_id,
+                "drawing_job_id": drawing_job_id,
+            },
+        ) from exc
+    job = await run_in_threadpool(repo.get, run_id, owner=owner)
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Association run could not be read")
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content=jsonable_encoder(_association_view(job)),
+        headers={"Location": f"/associations/{run_id}"},
+    )
+
+
 def create_app(
     settings: Any | None = None,
     *,
     repository: Any | None = None,
     storage: Any | None = None,
     enqueue: Callable[[str], Any] | None = None,
+    association_enqueue: Callable[[str], Any] | None = None,
     api_tokens: Mapping[str, Any] | None = None,
 ) -> FastAPI:
     services = _Services(
@@ -447,6 +745,7 @@ def create_app(
         repository=repository,
         storage=storage,
         enqueue=enqueue,
+        association_enqueue=association_enqueue,
     )
 
     @asynccontextmanager
@@ -530,50 +829,20 @@ def create_app(
         project_name = project.strip()
         if not project_name:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Project is required")
-        raw_manifest = await _read_upload(manifest, "station manifest", max_bytes=settings.max_upload_bytes)
-        try:
-            parsed = json.loads(raw_manifest)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Station manifest is invalid JSON") from exc
-        if not isinstance(parsed, Mapping) or set(parsed) != {"booklets"}:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Station manifest must contain booklets")
-        try:
-            from pv_topology.contracts import validate_station_job
-
-            booklet_specs = validate_station_job({
-                "schema_version": 1,
-                "job_id": uuid.uuid4().hex,
-                "project": project_name,
-                "expected": expected,
-                "booklets": parsed["booklets"],
-            })["booklets"]
-        except (TypeError, ValueError) as exc:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Station manifest is invalid") from exc
+        booklet_specs = await _station_manifest_booklets(
+            manifest, settings=settings, project=project_name, expected=expected
+        )
         drawing_files = list(drawings or [])
         if len(drawing_files) > settings.max_station_files:
             raise HTTPException(
                 status_code=413,
                 detail=f"Too many station files: maximum is {settings.max_station_files}",
             )
-        expected_names = {item["source"] for item in booklet_specs}
-        expected_names.update(name for item in booklet_specs for name in item["references"])
         with tempfile.TemporaryDirectory(prefix="pv-upload-") as directory:
             upload_dir = Path(directory)
-            files: dict[str, Path] = {}
-            filenames: dict[str, str] = {}
-            for upload in drawing_files:
-                filename = Path(upload.filename or "").name
-                if filename in files:
-                    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Duplicate station file name")
-                suffix = _file_suffix(upload, f"station file {filename or 'unknown'}")
-                files[filename] = await _spool_upload(
-                    upload, f"station file {filename}", max_bytes=settings.max_upload_bytes, directory=upload_dir
-                )
-                filenames[filename] = filename
-                if not filename.endswith(suffix):
-                    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid station file name")
-            if set(files) != expected_names:
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Station manifest files do not match uploads")
+            files, filenames = await _spool_station_files(
+                drawing_files, booklet_specs, settings=settings, directory=upload_dir
+            )
             return await _persist_uploaded_job(
                 request,
                 project=project_name,
@@ -583,6 +852,361 @@ def create_app(
                 booklets=booklet_specs,
                 owner=owner,
             )
+
+    @app.post("/plants/{plant_id}/associations", status_code=status.HTTP_202_ACCEPTED)
+    async def create_association(
+        plant_id: str,
+        request: Request,
+        project: str | None = Form(default=None),
+        drawings: list[UploadFile] | None = File(default=None),
+        manifest: UploadFile | None = File(default=None),
+        drawing_job_id: str | None = Form(default=None),
+        expected: int | None = Form(default=None, ge=0),
+        owner: str = Depends(_current_user),
+    ) -> JSONResponse:
+        services = _services(request)
+        settings = services._require_settings()
+        idempotency_key = _idempotency_key(request)
+        plant = canonical_plant_id(plant_id)
+        drawing_job_id = drawing_job_id or request.query_params.get("drawing_job_id")
+        if not plant or len(plant) > 128:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Plant ID is invalid")
+        requested_project = project.strip() if project is not None else None
+        if project is not None and not requested_project:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Project is required")
+
+        if drawing_job_id:
+            if drawings or manifest is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Provide either drawing_job_id or drawing uploads",
+                )
+            drawing_job = _owned_job(request, owner, drawing_job_id)
+            if _is_association_job(drawing_job):
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Drawing job not found")
+            index = _published_index(drawing_job)
+            if index.get("schema_version") != "2.0" or not index.get("version"):
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Drawing job is not a published 2.0 snapshot")
+            project_name = requested_project or str(drawing_job["project"])
+            drawing_version = str(index["version"])
+            digest = _request_digest({
+                "plant_id": plant,
+                "project": project_name,
+                "drawing_job_id": drawing_job_id,
+                "drawing_version": drawing_version,
+            })
+            return await _persist_association_job(
+                request,
+                owner=owner,
+                plant_id=plant,
+                project=project_name,
+                drawing_job_id=drawing_job_id,
+                own_drawing_job=False,
+                operation="create",
+                idempotency_key=idempotency_key,
+                request_digest=digest,
+            )
+
+        drawing_files = list(drawings or [])
+        if not drawing_files:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Drawing uploads are required")
+        if len(drawing_files) > settings.max_station_files:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Too many station files: maximum is {settings.max_station_files}",
+            )
+        project_name = requested_project or f"plant-{plant}"[:255]
+        with tempfile.TemporaryDirectory(prefix="pv-association-") as directory:
+            upload_dir = Path(directory)
+            if manifest is None:
+                if len(drawing_files) != 1:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Multiple drawing uploads require a manifest",
+                    )
+                upload = drawing_files[0]
+                suffix = _file_suffix(upload, "drawing")
+                source_name = f"source{suffix}"
+                files = {
+                    source_name: await _spool_upload(
+                        upload, "drawing", max_bytes=settings.max_upload_bytes, directory=upload_dir
+                    )
+                }
+                filenames = {source_name: Path(upload.filename or source_name).name}
+                booklet_specs = [{"booklet_id": "booklet-1", "source": source_name, "references": []}]
+            else:
+                booklet_specs = await _station_manifest_booklets(
+                    manifest, settings=settings, project=project_name, expected=expected
+                )
+                files, filenames = await _spool_station_files(
+                    drawing_files, booklet_specs, settings=settings, directory=upload_dir
+                )
+            digest = _request_digest({
+                "plant_id": plant,
+                "project": project_name,
+                "expected": expected,
+                "filenames": filenames,
+                "files": _file_digests(files),
+                "booklets": booklet_specs,
+            })
+            repo = await run_in_threadpool(services.repository_instance)
+            if idempotency_key is not None:
+                existing = await run_in_threadpool(
+                    repo.get_association_request, owner, plant, "create", idempotency_key
+                )
+                if existing is not None:
+                    if existing["request_digest"] != digest:
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail="Idempotency-Key was already used for a different request",
+                        )
+                    job = await run_in_threadpool(repo.get, existing["run_id"], owner=owner)
+                    if job is None:
+                        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Association run not found")
+                    return JSONResponse(
+                        status_code=status.HTTP_202_ACCEPTED,
+                        content=jsonable_encoder(_association_view(job)),
+                        headers={
+                            "Location": f"/associations/{existing['run_id']}",
+                            "Idempotency-Replayed": "true",
+                        },
+                    )
+            file_store = await run_in_threadpool(services.storage_instance)
+            drawing_job_id = uuid.uuid4().hex
+            hashes = await _store_uploaded_inputs(
+                file_store=file_store,
+                job_id=drawing_job_id,
+                project=project_name,
+                expected=expected,
+                files=files,
+                filenames=filenames,
+                booklets=booklet_specs,
+            )
+        return await _persist_association_job(
+            request,
+            owner=owner,
+            plant_id=plant,
+            project=project_name,
+            drawing_job_id=drawing_job_id,
+            own_drawing_job=True,
+            operation="create",
+            idempotency_key=idempotency_key,
+            request_digest=digest,
+            drawing_job={
+                "id": drawing_job_id,
+                "project": project_name,
+                "inputs": hashes,
+                "expected": expected,
+            },
+        )
+
+    @app.get("/associations/{run_id}")
+    def get_association(
+        run_id: str, request: Request, owner: str = Depends(_current_user)
+    ) -> dict[str, Any]:
+        job = _owned_job(request, owner, run_id)
+        if not _is_association_job(job):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Association run not found")
+        return _association_view(job)
+
+    @app.post("/associations/{run_id}/rematch", status_code=status.HTTP_202_ACCEPTED)
+    async def rematch_association(
+        run_id: str, request: Request, owner: str = Depends(_current_user)
+    ) -> JSONResponse:
+        idempotency_key = _idempotency_key(request)
+        source = _owned_job(request, owner, run_id)
+        if not _is_association_job(source):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Association run not found")
+        inputs = source["inputs"]
+        drawing_job_id = str(inputs["drawing_job_id"])
+        drawing_job = _owned_job(request, owner, drawing_job_id)
+        drawing_index = _published_index(drawing_job)
+        raw_progress = source.get("progress")
+        raw_index = source.get("index")
+        progress = dict(raw_progress) if isinstance(raw_progress, Mapping) else {}
+        index = dict(raw_index) if isinstance(raw_index, Mapping) else {}
+        previous_mapping_id = index.get("mapping_id") or progress.get("previous_mapping_id")
+        plant = canonical_plant_id(str(inputs["plant_id"]))
+        project = str(source["project"])
+        digest = _request_digest({
+            "plant_id": plant,
+            "project": project,
+            "source_run_id": run_id,
+            "drawing_job_id": drawing_job_id,
+            "drawing_version": str(drawing_index["version"]),
+        })
+        return await _persist_association_job(
+            request,
+            owner=owner,
+            plant_id=plant,
+            project=project,
+            drawing_job_id=drawing_job_id,
+            own_drawing_job=False,
+            previous_mapping_id=str(previous_mapping_id) if previous_mapping_id else None,
+            operation="rematch",
+            idempotency_key=idempotency_key,
+            request_digest=digest,
+        )
+
+    @app.post("/associations/{run_id}/cancel")
+    @boundary_adapter
+    def cancel_association(
+        run_id: str, request: Request, owner: str = Depends(_current_user)
+    ) -> dict[str, Any]:
+        services = _services(request)
+        repo = services.repository_instance()
+        job = _owned_job(request, owner, run_id)
+        if not _is_association_job(job):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Association run not found")
+        if job.get("status") == "cancelled":
+            return _association_view(job)
+        if job.get("status") in TERMINAL_STATUSES:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"message": "Association run is already terminal", "status": job.get("status")},
+            )
+        changed, _was_claimed = repo.cancel_with_claim_state(run_id, owner)
+        raw_inputs = job.get("inputs")
+        inputs = dict(raw_inputs) if isinstance(raw_inputs, Mapping) else {}
+        if changed and inputs.get("own_drawing_job"):
+            drawing_job_id = str(inputs.get("drawing_job_id") or "")
+            child = repo.get(drawing_job_id, owner=owner) if drawing_job_id else None
+            if child is not None and child.get("status") not in TERMINAL_STATUSES:
+                child_changed, child_claimed = repo.cancel_with_claim_state(drawing_job_id, owner)
+                if child_changed and not child_claimed:
+                    try:
+                        services.storage_instance().delete_inputs(drawing_job_id)
+                    except API_BOUNDARY_ERRORS as error:
+                        logger.warning(
+                            "Could not delete drawing inputs for cancelled association %s: %s",
+                            drawing_job_id,
+                            type(error).__name__,
+                        )
+        current = repo.get(run_id, owner=owner)
+        if current is not None and current.get("status") == "cancelled":
+            return _association_view(current)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"message": "Association run could not be cancelled", "status": current.get("status") if current else None},
+        )
+
+    @app.get("/mappings/{mapping_id}")
+    def get_mapping(
+        mapping_id: str, request: Request, owner: str = Depends(_current_user)
+    ) -> dict[str, Any]:
+        record = _services(request).repository_instance().get_mapping(mapping_id, owner=owner)
+        if record is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Mapping not found")
+        return dict(record["payload"])
+
+    @app.get("/mappings/{mapping_id}/devices")
+    def get_mapping_devices(
+        mapping_id: str,
+        request: Request,
+        inverter_id: str | None = Query(default=None),
+        owner: str = Depends(_current_user),
+    ) -> dict[str, Any]:
+        services = _services(request)
+        record = services.repository_instance().get_mapping(mapping_id, owner=owner)
+        if record is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Mapping not found")
+        try:
+            from .association import project_mapping, read_device_snapshot
+
+            snapshot = services.storage_instance().published_snapshot(
+                record["drawing_job_id"], record["drawing_index"]
+            )
+            devices = read_device_snapshot(record["device_payload"], record["plant_id"])
+            tree = project_mapping(record["payload"], snapshot, devices)
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Mapping projection item not found") from exc
+        except API_BOUNDARY_ERRORS as exc:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Mapping projection is unavailable") from exc
+        if inverter_id:
+            inverters = tree.get("inverters")
+            selected: Any
+            if isinstance(inverters, Mapping):
+                selected = {
+                    key: value for key, value in inverters.items()
+                    if key == inverter_id or (isinstance(value, Mapping) and value.get("id") == inverter_id)
+                }
+            elif isinstance(inverters, list):
+                selected = [
+                    value for value in inverters
+                    if isinstance(value, Mapping) and (value.get("id") == inverter_id or value.get("uid") == inverter_id)
+                ]
+            else:
+                selected = None
+            if not selected or not isinstance(inverters, (Mapping, list)):
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Inverter not found in mapping")
+            tree = {**tree, "inverters": selected}
+        return tree
+
+    @app.get("/mappings/{mapping_id}/modules/{module_uid}")
+    def get_mapping_module(
+        mapping_id: str,
+        module_uid: str,
+        request: Request,
+        owner: str = Depends(_current_user),
+    ) -> dict[str, Any]:
+        services = _services(request)
+        record = services.repository_instance().get_mapping(mapping_id, owner=owner)
+        if record is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Mapping not found")
+        try:
+            from .association import lookup_module_mapping
+
+            snapshot = services.storage_instance().published_snapshot(
+                record["drawing_job_id"], record["drawing_index"]
+            )
+            return lookup_module_mapping(record["payload"], snapshot, module_uid)
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Module not found in mapping") from exc
+        except API_BOUNDARY_ERRORS as exc:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Module lookup is unavailable") from exc
+
+    @app.get("/plants/{plant_id}/components/{component_id}")
+    def get_plant_component(
+        plant_id: str,
+        component_id: str,
+        request: Request,
+        mapping_id: str | None = Query(default=None),
+        owner: str = Depends(_current_user),
+    ) -> dict[str, Any]:
+        services = _services(request)
+        repo = services.repository_instance()
+        plant = canonical_plant_id(plant_id)
+        try:
+            from .association import get_component, lookup_module_mapping
+
+            component = get_component(repo, owner, plant, component_id)
+        except API_BOUNDARY_ERRORS as exc:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Component registry is unavailable") from exc
+        if component is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Component not found")
+        if mapping_id is None:
+            return dict(component)
+        record = repo.get_mapping(mapping_id, owner=owner)
+        if record is None or record["plant_id"] != plant:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Mapping not found")
+        module_uids = [
+            module_uid for module_uid, bound_id in record["component_ids"].items()
+            if bound_id == component_id
+        ]
+        electrical = []
+        if module_uids:
+            try:
+                snapshot = services.storage_instance().published_snapshot(
+                    record["drawing_job_id"], record["drawing_index"]
+                )
+                for module_uid in module_uids:
+                    try:
+                        electrical.append(lookup_module_mapping(record["payload"], snapshot, module_uid))
+                    except KeyError:
+                        continue
+            except API_BOUNDARY_ERRORS as exc:
+                raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Component lookup is unavailable") from exc
+        return {**dict(component), "mapping_id": mapping_id, "electrical": electrical}
 
     @app.get("/jobs/{job_id}")
     def get_job(job_id: str, request: Request, owner: str = Depends(_current_user)) -> dict[str, Any]:

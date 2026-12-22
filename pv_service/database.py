@@ -17,6 +17,8 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 from sqlalchemy.pool import StaticPool
 
+from .association import AssociationIdempotencyConflict
+
 
 def _rowcount(result: Any) -> int:
     return int(cast(CursorResult[Any], result).rowcount or 0)
@@ -103,6 +105,45 @@ class Job(Base):
     attempt: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
+class AssociationMapping(Base):
+    __tablename__ = "association_mappings"
+
+    mapping_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    owner: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    plant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    drawing_job_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    drawing_version: Mapped[str] = mapped_column(String(128), nullable=False)
+    device_version: Mapped[str] = mapped_column(String(128), nullable=False)
+    drawing_index: Mapped[dict] = mapped_column(JSON, nullable=False)
+    device_payload: Mapped[dict] = mapped_column(JSON, nullable=False)
+    component_ids: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
+class AssociationIdempotency(Base):
+    __tablename__ = "association_idempotency"
+
+    owner: Mapped[str] = mapped_column(String(128), primary_key=True)
+    plant_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    operation: Mapped[str] = mapped_column(String(32), primary_key=True)
+    idempotency_key: Mapped[str] = mapped_column(String(255), primary_key=True)
+    request_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    run_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
+class AssociationDeviceSnapshot(Base):
+    __tablename__ = "association_device_snapshots"
+
+    run_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    plant_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
 
 
 def _make_engine(url: str) -> Engine:
@@ -481,3 +522,224 @@ class Repository:
                     )
                 )
                 return bool(_rowcount(result))
+
+    @staticmethod
+    def _mapping_dict(row: AssociationMapping) -> dict[str, Any]:
+        return {
+            "mapping_id": row.mapping_id,
+            "owner": row.owner,
+            "plant_id": row.plant_id,
+            "run_id": row.run_id,
+            "drawing_job_id": row.drawing_job_id,
+            "drawing_version": row.drawing_version,
+            "device_version": row.device_version,
+            "drawing_index": _json_dict(row.drawing_index),
+            "device_payload": _json_dict(row.device_payload),
+            "component_ids": _json_dict(row.component_ids),
+            "payload": _json_dict(row.payload),
+            "created_at": _iso(row.created_at),
+        }
+
+    def finish_association(
+        self,
+        job_id: str,
+        attempt: str,
+        status: str,
+        data: Mapping[str, Any],
+        *,
+        mapping: Mapping[str, Any] | None = None,
+        index: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Commit a mapping and the association run terminal state atomically."""
+        if status not in FINISH_STATUSES:
+            return False
+        if status in SUCCESS_STATUSES and (mapping is None or index is None):
+            return False
+        if not isinstance(data, Mapping):
+            raise TypeError("finish data must be a mapping")
+        with self._guard(), Session(self.engine) as session:
+            with session.begin():
+                job = session.get(Job, job_id, with_for_update=True)
+                if job is None or job.attempt != attempt or job.status in TERMINAL_STATUSES:
+                    return False
+                if mapping is not None:
+                    if mapping["owner"] != job.owner:
+                        raise ValueError("Mapping owner differs from the association run owner")
+                    mapping_id = mapping["mapping_id"]
+                    if not isinstance(mapping_id, str) or not mapping_id:
+                        raise ValueError("mapping_id is required")
+                    values = {
+                        "owner": mapping["owner"],
+                        "plant_id": mapping["plant_id"],
+                        "run_id": job_id,
+                        "drawing_job_id": mapping["drawing_job_id"],
+                        "drawing_version": mapping["drawing_version"],
+                        "device_version": mapping["device_version"],
+                        "drawing_index": dict(mapping["drawing_index"]),
+                        "device_payload": dict(mapping["device_payload"]),
+                        "component_ids": dict(mapping.get("component_ids") or {}),
+                        "payload": dict(mapping["payload"]),
+                    }
+                    stored = session.get(AssociationMapping, mapping_id, with_for_update=True)
+                    if stored is None:
+                        session.add(AssociationMapping(mapping_id=mapping_id, created_at=_utcnow(), **values))
+                    elif (
+                        stored.owner != values["owner"]
+                        or stored.plant_id != values["plant_id"]
+                        or stored.payload != values["payload"]
+                    ):
+                        raise ValueError("mapping_id already refers to a different mapping")
+                job.status = status
+                job.progress = dict(data)
+                job.result_index = dict(index) if index is not None else None
+                job.updated_at = _utcnow()
+                return True
+
+    def get_mapping(self, mapping_id: str, *, owner: str | None = None) -> dict[str, Any] | None:
+        with self._guard(), Session(self.engine) as session:
+            query = select(AssociationMapping).where(AssociationMapping.mapping_id == mapping_id)
+            if owner is not None:
+                query = query.where(AssociationMapping.owner == owner)
+            row = session.scalar(query)
+            return self._mapping_dict(row) if row is not None else None
+
+    def get_association_request(
+        self,
+        owner: str,
+        plant_id: str,
+        operation: str,
+        idempotency_key: str,
+    ) -> dict[str, Any] | None:
+        with self._guard(), Session(self.engine) as session:
+            row = session.get(AssociationIdempotency, (owner, plant_id, operation, idempotency_key))
+            if row is None:
+                return None
+            return {
+                "run_id": row.run_id,
+                "request_digest": row.request_digest,
+                "created_at": _iso(row.created_at),
+            }
+
+    def create_association_run(
+        self,
+        owner: str,
+        project: str,
+        run_id: str,
+        inputs: Mapping[str, Any],
+        *,
+        drawing_job: Mapping[str, Any] | None = None,
+        idempotency_key: str | None = None,
+        plant_id: str | None = None,
+        operation: str | None = None,
+        request_digest: str | None = None,
+    ) -> tuple[str, bool]:
+        """Create a run, optional drawing job, and idempotency binding atomically."""
+        if not owner or not project or not run_id:
+            raise ValueError("owner, project, and run_id are required")
+        if not isinstance(inputs, Mapping):
+            raise TypeError("inputs must be a mapping")
+        if idempotency_key is not None and (
+            not plant_id or not operation or not request_digest
+        ):
+            raise ValueError("plant_id, operation, and request_digest are required for idempotency")
+        for _attempt in range(2):
+            try:
+                with self._guard(), Session(self.engine) as session:
+                    with session.begin():
+                        if idempotency_key is not None:
+                            stored = session.get(
+                                AssociationIdempotency,
+                                (owner, plant_id, operation, idempotency_key),
+                                with_for_update=True,
+                            )
+                            if stored is not None:
+                                if stored.request_digest != request_digest:
+                                    raise AssociationIdempotencyConflict(
+                                        "Idempotency-Key was already used for a different request"
+                                    )
+                                return stored.run_id, False
+                        now = _utcnow()
+                        self._ensure_owner_rows(session, owner, project)
+                        if drawing_job is not None:
+                            drawing_project = str(drawing_job["project"])
+                            if drawing_project != project:
+                                raise ValueError("Drawing and association projects must match")
+                            session.add(Job(
+                                id=str(drawing_job["id"]),
+                                owner=owner,
+                                project=project,
+                                status="queued",
+                                inputs=dict(drawing_job["inputs"]),
+                                expected=drawing_job.get("expected"),
+                                progress={},
+                                result_index=None,
+                                attempt=None,
+                                created_at=now,
+                                updated_at=now,
+                            ))
+                        session.add(Job(
+                            id=run_id,
+                            owner=owner,
+                            project=project,
+                            status="queued",
+                            inputs=dict(inputs),
+                            expected=None,
+                            progress={},
+                            result_index=None,
+                            attempt=None,
+                            created_at=now,
+                            updated_at=now,
+                        ))
+                        if idempotency_key is not None:
+                            session.add(AssociationIdempotency(
+                                owner=owner,
+                                plant_id=str(plant_id),
+                                operation=str(operation),
+                                idempotency_key=idempotency_key,
+                                request_digest=str(request_digest),
+                                run_id=run_id,
+                                created_at=now,
+                            ))
+                        return run_id, True
+            except IntegrityError:
+                if idempotency_key is None:
+                    raise
+        raise AssociationIdempotencyConflict("Concurrent idempotency request could not be reconciled")
+
+    def get_association_devices(self, run_id: str, *, owner: str) -> dict[str, Any] | None:
+        with self._guard(), Session(self.engine) as session:
+            row = session.get(AssociationDeviceSnapshot, run_id)
+            if row is None or row.owner != owner:
+                return None
+            return _json_dict(row.payload)
+
+    def freeze_association_devices(
+        self,
+        run_id: str,
+        attempt: str,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        """Persist the first device response for this run, fenced by its attempt."""
+        with self._guard(), Session(self.engine) as session:
+            with session.begin():
+                job = session.get(Job, run_id, with_for_update=True)
+                if job is None or job.attempt != attempt or job.status in TERMINAL_STATUSES:
+                    return None
+                inputs = _json_dict(job.inputs)
+                if inputs.get("kind") != "association":
+                    raise ValueError("Device snapshot belongs only to association runs")
+                plant_id = str(inputs.get("plant_id") or "")
+                stored = session.get(AssociationDeviceSnapshot, run_id, with_for_update=True)
+                if stored is not None:
+                    if stored.owner != job.owner or stored.plant_id != plant_id:
+                        raise RuntimeError("Frozen device snapshot ownership mismatch")
+                    return _json_dict(stored.payload)
+                value = dict(payload)
+                session.add(AssociationDeviceSnapshot(
+                    run_id=run_id,
+                    owner=job.owner,
+                    plant_id=plant_id,
+                    payload=value,
+                    created_at=_utcnow(),
+                ))
+                return value

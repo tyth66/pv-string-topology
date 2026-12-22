@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Any
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -31,6 +32,7 @@ class AgentSettings(BaseSettings):
     sandbox_protocol: str = "http"
     sandbox_timeout: int = Field(default=60, ge=1, le=600)
     label_pattern: str | None = None
+    revision_finding: dict[str, Any] | None = None
     task_timeout_seconds: float = Field(default=3600.0, ge=0, allow_inf_nan=False)
     job_started_at: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     experience_dir: Path | None = None
