@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from collections import Counter, defaultdict
 from copy import deepcopy
 import hashlib
@@ -62,7 +64,7 @@ def _issue_refs(issue):
                                         for k in ("page", "region_id", "coordinate_frame"))
                 and route.get("source_id", label.get("source_id")) == label.get("source_id")):
             collect(dict(route, unit_id=label["unit_id"], source_id=label.get("source_id")))
-    unique = {}
+    unique: dict[Any, Any] = {}
     for ref in refs:
         unique.setdefault(_ref_key(ref), ref)
     return list(unique.values())
@@ -117,7 +119,7 @@ def _boxes_overlap(left, right):
 
 
 def _tile_specs(issues, groups, ledger, regions):
-    buckets = {}
+    buckets: dict[Any, Any] = {}
     specs = []
     for group_id, group in groups:
         members = [issues[m["issue_id"]] for m in group["members"]]
@@ -250,7 +252,7 @@ def measured_access_disputes(topology, reverse, problems):
     issues = topology["unresolved"]
     if not proofs or not issues or any(i["status"] != "open" or not i["can_defer"] for i in issues):
         return {}
-    raw = defaultdict(lambda: defaultdict(list))
+    raw: Any = defaultdict(lambda: defaultdict(list))
     for item in problems:
         raw[item.get("string_id")][item.get("type") or item.get("reason")].append(item)
     by_code = {i.get("string_id"): i for i in issues}
@@ -384,8 +386,9 @@ def review_focus(document, issues_document, ledger, regions):
         entry = {"groups": [gid for gid, _ in requested], "blocking": not lead["can_defer"],
                  "examples": examples[:2], "tiles": len(specs),
                  "first_units": [s["unit_id"] for s in specs[:REVIEW_TILES_PER_PAGE]]}
-        if counts[cause] > 1:
-            entry["same_cause_groups"] = counts[cause]
+        same_cause = 0 if isinstance(cause, str) else counts[cause]
+        if same_cause > 1:
+            entry["same_cause_groups"] = same_cause
         focus.append(entry)
         if len(focus) == 3:
             break

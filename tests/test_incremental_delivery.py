@@ -284,3 +284,16 @@ def test_explicit_full_delivery_bypasses_verified_cache(tmp_path):
     assert counts["trials"] == 2
     _assert_station_reassembled(counts)
     assert full.delivery.model_dump() == baseline
+
+
+def test_clear_verified_regions_resets_process_cache(monkeypatch):
+    class Cache:
+        cleared = False
+
+        def clear(self):
+            self.cleared = True
+
+    cache = Cache()
+    monkeypatch.setattr(delivery_module, "_VERIFIED_REGIONS", cache)
+    delivery_module.clear_verified_regions()
+    assert cache.cleared is True

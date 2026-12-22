@@ -1,4 +1,5 @@
 """Reconstruct local cable passages through repeated module outlines."""
+from typing import Any
 
 from collections import defaultdict
 from itertools import pairwise
@@ -101,9 +102,9 @@ def local_sequences(outlines, tree, short):
     def spaced(sequence):
         return all(b.station - a.station > .75 * short for a, b in pairwise(sequence))
 
-    centered = defaultdict(dict)
-    terminals = defaultdict(dict)
-    edges = set()
+    centered: Any = defaultdict(dict)
+    terminals: Any = defaultdict(dict)
+    edges: set[Any] = set()
     for index, sequence in hits.items():
         sequence.sort()
         if len(sequence) < 2:
@@ -181,7 +182,7 @@ def repeated_caption(label, member_ids, units, observed, passages):
         if len(copies) != 1 or any(copies[0].get(k) != label[k] for k in ("count", "mppt")):
             return False
         caption = box(*copies[0]["bbox"])
-        distances = {}
+        distances: dict[Any, Any] = {}
         for route, group in passages[uid]:
             distance = LineString(route["axis"]).distance(caption)
             if group not in distances or distance < distances[group][0]:

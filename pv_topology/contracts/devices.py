@@ -1,4 +1,5 @@
 """Resolve local access-table labels within their observed equipment hierarchy."""
+from typing import Any
 
 from collections import Counter, defaultdict
 
@@ -80,7 +81,7 @@ def build_devices(work, manifest, strings, drawing, issue, reviews):
             elif device["usage_status"] == "unknown":
                 device["usage_status"] = usage
 
-    paths_by_key = {}
+    paths_by_key: dict[str, tuple[Any, ...]] = {}
     observations = source.get("device_inventory", [])
     for row in sorted(observations, key=lambda item: LEVELS.index(item["kind"])):
         kind, key, ref = row["kind"], row["key"], row["source_ref"]
@@ -201,7 +202,7 @@ def build_devices(work, manifest, strings, drawing, issue, reviews):
         string = strings[row["string_id"]]
         link = dict(uid=uid("connection", string["uid"]), string_uid=string["uid"])
         links.append(link)
-        parent = None
+        parent_path: tuple[Any, ...] | None = None
         for level in LEVELS:
             key = "inverter_id" if level == "inverter" else level
             code = row.get(key)
@@ -221,7 +222,7 @@ def build_devices(work, manifest, strings, drawing, issue, reviews):
                 path
                 for value in sorted(codes)
                 for path in by_code[level, value]
-                if not parent or path[: len(parent)] == parent
+                if not parent_path or path[: len(parent_path)] == parent_path
             ]
             if level != "terminal" and row.get("system_candidates"):
                 # MPPT numbers are local. Never combine one inverter with another inverter's input.
@@ -272,10 +273,10 @@ def build_devices(work, manifest, strings, drawing, issue, reviews):
                 basis = review["resolution"]
                 method = "reasoned"
             if confirmed:
-                parent = matches[0]
-                device = inventory[parent]
+                parent_path = matches[0]
+                device = inventory[parent_path]
                 refs.extend(device["evidence_uids"])
-                owners[parent].append(link)
+                owners[parent_path].append(link)
             elif code:
                 basis = f"{basis}，局部编号 {code} 无法唯一定位实体"
             link[level] = dict(
@@ -306,7 +307,7 @@ def build_devices(work, manifest, strings, drawing, issue, reviews):
             if target["status"] == "unresolved":
                 issue("connection_unresolved", link, field, target["basis"], target["evidence_uids"])
     relations = {"string_connections": links, "terminal_mppts": [], "mppt_inverters": []}
-    devices = {level + "s": [] for level in LEVELS}
+    devices: dict[str, list[Any]] = {level + "s": [] for level in LEVELS}
     blank_cells = {}
     for grid in work.get("cad_grids", []):
         for cell in grid["blanks"]:

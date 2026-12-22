@@ -4,6 +4,7 @@ from collections import Counter, defaultdict
 from copy import deepcopy
 import hashlib
 from pathlib import Path
+from typing import Any
 
 from pv_topology.contracts import ARTIFACT_PATHS as ROLES
 from pv_topology.contracts.snapshot import relation_metrics
@@ -23,7 +24,7 @@ from .system_links import apply_system_links
 
 def _label_candidates(manifest, references):
     labelled = {label["string_id"] for label in manifest["labels"] if label.get("label_text")}
-    candidates = {}
+    candidates: dict[Any, list[Any]] = {}
     for route in manifest["routes"]:
         ref = route.get("source_ref") or {}
         if route["string_id"] in labelled or "unit_id" not in ref:
@@ -42,7 +43,7 @@ def _label_candidates(manifest, references):
 
 
 def _unit_results(results):
-    units = {}
+    units: dict[Any, dict[str, Any]] = {}
     for record in results.values():
         entry = units.setdefault(record["unit_id"], {"status": "done", "error": None,
                                                      "modules": 0, "strings": 0, "routes": 0})
@@ -398,7 +399,7 @@ def _label_dependencies(manifest, references):
         if (isinstance(reference, dict) and "unit_id" in reference
                 and "region_id" in reference and reference["region_id"] is not None):
             region_ids.add(reference["region_id"])
-    projected_references = {}
+    projected_references: dict[Any, Any] = {}
     for region_id in sorted(region_ids, key=str):
         if region_id not in references:
             projected_references[region_id] = {}
@@ -776,7 +777,10 @@ def validate_station(plan: ExtractionPlan, assembly: dict, topology: dict, *,
                      cache: ArtifactCache | None = None) -> dict:
     """Check a compiled candidate against every page, layout and declared total."""
     plan.station = None
-    paths, outcomes, verified_labels, devices = [], {}, set(), []
+    paths: list[Any] = []
+    outcomes: dict[Any, Any] = {}
+    verified_labels: set[Any] = set()
+    devices: list[Any] = []
     # Only independent drawing measurements are shared with the background survey.
     observations = ArtifactCache(plan.trial_observation_root) if plan.trial_observation_root else cache
     issues, report = reverse_check(plan, topology, observations, paths=paths, outcomes=outcomes,

@@ -5,11 +5,11 @@
 - [光伏电气拓扑整体架构](docs/光伏电气拓扑整体架构.md)（当前实现的分层、运行时、数据与基础设施）
 - [自动复核与自动修复](docs/自动复核与自动修复.md)（复核组、原图图集、review_ref、自动修复与择优）
 - [光伏电气拓扑统一架构与重构设计方案](docs/光伏电气拓扑统一架构与重构设计方案.md)（目标架构、设计决策与迁移验收目标）
-- [统一架构迁移验证记录](docs/统一架构迁移验证记录.md)（旧路径退出证据、2.0 切换与真实图册对照）
+- [统一架构迁移验证记录](docs/archive/统一架构迁移验证记录.md)（旧路径退出证据、2.0 切换与真实图册对照）
 - [R10 真实图册对照评测](docs/R10真实图册对照评测.md)（真实图册的自动修复 A/B、真实模型消耗与自主性首轮实测）
 - [自主智能体架构与交付边界](docs/自主智能体架构与交付边界.md)（自主智能体的目标、当前实现与交付边界）
 - [光伏电气拓扑统一数据契约与字段规范](docs/光伏电气拓扑统一数据契约与字段规范.md)（2.0 字段、证据、接口与存储规则）
-- [光伏电气拓扑提取架构](docs/光伏电气拓扑提取架构.md)（2026-12-15 包迁移阶段历史记录）
+- [光伏电气拓扑提取架构](docs/archive/光伏电气拓扑提取架构.md)（2026-12-15 包迁移阶段历史记录）
 - [自主专业能力积累、验证与演进架构](docs/光伏电气拓扑自主专业能力积累、验证与演进架构.md)（跨任务能力验证与晋级目标）
 - [专业工具操作说明](SKILL.md)
 
@@ -98,7 +98,7 @@ Worker 单独读取 `PV_CELERY_QUEUE`、`PV_JOB_MAX_RETRIES`、`PV_JOB_RETRY_BAS
 
 未提供 profile 时使用内置中英文词汇。无法由结构和 profile 唯一确定的页面或关系才进入调查范围。
 
-`compose.yaml` 是可选的本地部署。默认 profile 只启动 MySQL、Redis、MongoDB 和 MinIO，`api` 与 `worker` 位于可选的 `backend` profile。宿主机源码启动连接 `127.0.0.1` 上映射的端口，容器内后端使用 Compose 服务名。
+`compose.yaml` 是可选的本地部署。默认 profile 只启动 MySQL、Redis、MongoDB 和 MinIO，`api`、`worker` 与 `beat` 位于可选的 `backend` profile；Beat 按周期触发未完成资源清理。宿主机源码启动连接 `127.0.0.1` 上映射的端口，容器内后端使用 Compose 服务名。
 
 ## 原图工具与视觉探针
 
@@ -112,7 +112,7 @@ Worker 单独读取 `PV_CELERY_QUEUE`、`PV_JOB_MAX_RETRIES`、`PV_JOB_RETRY_BAS
 
 HTTP 仅支持 2.0。省略版本或发送 `Accept: application/json;version=2.0` 均可。显式仅请求 1.0 或其他不支持的版本返回 `406`。字段见[统一数据契约与字段规范](docs/光伏电气拓扑统一数据契约与字段规范.md)。
 
-2.0 分页按组串 UID 排序，预览标记 `preview: true`。正式下载是一个以 `manifest.json`、`topology.json`、`evidence.json`、`issues.json`、`report.json` 为键的 JSON 对象。发布完成后清理工作区与预览，保留首次预览记录、原图对象和正式版本。已提交的产物读取失败返回 `502`。
+2.0 分页按组串 UID 排序，预览标记 `preview: true`。正式下载是一个以 `manifest.json`、`topology.json`、`evidence.json`、`issues.json`、`report.json` 为键的 JSON 对象。发布完成后清理工作区与预览，保留首次预览记录、原图对象和正式版本；未发布即终止的任务清理输入对象与登记。清理失败的终态任务由补偿清扫重试。已提交的产物读取失败返回 `502`。
 
 | 接口 | 用途 |
 |---|---|
@@ -125,7 +125,7 @@ HTTP 仅支持 2.0。省略版本或发送 `Accept: application/json;version=2.0
 | `GET /jobs/{job_id}/preview?page=1&page_size=50` | 读取当前可用预览。省略分页参数时返回完整单页预览 |
 | `GET /jobs/{job_id}/preview/download` | 下载当前预览索引对应的完整预览 JSON |
 
-输入只接受 PDF、DXF 或 DWG。单个文件或参考图数量超限返回 `413`，分页 `page_size` 超限返回 `422`，不存在或无权查看的任务返回 `404`。输入登记后若任务创建失败，已写入对象会被清理。
+输入只接受 PDF、DXF 或 DWG。单个文件或参考图数量超限返回 `413`，分页 `page_size` 超限返回 `422`，不存在或无权查看的任务返回 `404`。输入登记后若任务创建、入队或排队中取消，已写入对象与登记会被清理。
 
 `GET /jobs/{job_id}` 返回 `preview_available`、`preview_first_available_at`、`preview_first_version` 和 `preview_version`。阶段预览与正式发布使用独立索引和摘要校验。`extract` 或 `commit_candidate` 成功保存工作区后生成独立预览版本，只有当前未取消、未被替代的 attempt 可以提交指针。首次预览记录 `preview_first_available_at` 和 `preview_first_version`，后续刷新、失效和重生成不改写这两个字段。
 
@@ -491,9 +491,15 @@ PDF `access.source_ref` 可覆盖或位于区域 `bounds` 内，供整块行共�
 ```bash
 .venv/bin/ruff check pv_topology pv_agent pv_service tests
 .venv/bin/python -B -m pytest -q -p no:cacheprovider
+.venv/bin/python -m mypy
+./verification/check-tla.sh
+.venv/bin/python -B -m pv_service.lab list
+.venv/bin/python -B -m pv_service.lab reproduce backup-remove-denied --output evidence.json
 ```
 
-CI 在只安装依赖、不安装项目包的条件下运行测试。Python 3.10 使用 `mcp` 额外依赖，Python 3.13 使用 `service` 额外依赖。`tests/test_service_evaluation.py` 覆盖评测清单、真值冻结、预览版本竞态、服务端计时、动作摘要、费用口径和 ASGI 生命周期；预算、续行、历史压缩、模型失败归因、子图复用、字形字符、接入校准、CAD 渲染、路线冲突、批量电气修正、PDF 极性和逐串证据状态也有专项测试。中间产物多版本缓存、staging 命中不写盘、未触碰节点保留、字典顺序与 `issue_id` 稳定、稳定 `string_uid`、串级编译与校验节点、结构化修订与失效反馈、增量重算、候选比较、择优与冻结裁剪、交付可信区域复用及冷测回退，关联复核组、原图复核图集、`review_ref` 批量未决、确定性自动修复与智能体否决，以及工作区快照排除 `.artifacts` 与 `prepared-cache-*.json` 并保留胜出 `prepared.json`，由 `tests/test_workspace_artifacts.py`、`tests/test_artifact_dependencies.py`、`tests/test_artifact_flow.py`、`tests/test_string_incremental.py`、`tests/test_structured_revisions.py`、`tests/test_candidate_versions.py`、`tests/test_incremental_delivery.py`、`tests/test_region_dependency_cache.py`、`tests/test_preview_storage.py`、`tests/test_review_groups.py` 和 `tests/test_auto_repair.py` 覆盖。
+服务缺失场景可用 `pv-service-lab` 做确定性故障注入并输出任务行、对象/登记快照、文件树和事件时间线，覆盖入队回执丢失、领取耗尽、备份删除失败和孤立输入清理；状态机不变量与 Mermaid/TLC 状态图见 [任务生命周期验证](docs/verification/job-lifecycle.md)；缓存依赖、命中与裁剪闭包见 [中间产物缓存验证](docs/verification/candidate-cache.md)；高成本提示词规则对照见 [规则消融](docs/verification/rule-ablation.md)。Ruff 选中的 `S110` 与 `tests/test_source_hygiene.py` 禁止空 `except`、`ignore_errors=True` 和 `# noqa`/`type: ignore` 等抑制注释。`tests/test_agent_contract_docs.py` 校验 `SKILL.md`、`pv-booklet`、客户端默认提示和专业 MCP 工具目录与 Gateway 工具契约一致。
+
+CI 在只安装依赖、不安装项目包的条件下运行测试；真实 `Storage`/Mongo/Redis 故障闭环可用本机 S3 兼容端点验证，见 [真实后端验证](docs/verification/real-backend.md)。Python 3.10 使用 `mcp` 额外依赖，Python 3.13/3.14 使用 `service` 额外依赖；独立集成任务启动 MySQL 与 Redis 服务容器、拉取 Mongo/Redis/基础 Alpine 镜像，并在容器内从 Go/MinIO 源码构建真实 MinIO 镜像，执行真实存储/HTTP/Worker 集成测试（可用 `PV_TEST_MONGO_IMAGE`、`PV_TEST_MINIO_IMAGE`、`PV_TEST_REDIS_IMAGE` 覆盖镜像，`PV_TEST_MYSQL_URL` 与 `PV_TEST_REDIS_URL` 指向 CI 服务）。`tests/test_service_evaluation.py` 覆盖评测清单、真值冻结、预览版本竞态、服务端计时、动作摘要、费用口径和 ASGI 生命周期；预算、续行、历史压缩、模型失败归因、子图复用、字形字符、接入校准、CAD 渲染、路线冲突、批量电气修正、PDF 极性和逐串证据状态也有专项测试。中间产物多版本缓存、staging 命中不写盘、未触碰节点保留、字典顺序与 `issue_id` 稳定、稳定 `string_uid`、串级编译与校验节点、结构化修订与失效反馈、增量重算、候选比较、择优与冻结裁剪、交付可信区域复用及冷测回退，关联复核组、原图复核图集、`review_ref` 批量未决、确定性自动修复与智能体否决，以及工作区快照排除 `.artifacts` 与 `prepared-cache-*.json` 并保留胜出 `prepared.json`，由 `tests/test_workspace_artifacts.py`、`tests/test_artifact_dependencies.py`、`tests/test_artifact_flow.py`、`tests/test_string_incremental.py`、`tests/test_structured_revisions.py`、`tests/test_candidate_versions.py`、`tests/test_incremental_delivery.py`、`tests/test_region_dependency_cache.py`、`tests/test_preview_storage.py`、`tests/test_review_groups.py` 和 `tests/test_auto_repair.py` 覆盖。
 
 已实测的边界：
 

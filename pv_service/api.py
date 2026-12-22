@@ -1,11 +1,13 @@
 """HTTP boundary for authenticated booklet extraction jobs."""
 
 from __future__ import annotations
+from pv_topology.contracts.boundary import boundary_adapter
 
 from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import json
+import logging
 import mimetypes
 from pathlib import Path
 import secrets
@@ -19,6 +21,12 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request,
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
+
+from .boundary import API_BOUNDARY_ERRORS
+from .protocols import CleanupRepository
+
+
+logger = logging.getLogger(__name__)
 
 
 ALLOWED_SUFFIXES = frozenset({".pdf", ".dxf", ".dwg"})
@@ -43,7 +51,7 @@ class _Services:
                     from .settings import ServiceSettings
 
                     self.settings = ServiceSettings()
-                except Exception as exc:
+                except API_BOUNDARY_ERRORS as exc:
                     raise HTTPException(
                         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                         detail="Service configuration is unavailable",
@@ -72,7 +80,7 @@ class _Services:
                     from .database import Repository
 
                     self.repository = Repository(settings)
-                except Exception as exc:
+                except API_BOUNDARY_ERRORS as exc:
                     raise HTTPException(
                         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                         detail="Task service is unavailable",
@@ -89,7 +97,7 @@ class _Services:
                     from .storage import Storage
 
                     self.storage = Storage(settings)
-                except Exception as exc:
+                except API_BOUNDARY_ERRORS as exc:
                     raise HTTPException(
                         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                         detail="File storage is unavailable",
@@ -107,7 +115,7 @@ class _Services:
                 return extract_booklet.delay(job_id)
             except HTTPException:
                 raise
-            except Exception as exc:
+            except API_BOUNDARY_ERRORS as exc:
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail="Task queue is unavailable",
@@ -322,11 +330,12 @@ def _preview_unavailable() -> HTTPException:
     )
 
 
+@boundary_adapter
 async def _discard_inputs(storage: Any, job_id: str) -> None:
     try:
         await run_in_threadpool(storage.delete_inputs, job_id)
-    except Exception:
-        return
+    except API_BOUNDARY_ERRORS as error:
+        logger.warning("Could not delete inputs for %s: %s", job_id, type(error).__name__)
 
 
 async def _persist_uploaded_job(
@@ -357,10 +366,13 @@ async def _persist_uploaded_job(
         }
         hashes = await run_in_threadpool(file_store.put_input_files, job_id, files, contract=contract)
     except HTTPException:
+        await _discard_inputs(file_store, job_id)
         raise
     except ValueError as exc:
+        await _discard_inputs(file_store, job_id)
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid input files") from exc
-    except Exception as exc:
+    except API_BOUNDARY_ERRORS as exc:
+        await _discard_inputs(file_store, job_id)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Input storage is unavailable",
@@ -376,21 +388,25 @@ async def _persist_uploaded_job(
 
     try:
         await run_in_threadpool(repo.create, owner, project, job_id, dict(hashes), expected)
-    except Exception:
+    except API_BOUNDARY_ERRORS:
         await _discard_inputs(file_store, job_id)
         raise
     try:
         await run_in_threadpool(services.enqueue_callable(), job_id)
     except HTTPException as exc:
+        aborted = await _abort_enqueue(repo, job_id, owner)
+        if aborted:
+            await _discard_inputs(file_store, job_id)
         if exc.status_code == status.HTTP_503_SERVICE_UNAVAILABLE:
-            await _abort_enqueue(repo, job_id, owner)
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail={"message": "Job was saved but could not be queued", "job_id": job_id},
             ) from exc
         raise
-    except Exception as exc:
-        await _abort_enqueue(repo, job_id, owner)
+    except API_BOUNDARY_ERRORS as exc:
+        aborted = await _abort_enqueue(repo, job_id, owner)
+        if aborted:
+            await _discard_inputs(file_store, job_id)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={"message": "Job was saved but could not be queued", "job_id": job_id},
@@ -406,14 +422,15 @@ async def _persist_uploaded_job(
     )
 
 
-async def _abort_enqueue(repo: Any, job_id: str, owner: str) -> None:
-    abort = getattr(repo, "abort_enqueue", None)
-    if not callable(abort):
-        return
+@boundary_adapter
+async def _abort_enqueue(repo: CleanupRepository, job_id: str, owner: str) -> bool:
     try:
-        await run_in_threadpool(abort, job_id, owner, "enqueue_failed")
-    except Exception:
-        return
+        return bool(await run_in_threadpool(repo.abort_enqueue, job_id, owner, "enqueue_failed"))
+    except AttributeError:
+        raise
+    except API_BOUNDARY_ERRORS as error:
+        logger.warning("Could not abort enqueue for %s: %s", job_id, type(error).__name__)
+        return False
 
 
 def create_app(
@@ -572,6 +589,7 @@ def create_app(
         return _job_view(_owned_job(request, owner, job_id))
 
     @app.post("/jobs/{job_id}/cancel")
+    @boundary_adapter
     def cancel_job(job_id: str, request: Request, owner: str = Depends(_current_user)) -> dict[str, Any]:
         services = _services(request)
         repo = services.repository_instance()
@@ -583,10 +601,15 @@ def create_app(
                 status_code=status.HTTP_409_CONFLICT,
                 detail={"message": "Job is already terminal", "status": job.get("status")},
             )
-        changed = bool(repo.cancel(job_id, owner))
+        changed, was_claimed = repo.cancel_with_claim_state(job_id, owner)
         current = repo.get(job_id, owner=owner)
         if current is None or current.get("owner") != owner:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+        if changed and not was_claimed:
+            try:
+                services.storage_instance().delete_inputs(job_id)
+            except API_BOUNDARY_ERRORS as error:
+                logger.warning("Could not delete inputs for cancelled job %s: %s", job_id, type(error).__name__)
         if changed or current.get("status") == "cancelled":
             return _job_view(current)
         raise HTTPException(
@@ -617,7 +640,7 @@ def create_app(
             raise
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid result request") from exc
-        except Exception as exc:
+        except API_BOUNDARY_ERRORS as exc:
             raise _result_unavailable() from exc
 
     @app.get("/jobs/{job_id}/preview")
@@ -645,7 +668,7 @@ def create_app(
             raise
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid preview request") from exc
-        except Exception as exc:
+        except API_BOUNDARY_ERRORS as exc:
             raise _preview_unavailable() from exc
 
     @app.get("/jobs/{job_id}/preview/download")
@@ -658,7 +681,7 @@ def create_app(
             data = _services(request).storage_instance().download_preview(job_id, index)
         except HTTPException:
             raise
-        except Exception as exc:
+        except API_BOUNDARY_ERRORS as exc:
             raise _preview_unavailable() from exc
         if not isinstance(data, (bytes, bytearray)):
             raise _preview_unavailable()
@@ -677,7 +700,7 @@ def create_app(
             data = _services(request).storage_instance().download(job_id, index)
         except HTTPException:
             raise
-        except Exception as exc:
+        except API_BOUNDARY_ERRORS as exc:
             raise _result_unavailable() from exc
         if not isinstance(data, (bytes, bytearray)):
             raise _result_unavailable()

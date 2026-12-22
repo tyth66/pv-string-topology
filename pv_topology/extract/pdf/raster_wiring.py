@@ -1,4 +1,5 @@
 """Extract visible symbols and trace horizontal scan rows into right-hand MPPT brackets."""
+from typing import Any
 
 from collections import Counter, defaultdict
 from itertools import pairwise
@@ -27,7 +28,7 @@ class ScanCrop:
         pixmap = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=pymupdf.Rect(bounds),
                                  colorspace=pymupdf.csGRAY, alpha=False, annots=False)
         self.origin = pixmap.x, pixmap.y
-        self.gray = np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(pixmap.height, pixmap.width)
+        self.gray: Any = np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(pixmap.height, pixmap.width)
 
     def pixel_box(self, bounds):
         return tuple(round(value * self.scale) - self.origin[i % 2] for i, value in enumerate(bounds))
@@ -53,7 +54,7 @@ def component_contours(scan, ink, config):
         if relation[3] >= 0:
             holes[relation[3]].append(contour)
     size_band = (min_w, max_w, min_h, max_h)
-    matches = []
+    matches: list[Any] = []
     for sibling_holes in holes.values():
         regions = [symbol_region(hole, offset, size_band) for hole in sibling_holes]
         matches.extend(region for region in regions if region)
@@ -191,7 +192,7 @@ def bracket_boxes(scan, ink, config):
     columns = cv2.morphologyEx(dark, cv2.MORPH_CLOSE, kernel)
     arm_width = ceil(config["port_arm_min_pt"] * SCALE)
     min_height = ceil(config["port_min_height_pt"] * SCALE)
-    groups = []
+    groups: list[Any] = []
     for column in range(x1 - x0):
         x = x0 + column
         for start, stop in runs(columns[:, column]):
@@ -273,7 +274,7 @@ def trace_row(scan, ink, label, modules, brackets, region):
     deviation = max(1, round(config["trace_deviation_pt"] * SCALE))
     members = [i for i, (x, y, _, bottom) in enumerate(modules)
                if x > x1 and abs((y + bottom) / 2 - center) <= tolerance]
-    row = {"module_indices": members, "status": "broken", "reason": "No traceable horizontal scan row."}
+    row: dict[str, Any] = {"module_indices": members, "status": "broken", "reason": "No traceable horizontal scan row."}
     if not members or not brackets:
         return row
     boxes = [modules[i] for i in members]
@@ -297,7 +298,7 @@ def trace_row(scan, ink, label, modules, brackets, region):
         return {**row, "status": "ambiguous", "reason": "Multiple horizontal tracks compete for the scan label."}
     first, last = tracks[0]
     peak = np.flatnonzero(strength[first:last] == strength[first:last].max())
-    y = top + first + int(median(peak))
+    y = top + first + int(median([int(value) for value in peak]))
     reachable = [(i, x) for i, (x, a, b) in enumerate(brackets) if a < y < b]
     if len(reachable) != 1:
         status = "ambiguous" if reachable else "broken"

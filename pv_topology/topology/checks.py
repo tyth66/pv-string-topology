@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import Any
 from collections import defaultdict
 from copy import deepcopy
 import hashlib
@@ -312,7 +313,7 @@ def _build_string_checks(dependencies):
     route = dependencies["route"]
     string = dependencies["string"]
     connection = dependencies["connection"]
-    result = {"path_route": [], "path_string": [], "count": [], "consistency": [],
+    result: dict[str, list[Any]] = {"path_route": [], "path_string": [], "count": [], "consistency": [],
               "electrical": []}
     if label is not None:
         result["path_route"] = _string_path_route_issues(label["string_id"], label, route)

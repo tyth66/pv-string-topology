@@ -1,6 +1,7 @@
 """Shared issue grouping, compact issue summaries, and issue queries."""
 
 from __future__ import annotations
+from typing import Any
 
 import json
 
@@ -75,7 +76,7 @@ def locator_source(source_ref):
 
 def issue_locators(issues, budget):
     """Bounded cross-match locators, with one source per identical page/layout region."""
-    buckets = {}
+    buckets: dict[Any, Any] = {}
     for issue in issues:
         source = locator_source(issue.get("source_ref"))
         key = json.dumps(source, sort_keys=True, ensure_ascii=False) if source else None
@@ -113,7 +114,7 @@ def issue_locators(issues, budget):
             shown += len(items)
             if shown >= keep:
                 break
-        payload = {"locators": locators}
+        payload: dict[str, Any] = {"locators": locators}
         if shown < total:
             payload["locators_omitted"] = total - shown
         used = json_size(payload)
@@ -125,7 +126,7 @@ def issue_locators(issues, budget):
 
 def issue_groups(document):
     """Compact, locatable root-cause groups: accurate counts, span and one locating example per group."""
-    groups = {}
+    groups: dict[Any, Any] = {}
     for issue in document["issues"]:
         key = issue_group(issue)
         entry = groups.get(key)
@@ -147,13 +148,13 @@ def issue_groups(document):
 
 def issue_groups_summary(document):
     groups = issue_groups(document)
-    members = {}
+    members: dict[Any, Any] = {}
     for issue in document["issues"]:
         members.setdefault(issue_group(issue), []).append(issue)
     remaining = ISSUES_LOCATOR_BUDGET
     for entry in groups:
         if entry["type"] in REVERSE_LOCATOR_TYPES:
-            by_unit = {}
+            by_unit: dict[Any, int] = {}
             for issue in members[entry["group"]]:
                 unit = issue["source_ref"].get("unit_id")
                 if unit:
@@ -192,7 +193,7 @@ def expand_group_decisions(corrections, load_issues):
     if any(isinstance(item, dict) and item.get("type") in ISSUES_IDENTITY_TYPES for item in corrections):
         raise ValueError("Defer issue groups in their own extract; a combined batch that changes relations "
                          "or routes rewrites issue_id, so a group decision would carry a stale id.")
-    index = {}
+    index: dict[Any, Any] = {}
     for issue in load_issues():
         index.setdefault(issue_group(issue), []).append(issue)
     expanded = []
@@ -225,7 +226,7 @@ def json_size(value):
 
 def issue_counts(document):
     """Count open/unresolved issues by issue type for reports."""
-    counts = {}
+    counts: dict[Any, Any] = {}
     for issue in (document or {}).get("issues") or ():
         kind = issue.get("type") or issue.get("reason") or "issue"
         entry = counts.setdefault(kind, {"open": 0, "unresolved": 0})

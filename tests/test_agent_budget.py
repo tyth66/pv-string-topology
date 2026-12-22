@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+import threading
 import time
 from typing import Any
 
@@ -296,6 +297,90 @@ def test_task_budget_complexity_progress_adjustment_and_no_progress_feedback(tmp
     _write_revision(simple_root, 4)
     simple_budget.begin_model_call("lead")
     assert simple_budget.snapshot()["no_progress_turns"] == 0
+
+
+def test_task_budget_parses_only_record_string_count_results(tmp_path: Path, monkeypatch) -> None:
+    import pv_agent.budget as budget_module
+
+    budget = TaskBudget(tmp_path, _settings(task_timeout_seconds=100.0), _booklet(1, 0, {}))
+    seen = []
+    original = budget_module._tool_payload
+
+    def counting(result):
+        seen.append(result)
+        return original(result)
+
+    monkeypatch.setattr(budget_module, "_tool_payload", counting)
+    budget.after_tool_call("lead", "query_primitives", ToolMessage(
+        content=json.dumps({"records": [{"text": "x" * 2000}]}),
+        tool_call_id="query-tool",
+        name="query_primitives",
+    ))
+    assert seen == []
+
+    budget.after_tool_call("lead", "record_string_count", ToolMessage(
+        content=json.dumps({"count": 12, "revision": 1, "changed": False}),
+        tool_call_id="count-tool",
+        name="record_string_count",
+    ))
+    assert len(seen) == 1
+    assert budget.snapshot()["expected_string_count"] == 12
+
+
+def test_budget_note_is_appended_to_tail_without_changing_system_prompt():
+    from langchain_core.messages import HumanMessage, SystemMessage
+
+    class Request:
+        def __init__(self, messages):
+            self.messages = messages
+
+        def override(self, *, messages):
+            return Request(messages)
+
+    request = Request([SystemMessage(content="STABLE_SYSTEM"), HumanMessage(content="TASK")])
+    updated = runtime._with_budget_note(request, "【任务预算与进展】NOTE")
+    assert updated.messages[0].content == "STABLE_SYSTEM"
+    assert updated.messages[-1].content == "TASK\n\n【任务预算与进展】NOTE"
+    assert len(updated.messages) == 2
+
+    tool_tail = Request([
+        SystemMessage(content="STABLE_SYSTEM"),
+        ToolMessage(content="{} ", tool_call_id="tool-1"),
+    ])
+    appended = runtime._with_budget_note(tool_tail, "NOTE")
+    assert appended.messages[0].content == "STABLE_SYSTEM"
+    assert appended.messages[1].content == "{} "
+    assert len(appended.messages) == 3
+    assert appended.messages[-1].content == "NOTE"
+
+
+def test_budget_middleware_offloads_reservation_from_event_loop(tmp_path: Path, monkeypatch) -> None:
+    budget = TaskBudget(tmp_path, _settings(model_retries=0, task_timeout_seconds=30.0))
+    seen: list[int] = []
+    original = budget.begin_model_call
+
+    def slow_begin(role):
+        seen.append(threading.get_ident())
+        time.sleep(0.12)
+        return original(role)
+
+    monkeypatch.setattr(budget, "begin_model_call", slow_begin)
+    middleware = runtime._TaskBudgetMiddleware(budget, agent_kind="main", agent_role="lead")
+
+    async def handler(request):
+        return "ok"
+
+    async def exercise() -> None:
+        task = asyncio.create_task(middleware.awrap_model_call(object(), handler))
+        ticks = 0
+        while not task.done():
+            ticks += 1
+            await asyncio.sleep(0.01)
+        assert await task == "ok"
+        assert seen and seen[0] != threading.get_ident()
+        assert ticks >= 5
+
+    asyncio.run(exercise())
 
 
 def test_task_budget_monitors_record_string_count_revisions(tmp_path: Path) -> None:
@@ -1220,3 +1305,29 @@ def test_station_shared_budget_persisted_retry_keeps_hard_limits_and_sql_counts(
     saved = json.loads((tmp_path / "task_budget.json").read_text(encoding="utf-8"))
     assert saved["shared_hard_limits"] is True
     assert saved["limits"] == {"model_calls": 36, "tool_calls": 120}
+
+
+def test_batched_call_budget_reduces_transactions_and_flushes_pending(tmp_path):
+    from types import SimpleNamespace
+
+    from pv_agent.budget import CALL_LEDGER, TaskBudget
+    from pv_service import worker
+    from pv_service.database import Repository
+
+    repo = Repository(SimpleNamespace(database_url="sqlite://"))
+    repo.create("user", "project", "job-batch", {}, None)
+    repo.claim("job-batch", "attempt-1")
+    batched = worker._BatchedCallBudget(repo, "job-batch", "attempt-1")
+    token = CALL_LEDGER.set(batched)
+    try:
+        budget = TaskBudget(tmp_path, _settings(task_timeout_seconds=30.0, model_retries=0))
+        for _ in range(9):
+            budget.begin_model_call("lead")
+        stored = repo.call_budget("job-batch", "attempt-1", {})
+        assert stored["lead"]["model_calls"] == 8
+        assert stored["subagent"]["model_calls"] == 0
+        batched.flush()
+        stored = repo.call_budget("job-batch", "attempt-1", {})
+        assert stored["lead"]["model_calls"] == 9
+    finally:
+        CALL_LEDGER.reset(token)

@@ -1,0 +1,30 @@
+strict digraph DiskGraph {
+nodesep=0.35;
+subgraph cluster_graph {
+color="white";
+-7988721865260337603 [label="/\\ leaseOwner = 0\n/\\ published = FALSE\n/\\ status = \"queued\"\n/\\ attempt = 0\n/\\ publishedAttempt = 0",style = filled]
+-7988721865260337603 -> -1021005797237344980 [label="Claim",color="black",fontcolor="black"];
+-1021005797237344980 [label="/\\ leaseOwner = 1\n/\\ published = FALSE\n/\\ status = \"running\"\n/\\ attempt = 1\n/\\ publishedAttempt = 0"];
+-7988721865260337603 -> 339815960553571615 [label="Claim",color="black",fontcolor="black"];
+339815960553571615 [label="/\\ leaseOwner = 2\n/\\ published = FALSE\n/\\ status = \"running\"\n/\\ attempt = 2\n/\\ publishedAttempt = 0"];
+-1021005797237344980 -> 8976869126503804886 [label="ExpireLease",color="black",fontcolor="black"];
+8976869126503804886 [label="/\\ leaseOwner = 0\n/\\ published = FALSE\n/\\ status = \"running\"\n/\\ attempt = 1\n/\\ publishedAttempt = 0"];
+339815960553571615 -> -2510863446343529310 [label="ExpireLease",color="black",fontcolor="black"];
+-2510863446343529310 [label="/\\ leaseOwner = 0\n/\\ published = FALSE\n/\\ status = \"running\"\n/\\ attempt = 2\n/\\ publishedAttempt = 0"];
+8976869126503804886 -> 8976869126503804886 [label="ExpireLease",color="black",fontcolor="black"];
+8976869126503804886 -> -1021005797237344980 [label="Reclaim",color="black",fontcolor="black"];
+8976869126503804886 -> 339815960553571615 [label="Reclaim",color="black",fontcolor="black"];
+-1021005797237344980 -> 3378964546574785835 [label="Publish",color="black",fontcolor="black"];
+3378964546574785835 [label="/\\ leaseOwner = 1\n/\\ published = TRUE\n/\\ status = \"completed\"\n/\\ attempt = 1\n/\\ publishedAttempt = 1"];
+339815960553571615 -> 6260635948609421863 [label="Publish",color="black",fontcolor="black"];
+6260635948609421863 [label="/\\ leaseOwner = 2\n/\\ published = TRUE\n/\\ status = \"completed\"\n/\\ attempt = 2\n/\\ publishedAttempt = 2"];
+-2510863446343529310 -> -2510863446343529310 [label="ExpireLease",color="black",fontcolor="black"];
+3378964546574785835 -> 3378964546574785835 [label="Done",color="black",fontcolor="black"];
+-2510863446343529310 -> -1021005797237344980 [label="Reclaim",color="black",fontcolor="black"];
+6260635948609421863 -> 6260635948609421863 [label="Done",color="black",fontcolor="black"];
+-2510863446343529310 -> 339815960553571615 [label="Reclaim",color="black",fontcolor="black"];
+{rank = same; -7988721865260337603;}
+{rank = same; 339815960553571615;-1021005797237344980;}
+{rank = same; 8976869126503804886;-2510863446343529310;6260635948609421863;3378964546574785835;}
+}
+}

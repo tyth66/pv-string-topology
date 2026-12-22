@@ -1,6 +1,7 @@
 """Run the unattended extractor over a manifest of booklets and score topologies."""
 
 from __future__ import annotations
+from typing import Any
 
 import argparse
 from collections import Counter
@@ -31,13 +32,13 @@ def aggregate_metrics(results: list[dict]) -> dict | None:
     scored = [item["metrics"] for item in results if isinstance(item.get("metrics"), dict)]
     if not scored:
         return None
-    modules = {"predicted": 0, "truth": 0, "matched": 0}
-    strings = {"predicted": 0, "truth": 0, "matched": 0, "member_exact": 0,
-               "edge_correct": 0, "edge_predicted": 0, "edge_truth": 0}
-    fields = {name: {"correct": 0, "incorrect": 0, "missing": 0} for name in FIELDS}
+    modules: dict[str, Any] = {"predicted": 0, "truth": 0, "matched": 0}
+    strings: dict[str, Any] = {"predicted": 0, "truth": 0, "matched": 0, "member_exact": 0,
+                                    "edge_correct": 0, "edge_predicted": 0, "edge_truth": 0}
+    fields: dict[str, dict[str, Any]] = {name: {"correct": 0, "incorrect": 0, "missing": 0} for name in FIELDS}
     unresolved = predicted_strings = 0
-    prediction = None
-    full_truth = None
+    prediction: dict[str, Any] | None = None
+    full_truth: dict[str, Any] | None = None
     full_truth_inputs = strict_inputs = 0
     strict_matched = strict_predicted = 0
     if any(isinstance(metrics.get("prediction_status"), dict) for metrics in scored):
@@ -165,7 +166,7 @@ def run_benchmark(entries: list[dict], *, manifest_dir: str | Path = ".", worksp
                 directory = Path(item["bundle_path"])
                 topology = read_delivery_directory(directory, version=item["version"]).topology
                 item["metrics"] = evaluate_topology(topology, truth, module_tolerance=module_tolerance)
-            except Exception as error:
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
                 item["metrics_error"] = f"{type(error).__name__}: {error}"
         results.append(item)
     statuses = Counter(item.get("status") or "failed" for item in results)
@@ -173,9 +174,9 @@ def run_benchmark(entries: list[dict], *, manifest_dir: str | Path = ".", worksp
         "booklets": len(results),
         "finished": sum(1 for item in results if item.get("status") in ("completed", "completed_with_unresolved")),
         "status_counts": dict(statuses),
-        "elapsed_seconds": round(sum(item.get("elapsed_seconds") or 0.0 for item in results), 3),
-        "vlm_calls": sum(item.get("vlm_calls") or 0 for item in results),
-        "tool_calls": sum(item.get("tool_calls") or 0 for item in results),
+        "elapsed_seconds": round(sum(float(item.get("elapsed_seconds") or 0.0) for item in results), 3),
+        "vlm_calls": sum(int(item.get("vlm_calls") or 0) for item in results),
+        "tool_calls": sum(int(item.get("tool_calls") or 0) for item in results),
         "results": results,
     }
     metrics = aggregate_metrics(results)

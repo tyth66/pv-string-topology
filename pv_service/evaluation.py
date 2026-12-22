@@ -11,6 +11,7 @@ complete download, and exclude the sample from first-preview aggregates.
 """
 
 from __future__ import annotations
+from pv_topology.contracts.boundary import boundary_adapter
 
 import argparse
 from collections import Counter
@@ -37,11 +38,11 @@ from pv_topology.evaluation.benchmark import aggregate_metrics
 from pv_topology.evaluation.topology_eval import evaluate_topology, prediction_status
 
 
-GROUP_MAIN = "main_acceptance"
-GROUP_REGRESSION = "multi_book_regression"
-GROUP_BLIND = "independent_blind"
-GROUPS = (GROUP_MAIN, GROUP_REGRESSION, GROUP_BLIND)
 GroupName = Literal["main_acceptance", "multi_book_regression", "independent_blind"]
+GROUP_MAIN: GroupName = "main_acceptance"
+GROUP_REGRESSION: GroupName = "multi_book_regression"
+GROUP_BLIND: GroupName = "independent_blind"
+GROUPS: tuple[GroupName, ...] = (GROUP_MAIN, GROUP_REGRESSION, GROUP_BLIND)
 JobStatus = Literal[
     "queued", "running", "recovering", "validating", "correcting",
     "completed", "completed_with_unresolved", "incomplete", "failed", "cancelled",
@@ -53,6 +54,8 @@ TERMINAL_STATUSES = SUCCESS_STATUSES | {"incomplete", "failed", "cancelled"}
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
 NonEmpty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
+
+_HTTP_BOUNDARY_ERRORS = (httpx.HTTPError, OSError, RuntimeError, ValueError, TypeError, KeyError, TimeoutError, ConnectionError)
 
 class EvaluationError(ValueError):
     """Raised when a service document falls outside the API contract."""
@@ -289,13 +292,14 @@ def _decode(model: type[_ModelT], response: httpx.Response, label: str) -> _Mode
         raise EvaluationError(f"{label} returned invalid JSON or an invalid document") from exc
 
 
+@boundary_adapter
 def _get_response(
     client: httpx.Client, path: str, headers: Mapping[str, str],
     *, token: str = "", params: Mapping[str, Any] | None = None,
 ) -> tuple[httpx.Response | None, int | None, str | None]:
     try:
         response = client.get(path, params=params, headers=headers)
-    except Exception as exc:
+    except _HTTP_BOUNDARY_ERRORS as exc:
         return None, None, _safe_error(exc, token)
     if response.status_code != 200:
         return None, response.status_code, f"GET {path} returned HTTP {response.status_code}"
@@ -476,8 +480,8 @@ def summarize_actions(path: str | Path, *, pricing: TokenPricing | Mapping[str, 
                     times["run"].append(seconds)
                 if isinstance(event.get("status"), str):
                     run_status = event["status"]
-                run_problems = _number(event.get("problems"), integer=True)
-                run_problems = int(run_problems) if run_problems is not None else None
+                raw_problems = _number(event.get("problems"), integer=True)
+                run_problems = int(raw_problems) if raw_problems is not None else None
             continue
         counts["tool_calls"] += 1
         names[tool] += 1
@@ -490,7 +494,8 @@ def summarize_actions(path: str | Path, *, pricing: TokenPricing | Mapping[str, 
         if pending_tools[tool]:
             pending_tools[tool] -= 1
             counts["tool_error_recoveries"] += 1
-        args = event.get("args") if isinstance(event.get("args"), dict) else {}
+        raw_args = event.get("args")
+        args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
         if tool == "view_unit" and isinstance(args.get("bbox"), list) and len(args["bbox"]) == 4:
             counts["crops"] += 1
         elif tool == "calibrate_region":
@@ -830,6 +835,7 @@ def _download_delivery(
     delivery.update(valid=True, seconds=seconds, target_met=seconds <= target_seconds)
 
 
+@boundary_adapter
 def _submit(client: httpx.Client, case: _Case, headers: Mapping[str, str], token: str) -> tuple[JobView | None, str, str | None]:
     try:
         files = [("source", (case.source.name, case.source.read_bytes(), "application/octet-stream"))]
@@ -838,7 +844,7 @@ def _submit(client: httpx.Client, case: _Case, headers: Mapping[str, str], token
         if case.expected is not None:
             form["expected"] = str(case.expected)
         response = client.post("/jobs", data=form, files=files, headers=headers)
-    except Exception as exc:
+    except _HTTP_BOUNDARY_ERRORS as exc:
         return None, "submission_failed", _safe_error(exc, token)
     if response.status_code != 202:
         return None, "submission_failed", f"POST /jobs returned HTTP {response.status_code}"
@@ -870,6 +876,7 @@ def _evaluate_case(
     _observe_job_preview(result["preview"], created, known_versions)
     preview_closed = False
     timed_out = False
+    job: JobView | None = None
     while True:
         result["poll_count"] += 1
         job, status, error = _get_document(client, job_path, JobView, headers, token=token)
@@ -917,7 +924,7 @@ def _evaluate_case(
             preview["metrics_status"] = "unavailable"
         if preview["error"] is None and result["status"] not in {"submission_failed", "status_error", "not_found"}:
             preview["error"] = f"no readable preview before job status {result['status']}"
-    if not timed_out and result["status"] in SUCCESS_STATUSES:
+    if not timed_out and result["status"] in SUCCESS_STATUSES and job is not None:
         _download_delivery(
             result, case, client, headers, job_path, job, job_id, started,
             target_seconds=target_seconds, module_tolerance=module_tolerance,
@@ -1016,7 +1023,7 @@ def run_evaluation(
             for case in cases
         ]
     finally:
-        if owned_client:
+        if owned_client and client is not None:
             client.close()
     report = _summary(results, target_seconds)
     report["groups"] = {

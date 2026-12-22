@@ -75,6 +75,10 @@ def test_neutral_inspection_preserves_ledger_and_supports_paging_and_cad(tmp_pat
     task = tools.discover(store, "drawing.pdf", {"roof": "drawing.dxf"})["task_id"]
     ledger = store.read_artifact(task, "units")
     assert tools.query_primitives(store, task, "P1", "text")["records"][0]["text"] == "Q1-01(2)"
+    first_text = tools.query_primitives(store, task, "P1", "text", limit=1)
+    original_text = first_text["records"][0]["text"]
+    first_text["records"][0]["text"] = "MUTATED"
+    assert tools.query_primitives(store, task, "P1", "text", limit=1)["records"][0]["text"] == original_text
     first = tools.query_primitives(store, task, "P1", "geometry", limit=1)
     rest = tools.query_primitives(store, task, "P1", "geometry", offset=first["next_offset"])
     assert len({row["seqno"] for row in first["records"] + rest["records"]}) == 3

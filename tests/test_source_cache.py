@@ -149,6 +149,24 @@ class SourceCacheTests(unittest.TestCase):
                 self.assertEqual(readfile.call_count, 2)
                 self.assertIsNot(first, third)
 
+    def test_clear_source_caches_drops_pdf_and_dxf_entries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pdf = root / "page.pdf"
+            dxf = root / "drawing.dxf"
+            write_pdf(pdf, "first")
+            document = ezdxf.new()
+            document.modelspace().add_line((0, 0), (10, 0))
+            document.saveas(dxf)
+            inspect_source._load_pdf_page_readonly(pdf, 1, detailed=True)
+            inspect_source.load_dxf_document(dxf)
+            self.assertEqual(inspect_source._pdf_page_cached.cache_info().currsize, 1)
+            self.assertEqual(inspect_source._dxf_document_cached.cache_info().currsize, 1)
+            inspect_source.clear_source_caches()
+            self.assertEqual(inspect_source._pdf_page_cached.cache_info().currsize, 0)
+            self.assertEqual(inspect_source._dxf_document_cached.cache_info().currsize, 0)
+            self.assertEqual(inspect_source._source_info_cached.cache_info().currsize, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,5 @@
 """Read the access table of one page or layout region and match it to extracted strings."""
+from typing import Any
 
 from collections import Counter, defaultdict
 from hashlib import sha256
@@ -155,7 +156,8 @@ def _read_layout_region(drawing, region, semantics=None):
             table, region, source_id, region_id, layout.name, tolerance)) is not None
     ]
     rows = layout_access_rows(layout.name, table_layer, tables, groups, source_id, region_id)
-    inverters, inventory = [], []
+    inverters: list[Any] = []
+    inventory: list[Any] = []
     for table in tables:
         group = table["group_id"]
         inverter_id = groups.get(group)
@@ -271,7 +273,8 @@ def _row_inferred_fields(row):
 def apply_region_access(manifest, tables):
     """Match access rows to extracted string labels and update the manifest in place."""
     tables = list(tables)
-    rows, inverters = [], []
+    rows: list[Any] = []
+    inverters: list[Any] = []
     manifest.setdefault("unresolved", [])
     manifest.setdefault("labels", [])
     for table in tables:
@@ -382,18 +385,18 @@ def apply_region_access(manifest, tables):
                 "reason": "access_column_mismatch", "string_id": label["string_id"],
                 "mismatch_fields": sorted(mismatch_fields),
                 "source_refs": refs, **_multi_group_issue_fields(matched)})
-        ids = {row["inverter_id"] for row in matched if row.get("inverter_id")}
-        mppts = {row["mppt"] for row in matched if row.get("mppt")}
-        terminals = {row["terminal"] for row in matched if row.get("terminal")}
+        id_values = {row["inverter_id"] for row in matched if row.get("inverter_id")}
+        mppt_values = {row["mppt"] for row in matched if row.get("mppt")}
+        terminal_values = {row["terminal"] for row in matched if row.get("terminal")}
         if "inverter_id" in mismatch_fields:
-            ids = set()
+            id_values = set()
         if "mppt" in mismatch_fields:
-            mppts = set()
+            mppt_values = set()
         if "terminal" in mismatch_fields:
-            terminals = set()
-        contested = any(len(values) > 1 for values in (ids, mppts, terminals))
+            terminal_values = set()
+        contested = any(len(values) > 1 for values in (id_values, mppt_values, terminal_values))
         inferred_by_row = {id(row): _row_inferred_fields(row) for row in matched}
-        for field, values in (("inverter_id", ids), ("mppt", mppts), ("terminal", terminals)):
+        for field, values in (("inverter_id", id_values), ("mppt", mppt_values), ("terminal", terminal_values)):
             if field in mismatch_fields:
                 _write(label, field, None, "unresolved", "access_column_mismatch")
                 continue

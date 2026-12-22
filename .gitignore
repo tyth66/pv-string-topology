@@ -8,3 +8,5 @@ __pycache__/
 runs/
 .venv/
 .env
+.mypy_cache/
+.local/

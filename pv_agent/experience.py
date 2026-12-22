@@ -553,13 +553,13 @@ def _component_refs_valid(sample: Mapping[str, Any]) -> bool:
     truth_ids = set(truth_module_ids)
     if len(truth_ids) != len(truth_module_ids):
         return False
-    truth_claimed = set()
+    truth_claimed: set[Any] = set()
     for row in truth["strings"]:
         if not _member_refs_valid(row["module_ids"], truth_ids, truth_claimed):
             return False
         if not _edge_refs_valid(row.get("edges"), truth_ids):
             return False
-    predicted_claimed = set()
+    predicted_claimed: set[Any] = set()
     for row in predicted["strings"]:
         if not _member_refs_valid(row["member_ids"], predicted_ids, predicted_claimed):
             return False
@@ -595,7 +595,7 @@ def _metrics_pass(metrics: Mapping[str, Any]) -> bool:
 
 def _redact_metric_ids(metrics: Mapping[str, Any]) -> dict[str, Any]:
     """Keep topology_eval structure while hashing unmatched identifiers."""
-    result = deepcopy(metrics)
+    result: dict[str, Any] = deepcopy(dict(metrics))
     for section, key in (
         ("modules", "unmatched_predicted"),
         ("modules", "unmatched_truth"),

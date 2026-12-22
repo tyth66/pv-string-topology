@@ -1,4 +1,5 @@
 """Read native or outlined MPPT tables with column dividers in the PDF display frame."""
+from typing import Any
 
 from collections import Counter, defaultdict
 from itertools import pairwise
@@ -120,7 +121,9 @@ def explicit_access_rows(region):
     default_ref = (reference(default_ref, "access.source_ref", allow_cover=True)
                    if default_ref is not None else None)
 
-    parsed, inverters, inventory = [], {}, {}
+    parsed: list[Any] = []
+    inverters: dict[Any, Any] = {}
+    inventory: dict[Any, Any] = {}
     allowed = {"string_id", "group_id", "inverter_id", "mppt", "terminal", "count", "source_ref",
                "blank", "reserved",
                *ACCESS_ROW_DESCRIPTION_FIELDS}
@@ -390,7 +393,8 @@ def parse_access_page(page, data_x_bounds, row_tolerance, column_tolerance, inve
             bands = {name: [w for w in section if low_x < center(w, 0) < high_x
                             and abs(center(w, 1) - center(h, 1)) <= row_tolerance]
                      for name, h in headers.items()}
-            cells, clipped = [], []
+            cells: list[Any] = []
+            clipped: list[Any] = []
             for item in bands["mppt"]:
                 if not _is_mppt_value(item["text"], semantics):
                     continue
@@ -531,7 +535,7 @@ def native_access_search(page, bounds, *, include_mppt_gap_candidates=False, sem
             if rows:
                 conflict = native_access_conflict(rows)
                 conflicts = 0 if conflict is None else conflict["compound_strings"]
-                score = (conflict is None, -conflicts, -len(unresolved), len(rows))
+                score: tuple[Any, ...] = (conflict is None, -conflicts, -len(unresolved), len(rows))
                 if best is None or score > best["score"]:
                     best = {"score": score, "access": access, "parsed": parsed, "rows": rows}
             elif include_mppt_gap_candidates and matched:

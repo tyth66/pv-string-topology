@@ -1,12 +1,13 @@
 """Reassemble dimension-checked rectangles from same-stroke PDF boundary segments."""
+from typing import Any
 
 from collections import defaultdict
 from itertools import pairwise
 
 
 def rectangle_outlines(paths, bounds, size_bands=None, *, strokes=()):
-    horizontal = defaultdict(lambda: defaultdict(set))
-    vertical = defaultdict(lambda: defaultdict(set))
+    horizontal: Any = defaultdict(lambda: defaultdict(set))
+    vertical: Any = defaultdict(lambda: defaultdict(set))
     min_x, min_y, max_x, max_y = bounds
     for path in paths:
         if path["type"] != "s" or path["stroke"] is None:
@@ -21,7 +22,7 @@ def rectangle_outlines(paths, bounds, size_bands=None, *, strokes=()):
             if op == "l":
                 segments = [items]
             elif op == "qu":
-                segments = pairwise([*items, items[0]])
+                segments = list(pairwise([*items, items[0]]))
             else:
                 continue
             for a, b in segments:

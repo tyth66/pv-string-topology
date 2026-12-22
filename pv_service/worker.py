@@ -1,6 +1,7 @@
 """Celery execution boundary for recoverable booklet extraction jobs."""
 
 from __future__ import annotations
+from pv_topology.contracts.boundary import boundary_adapter
 
 import asyncio
 import atexit
@@ -15,14 +16,21 @@ import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import threading
 import time
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Coroutine, Mapping, cast
 from uuid import uuid4
 
 from celery import Celery, signals
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from redis import Redis
+
+from .boundary import (
+    API_BOUNDARY_ERRORS, CLOSE_BOUNDARY_ERRORS, REDIS_BOUNDARY_ERRORS, SERVICE_BOUNDARY_ERRORS,
+)
+from .errors import error_category
+from .protocols import CleanupRepository, CleanupStorage
 
 
 TASK_NAME = "pv_service.worker.extract_booklet"
@@ -86,6 +94,9 @@ class RetryableJobError(Exception):
     def __init__(self, error: JobExecutionError) -> None:
         super().__init__(str(error))
         self.error = error
+
+
+_WORKER_RUNTIME_ERRORS = API_BOUNDARY_ERRORS + (JobControlError, PermanentJobError, RetryableJobError)
 
 
 def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
@@ -194,6 +205,7 @@ class RedisJobLease:
     def _extend(self) -> bool:
         return int(self.client.eval(_EXTEND_LOCK, 1, self.key, self.token, self.ttl_ms) or 0) == 1
 
+    @boundary_adapter
     def _renew_loop(self) -> None:
         interval = max(0.02, min(self.ttl_seconds / 3.0, 30.0))
         while not self._stop.wait(interval):
@@ -202,7 +214,7 @@ class RedisJobLease:
                     self._lost.set()
                     return
                 self._expires_at = time.monotonic() + self.ttl_seconds
-            except Exception:
+            except REDIS_BOUNDARY_ERRORS:
                 # A transient Redis error does not prove expiry while the old TTL is live.
                 if time.monotonic() >= self._expires_at:
                     self._lost.set()
@@ -213,7 +225,7 @@ class RedisJobLease:
             raise LeaseLost("The job lock is not owned")
         try:
             extended = self._extend()
-        except Exception:
+        except REDIS_BOUNDARY_ERRORS:
             self._lost.set()
             raise LeaseLost("The job lock could not be verified") from None
         if not extended:
@@ -221,6 +233,7 @@ class RedisJobLease:
             raise LeaseLost("The job lock was lost")
         self._expires_at = time.monotonic() + self.ttl_seconds
 
+    @boundary_adapter
     def release(self) -> None:
         self._stop.set()
         watcher = self._watcher
@@ -232,8 +245,8 @@ class RedisJobLease:
         self._acquired = False
         try:
             self.client.eval(_RELEASE_LOCK, 1, self.key, self.token)
-        except Exception:
-            pass
+        except REDIS_BOUNDARY_ERRORS as error:
+            logger.debug("Could not release job lock %s: %s", self.job_id, type(error).__name__)
 
 
 def _validate_job_id(job_id: str) -> str:
@@ -261,13 +274,13 @@ def _booklet_sources(
             )
         booklet = station_job["booklets"][0]
         source = booklet["source"]
-        references = {
+        station_references = {
             f"ref{index}": name for index, name in enumerate(booklet["references"], start=1)
         }
-        expected_names = {source, *references.values()}
+        expected_names = {source, *station_references.values()}
         if set(inputs) != expected_names:
             raise PermanentJobError("Station job files do not match stored task inputs")
-        return source, references
+        return source, station_references
 
     names = list(inputs)
     if not all(isinstance(name, str) for name in names):
@@ -327,6 +340,7 @@ def _secret_values(settings: Any) -> list[str]:
     return sorted({value for value in values if value}, key=len, reverse=True)
 
 
+@boundary_adapter
 def _safe_error(error: BaseException, settings: Any = None) -> str:
     validation_errors = getattr(error, "errors", None)
     if type(error).__name__ == "ValidationError" and callable(validation_errors):
@@ -337,7 +351,7 @@ def _safe_error(error: BaseException, settings: Any = None) -> str:
                 location = ".".join(str(part) for part in entry.get("loc", ()))
                 details.append(f"{location}: {entry.get('type', 'invalid')}")
             message = "; ".join(details) or "settings validation failed"
-        except Exception:
+        except (TypeError, ValueError, KeyError, AttributeError, RuntimeError):
             message = "settings validation failed"
     else:
         message = str(error)
@@ -349,6 +363,7 @@ def _safe_error(error: BaseException, settings: Any = None) -> str:
     return f"{type(error).__name__}: {message[:500]}" if message else type(error).__name__
 
 
+@boundary_adapter
 def _cache_progress(client: Any, job_id: str, attempt: str, status: str, data: dict[str, Any]) -> None:
     try:
         payload = json.dumps(
@@ -362,9 +377,9 @@ def _cache_progress(client: Any, job_id: str, attempt: str, status: str, data: d
             payload,
             ex=max(1, int(round(_env_float("PV_JOB_CACHE_TTL_SECONDS", 300.0)))),
         )
-    except Exception:
+    except REDIS_BOUNDARY_ERRORS as error:
         # Redis is the cache and queue transport; MySQL remains authoritative.
-        pass
+        logger.warning("Could not cache progress for %s: %s", job_id, type(error).__name__)
 
 
 def _job_created_epoch(job: Mapping[str, Any]) -> float:
@@ -441,20 +456,28 @@ class _ProgressPublisher:
         self._last_saved_status: str | None = None
         self._last_saved_data: dict[str, Any] | None = None
         self._last_saved_at = time.monotonic()
+        self._dirty = False
+        self._last_revision: int | None = None
         self._save_interval = _env_float("PV_WORK_SAVE_INTERVAL_SECONDS", 15.0, minimum=0.1)
 
     def _should_save(self, status: str, payload: dict[str, Any]) -> bool:
         if "workspace_revision" in payload:
-            return True
+            revision = payload["workspace_revision"]
+            if revision != self._last_revision:
+                self._last_revision = revision
+                self._dirty = True
+            if set(payload) - {"workspace_revision", "booklet_id"}:
+                return True
+            return self._dirty and time.monotonic() - self._last_saved_at >= self._save_interval
         if "booklets" in payload:
             return payload["phase"] in {"completed", "failed"}
         if "phase" in payload and not ("checkpoint" in payload or "coverage" in payload):
-            return time.monotonic() - self._last_saved_at >= self._save_interval
-        if status in {"recovering", "validating", "correcting"} and status != self._last_saved_status:
+            return self._dirty and time.monotonic() - self._last_saved_at >= self._save_interval
+        if status == "validating" and status != self._last_saved_status:
             return True
         if payload and payload != self._last_saved_data:
             return True
-        return time.monotonic() - self._last_saved_at >= self._save_interval
+        return self._dirty and time.monotonic() - self._last_saved_at >= self._save_interval
 
     def _emit_progress(
         self,
@@ -497,6 +520,9 @@ class _ProgressPublisher:
         self._last_saved_status = status
         self._last_saved_data = deepcopy(dict(payload))
         self._last_saved_at = time.monotonic()
+        self._dirty = False
+        if "workspace_revision" in payload:
+            self._last_revision = payload["workspace_revision"]
 
     def _save_work(self, *, preview_task_id: str | None = None, booklet_id: str | None = None) -> Any:
         scope = {"preview_booklet_id": booklet_id} if booklet_id is not None else {}
@@ -544,7 +570,6 @@ class _ProgressPublisher:
             raise ValueError("preview_task_id must be a string")
 
         if invalidated:
-            save_work = self._should_save(status, payload)
             self._invalidate_preview()
             cleaned_payload = {
                 key: value
@@ -552,11 +577,10 @@ class _ProgressPublisher:
                 if key not in _COMPACT_PROGRESS_KEYS
             }
             self._emit_progress(status, cleaned_payload)
-            if save_work:
-                self.lease.ensure_owned()
-                self._save_work()
-                self.lease.ensure_owned()
-                self._record_saved(status, payload)
+            self.lease.ensure_owned()
+            self._save_work()
+            self.lease.ensure_owned()
+            self._record_saved(status, payload)
             return
 
         if preview_task_id is None:
@@ -614,12 +638,18 @@ def _run_runtime(runtime: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     result = runtime(*args, **kwargs)
     if not inspect.isawaitable(result):
         return result
+    awaitable = cast(Coroutine[Any, Any, Any], result)
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return asyncio.run(result)
+        return asyncio.run(awaitable)
+
+    def run_awaitable() -> Any:
+        return asyncio.run(awaitable)
+
+    context = copy_context()
     with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(copy_context().run, asyncio.run, result).result()
+        return pool.submit(context.run, run_awaitable).result()
 
 
 def _summary(job_id: str, job: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -628,10 +658,12 @@ def _summary(job_id: str, job: Mapping[str, Any] | None) -> dict[str, Any]:
     return {"job_id": job_id, "status": job.get("status", "unknown")}
 
 
+@boundary_adapter
 def _job_summary(repository: Any, job_id: str) -> dict[str, Any]:
     try:
         return _summary(job_id, repository.get(job_id))
-    except Exception:
+    except SERVICE_BOUNDARY_ERRORS as error:
+        logger.warning("Could not read job summary for %s: %s", job_id, type(error).__name__)
         return {"job_id": job_id, "status": "unknown"}
 
 
@@ -662,7 +694,7 @@ def _finish_failed(
     try:
         data = {"error": safe_error, "cleanup_pending": True, **_stored_progress(repository, job_id)}
         accepted = repository.finish(job_id, attempt, "failed", data, index=None)
-    except Exception as exc:
+    except SERVICE_BOUNDARY_ERRORS as exc:
         error = JobExecutionError(_safe_error(exc, settings))
         if can_retry:
             raise RetryableJobError(error) from None
@@ -718,9 +750,7 @@ def _finish_incomplete(
     return {"job_id": publisher.job_id, "status": "incomplete", "problem_count": len(problems)}
 
 
-def _cleanup_terminal(storage, repository, lease, settings, job):
-    import shutil
-
+def _cleanup_terminal(storage: CleanupStorage, repository: CleanupRepository, lease, settings, job):
     job_id = job["id"]
     index = job.get("index")
     root = _job_root(settings, job_id, create=False)
@@ -733,8 +763,241 @@ def _cleanup_terminal(storage, repository, lease, settings, job):
     lease.ensure_owned()
     if root.is_dir():
         shutil.rmtree(root)
+    base = Path(settings.work_root).expanduser().resolve()
+    for prefix in (f".{job_id}.old-", f".{job_id}.restore-"):
+        for path in base.glob(prefix + "*"):
+            if path.is_symlink() or path.is_file():
+                path.unlink()
+            elif path.is_dir():
+                shutil.rmtree(path)
     lease.ensure_owned()
     repository.cleanup_complete(job_id, index["version"] if index else None)
+
+
+@boundary_adapter
+def _defer_cleanup(repository: CleanupRepository, job_id: str) -> None:
+    try:
+        repository.defer_cleanup(job_id)
+    except AttributeError:
+        raise
+    except SERVICE_BOUNDARY_ERRORS as exc:
+        logger.warning("Could not defer cleanup for %s: %s", job_id, type(exc).__name__)
+
+
+@boundary_adapter
+def _cleanup_pending_inputs(storage: CleanupStorage, *, limit: int = 50) -> dict[str, Any]:
+    try:
+        report = storage.cleanup_pending_inputs(limit=limit)
+    except AttributeError:
+        raise
+    except SERVICE_BOUNDARY_ERRORS as exc:
+        return {"scanned": 0, "cleaned": [], "failed": [{"job_id": None, "error": type(exc).__name__}]}
+    if not isinstance(report, Mapping):
+        return {"scanned": 0, "cleaned": [], "failed": [{"job_id": None, "error": "invalid report"}]}
+    return {
+        "scanned": int(report.get("scanned") or 0),
+        "cleaned": list(report.get("cleaned") or []),
+        "failed": list(report.get("failed") or []),
+    }
+
+
+@boundary_adapter
+def _abort_unclaimed(repository: CleanupRepository, job_id: str, settings: Any) -> bool:
+    try:
+        return bool(repository.abort_unclaimed(job_id, "worker_claim_failed"))
+    except AttributeError:
+        raise
+    except SERVICE_BOUNDARY_ERRORS as exc:
+        logger.warning("Could not fail unclaimed job %s: %s", job_id, _safe_error(exc, settings))
+        return False
+
+
+@boundary_adapter
+def _cleanup_pending_jobs(
+    settings: Any,
+    repository: CleanupRepository,
+    redis_client: Any,
+    dependencies: "WorkerDependencies",
+    *,
+    limit: int = 20,
+    exclude: str | None = None,
+) -> dict[str, Any]:
+    report: dict[str, Any] = {"scanned": 0, "cleaned": [], "failed": []}
+    try:
+        candidates = repository.pending_cleanups(limit=limit + (1 if exclude is not None else 0))
+    except AttributeError:
+        raise
+    except SERVICE_BOUNDARY_ERRORS as exc:
+        report["failed"].append({"job_id": None, "error": _safe_error(exc, settings)})
+        return report
+    report["scanned"] = len(candidates)
+    for candidate in candidates:
+        if not isinstance(candidate, Mapping):
+            continue
+        job_id = candidate.get("id")
+        if not isinstance(job_id, str) or job_id == exclude:
+            continue
+        lease = None
+        storage = None
+        try:
+            lease = RedisJobLease(
+                redis_client,
+                job_id,
+                ttl_seconds=_env_float("PV_JOB_LOCK_TTL_SECONDS", 300.0),
+            )
+            if not lease.acquire():
+                continue
+            current = repository.get(job_id)
+            if (not isinstance(current, Mapping) or current.get("status") not in TERMINAL_STATUSES
+                    or (current.get("progress") or {}).get("cleanup_pending") is not True):
+                continue
+            storage = dependencies.storage_factory(settings)
+            _cleanup_terminal(storage, repository, lease, settings, current)
+            updated = repository.get(job_id)
+            if (isinstance(updated, Mapping)
+                    and not (updated.get("progress") or {}).get("cleanup_pending")):
+                report["cleaned"].append(job_id)
+            else:
+                report["failed"].append({"job_id": job_id, "error": "cleanup_pending"})
+                _defer_cleanup(repository, job_id)
+        except SERVICE_BOUNDARY_ERRORS as exc:
+            report["failed"].append({"job_id": job_id, "error": _safe_error(exc, settings),
+                                     "error_category": error_category(exc)})
+            _defer_cleanup(repository, job_id)
+        finally:
+            if storage is not None:
+                try:
+                    storage.close()
+                except CLOSE_BOUNDARY_ERRORS as error:
+                    logger.debug("Could not close storage: %s", type(error).__name__)
+            if lease is not None:
+                lease.release()
+    return report
+
+
+@boundary_adapter
+def sweep_pending_cleanups(*, dependencies: "WorkerDependencies" | None = None, limit: int = 20) -> dict[str, Any]:
+    """Best-effort compensation pass for terminal jobs whose cleanup previously failed."""
+    deps = dependencies or DEFAULT_DEPENDENCIES
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError("limit must be a positive integer")
+    settings = deps.settings_factory()
+    repository = deps.repository_factory(settings)
+    redis_client = deps.redis_factory(settings.redis_url)
+    try:
+        jobs = _cleanup_pending_jobs(settings, repository, redis_client, deps, limit=limit)
+        storage = None
+        try:
+            storage = deps.storage_factory(settings)
+            inputs = _cleanup_pending_inputs(storage, limit=limit)
+        except AttributeError:
+            raise
+        except SERVICE_BOUNDARY_ERRORS as exc:
+            inputs = {"scanned": 0, "cleaned": [], "failed": [
+                {"job_id": None, "error": type(exc).__name__, "error_category": error_category(exc)}
+            ]}
+        finally:
+            if storage is not None:
+                try:
+                    storage.close()
+                except CLOSE_BOUNDARY_ERRORS as error:
+                    logger.debug("Could not close storage: %s", type(error).__name__)
+        return {
+            "scanned": jobs["scanned"] + inputs["scanned"],
+            "cleaned": list(dict.fromkeys([*jobs["cleaned"], *inputs["cleaned"]])),
+            "failed": [*jobs["failed"], *inputs["failed"]],
+            "inputs": inputs,
+        }
+    finally:
+        try:
+            redis_client.close()
+        except REDIS_BOUNDARY_ERRORS as error:
+            logger.debug("Could not close Redis client: %s", type(error).__name__)
+
+
+class _BatchedCallBudget:
+    """Coalesce service call reservations into bounded fenced database batches."""
+
+    _BATCH_SIZE = 8
+    _FLUSH_SECONDS = 0.5
+
+    def __init__(self, repository: Any, job_id: str, attempt: str) -> None:
+        self.repository = repository
+        self.job_id = job_id
+        self.attempt = attempt
+        self._lock = threading.Lock()
+        self._base: dict[str, dict[str, int]] | None = None
+        self._pending = {
+            "lead": {"model_calls": 0, "tool_calls": 0},
+            "subagent": {"model_calls": 0, "tool_calls": 0},
+        }
+        self._last_flush = time.monotonic()
+
+    def _pending_total(self) -> int:
+        return sum(count for counters in self._pending.values() for count in counters.values())
+
+    def _projected(self) -> dict[str, dict[str, int]]:
+        if self._base is None:
+            raise RuntimeError("Call budget ledger has not been reconciled")
+        projected = deepcopy(self._base)
+        for role, counters in self._pending.items():
+            for counter, count in counters.items():
+                projected[role][counter] += count
+        return projected
+
+    def _flush_locked(self) -> dict[str, dict[str, int]] | None:
+        if self._base is None:
+            return None
+        if not self._pending_total():
+            return deepcopy(self._base)
+        calls = self.repository.call_budget_batch(
+            self.job_id, self.attempt, self._base, deepcopy(self._pending)
+        )
+        if calls is None:
+            raise AttemptLost("Attempt no longer owns the call budget")
+        self._base = deepcopy(calls)
+        self._pending = {
+            "lead": {"model_calls": 0, "tool_calls": 0},
+            "subagent": {"model_calls": 0, "tool_calls": 0},
+        }
+        self._last_flush = time.monotonic()
+        return deepcopy(calls)
+
+    def flush(self) -> None:
+        with self._lock:
+            self._flush_locked()
+
+    def __call__(
+        self,
+        previous: dict[str, dict[str, int]],
+        *,
+        role: str | None = None,
+        counter: str | None = None,
+    ) -> dict[str, dict[str, int]]:
+        with self._lock:
+            if role is None:
+                self._flush_locked()
+                calls = self.repository.call_budget(self.job_id, self.attempt, previous)
+                if calls is None:
+                    raise AttemptLost("Attempt no longer owns the call budget")
+                self._base = deepcopy(calls)
+                self._last_flush = time.monotonic()
+                return deepcopy(calls)
+            if self._base is None:
+                self._base = deepcopy(previous)
+            if self._projected() != previous:
+                raise RuntimeError("Concurrent task budget reservation")
+            if role not in self._pending or counter not in self._pending[role]:
+                raise ValueError("Unknown call budget reservation")
+            self._pending[role][counter] += 1
+            if self._pending_total() >= self._BATCH_SIZE or (
+                time.monotonic() - self._last_flush >= self._FLUSH_SECONDS
+            ):
+                flushed = self._flush_locked()
+                if flushed is None:
+                    raise RuntimeError("Call budget ledger has no base state")
+                return flushed
+            return self._projected()
 
 
 def _run_claimed(
@@ -751,9 +1014,13 @@ def _run_claimed(
     can_retry: bool,
 ) -> dict[str, Any]:
     inputs = job.get("inputs")
+    if not isinstance(inputs, Mapping):
+        raise PermanentJobError("Job inputs are missing or invalid")
     root = _job_root(settings, job_id)
-    progress = job.get("progress") if isinstance(job.get("progress"), Mapping) else {}
-    preview = progress.get("preview") if isinstance(progress.get("preview"), Mapping) else None
+    raw_progress = job.get("progress")
+    progress: Mapping[str, Any] = raw_progress if isinstance(raw_progress, Mapping) else {}
+    raw_preview = progress.get("preview")
+    preview = raw_preview if isinstance(raw_preview, Mapping) else None
     previous = repository.recovery_point(job_id)
 
     def commit_point(digest):
@@ -810,12 +1077,7 @@ def _run_claimed(
 
     runtime_settings = _runtime_settings(settings, started_at)
 
-    def call_budget(previous, **reservation):
-        lease.ensure_owned()
-        calls = repository.call_budget(job_id, attempt, previous, **reservation)
-        if calls is None:
-            raise AttemptLost("Attempt no longer owns the call budget")
-        return calls
+    call_budget: Any = _BatchedCallBudget(repository, job_id, attempt)
 
     from pv_agent.budget import CALL_LEDGER
 
@@ -854,7 +1116,10 @@ def _run_claimed(
             return _finish_incomplete(publisher, [timeout()], save=True)
         raise
     finally:
-        CALL_LEDGER.reset(token)
+        try:
+            call_budget.flush()
+        finally:
+            CALL_LEDGER.reset(token)
     if expired():
         review_problems = list(getattr(review, "problems", None) or []) if review is not None else []
         return _finish_incomplete(publisher, _with_timeout_problem(review_problems, timeout()), save=True)
@@ -1035,7 +1300,12 @@ def _load_runtime(*args: Any, **kwargs: Any) -> Any:
 
 
 def _redis_client(url: str) -> Any:
-    return Redis.from_url(url, decode_responses=True)
+    return Redis.from_url(
+        url,
+        decode_responses=True,
+        socket_connect_timeout=5.0,
+        socket_timeout=5.0,
+    )
 
 
 DEFAULT_DEPENDENCIES = WorkerDependencies(
@@ -1047,11 +1317,13 @@ DEFAULT_DEPENDENCIES = WorkerDependencies(
 )
 
 
+@boundary_adapter
 def execute_job(
     job_id: str,
     *,
     can_retry: bool = True,
     dependencies: WorkerDependencies | None = None,
+    _sweep: bool = True,
 ) -> dict[str, Any]:
     """Execute one job attempt while holding the Redis lock through all writes."""
     _validate_job_id(job_id)
@@ -1065,9 +1337,17 @@ def execute_job(
         except Exception as exc:
             raise JobExecutionError(_safe_error(exc)) from None
 
+        repository = None
         try:
             redis_client = deps.redis_factory(settings.redis_url)
             repository = deps.repository_factory(settings)
+            if _sweep:
+                try:
+                    _cleanup_pending_jobs(
+                        settings, repository, redis_client, deps, limit=20, exclude=job_id
+                    )
+                except API_BOUNDARY_ERRORS as exc:
+                    logger.warning("Pending cleanup sweep failed: %s", _safe_error(exc, settings))
             lease = RedisJobLease(
                 redis_client,
                 job_id,
@@ -1085,14 +1365,18 @@ def execute_job(
                     _cleanup_terminal(storage, repository, lease, settings, current)
                 return _summary(job_id, current)
         except RetryableJobError:
+            if not can_retry and repository is not None:
+                _abort_unclaimed(repository, job_id, settings)
             raise
-        except Exception as exc:
+        except _WORKER_RUNTIME_ERRORS as exc:
             safe_error = _safe_error(exc, settings)
+            if not can_retry and repository is not None:
+                _abort_unclaimed(repository, job_id, settings)
             raise RetryableJobError(JobExecutionError(safe_error)) from None
 
         try:
             storage = deps.storage_factory(settings)
-        except Exception as exc:
+        except API_BOUNDARY_ERRORS as exc:
             safe_error = _safe_error(exc, settings)
             if can_retry:
                 raise RetryableJobError(JobExecutionError(safe_error)) from None
@@ -1104,6 +1388,8 @@ def execute_job(
                 settings=settings,
                 can_retry=False,
             )
+        if _sweep:
+            _cleanup_pending_inputs(storage, limit=20)
 
         result = _run_claimed_guarded(
             job=job,
@@ -1125,22 +1411,22 @@ def execute_job(
             except LeaseLost:
                 if can_retry:
                     raise RetryableJobError(JobExecutionError("job lock lost before cleanup")) from None
-            except Exception as exc:
+            except API_BOUNDARY_ERRORS as exc:
                 raise RetryableJobError(JobExecutionError(_safe_error(exc, settings))) from None
         return result
     finally:
         if storage is not None:
             try:
                 storage.close()
-            except Exception:
-                pass
+            except CLOSE_BOUNDARY_ERRORS as error:
+                logger.debug("Could not close storage: %s", type(error).__name__)
         if lease is not None:
             lease.release()
         if redis_client is not None:
             try:
                 redis_client.close()
-            except Exception:
-                pass
+            except REDIS_BOUNDARY_ERRORS as error:
+                logger.debug("Could not close Redis client: %s", type(error).__name__)
 
 
 def _max_retries() -> int:
@@ -1174,6 +1460,32 @@ def extract_booklet(self: Any, job_id: str) -> dict[str, Any]:
         raise exc.error from None
 
 
+@celery_app.task(name="pv_service.worker.cleanup_pending_jobs")
+def cleanup_pending_jobs_task() -> dict[str, Any]:
+    """Retry terminal jobs whose storage/checkpoint cleanup was interrupted."""
+    return sweep_pending_cleanups(limit=50)
+
+
+celery_app.conf.beat_schedule = {
+    "pv-cleanup-pending-jobs": {
+        "task": "pv_service.worker.cleanup_pending_jobs",
+        "schedule": 60.0,
+    },
+}
+
+
+@signals.worker_ready.connect
+@boundary_adapter
+def _sweep_pending_cleanups_on_worker_ready(**_: Any) -> None:
+    try:
+        report = sweep_pending_cleanups(limit=50)
+    except API_BOUNDARY_ERRORS as exc:
+        logger.warning("Pending cleanup sweep failed: %s", _safe_error(exc))
+        return
+    if report["cleaned"] or report["failed"]:
+        logger.info("Pending cleanup sweep: cleaned=%s failed=%s", report["cleaned"], report["failed"])
+
+
 __all__ = [
     "AttemptLost",
     "DEFAULT_DEPENDENCIES",
@@ -1186,7 +1498,9 @@ __all__ = [
     "WorkerDependencies",
     "cache_key",
     "celery_app",
+    "cleanup_pending_jobs_task",
     "execute_job",
     "extract_booklet",
     "lock_key",
+    "sweep_pending_cleanups",
 ]

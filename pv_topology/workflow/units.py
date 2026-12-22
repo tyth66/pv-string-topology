@@ -1,4 +1,5 @@
 """Unit ledger for PDF pages and CAD layouts, plus agent triage decisions."""
+from typing import Any
 
 import json
 import re
@@ -170,7 +171,7 @@ def _pending_cause(ledger, unit_id, decision):
 def pending_review(ledger, pending):
     """Group pending unit ids by the real blocking condition, each with the action that clears it."""
     decisions = ledger.get("decisions") or {}
-    groups = {}
+    groups: dict[Any, Any] = {}
     for unit_id in pending:
         cause = _pending_cause(ledger, unit_id, decisions.get(unit_id)) or "scan_without_outlines"
         if cause in {"unclassified", "unviewed"} and ledger.get("questions", {}).get(unit_id, {}).get("bbox"):
@@ -273,13 +274,13 @@ def _cad_unit(index, layout):
                 if (item["layer"], item.get("short"), item.get("long")) not in frame_sizes]
     peak = max((item.get("count", 0) for item in outlines), default=0)
     outlines = [item for item in outlines if item.get("count", 0) >= max(1, peak * .5)]
-    by_layer = Counter()
+    by_layer: Counter[Any] = Counter()
     for item in outlines:
         by_layer[item["layer"]] += item.get("count", 0)
     module_layer, module_like = (by_layer.most_common(1)[0] if by_layer else (None, 0))
     wires = sum(item.get("count", 0) for item in layout.get("wire_candidates") or [])
     labels = len(layout.get("string_anchors") or [])
-    roles_by_text = Counter()
+    roles_by_text: Counter[Any] = Counter()
     for item in layout.get("text_candidates") or []:
         roles_by_text[item["role"]] += item.get("count", 0)
     headings = roles_by_text.get("access_header", 0)
@@ -361,8 +362,8 @@ def _read_last_drawing(path, mtime_ns=None, size=None):
     return document
 
 
-_read_last_drawing.cache_clear = _dxf_document_cached.cache_clear
-_read_last_drawing.cache_info = _dxf_document_cached.cache_info
+setattr(_read_last_drawing, "cache_clear", _dxf_document_cached.cache_clear)
+setattr(_read_last_drawing, "cache_info", _dxf_document_cached.cache_info)
 
 
 def _drawing_document(drawing):
@@ -441,7 +442,7 @@ def _add_geometry(entity, segments, clip=None, matrix=None, inherited_layer=None
 
 
 def _block_geometry_bounds(block):
-    points = []
+    points: list[Any] = []
     for entity in block:
         points.extend(_geometry_points(entity) or ())
     if not points:
@@ -484,7 +485,7 @@ def render_layout(drawing, layout_name, bounds=None, module_layer=None, overlay=
     overlay_shapes = _overlay_shapes(overlay)
     document = _drawing_document(drawing)
     layout = document.layout(layout_name)
-    segments = {}
+    segments: dict[Any, Any] = {}
     texts, inserts, block_refs = [], [], []
     for entity in layout:
         kind = entity.dxftype()
@@ -497,7 +498,7 @@ def render_layout(drawing, layout_name, bounds=None, module_layer=None, overlay=
             texts.append((point.x, point.y, entity.plain_text().strip(), entity))
         else:
             _add_geometry(entity, segments)
-    block_bounds = {}
+    block_bounds: dict[Any, Any] = {}
     if bounds is None:
         visible_blocks = [] if segments else block_refs
     else:
@@ -556,7 +557,7 @@ def render_layout(drawing, layout_name, bounds=None, module_layer=None, overlay=
             if not visible:
                 continue
             if layer == module_layer:
-                color = "#9aa0a6"
+                color: Any = "#9aa0a6"
             elif layer in document.layers:
                 aci = document.layers.get(layer).color
                 rgb = aci2rgb(aci) if aci not in (7, 256) else (0, 0, 0)
@@ -667,13 +668,14 @@ def classify_units(directory, decisions):
     _check_duplicates(stored, units)
     ledger.pop("regions", None)
     _write_ledger(directory, ledger)
-    counts = Counter()
-    pending_ids = []
+    counts: Counter[Any] = Counter()
+    pending_ids: list[Any] = []
     scan_review = []
     access_review = {}
     access_clue_units = set()
-    counters, registry = {}, set()
-    selected = {"wiring": [], "access": []}
+    counters: dict[Any, Any] = {}
+    registry: set[Any] = set()
+    selected: dict[str, list[Any]] = {"wiring": [], "access": []}
     duplicates = {}
     for unit in ledger["units"]:
         unit_id = unit["unit_id"]
@@ -787,7 +789,7 @@ def _merge_regions(existing, submitted, unit_id):
 
 
 def _check_region_ids(decisions, units):
-    seen = {}
+    seen: dict[Any, Any] = {}
     for unit_id, value in decisions.items():
         for region in value.get("regions") or []:
             region_id = region.get("region_id")
@@ -830,7 +832,7 @@ def wiring_entries(unit):
 
 def _default_region_entries(decision, unit=None):
     roles = decision.get("roles") or []
-    entries = []
+    entries: list[Any] = []
     if "wiring" in roles:
         entries = wiring_entries(unit) if unit else [{"role": "wiring"}]
     if "access" in roles:
@@ -960,7 +962,7 @@ def _access_layer_candidates(directory, units, unit_ids):
             layout = layouts.get((unit.get("source_ref") or {}).get("layout"))
             if layout is None:
                 continue
-            by_role = {role: Counter() for role in ("access_header", "mppt", "count")}
+            by_role: dict[str, Counter[Any]] = {role: Counter() for role in ("access_header", "mppt", "count")}
             for item in layout.get("text_candidates") or []:
                 if item.get("role") in by_role:
                     by_role[item["role"]][item["layer"]] += item.get("count", 0)
@@ -1024,7 +1026,8 @@ def plan_regions(ledger, config):
     _check_duplicates(decisions, {unit["unit_id"] for unit in units})
 
     regions, pending, duplicates = [], [], []
-    counters, registry = {}, set()
+    counters: dict[Any, Any] = {}
+    registry: set[Any] = set()
 
     for unit in units:
         unit_id = unit["unit_id"]
@@ -1036,6 +1039,8 @@ def plan_regions(ledger, config):
                 continue
             # Measure located wiring without recording a decision about the unresolved heading.
             decision = {"decision": "extract", "roles": draft_roles}
+        if decision is None:
+            continue
         if decision.get("duplicate_of"):
             duplicates.append(unit_id)
             continue
@@ -1077,7 +1082,7 @@ def _next_region_id(unit_id, used):
 
 def _apply_scope_regions(decisions, units, scope_regions):
     used = _region_ids(decisions)
-    positions = {}
+    positions: dict[Any, Any] = {}
     for entry in scope_regions:
         for target in _scope_targets(entry):
             unit = _find_unit(units, target.get("page"), target.get("layout"), target.get("source_id"))

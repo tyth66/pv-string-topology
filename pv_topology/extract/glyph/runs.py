@@ -1,4 +1,5 @@
 """Isolate outlined PDF string IDs and group repeated glyph shapes for review."""
+from typing import Any
 
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
@@ -20,7 +21,7 @@ def glyph_mask(path, *, allow_curves=False, scale=1):
                 round((point[1] - y0) / (y1 - y0) * 36 * scale) + scale)
 
     mask = Image.new("1", (32 * scale, 40 * scale))
-    contour = []
+    contour: list[Any] = []
 
     def paint(points):
         nonlocal mask
@@ -74,14 +75,14 @@ def outlined_text_runs(paths, config, bounds, fills):
                 and min_height <= d - b <= max_height and c - a <= max_height * 1.6):
             glyphs.append((fill, d, a, path))
 
-    rows = []
+    rows: list[Any] = []
     for fill, baseline_y, _, path in sorted(glyphs, key=lambda glyph: glyph[:3]):
         if not rows or fill != rows[-1][0] or baseline_y - rows[-1][1] > baseline:
             rows.append((fill, baseline_y, []))
         rows[-1][2].append(path)
 
     for _, _, paths_in_row in rows:
-        run = []
+        run: list[Any] = []
         for path in sorted(paths_in_row, key=lambda p: p["bbox_pt"][0]):
             if run and abs(path["bbox_pt"][0] - run[-1]["bbox_pt"][2]) > gap_limit:
                 if len(run) > 1:
@@ -190,7 +191,7 @@ def glyph_runs(paths, config, bounds, fills):
 
 
 def _fragment_slots(parts, fragment_gap):
-    slots = []
+    slots: list[Any] = []
     for path in parts:
         a, b, c, d = path["bbox_pt"]
         if not slots or a > slots[-1][2] + fragment_gap:
@@ -204,8 +205,9 @@ def _fragment_slots(parts, fragment_gap):
 
 def _ink_lines(paths):
     """Collect same-colour ink in drawing order before merging overlapping glyph fragments."""
-    parts = []
+    parts: list[Any] = []
     extent = None
+    top = right = bottom = 0
     for path in paths:
         if path["type"] != "fs" and not (path["type"] == "f" and len(path["items"]) >= 4):
             continue
@@ -397,7 +399,7 @@ def fragmented_runs(paths, config, bounds, fills):
     seqnos = [path["seqno"] for path in filled]
     base = (width + max_width) / 4
     centers = [base + (slot - 4) * pitch for slot in range(16)]
-    seen = set()
+    seen: set[Any] = set()
     for i, (first, x, y) in enumerate(anchors):
         if first in seen:
             continue
@@ -411,7 +413,7 @@ def fragmented_runs(paths, config, bounds, fills):
         if len(thirds) != 1:
             continue
         third, _, _ = thirds[0]
-        bins = [[] for _ in centers]
+        bins: Any = [[] for _ in centers]
         for path in filled[bisect_left(seqnos, first - 30):bisect_right(seqnos, third + 22)]:
             a, b, c, d = path["bbox_pt"]
             center = (a + c) / 2 - x

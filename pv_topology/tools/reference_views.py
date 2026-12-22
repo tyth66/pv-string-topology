@@ -1,5 +1,6 @@
 """Check reprinted wiring against measured paths on the retained PDF sheets."""
 
+from typing import Any
 from collections import Counter, defaultdict
 
 import numpy as np
@@ -76,7 +77,7 @@ def repeated_wiring(ledger, observed, members, strings, matches):
     owners = Counter(mid for s in strings for mid in s["member_ids"])
     names = {frozenset(s["member_ids"]): s.get("original_code", s["string_id"])
              for s in strings if all(owners[mid] == 1 for mid in s["member_ids"])}
-    result = {}
+    result: dict[Any, Any] = {}
     for uid, source in references.items():
         data = observed[uid]
         tree = STRtree([LineString(p["axis"]) for p in data["paths"]])

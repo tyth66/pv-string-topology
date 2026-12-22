@@ -1,5 +1,6 @@
 """Independent text checks using native drawing coordinates and CAD handles."""
 
+from typing import Any
 from collections import Counter, defaultdict
 import re
 from unicodedata import normalize
@@ -47,7 +48,7 @@ def pdf_text(page, semantics=None):
     labels, values, headings = [], [], []
     words = access_page(page)["words"]
     legend = string_legend(words)
-    consumed = set()
+    consumed: set[Any] = set()
     if legend:
         labels.extend(_compound_labels(words, legend, consumed))
         if proof := legend_leaders(legend, words, page["paths"]):
@@ -163,7 +164,7 @@ def check_access(plan, topology, observed, access_rows, issues):
     claimed = defaultdict(set)
     counted_rows = set()
     unverified = defaultdict(list)
-    counts = Counter()
+    counts: Any = Counter()
     for row in access_rows:
         if row.get("reserved") or row.get("blank"):
             continue

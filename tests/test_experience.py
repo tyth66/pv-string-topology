@@ -748,3 +748,12 @@ def test_verified_path_is_discoverable_by_deepagents_first_level_scan(tmp_path: 
     loaded = middleware.before_agent({}, None, {})
     assert [item["name"] for item in loaded["skills_metadata"]] == ["experience-figure-first-evidence"]
     assert loaded["skills_metadata"][0]["path"] == skill_path
+
+
+def test_method_library_is_referenced_nonempty_and_deduplicated():
+    referenced = {method for methods in experience.PROBLEM_METHODS.values() for method in methods}
+    assert referenced == set(METHOD_LIBRARY)
+    for method_id, entry in METHOD_LIBRARY.items():
+        assert entry["title"].strip(), method_id
+        assert entry["body"].strip(), method_id
+    assert len({entry["body"].strip() for entry in METHOD_LIBRARY.values()}) == len(METHOD_LIBRARY)

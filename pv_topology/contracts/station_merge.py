@@ -1,12 +1,14 @@
 """Merge independently accepted booklet snapshots into one station snapshot."""
-
 from __future__ import annotations
+
+from typing import Any
 
 from collections import Counter
 from collections.abc import Mapping
 from copy import deepcopy
 from itertools import combinations
 
+from .confirmations import station_evidence_counts
 from .drawing import uid
 from .integrity import validate_references
 from .registration import (
@@ -14,7 +16,7 @@ from .registration import (
     registration_metrics,
     validate_cross_file_registrations,
 )
-from .snapshot import StationSnapshot, series_edges
+from .snapshot import StationSnapshot, delivery_quality, series_edges
 from .station_registry import (
     apply_station_entity_registry,
     build_entity_candidate_graph,
@@ -84,8 +86,8 @@ def _rewrite_compiled_reference(value, source_to_station_uid, relation_uid_mappi
 
 
 def _merge_issues(issues):
-    grouped = {}
-    order = []
+    grouped: dict[tuple[Any, Any, Any], list[Any]] = {}
+    order: list[tuple[Any, Any, Any]] = []
     for issue in issues:
         key = (issue["target_uid"], issue["field"], issue["type"])
         if key not in grouped:
@@ -147,7 +149,7 @@ def _merge_reverse_value(left, right):
 
 
 def _merge_reverse_metadata(reports):
-    result = {}
+    result: dict[str, Any] = {}
     for report in reports:
         verification = report.get("reverse_check")
         if not isinstance(verification, Mapping):
@@ -242,7 +244,7 @@ def merge_station_snapshots(
         seen_booklets.add(booklet_id)
 
     station_uid = uid("station", station_id)
-    topology = {
+    topology: dict[str, Any] = {
         "station": {"uid": station_uid, "code": None, "name": project, "evidence_uids": []},
         "booklets": [],
         "coordinate_frames": [],
@@ -255,12 +257,12 @@ def merge_station_snapshots(
         "terminals": [],
         "cross_file_registrations": [],
     }
-    evidence = {"sources": [], "units": [], "evidence": []}
-    issues = []
-    claims = []
-    reports = []
-    confirmation_records = []
-    localized_booklets = []
+    evidence: dict[str, Any] = {"sources": [], "units": [], "evidence": []}
+    issues: list[dict[str, Any]] = []
+    claims: list[dict[str, Any]] = []
+    reports: list[dict[str, Any]] = []
+    confirmation_records: list[dict[str, Any]] = []
+    localized_booklets: list[tuple[str, Any]] = []
     for booklet_id, source_snapshot in booklets:
         snapshot = _namespace_snapshot(source_snapshot, station_id, booklet_id)
         localized_booklets.append((booklet_id, snapshot))
@@ -285,12 +287,9 @@ def merge_station_snapshots(
         )
         claims.extend(_copy_claim(claim, snapshot, station_uid) for claim in snapshot.report.get("claims", []))
         reports.append(snapshot.report)
-        record = snapshot.evidence.get("model_confirmation")
+        record = source_snapshot.evidence.get("model_confirmation")
         if isinstance(record, dict):
             confirmation_records.append({"booklet_id": booklet_id, **deepcopy(record)})
-
-    if confirmation_records:
-        evidence["model_confirmation"] = {"booklets": confirmation_records}
 
     evidence["evidence"].extend(deepcopy(row) for row in registration_evidence)
     if isinstance(station_confirmation, dict):
@@ -387,9 +386,24 @@ def merge_station_snapshots(
         additional_evidence_ids=known_evidence,
         candidate_graph=candidate_graph,
     )
+    for decision in registry["unresolved_decisions"]:
+        row = registration_by_id[decision["candidate_id"]]
+        if row["status"] != "unresolved":
+            row.update(judgment="uncertain", status="unresolved", evidence_class="unresolved",
+                       reason=decision["reason"])
     topology, source_to_station_uid, registry_conflicts, relation_uid_mapping = apply_station_entity_registry(
         topology, registry,
     )
+    if confirmation_records:
+        targets = {}
+        for record in confirmation_records:
+            booklet_id = record["booklet_id"]
+            local_ids = {d["target_object"] for batch in record["batches"] for d in batch["decisions"]}
+            targets[booklet_id] = {
+                key: relation_uid_mapping[uid("station-object", station_id, booklet_id, key)]
+                for key in sorted(local_ids)
+            }
+        evidence["model_confirmation"] = {"booklets": confirmation_records, "relation_uids": targets}
     topology["entity_candidate_graph"] = deepcopy(registry["candidate_graph"])
     topology["station_entity_registry"] = deepcopy(registry)
     for issue in issues:
@@ -448,8 +462,8 @@ def merge_station_snapshots(
         })
         existing_issue_keys.add(issue_key)
 
-    report_summary = Counter()
-    coverage = Counter()
+    report_summary: Counter[str] = Counter()
+    coverage: Counter[str] = Counter()
     for report in reports:
         report_summary.update({key: value for key, value in report.get("summary", {}).items() if isinstance(value, int)})
         coverage.update({key: value for key, value in report.get("coverage", {}).items() if isinstance(value, int)})
@@ -483,27 +497,14 @@ def merge_station_snapshots(
             "evidence_uids": evidence_uids,
         })
     registration_counts = registration_metrics(topology["cross_file_registrations"])
-    booklet_confirmation_counts = Counter()
-    for record in confirmation_records:
-        booklet_confirmation_counts.update((record.get("summary") or {}).get("evidence_class_counts") or {})
-    station_confirmation_summary = (evidence.get("station_confirmation") or {}).get("summary") or {}
-    registration_summary = (
-        station_confirmation_summary.get("evidence_class_counts")
-        if station_confirmation_summary
-        else registration_counts
-    )
-    evidence_summary = {
-        key: booklet_confirmation_counts.get(key, 0) + registration_summary.get(key, 0)
-        for key in ("direct", "inferred", "unresolved")
-    }
+    evidence_summary = station_evidence_counts(topology, evidence)
     reverse_check = _station_reverse_check(series_rows, reports, summary["string_count"])
     report = {
-        "status": "completed_with_unresolved" if issues else "completed",
+        **delivery_quality(issues),
         "summary": {**summary, "booklet_count": len(booklets),
                     "cross_file_registration_count": len(topology["cross_file_registrations"])},
         "claims": claims,
         "counts": {"booklets": len(booklets)},
-        "unresolved_count": len(issues),
         "coverage": dict(coverage),
         "booklet_count": len(booklets),
         "page_coverage": dict(coverage),

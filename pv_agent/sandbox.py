@@ -1,4 +1,6 @@
 """Run generated Python exclusively in an ephemeral OpenSandbox instance."""
+from typing import Any
+from pv_topology.contracts.boundary import boundary_adapter
 
 import asyncio
 from datetime import timedelta
@@ -26,9 +28,10 @@ def _log_text(entries, limit):
     return "".join(getattr(entry, "text", str(entry)) for entry in entries or [])[:limit]
 
 
+@boundary_adapter
 async def _cleanup(sandbox, report):
     """Always attempt close, even if kill fails or is cancelled."""
-    cleanup = {"killed": False, "closed": False}
+    cleanup: dict[str, Any] = {"killed": False, "closed": False}
     cancellation = None
     try:
         await asyncio.wait_for(sandbox.kill(), timeout=CLEANUP_TIMEOUT)
@@ -51,6 +54,7 @@ async def _cleanup(sandbox, report):
     return cancellation
 
 
+@boundary_adapter
 async def analyze(root: Path, settings: AgentSettings, code: str, inputs: dict) -> dict:
     if not settings.sandbox_domain:
         return {"error": "OpenSandbox is unavailable. Use drawing tools or report the remaining gap."}

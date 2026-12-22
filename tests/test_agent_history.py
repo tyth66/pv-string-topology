@@ -4,6 +4,7 @@ import asyncio
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -604,3 +605,23 @@ def test_older_review_keeps_refetch_keys_and_latest_images_after_new_extraction(
     assert (summary["review_ref"], summary["groups"], summary["page"]) == ("rv_first", ["RG-a"], 1)
     assert request.messages[7] is latest and request.messages[9] is messages[9]
     assert original.content[1] == image and "old detail" in original.content[0]["text"]
+
+
+def test_history_compaction_reuses_cached_parsed_tool_entries():
+    messages: list[BaseMessage] = [
+        HumanMessage(content="start"),
+        _ai(("q1", "query_primitives", {"unit_id": "P1", "kind": "text", "offset": 0})),
+        _tool("q1", _query_payload("QUERY_ONE")),
+        _ai(("q2", "query_primitives", {"unit_id": "P1", "kind": "text", "offset": 50})),
+        _tool("q2", _query_payload("QUERY_TWO")),
+    ]
+    cache: dict[Any, Any] = {}
+    with patch.object(history, "_tool_payload", wraps=history._tool_payload) as parse:
+        first = history._compact_older_tool_history(_Request(messages), cache)
+        parsed_first = parse.call_count
+        second = history._compact_older_tool_history(_Request(messages), cache)
+
+    assert parsed_first == 2
+    assert parse.call_count == parsed_first
+    assert [m.content for m in first.messages] == [m.content for m in second.messages]
+    assert len(cache) == 2

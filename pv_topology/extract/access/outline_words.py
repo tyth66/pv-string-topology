@@ -1,5 +1,6 @@
 """Read filled, one-path-per-character PDF access cells in display coordinates."""
 
+from typing import Any
 from functools import lru_cache
 from string import ascii_uppercase, digits
 
@@ -25,7 +26,7 @@ def _character(bits):
 
 
 def _runs(paths):
-    run = []
+    run: list[Any] = []
     for path in paths:
         a, b, c, d = path["bbox_pt"]
         height = d - b

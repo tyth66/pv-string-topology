@@ -2,6 +2,8 @@
 
 from pathlib import Path
 import re
+import tempfile
+from uuid import uuid4
 
 import pytest
 
@@ -87,6 +89,21 @@ def test_a_b_a_reuses_shared_trial_and_candidate_snapshots(tmp_path):
     assert versions.require_candidate_selection(store, task, a)["selection_digest"] == selection["selection_digest"]
     with pytest.raises(ValueError, match="does not match"):
         versions.require_candidate_selection(store, task, b)
+
+
+def test_candidate_stage_raw_digest_detects_tampering(tmp_path):
+    store, task, _reference, _config, _trial, _configs, candidates = _fixture(tmp_path)
+    candidate = candidates["a"]
+    root = store.task_directory(task) / "candidates" / candidate
+    inputs = read_json(root / "inputs.json")
+    assert set(inputs["files"]) == {"merged", "connected", "compiled", "validated"}
+    validated = root / "validated.json"
+    original = validated.read_bytes()
+    validated.write_bytes(original + b" ")
+    with pytest.raises(ValueError, match="changed after it was built"):
+        versions._load_candidate(store, task, candidate)
+    validated.write_bytes(original)
+    assert versions._load_candidate(store, task, candidate)["valid"] is True
 
 
 def test_selection_rejects_fabricated_evidence_and_stale_competition(tmp_path):
@@ -399,3 +416,38 @@ def test_candidate_diff_uses_uid_devices_and_parent_relations(tmp_path):
     assert mppt["a"]["target_uid"] != mppt["b"]["target_uid"]
     assert not any(diff["modules"].values())
     assert not any(diff["strings"].values())
+
+
+hypothesis = pytest.importorskip("hypothesis")
+from hypothesis import given, settings, strategies as st
+
+
+@given(order=st.lists(st.sampled_from(["a", "b", "c"]), min_size=1, max_size=3, unique=True))
+@settings(max_examples=5, deadline=None, derandomize=True)
+def test_hypothesis_freezing_any_selected_candidate_keeps_only_it(order):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory) / uuid4().hex
+        root.mkdir()
+        _check_hypothesis_freeze(root, order)
+
+
+def _check_hypothesis_freeze(root, order):
+    store, task, reference, _config, _trial, _configs, candidates = _fixture(root)
+    winner = order[-1]
+    candidate_id = candidates[winner]
+    before = set(versions.list_candidates(store, task)["valid_candidate_ids"])
+    assert before == set(candidates.values())
+    selection = versions.select_candidate(
+        store, task, candidate_id, rationale=f"hypothesis order {order}", evidence_refs=[reference]
+    )
+    frozen = versions.freeze_candidate_selection(
+        store, task, candidate_id, selection_digest=selection["selection_digest"]
+    )
+    assert frozen["cleanup_complete"] is True
+    assert frozen["candidate_id"] == candidate_id
+    frozen_ids = set(versions.list_candidates(store, task)["valid_candidate_ids"])
+    assert frozen_ids == {candidate_id}
+    assert (store.task_directory(task) / "candidates" / candidate_id).is_dir()
+    assert versions.require_candidate_selection(store, task, candidate_id)["selection_digest"] == selection["selection_digest"]
+    again = versions.freeze_candidate_selection(store, task, candidate_id)
+    assert again["cleanup_complete"] is True

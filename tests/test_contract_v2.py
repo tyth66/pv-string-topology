@@ -20,11 +20,10 @@ from pv_service.storage import Storage
 from pv_topology import tools
 from pv_topology.contracts.drawing import encode
 from test_minimal_pipeline import wiring_config
-from test_service_storage import services  # noqa: F401
 from test_structural_issue_gates import _three_module_pdf, PROVENANCE
 
 
-def test_review_and_publish_partial_booklet(services, tmp_path):  # noqa: F811
+def test_review_and_publish_partial_booklet(services, tmp_path):
     settings = services["settings"].model_copy(
         update={"database_url": "sqlite://", "work_root": tmp_path, "api_tokens": {"reader": "contract-test"}}
     )
@@ -385,7 +384,7 @@ def test_reviewed_segments_and_original_number_survive_replay(tmp_path):
     assert sorted(m["code"] for m in result["modules"]) == ["Q1-01-U01", "Q1-01-U02", "Q1-01-U03"]
 
 
-def test_http_evaluation_and_worker_restore_use_the_same_v2_snapshot(services, tmp_path):  # noqa: F811
+def test_http_evaluation_and_worker_restore_use_the_same_v2_snapshot(services, tmp_path):
     from pv_agent.budget import TaskBudget
     from test_minimal_pipeline import wiring_pdf
 
@@ -497,7 +496,7 @@ def test_string_detail_follows_only_related_device_candidates_and_original_paths
     assert page["devices"]["terminals"] == [{"uid": "t"}]
     assert work["unresolved"][-1]["description"]
 
-def test_two_string_snapshot_paging_repair_and_corruption(services, tmp_path):  # noqa: F811
+def test_two_string_snapshot_paging_repair_and_corruption(services, tmp_path):
     from uuid import uuid4
 
     from pv_service.storage import StorageIntegrityError

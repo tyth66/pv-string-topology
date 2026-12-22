@@ -1,12 +1,15 @@
 """Task inputs, recoverable workspaces, publication files and versioned topology evidence."""
 
 from __future__ import annotations
+from pv_topology.contracts.boundary import boundary_adapter
 
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import hashlib
 import io
 import json
+import logging
 import mimetypes
 import os
 from pathlib import Path, PurePosixPath
@@ -29,6 +32,7 @@ from pymongo.errors import (
     ExecutionTimeout,
     NetworkTimeout,
     OperationFailure,
+    PyMongoError,
     ServerSelectionTimeoutError,
     WTimeoutError,
 )
@@ -36,6 +40,8 @@ from urllib3.exceptions import HTTPError as Urllib3HTTPError
 
 from pv_agent.delivery import AcceptedStation, public_delivery_data
 from pv_topology.contracts.station_job import booklet_inputs
+
+from .errors import error_category
 from pv_topology.workspace.io import link_drawing
 from pv_topology.workspace.store import bind_station
 
@@ -46,8 +52,13 @@ if TYPE_CHECKING:
 _SHA256 = "sha256"
 _RETRY_ATTEMPTS = 3
 _RETRY_DELAY = 0.05
+
+logger = logging.getLogger(__name__)
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")
 _SHA256_TEXT = re.compile(r"^[0-9a-fA-F]{64}$")
+_BUNDLE_CACHE_ENTRIES = 8
+_BUNDLE_CACHE_BYTES = 64 * 1024 * 1024
+_RACY_WINDOW_NS = 1_000_000_000
 
 _TRANSIENT_MONGO_CODES = frozenset({
     6, 7, 89, 91, 189, 262, 9001, 10107, 11600, 11602, 13435, 13436,
@@ -56,6 +67,11 @@ _TRANSIENT_MONGO_LABELS = frozenset({
     "RetryableWriteError", "TransientTransactionError", "UnknownTransactionCommitResult",
 })
 _TRANSIENT_S3_CODES = frozenset({"InternalError", "RequestTimeout", "ServiceUnavailable", "SlowDown"})
+
+_SERVICE_ERRORS = (
+    S3Error, PyMongoError, OSError, ValueError, TypeError, KeyError, RuntimeError,
+    TimeoutError, ConnectionError, Urllib3HTTPError,
+)
 
 T = TypeVar("T")
 
@@ -68,7 +84,7 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _sha256_file(path: Path) -> tuple[str, int]:
+def _sha256_stream(path: Path) -> tuple[str, int]:
     digest = hashlib.sha256()
     size = 0
     with path.open("rb") as stream:
@@ -76,6 +92,10 @@ def _sha256_file(path: Path) -> tuple[str, int]:
             digest.update(block)
             size += len(block)
     return digest.hexdigest(), size
+
+
+def _sha256_file(path: Path) -> tuple[str, int]:
+    return _sha256_stream(path)
 
 
 def _file_identity(info: os.stat_result):
@@ -158,7 +178,7 @@ def _retry_call(operation: Callable[[], T]) -> T:
     for attempt in range(_RETRY_ATTEMPTS):
         try:
             return operation()
-        except Exception as error:
+        except _SERVICE_ERRORS as error:
             if attempt + 1 >= _RETRY_ATTEMPTS or not _is_transient(error):
                 raise
             time.sleep(_RETRY_DELAY * (2 ** attempt))
@@ -218,6 +238,8 @@ class Storage:
         self._closed = False
         self._bucket_ready = False
         self._saver: MongoDBSaver | None = None
+        self._bundle_cache: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+        self._bundle_cache_bytes = 0
         self._bucket = str(settings.minio_bucket)
         self._minio = Minio(
             settings.minio_endpoint,
@@ -236,7 +258,7 @@ class Storage:
         try:
             self._db = self._mongo[settings.mongodb_database]
             self._inputs = self._db["service_inputs"]
-        except Exception:
+        except _SERVICE_ERRORS:
             self.close()
             raise
     # -- lifecycle and indexes -------------------------------------------------
@@ -270,6 +292,8 @@ class Storage:
             self._closed = True
             self._saver = None
             self._work_snapshot = None
+            self._bundle_cache.clear()
+            self._bundle_cache_bytes = 0
             try:
                 self._mongo.close()
             finally:
@@ -350,6 +374,12 @@ class Storage:
         if actual_size != size or actual_sha != sha256:
             raise StorageIntegrityError(f"Stored object digest conflicts with its manifest: {key}")
 
+    def _verify_stored_object(self, key: str, sha256: str, size: int) -> None:
+        info = self._stat_object(key)
+        if info is None:
+            raise StorageIntegrityError(f"Stored object is missing: {key}")
+        self._verify_existing_object(info, key, sha256, size)
+
     def _delete_object(self, key: str) -> None:
         def remove() -> None:
             try:
@@ -362,10 +392,35 @@ class Storage:
 
         _retry_call(remove)
 
+    def _delete_objects(self, keys: list[str]) -> None:
+        if not keys:
+            return
+        remove_many = getattr(self._minio, "remove_objects", None)
+        if not callable(remove_many):
+            for key in keys:
+                self._delete_object(key)
+            return
+        from minio.deleteobjects import DeleteObject
+
+        for start in range(0, len(keys), 1000):
+            batch = keys[start:start + 1000]
+
+            def remove_batch(batch=batch) -> None:
+                errors = list(remove_many(self._bucket, [DeleteObject(name) for name in batch]))
+                for error in errors:
+                    code = getattr(error, "code", None)
+                    if code in {"NoSuchKey", "NoSuchObject", "NotFound"}:
+                        continue
+                    raise StorageIntegrityError(
+                        f"Could not remove stored object: {getattr(error, 'name', '')} ({code})"
+                    )
+
+            _retry_call(remove_batch)
+
     def _put_bytes(self, key: str, data: bytes, sha256: str, *, content_type: str) -> None:
         info = self._stat_object(key)
         if info is not None:
-            self._verify_existing_object(info, key, sha256, len(data), full_check=True)
+            self._verify_existing_object(info, key, sha256, len(data))
             return
 
         def upload() -> None:
@@ -464,6 +519,7 @@ class Storage:
         """Store local inputs without collecting them in memory."""
         return self._store_inputs(job_id, files, contract, from_paths=True)
 
+    @boundary_adapter
     def _store_inputs(self, job_id, files, contract, *, from_paths):
         self._ensure_open()
         job_id = _validate_identifier(job_id, "job_id")
@@ -513,7 +569,7 @@ class Storage:
                 identity, {"$setOnInsert": {**document, **reservation}}, upsert=True
             ))
         except DuplicateKeyError:
-            pass
+            logger.debug("Input reservation already exists for %s", job_id)
         stored = self._find_one(self._inputs, identity)
         owned = stored == {**document, **reservation}
         if not owned and stored != document:
@@ -529,30 +585,80 @@ class Storage:
                 _retry_call(lambda: self._inputs.update_one(reservation, {"$unset": {"upload_id": ""}}))
                 if self._find_one(self._inputs, identity) != document:
                     raise StorageIntegrityError("Input registration was interrupted")
-        except Exception:
+        except _SERVICE_ERRORS:
             if owned:
                 current = self._find_one(self._inputs, identity)
                 if current == document:
                     return hashes
                 if current == stored:
-                    for row in rows.values():
-                        self._delete_object(row["object_key"])
-                    _retry_call(lambda: self._inputs.delete_one(reservation))
+                    try:
+                        self.delete_inputs(job_id)
+                    except _SERVICE_ERRORS:
+                        try:
+                            _retry_call(lambda: self._inputs.update_one(
+                                identity, {"$set": {"cleanup_pending": True, "cleanup_updated_at": time.time()}}
+                            ))
+                        except _SERVICE_ERRORS as marker_error:
+                            logger.warning("Could not mark failed upload %s for cleanup: %s", job_id, type(marker_error).__name__)
             raise
         return hashes
 
+    @boundary_adapter
     def delete_inputs(self, job_id: str) -> None:
-        """Remove stored task inputs and their immutable objects when job creation fails."""
+        """Durably remove stored inputs, leaving a pending marker on partial failure."""
         self._ensure_open()
         job_id = _validate_identifier(job_id, "job_id")
         stored = self._find_one(self._inputs, {"_id": job_id})
         if stored is None:
             return
+        failure: Exception | None = None
+        try:
+            _retry_call(lambda: self._inputs.update_one(
+                {"_id": job_id},
+                {"$set": {"cleanup_pending": True, "cleanup_updated_at": time.time()}},
+            ))
+        except _SERVICE_ERRORS as error:
+            failure = error
         for row in (stored.get("files") or {}).values():
             key = row.get("object_key") if isinstance(row, Mapping) else None
             if isinstance(key, str) and key:
-                self._delete_object(key)
+                try:
+                    self._delete_object(key)
+                except _SERVICE_ERRORS as error:
+                    if failure is None:
+                        failure = error
+        if failure is not None:
+            try:
+                _retry_call(lambda: self._inputs.update_one(
+                    {"_id": job_id},
+                    {"$set": {"cleanup_pending": True, "cleanup_updated_at": time.time()}},
+                ))
+            except _SERVICE_ERRORS as marker_error:
+                logger.warning("Could not preserve cleanup marker for %s: %s", job_id, type(marker_error).__name__)
+            raise failure
         _retry_call(lambda: self._inputs.delete_one({"_id": job_id}))
+
+    @boundary_adapter
+    def cleanup_pending_inputs(self, limit: int = 50) -> dict[str, Any]:
+        """Retry durable input deletions for failed uploads or orphaned registrations."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("limit must be a positive integer")
+        self._prepare()
+        cursor = self._inputs.find({"cleanup_pending": True}).sort("cleanup_updated_at", 1).limit(limit)
+        documents = list(cursor)[:limit]
+        report: dict[str, Any] = {"scanned": len(documents), "cleaned": [], "failed": []}
+        for document in documents:
+            job_id = document.get("_id") if isinstance(document, Mapping) else None
+            if not isinstance(job_id, str):
+                continue
+            try:
+                self.delete_inputs(job_id)
+            except _SERVICE_ERRORS as error:
+                report["failed"].append({"job_id": job_id, "error": type(error).__name__,
+                                         "error_category": error_category(error)})
+            else:
+                report["cleaned"].append(job_id)
+        return report
 
     def _read_inputs(self, job_id: str) -> dict[str, Any]:
         stored = self._find_one(self._inputs, {"_id": job_id})
@@ -631,19 +737,13 @@ class Storage:
         if not resolved.is_dir():
             raise ValueError("Workspace root must be a directory")
         self._prepare()
+        now_ns = time.time_ns()
 
         previous = self._work_snapshot
         if previous is None or previous.job_id != job_id or previous.root != resolved:
             previous = _WorkSnapshot(job_id, resolved, {}, {}, None)
         input_document = self._read_inputs(job_id)
-        immutable = set(input_document["files"])
-        for booklet in input_document.get("station_job", {}).get("booklets", []):
-            immutable.update(
-                f"booklets/{booklet['booklet_id']}/{name}"
-                for name in (booklet["source"], *booklet["references"])
-            )
-            immutable.add(f"station-review/{booklet['source']}")
-        digests = {}
+        digests: dict[tuple[int, ...], str] = {}
         directories: list[str] = []
         snapshot_files: dict[str, dict[str, Any]] = {}
         for directory, names, filenames in os.walk(resolved, topdown=True, followlinks=False):
@@ -672,10 +772,15 @@ class Storage:
                         and parts[-1].endswith(".json")):
                     continue
                 identity = _file_identity(stats)
-                digest = (
-                    digests.get(identity)
-                    or (previous.digests.get(identity) if relative in immutable else None)
-                )
+                digest = digests.get(identity)
+                if digest is None and identity in previous.digests:
+                    recent = max(stats.st_mtime_ns, stats.st_ctime_ns) + _RACY_WINDOW_NS >= now_ns
+                    if not recent:
+                        digest = previous.digests[identity]
+                    else:
+                        current_digest, _ = _sha256_stream(path)
+                        if current_digest == previous.digests[identity]:
+                            digest = current_digest
                 if digest is None:
                     digest, _ = _sha256_file(path)
                     if _file_identity(path.lstat()) != identity:
@@ -717,7 +822,6 @@ class Storage:
         key = f"jobs/{job_id}/work/manifests/{digest}.json"
         if previous.manifest_digest != digest:
             self._put_bytes(key, raw, digest, content_type="application/json")
-            self._get_bytes(key, digest, len(raw))
         recovery_writer(digest)
         self._work_snapshot = _WorkSnapshot(job_id, resolved, digests, objects, digest)
         if preview_task_id is not None:
@@ -734,12 +838,13 @@ class Storage:
                 raise ValueError("Workspace root must be a directory")
             backup = target.parent / f".{target.name}.old-{uuid4().hex}"
             os.replace(target, backup)
+        completed = False
         try:
             os.replace(staging, target)
-        except BaseException:
-            if backup is not None and not target.exists():
+            completed = True
+        finally:
+            if not completed and backup is not None and not target.exists():
                 os.replace(backup, target)
-            raise
         if backup is not None:
             shutil.rmtree(backup)
 
@@ -816,36 +921,40 @@ class Storage:
                     files[normalized] = item
 
         target.parent.mkdir(parents=True, exist_ok=True)
-        staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.restore-", dir=target.parent))
+        staging_path = Path(tempfile.mkdtemp(prefix=f".{target.name}.restore-", dir=target.parent))
+        staging: Path | None = staging_path
         try:
             for directory in sorted(directories):
-                staging.joinpath(*PurePosixPath(directory).parts).mkdir(parents=True, exist_ok=True)
-            downloaded = {}
+                staging_path.joinpath(*PurePosixPath(directory).parts).mkdir(parents=True, exist_ok=True)
+            downloaded: dict[tuple[str, int], Path] = {}
             for relative, row in files.items():
-                destination = staging / relative
+                destination = staging_path / relative
                 source = downloaded.get((row["sha256"], row["size"]))
                 if relative in drawings:
                     destination.parent.mkdir(parents=True, exist_ok=True)
-                    link_drawing(staging / drawings[relative], destination)
+                    link_drawing(staging_path / drawings[relative], destination)
                 elif source is not None and relative not in stored_inputs:
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(source, destination)
                 else:
                     self._download_to(row["object_key"], row["sha256"], row["size"], destination)
                     downloaded[row["sha256"], row["size"]] = destination
-            bind_station(staging, job_id, input_document)
+            bind_station(staging_path, job_id, input_document)
             identities = {
-                _file_identity((staging / relative).lstat()): row["sha256"]
+                _file_identity((staging_path / relative).lstat()): row["sha256"]
                 for relative, row in files.items() if relative != ".station-inputs.json"
             }
-            self._replace_directory(staging, target)
+            self._replace_directory(staging_path, target)
             staging = None
             self._work_snapshot = _WorkSnapshot(
                 job_id, target, identities, {row["sha256"]: row for row in files.values()}, digest
             )
         finally:
             if staging is not None:
-                shutil.rmtree(staging, ignore_errors=True)
+                try:
+                    shutil.rmtree(staging)
+                except OSError as cleanup_error:
+                    logger.warning("Could not remove restore staging %s: %s", staging.name, type(cleanup_error).__name__)
         return input_document
 
     # -- official LangGraph checkpoint persistence ----------------------------
@@ -879,8 +988,7 @@ class Storage:
             bundle = build_bundle(job_id, snapshot, inputs["created_at"])
         else:
             for item in inputs["files"].values():
-                if self._remote_digest(item["object_key"]) != (item["sha256"], item["size"]):
-                    raise StorageIntegrityError("Input object differs from the accepted drawing")
+                self._verify_stored_object(item["object_key"], item["sha256"], item["size"])
             bundle = data.bundle(job_id, inputs)
         manifest = bundle["manifest.json"]
         version = manifest["version"]
@@ -890,7 +998,6 @@ class Storage:
             raw = _canonical_json(body)
             digest = _sha256_bytes(raw)
             self._put_bytes(prefix + name, raw, digest, content_type="application/json")
-            self._get_bytes(prefix + name, digest, len(raw))
         report = bundle["report.json"]
         index = {
             "schema_version": "2.0", "job_id": job_id, "version": version,
@@ -903,7 +1010,37 @@ class Storage:
         }
         return index
 
-    def _read_bundle(self, job_id, index, preview):
+    @staticmethod
+    def _bundle_entry_bytes(entry: Mapping[str, Any]) -> int:
+        return int(entry["raw_size"]) + sum(len(data) for data in entry["downloads"].values())
+
+    def _cache_bundle_entry(self, cache_key: tuple[Any, ...], entry: dict[str, Any]) -> None:
+        with self._lock:
+            previous = self._bundle_cache.pop(cache_key, None)
+            if previous is not None:
+                self._bundle_cache_bytes -= self._bundle_entry_bytes(previous)
+            if entry["raw_size"] > _BUNDLE_CACHE_BYTES:
+                return
+            self._bundle_cache[cache_key] = entry
+            self._bundle_cache_bytes += self._bundle_entry_bytes(entry)
+            while (len(self._bundle_cache) > _BUNDLE_CACHE_ENTRIES
+                   or self._bundle_cache_bytes > _BUNDLE_CACHE_BYTES):
+                _, evicted = self._bundle_cache.popitem(last=False)
+                self._bundle_cache_bytes -= self._bundle_entry_bytes(evicted)
+
+    def _cached_objects_valid(self, objects: list[tuple[str, str, int]]) -> bool:
+        for key, expected_sha, expected_size in objects:
+            info = self._stat_object(key)
+            if info is None:
+                return False
+            if getattr(info, "size", None) is not None and info.size != expected_size:
+                return False
+            remote_sha = self._object_sha256(info)
+            if remote_sha is None or remote_sha != expected_sha:
+                return False
+        return True
+
+    def _load_bundle(self, job_id, index, preview):
         from pv_topology.contracts.bundle import read_bundle
 
         self._prepare()
@@ -914,36 +1051,92 @@ class Storage:
         namespace = "previews" if preview else "published"
         prefix = f"jobs/{job_id}/{namespace}/{version}/"
         key = prefix + "manifest.json"
-        if index["job_id"] != job_id or index["object_key"] != key:
+        if index.get("job_id") != job_id or index.get("object_key") != key:
             raise StorageIntegrityError("Snapshot index belongs to another task or version")
+        cache_key = (
+            job_id, bool(preview), version, index.get("sha256"), key,
+            index.get("preview"), index.get("total"), index.get("status"),
+            index.get("booklet_id"),
+        )
+        with self._lock:
+            cached = self._bundle_cache.get(cache_key)
+            if cached is not None:
+                self._bundle_cache.move_to_end(cache_key)
+        if cached is not None:
+            if self._cached_objects_valid(cached["objects"]):
+                return cached
+            with self._lock:
+                removed = self._bundle_cache.pop(cache_key, None)
+                if removed is not None:
+                    self._bundle_cache_bytes -= self._bundle_entry_bytes(removed)
+
         raw = self._get_bytes(key, index["sha256"])
         try:
             manifest = json.loads(raw)
-            if (index["preview"] is not preview or manifest["version"] != version
+            if (index.get("preview") is not preview or manifest["version"] != version
                     or manifest["job_id"] != job_id):
                 raise StorageIntegrityError("Unexpected manifest identity")
             bundle = {"manifest.json": manifest}
-            for entry in manifest["artifacts"]:
-                name = entry["file"]
+            objects = [(key, index["sha256"], len(raw))]
+            for item in manifest["artifacts"]:
+                name = item["file"]
                 if name not in {"topology.json", "evidence.json", "issues.json", "report.json"} or name in bundle:
                     raise StorageIntegrityError("Unexpected snapshot file")
-                body = self._get_bytes(prefix + name, entry["sha256"], entry["size_bytes"])
+                body = self._get_bytes(prefix + name, item["sha256"], item["size_bytes"])
                 bundle[name] = json.loads(body)
+                objects.append((prefix + name, item["sha256"], item["size_bytes"]))
             snapshot = read_bundle(bundle, preview=preview)
             if (len(snapshot.topology["strings"]) != index["total"]
                     or snapshot.report["status"] != index["status"]):
                 raise StorageIntegrityError("Snapshot summary differs from the selected version")
+        except StorageIntegrityError:
+            raise
         except (KeyError, ValueError, TypeError) as error:
             raise StorageIntegrityError("Invalid topology snapshot") from error
-        return bundle, snapshot
+        entry = {
+            "bundle": bundle,
+            "snapshot": snapshot,
+            "objects": objects,
+            "raw_size": sum(item[2] for item in objects),
+            "downloads": {},
+            "cache_key": cache_key,
+        }
+        self._cache_bundle_entry(cache_key, entry)
+        return entry
+
+    def _read_bundle(self, job_id, index, preview):
+        entry = self._load_bundle(job_id, index, preview)
+        return entry["bundle"], entry["snapshot"]
 
     def _bundle_download(self, job_id, index, preview):
-        bundle, snapshot = self._read_bundle(job_id, index, preview)
+        entry = self._load_bundle(job_id, index, preview)
+        download_key = (bool(preview), index.get("booklet_id"))
+        cached = entry["downloads"].get(download_key)
+        if cached is not None:
+            return cached
         if preview:
-            bundle.update(preview=True, version=index["version"], status=snapshot.report["status"])
+            bundle = {
+                **entry["bundle"],
+                "preview": True,
+                "version": index["version"],
+                "status": entry["snapshot"].report["status"],
+            }
             if "booklet_id" in index:
                 bundle["booklet_id"] = index["booklet_id"]
-        return _canonical_json(bundle)
+        else:
+            bundle = entry["bundle"]
+        data = _canonical_json(bundle)
+        with self._lock:
+            live = self._bundle_cache.get(entry["cache_key"])
+            if live is entry:
+                previous_bytes = self._bundle_entry_bytes(entry)
+                entry["downloads"][download_key] = data
+                added = self._bundle_entry_bytes(entry) - previous_bytes
+                self._bundle_cache_bytes += added
+                if self._bundle_cache_bytes > _BUNDLE_CACHE_BYTES:
+                    entry["downloads"].pop(download_key, None)
+                    self._bundle_cache_bytes -= added
+        return data
 
     def _bundle_page(self, job_id, index, preview, page, page_size):
         _, snapshot = self._read_bundle(job_id, index, preview)
@@ -955,12 +1148,12 @@ class Storage:
                 **snapshot.strings(1 if page is None else page, page_size)}
 
     def cleanup_delivery(self, job_id, index):
-        self._read_bundle(job_id, index, False)
         self._cleanup_work(job_id, published=index)
 
     def cleanup_unpublished(self, job_id, preview):
         self._prepare()
         self._cleanup_work(job_id, preview=preview)
+        self.delete_inputs(job_id)
 
     def _cleanup_work(self, job_id, *, published=None, preview=None):
         job_id = _validate_identifier(job_id, "job_id")
@@ -968,15 +1161,19 @@ class Storage:
         for scope, retained in (("work", None), ("previews", preview), ("published", published)):
             prefix = f"jobs/{job_id}/{scope}/"
             keep = prefix + _validate_identifier(retained["version"], "version") + "/" if retained else None
-            for item in self._minio.list_objects(self._bucket, prefix=prefix, recursive=True):
-                if keep is None or not item.object_name.startswith(keep):
-                    self._delete_object(item.object_name)
-        inputs = self._find_one(self._inputs, {"_id": job_id}) or {}
-        booklets = inputs.get("station_job", {}).get("booklets", [])
-        threads = [job_id, f"{job_id}:station-review"]
-        threads.extend(f"{job_id}:{booklet['booklet_id']}" for booklet in booklets)
+            doomed = [
+                item.object_name
+                for item in self._minio.list_objects(self._bucket, prefix=prefix, recursive=True)
+                if keep is None or not item.object_name.startswith(keep)
+            ]
+            self._delete_objects(doomed)
+        with self._lock:
+            for key in [key for key in self._bundle_cache if key[0] == job_id]:
+                entry = self._bundle_cache.pop(key)
+                self._bundle_cache_bytes -= self._bundle_entry_bytes(entry)
+        thread_pattern = f"^{re.escape(job_id)}(?::|$)"
         for name in ("checkpoints", "checkpoint_writes"):
-            self._db[name].delete_many({"thread_id": {"$in": threads}})
+            self._db[name].delete_many({"thread_id": {"$regex": thread_pattern}})
 
     def publish(self, job_id: str, delivery: AcceptedStation) -> dict:
         self._prepare()

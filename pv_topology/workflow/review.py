@@ -1,6 +1,7 @@
 """Review groups, evidence references and stale-check helpers for autonomous review."""
 
 from __future__ import annotations
+from typing import Any
 
 from collections import defaultdict
 from copy import deepcopy
@@ -70,7 +71,7 @@ def _string_values(issue):
 
 def issue_targets(issue):
     """Return explicit business/evidence links used to connect related issues."""
-    tokens = set()
+    tokens: set[Any] = set()
     if issue["type"] == "code_conflict" and issue.get("inverter_uid"):
         _add(tokens, "local_number", canonical_json([issue["inverter_uid"], issue["observed_string_id"]]))
     for value in _string_values(issue):
@@ -96,7 +97,7 @@ def issue_targets(issue):
         if isinstance(values, list):
             for value in values:
                 _add(tokens, "group", value)
-    refs = []
+    refs: list[Any] = []
     if isinstance(issue.get("source_ref"), dict):
         refs.append(issue["source_ref"])
     if isinstance(issue.get("source_refs"), list):
@@ -164,7 +165,7 @@ def build_review_groups(issues_document):
         if left != right:
             parent[max(left, right)] = min(left, right)
 
-    owners = {}
+    owners: dict[Any, Any] = {}
     for issue_id, issue in indexed:
         for token in _issue_tokens(issue):
             previous = owners.setdefault(token, issue_id)
@@ -331,7 +332,7 @@ def _review_refs_for_stats(directory, ledger, task_id, group_id, issues_digest):
     if directory is None or ledger is None:
         return []
     root = Path(directory) / REVIEW_VIEWS_DIR
-    refs = []
+    refs: list[Any] = []
     if not root.is_dir():
         return refs
     for path in sorted(root.glob("*.json")):
@@ -378,9 +379,22 @@ def review_groups_page(document, page=1, page_size=20, *, directory=None, ledger
         if not isinstance(group, dict):
             continue
         members = [member for member in group.get("members") or [] if isinstance(member, dict)]
-        refs = [member.get("source_ref") for member in members if isinstance(member.get("source_ref"), dict)]
-        units = sorted({ref.get("unit_id") for ref in refs if isinstance(ref.get("unit_id"), str)})
-        pages_ref = sorted({ref.get("page") for ref in refs if isinstance(ref.get("page"), int)})
+        refs: list[dict[str, Any]] = []
+        for member in members:
+            reference = member.get("source_ref")
+            if isinstance(reference, dict):
+                refs.append(reference)
+        unit_ids: set[str] = set()
+        page_numbers: set[int] = set()
+        for reference in refs:
+            unit_id = reference.get("unit_id")
+            if isinstance(unit_id, str):
+                unit_ids.add(unit_id)
+            page_number = reference.get("page")
+            if isinstance(page_number, int) and not isinstance(page_number, bool):
+                page_numbers.add(page_number)
+        units = sorted(unit_ids)
+        pages_ref = sorted(page_numbers)
         blocking = any(member.get("can_defer") is False for member in members)
         can_defer = all(member.get("can_defer") is not False for member in members)
         viewed_refs = _review_refs_for_stats(directory, ledger, task_id, group.get("review_group_id"), digest)
@@ -460,7 +474,7 @@ def _valid_record_tiles(record, ledger):
         raise ValueError("review_ref has no original evidence tiles")
     from pv_topology.tools.evidence import _nonoverlay_view_matches
 
-    refs = []
+    refs: list[Any] = []
     for tile in tiles:
         if not isinstance(tile, dict):
             raise ValueError("review_ref tile is invalid")
@@ -476,7 +490,7 @@ def _valid_record_tiles(record, ledger):
 
 
 def _review_refs_for_group(directory, ledger, task_id, group_id, issues_digest, review_ref):
-    refs = []
+    refs: list[Any] = []
     if review_ref is None:
         root = Path(directory) / REVIEW_VIEWS_DIR
         if root.is_dir():
@@ -514,7 +528,7 @@ def _review_refs_for_group(directory, ledger, task_id, group_id, issues_digest, 
             if group_id not in (record.get("review_group_ids") or []):
                 raise ValueError("review_ref does not contain the requested review group")
             refs.extend(_valid_record_tiles(record, ledger))
-    unique = {}
+    unique: dict[Any, Any] = {}
     for ref in refs:
         unique.setdefault(canonical_json(ref), ref)
     return list(unique.values())

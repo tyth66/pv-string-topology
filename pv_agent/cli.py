@@ -1,4 +1,6 @@
 """Run one isolated local booklet through the service agent and delivery contract."""
+from typing import Any
+from pv_topology.contracts.boundary import boundary_adapter
 
 import argparse
 import asyncio
@@ -19,18 +21,19 @@ from .runtime import run_booklet
 from .settings import AgentSettings
 
 
+@boundary_adapter
 def run_local(source, references, *, workspace, budget_seconds, expected=None, label_pattern=None):
     started = monotonic()
     job = uuid4().hex
     root = workspace.resolve() / job
     root.mkdir(parents=True)
-    report = {"task_id": job, "workspace": str(root)}
+    report: dict[str, Any] = {"task_id": job, "workspace": str(root)}
     try:
         if expected is not None and (type(expected) is not int or expected < 0):
             raise ValueError("expected must be a non-negative integer")
         if "main" in references:
             raise ValueError("main is reserved for the primary drawing")
-        inputs = {"created_at": datetime.now(timezone.utc).isoformat(), "expected": expected, "files": {}}
+        inputs: dict[str, Any] = {"created_at": datetime.now(timezone.utc).isoformat(), "expected": expected, "files": {}}
         names = {}
         for key, path in {"main": source, **references}.items():
             if not key.strip() or Path(key).name != key or key in (".", ".."):

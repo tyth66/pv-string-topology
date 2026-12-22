@@ -1,5 +1,6 @@
 """Read CAD access tables drawn as axis-aligned LINE grids and native text."""
 import argparse
+from typing import Any
 from collections import defaultdict
 import json
 from math import isfinite
@@ -97,7 +98,7 @@ def access_rows(layout_name, table_layer, tables, groups, source_id=None, region
                 entry["blank"] = True
                 if row.get("blank_note"):
                     entry["blank_note"] = row["blank_note"]
-            candidates = []
+            candidates: list[Any] = []
             cells = row["mppt_candidates"]
             if row.get("mppt_status") != "unresolved" and len({cell["mppt"] for cell in cells}) == 1:
                 cell = cells[0]
@@ -530,16 +531,16 @@ def apply_access_tables(manifest, tables, issues, layout_name, table_layer, sour
         manifest["source"]["inverter_groups"] = existing_groups + generated
     if mapping:
         inventory = source_info_.setdefault("mppt_inventory", [])
-        known = {(entry.get("inverter_id"), entry.get("mppt")) for entry in inventory}
+        known_inventory = {(entry.get("inverter_id"), entry.get("mppt")) for entry in inventory}
         for table in tables:
             inverter_id = mapping.get(table["group_id"])
             if not inverter_id:
                 continue
             for cell in table.get("mppt_cells", ()):
                 key = (inverter_id, cell["mppt"])
-                if key in known:
+                if key in known_inventory:
                     continue
-                known.add(key)
+                known_inventory.add(key)
                 inventory.append({"inverter_id": inverter_id, "mppt": cell["mppt"],
                                   "source_ref": ref([cell["handle"]], cell["layer"])})
 
@@ -559,7 +560,8 @@ def apply_access_tables(manifest, tables, issues, layout_name, table_layer, sour
             manifest["unresolved"].append({"string_id": sid,
                                            "description": f"No access-table row found for {sid}."})
             continue
-        counts, claims = [], []
+        counts: list[Any] = []
+        claims: list[Any] = []
         row_handles = []
         for header, row in rows:
             refs = [header, row["label_handle"]]

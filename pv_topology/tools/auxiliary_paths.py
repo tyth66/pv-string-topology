@@ -1,4 +1,5 @@
 """Identify non-wiring PDF passages from the source marks around each outline."""
+from typing import Any
 
 from functools import cache
 
@@ -13,7 +14,9 @@ def _cell_marks(bounds, marks):
     w, h = u - x, v - y
     short = min(w, h)
     ratio = max(w, h) / short
-    frames, hatch, bars = [], {True: [], False: []}, []
+    frames: list[Any] = []
+    hatch: Any = {True: [], False: []}
+    bars: list[Any] = []
     dividers, glyphs, stroked, rules = [], [], [], []
     lips, posts, holes = [], [], []
     for mark in marks:
@@ -59,7 +62,7 @@ def _cell_marks(bounds, marks):
         if 0 < 0.8 * dx <= dy <= 1.2 * dx:
             _, p, q = items[0]
             hatch[(p[0] - q[0]) * (p[1] - q[1]) > 0].append(seq)
-    result = {}
+    result: dict[str, Any] = {}
     if ratio >= 3 and min(map(len, hatch.values())) >= 12 and {nested for _, nested in frames} == {True, False}:
         result["hatched_strip"] = [s for s, _ in frames] + [hatch[True][0], hatch[False][0]]
     if bars:
@@ -299,7 +302,7 @@ def mark_auxiliary(routes, original, drawings, rail_pairs):
 
 def auxiliary_locations(routes, matched, modules, labels, decision):
     """Only retire a location if every passage agrees and no module or label is implicated."""
-    locations = {}
+    locations: dict[Any, Any] = {}
     module_short = min((min(u - x, v - y) for _, (x, y, u, v) in modules), default=0)
     for route, (sequence, bounds) in zip(routes, matched, strict=True):
         key = tuple(bounds)

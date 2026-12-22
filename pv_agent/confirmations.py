@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from collections import Counter
 from uuid import uuid4
 
-from pv_topology.extract.region_extraction import fingerprint
+from pv_topology.contracts.confirmations import (
+    confirmation_digest,
+    required_relation_decisions as required_relation_decisions,
+    validate_relation_coverage as validate_relation_coverage,
+    validate_relation_statuses,
+)
 from pv_topology.tools.evidence import _nonoverlay_view_matches
 from pv_topology.workspace.io import read_json, write_json_atomic
 
@@ -29,13 +36,9 @@ def _nonempty_text(value):
     return isinstance(value, str) and bool(value.strip())
 
 
-def _digest(batches):
-    return fingerprint({"schema_version": SCHEMA_VERSION, "batches": batches})
-
-
 def empty_document():
-    batches = []
-    return {"schema_version": SCHEMA_VERSION, "batches": batches, "digest": _digest(batches)}
+    batches: list[Any] = []
+    return {"schema_version": SCHEMA_VERSION, "batches": batches, "digest": confirmation_digest(batches)}
 
 
 def load_document(store, task_id):
@@ -74,6 +77,8 @@ def _validate_decision(decision):
         raise ValueError("confirmation status must be confirmed, inferred or unresolved")
     if decision.get("evidence_class") not in EVIDENCE_CLASSES:
         raise ValueError("confirmation evidence_class must be direct, inferred or unresolved")
+    if decision["status"] == "confirmed" and decision["evidence_class"] != "direct":
+        raise ValueError("confirmed confirmation decisions must use direct evidence_class")
     if decision["status"] == "unresolved" and decision["evidence_class"] != "unresolved":
         raise ValueError("unresolved confirmation decisions must use unresolved evidence_class")
     if decision["status"] == "inferred" and decision["evidence_class"] != "inferred":
@@ -126,7 +131,7 @@ def validate_document(document, ledger=None, expected_units=None):
     if document.get("schema_version") != SCHEMA_VERSION:
         raise ValueError("confirmation document schema_version is not supported")
     batches = document.get("batches")
-    if not isinstance(batches, list) or document.get("digest") != _digest(batches):
+    if not isinstance(batches, list) or document.get("digest") != confirmation_digest(batches):
         raise ValueError("confirmation document digest mismatch")
     if ledger is not None:
         for batch in batches:
@@ -152,49 +157,22 @@ def confirmation_summary(document):
     }
 
 
-def required_relation_decisions(topology):
-    relations = topology.get("relations") or {}
-    required = []
-    for row in relations.get("series", []):
-        required.extend(((row["uid"], "membership"), (row["uid"], "order")))
-    for row in relations.get("string_connections", []):
-        required.extend((row["uid"], field) for field in ("inverter", "mppt", "terminal"))
-    for name in ("terminal_mppts", "mppt_inverters"):
-        required.extend((row["uid"], "target") for row in relations.get(name, []))
-    return required
-
-
-def validate_relation_coverage(document, topology):
-    required = set(required_relation_decisions(topology))
-    decisions = {}
-    for batch in document.get("batches") or []:
-        for decision in batch.get("decisions") or []:
-            key = (decision["target_object"], decision["field"])
-            previous = decisions.get(key)
-            if previous is not None and previous != decision:
-                raise ValueError(f"model confirmation has conflicting decisions for {key[0]}.{key[1]}")
-            decisions[key] = decision
-    missing = sorted(required - decisions.keys())
-    if missing:
-        raise ValueError(f"model confirmation is missing topology relations: {missing[:20]}")
-    return {
-        "required_relation_count": len(required),
-        "confirmed_relation_count": sum(
-            decisions[key]["status"] == "confirmed" for key in required
-        ),
-        "inferred_relation_count": sum(
-            decisions[key]["status"] == "inferred" for key in required
-        ),
-        "unresolved_relation_count": sum(
-            decisions[key]["status"] == "unresolved" for key in required
-        ),
-    }
-
-
 def validate_complete(store, task_id, expected_units):
     ledger = store.read_artifact(task_id, "units")
     document = load_document(store, task_id)
     return validate_document(document, ledger, expected_units)
+
+
+def delivery_evidence(store, task_id):
+    ledger = store.read_artifact(task_id, "units")
+    document = load_document(store, task_id)
+    summary = validate_document(document, ledger, _unit_ids(ledger))
+    evidence = {"model_confirmation": summary, "model_confirmation_record": document}
+    if store.artifact_path(task_id, "topology").is_file():
+        evidence["model_relation_confirmation"] = validate_relation_coverage(
+            document, store.read_artifact(task_id, "topology")
+        )
+    return evidence
 
 
 def record_batch(store, task_id, *, unit_ids, region_ids, source_refs, observation, decisions, model):
@@ -211,8 +189,11 @@ def record_batch(store, task_id, *, unit_ids, region_ids, source_refs, observati
             "model": model,
         }
         _validate_batch(ledger, batch)
+        if store.artifact_path(task_id, "topology").is_file():
+            topology = store.read_artifact(task_id, "topology")
+            validate_relation_statuses(decisions, topology)
         updated = {**document, "batches": [*document["batches"], batch]}
-        updated["digest"] = _digest(updated["batches"])
+        updated["digest"] = confirmation_digest(updated["batches"])
         validate_document(updated, ledger)
         write_json_atomic(record_path(store, task_id), updated)
         return {**batch, "summary": confirmation_summary(updated)}

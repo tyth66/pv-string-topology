@@ -1,5 +1,6 @@
 """Identify hatched inverter symbols and their adjacent outlined equipment ratings."""
 
+from typing import Any
 from itertools import pairwise
 import re
 
@@ -55,7 +56,7 @@ def _upright(part):
 def _caption(paths, start, bounds):
     x, y, u, v = bounds
     side = u - x
-    parts = []
+    parts: list[Any] = []
     for i in range(start, len(paths)):
         p = paths[i]
         if (p["type"] == "s" and parts and len(p["items"]) == 1 and p["items"][0][0] == "qu"

@@ -1,4 +1,5 @@
 """Compare independent plan inscriptions and the printed grid of an access sheet."""
+from typing import Any
 
 from collections import Counter, defaultdict
 from itertools import combinations
@@ -92,7 +93,8 @@ def _overview_registration(pairs):
 
 
 def check_cross_page(plan, observed, topology, issues):
-    labels, rows = defaultdict(list), defaultdict(list)
+    labels: Any = defaultdict(list)
+    rows: Any = defaultdict(list)
     markers = defaultdict(list)
     outline_count = 0
     for unit in plan.ledger["units"]:
@@ -151,8 +153,8 @@ def check_cross_page(plan, observed, topology, issues):
     devices = list(system_views(plan, observed))
     labels = {code: views for code, views in labels.items()
               if code.split("-")[0] in groups or any("mppt" in v for v, _ in views)}
-    stats = Counter()
-    overlaps = Counter()
+    stats: Any = Counter()
+    overlaps: Any = Counter()
     links = defaultdict(list)
     codes = {s["string_uid"]: s.get("original_code") or s["string_id"] for s in topology["strings"]}
     for link in topology["connection_observations"]:
@@ -228,7 +230,7 @@ def check_cross_page(plan, observed, topology, issues):
         **({"system_views": devices} if devices else {}),
         **({"group_markers": marker_matches} if marker_matches else {}),
         **({"overview_registrations": registrations} if registrations else {}),
-        codes=len(labels), columns=sum(map(len, rows.values())), repeated_views=sum(len(v) > 1 for v in labels.values()),
+        codes=len(labels), columns=sum(len(values) for values in rows.values()), repeated_views=sum(len(v) > 1 for v in labels.values()),
         agreeing_views=[dict(units=list(pair), codes=count) for pair, count in overlaps.most_common(8)],
         matched=stats.pop("matched", 0), **stats))
 

@@ -1,5 +1,6 @@
 """Trace dark ink in a scanned PDF crop as filled paths in original display coordinates."""
 
+from typing import Any
 from itertools import pairwise
 import re
 
@@ -46,7 +47,7 @@ def raster_outline_paths(page, bounds):
         x0, y0, x1, y1 = contour.bounds
         if not (0 < x0 < x1 < width and 0 < y0 < y1 < height):
             continue
-        items = []
+        items: list[Any] = []
         for ring in (contour.exterior, *contour.interiors):
             points = [((x + pixmap.x) / scale, (y + pixmap.y) / scale) for x, y in ring.coords]
             items.extend(("l", first, second) for first, second in pairwise(points))

@@ -43,6 +43,5 @@ def write_json_atomic(path: str | Path, data: Any) -> None:
             stream.write(payload)
             stream.flush()
         os.replace(temp_path, target)
-    except BaseException:
+    finally:
         temp_path.unlink(missing_ok=True)
-        raise

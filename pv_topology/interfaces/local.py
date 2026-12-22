@@ -1,4 +1,5 @@
 """Task-bound Python dispatch for the professional operations."""
+from typing import Any
 
 import asyncio
 import base64
@@ -47,7 +48,7 @@ class LocalTools:
     def __init__(self, root):
         self.store = TaskStore(root)
         self.executor = ThreadPoolExecutor(max_workers=1)
-        self.trial = None
+        self.trial: Any = None
         self.functions = {}
         for function in (operations.discover, operations.view_unit, operations.classify_units,
                          operations.extract, operations.read_artifact):
@@ -79,7 +80,7 @@ class LocalTools:
         call = partial(fn, *args, **kwargs)
         return await asyncio.get_running_loop().run_in_executor(self.executor, copy_context().run, call)
 
-    def start_survey(self, task_id):
+    def start_survey(self, task_id, *, measure=True):
         self.directory = self.store.task_directory(task_id)
         self.scope = self.directory / "initial_scope.json"
         self.report = self.directory / "first_trial.json"
@@ -89,7 +90,7 @@ class LocalTools:
             saved = read_json(self.scope)
             if saved["task_id"] != task_id or saved["digests"] != self.digests or saved["observation_version"] != 1:
                 raise ValueError("Initial scope belongs to another input version")
-        if self.trial is None and not self.report.exists():
+        if measure and self.trial is None and not self.report.exists():
             units = self.store.read_artifact(task_id, "units")["units"]
             plan = trial_plan(task_id, task, units, inputs=self.store.station_inputs(task_id, task))
             plan.trial_observation_root = self.directory
@@ -126,7 +127,7 @@ class LocalTools:
         return compare_scope(trial, read_json(self.scope))
 
     async def list_tools(self):
-        return [ToolSpec(name, getdoc(fn), TypeAdapter(fn).json_schema()) for name, fn in self.functions.items()]
+        return [ToolSpec(name, getdoc(fn) or "", TypeAdapter(fn).json_schema()) for name, fn in self.functions.items()]
 
     async def call_tool(self, name, params):
         token = operations.bound_store.set(self.store)

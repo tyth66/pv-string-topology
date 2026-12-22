@@ -1,7 +1,10 @@
 """Booklet discovery, original views and evidence-backed unit decisions."""
 
+from typing import Any
 from contextlib import contextmanager
 from contextvars import ContextVar
+from collections import OrderedDict
+from copy import deepcopy
 from datetime import datetime, timezone
 import json
 import os
@@ -35,8 +38,13 @@ DRAWINGS = {".pdf", ".dxf", ".dwg"}
 PDF_RENDER_MAX_PIXELS = 4_000_000
 _DWG_POLL_SECONDS = 0.05
 _DWG_STOP_GRACE_SECONDS = 1.0
-_DISCOVERY_DEADLINE = ContextVar("pv_discovery_deadline", default=None)
-_DISCOVERY_CANCEL = ContextVar("pv_discovery_cancel", default=None)
+_RENDER_CACHE_ENTRIES = 16
+_RENDER_CACHE_BYTES = 32 * 1024 * 1024
+_RENDER_CACHE: OrderedDict[tuple[object, ...], tuple[bytes, dict, dict]] = OrderedDict()
+_RENDER_CACHE_SIZE = 0
+_RENDER_CACHE_LOCK = threading.Lock()
+_DISCOVERY_DEADLINE: ContextVar[Any] = ContextVar("pv_discovery_deadline", default=None)
+_DISCOVERY_CANCEL: ContextVar[Any] = ContextVar("pv_discovery_cancel", default=None)
 
 
 @contextmanager
@@ -104,6 +112,7 @@ def _convert_dwg(source, directory, *, timeout=None, cancel_event=None):
         process = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT,
                                    start_new_session=os.name == "posix")
         deadline = None if timeout is None else monotonic() + timeout
+        completed = False
         try:
             if deadline is None and cancel_event is None:
                 process.wait()
@@ -122,9 +131,10 @@ def _convert_dwg(source, directory, *, timeout=None, cancel_event=None):
                         continue
             if process.returncode:
                 raise subprocess.CalledProcessError(process.returncode, command)
-        except BaseException:
-            _stop_process(process)
-            raise
+            completed = True
+        finally:
+            if not completed:
+                _stop_process(process)
     return target
 
 
@@ -201,7 +211,7 @@ def _classify_units(task_id, decisions, store):
         store.invalidate_results(task_id)
         summary["next"] = "run extract to recompute before new issue groups or corrections"
     ledger = read_json(directory / "units.json")
-    parameter_groups = {}
+    parameter_groups: dict[Any, Any] = {}
     for entry in (ledger.get("decisions") or {}).values():
         if not isinstance(entry, dict):
             continue
@@ -279,14 +289,20 @@ def render_unit(store: TaskStore, task_id: str, unit_id: str, bbox=None, scale=2
             len(bbox) != 4 or not all(map(isfinite, bbox)) or bbox[0] >= bbox[2] or bbox[1] >= bbox[3])):
         raise ValueError("Use positive scale and bounds [xmin, ymin, xmax, ymax].")
     drawing = Path(task["sources"][unit["source_ref"]["source_id"]]["drawing"])
+    cache_key = None if overlay else _render_cache_key(drawing, unit, bbox, scale, unit_id)
+    if cache_key is not None:
+        cached = _cached_render(cache_key)
+        if cached is not None:
+            return cached
     shapes = _overlay(directory, unit_id) if overlay else []
     meta = {"unit_id": unit_id, "kind": unit["kind"], **unit["source_ref"], "overlay": overlay}
     if unit["kind"] == "layout":
         data, details = render_layout(
             drawing, unit["source_ref"]["layout"], bbox, unit["signals"].get("module_layer"), overlay=shapes)
         reference = source_ref({**meta, **details})
-        return {"unit_id": unit_id, "data": data, "source_ref": reference,
-                "meta": {**meta, **details, "source_ref": reference}}
+        record = {"unit_id": unit_id, "data": data, "source_ref": reference,
+                  "meta": {**meta, **details, "source_ref": reference}}
+        return _remember_render(cache_key, record)
     import pymupdf
 
     with pymupdf.open(drawing) as document:
@@ -308,9 +324,66 @@ def render_unit(store: TaskStore, task_id: str, unit_id: str, bbox=None, scale=2
         pixmap = page.get_pixmap(matrix=pymupdf.Matrix(effective_scale, effective_scale),
                                  clip=rect, colorspace=pymupdf.csRGB)
     reference = source_ref({**meta, "bounds": list(rect)})
-    return {"unit_id": unit_id, "data": pixmap.tobytes("png"),
-            "source_ref": reference,
-            "meta": {**meta, "bbox": reference["bbox"], "scale": effective_scale, "source_ref": reference}}
+    record = {"unit_id": unit_id, "data": pixmap.tobytes("png"),
+              "source_ref": reference,
+              "meta": {**meta, "bbox": reference["bbox"], "scale": effective_scale, "source_ref": reference}}
+    return _remember_render(cache_key, record)
+
+
+def _render_cache_key(drawing, unit, bbox, scale, unit_id):
+    try:
+        resolved = drawing.resolve(strict=True)
+        stats = resolved.stat()
+    except OSError:
+        return None
+    identity = (stats.st_dev, stats.st_ino, stats.st_size, stats.st_mtime_ns, stats.st_ctime_ns)
+    reference = unit["source_ref"]
+    if unit["kind"] == "layout":
+        return ("layout", str(resolved), identity, unit_id, reference.get("layout"),
+                (unit.get("signals") or {}).get("module_layer"),
+                tuple(bbox) if bbox is not None else None, float(scale))
+    return ("page", str(resolved), identity, unit_id, reference.get("page"),
+            tuple(bbox) if bbox is not None else None, float(scale))
+
+
+def _cached_render(key):
+    global _RENDER_CACHE_SIZE
+    with _RENDER_CACHE_LOCK:
+        cached = _RENDER_CACHE.get(key)
+        if cached is None:
+            return None
+        _RENDER_CACHE.move_to_end(key)
+        data, reference, meta = cached
+    return {"unit_id": meta["unit_id"], "data": data,
+            "source_ref": deepcopy(reference), "meta": deepcopy(meta)}
+
+
+def _remember_render(key, record):
+    global _RENDER_CACHE_SIZE
+    if key is None:
+        return record
+    size = len(record["data"]) + 1024
+    if size <= _RENDER_CACHE_BYTES:
+        with _RENDER_CACHE_LOCK:
+            previous = _RENDER_CACHE.pop(key, None)
+            if previous is not None:
+                _RENDER_CACHE_SIZE -= len(previous[0]) + 1024
+            _RENDER_CACHE[key] = (record["data"], deepcopy(record["source_ref"]),
+                                  deepcopy(record["meta"]))
+            _RENDER_CACHE_SIZE += size
+            while (len(_RENDER_CACHE) > _RENDER_CACHE_ENTRIES
+                   or _RENDER_CACHE_SIZE > _RENDER_CACHE_BYTES):
+                _, evicted = _RENDER_CACHE.popitem(last=False)
+                _RENDER_CACHE_SIZE -= len(evicted[0]) + 1024
+    return record
+
+
+def clear_render_cache():
+    """Release cached rendered images at a task boundary."""
+    global _RENDER_CACHE_SIZE
+    with _RENDER_CACHE_LOCK:
+        _RENDER_CACHE.clear()
+        _RENDER_CACHE_SIZE = 0
 
 
 def _bounded_pdf_scale(rect, scale):

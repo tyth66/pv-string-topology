@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, MutableMapping
 from typing import Any
 
 from deepagents.middleware.filesystem import FilesystemMiddleware
@@ -36,6 +36,7 @@ _HISTORY_COLLECTION_FIELDS = (
     "inventory", "units", "edges", "string_connections", "tables",
 )
 _HISTORY_MIN_SAVING_BYTES = 512
+_HISTORY_CACHE_LIMIT = 2048
 
 
 def _is_image_block(block: Any) -> bool:
@@ -85,7 +86,7 @@ def _compact_image_message(message: BaseMessage) -> BaseMessage:
     if (isinstance(message, ToolMessage) and message.name == "review_evidence"
             and isinstance(content[0], Mapping) and content[0].get("type") == "text"):
         header = _tool_payload(content[0]["text"])
-        if _tool_succeeded(message, header) and header.get("review_ref"):
+        if header is not None and _tool_succeeded(message, header) and header.get("review_ref"):
             summary = {key: header[key] for key in (
                 "review_ref", "mode", "page", "pages", "next_page", "overview_tiles", "tiles_returned"
             )}
@@ -207,7 +208,66 @@ def _compact_artifact_result(
     )
 
 
-def _compact_older_tool_history(request: Any) -> Any:
+def _history_compaction_entry(
+    message: ToolMessage,
+    name: str,
+    args: Mapping[str, Any],
+) -> dict[str, Any]:
+    payload = _tool_payload(message.content)
+    success = _tool_succeeded(message, payload)
+    compacted = bool(payload and payload.get("history_compacted"))
+    content_bytes = len(message.content.encode("utf-8")) if isinstance(message.content, str) else 0
+    entry: dict[str, Any] = {
+        "success": success,
+        "compacted": compacted,
+        "content_bytes": content_bytes,
+        "has_query_records": False,
+        "query_replacement": None,
+        "extract_replacement": None,
+        "artifact_replacement": None,
+    }
+    if not success or compacted or not isinstance(payload, Mapping):
+        return entry
+    call_id = message.tool_call_id
+    if name == "query_primitives" and isinstance(payload.get("records"), list):
+        entry["has_query_records"] = True
+        entry["query_replacement"] = _compact_query_result(payload, call_id)
+    elif name == "extract":
+        summary = {key: payload[key] for key in (
+            "status", "open_issues", "unresolved_issues", "topology_summary", "module_check"
+        ) if key in payload}
+        entry["extract_replacement"] = _history_envelope(
+            "superseded_extract", "后续提取已替换旧结果，按最新选择核查", summary, call_id
+        )
+    elif name == "read_artifact" and args.get("role", "topology") in _HISTORY_ARTIFACT_ROLES:
+        entry["artifact_replacement"] = _compact_artifact_result(payload, args, call_id)
+    return entry
+
+
+def _cached_history_entry(
+    cache: MutableMapping[Any, Any] | None,
+    message: ToolMessage,
+    name: str,
+    args: Mapping[str, Any],
+) -> dict[str, Any]:
+    key = None
+    if cache is not None and isinstance(message.tool_call_id, str) and isinstance(message.content, str):
+        key = (message.tool_call_id, name, len(message.content))
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+    entry = _history_compaction_entry(message, name, args)
+    if key is not None and cache is not None:
+        if len(cache) >= _HISTORY_CACHE_LIMIT:
+            cache.pop(next(iter(cache)))
+        cache[key] = entry
+    return entry
+
+
+def _compact_older_tool_history(
+    request: Any,
+    cache: MutableMapping[Any, Any] | None = None,
+) -> Any:
     messages = list(request.messages)
     if len(messages) < 3:
         return request
@@ -233,7 +293,7 @@ def _compact_older_tool_history(request: Any) -> Any:
             current_batch = info[2] if info is not None else None
             break
 
-    rows: list[tuple[int, ToolMessage, str, Mapping[str, Any], int, Mapping[str, Any] | None]] = []
+    rows: list[tuple[int, ToolMessage, str, Mapping[str, Any], int, dict[str, Any]]] = []
     latest_query_batch = -1
     latest_selection_batch = -1
     for index, message in enumerate(messages):
@@ -243,35 +303,31 @@ def _compact_older_tool_history(request: Any) -> Any:
         if info is None or info[0] not in _HISTORY_TOOLS:
             continue
         name, args, ai_index = info
-        payload = _tool_payload(message.content)
-        rows.append((index, message, name, args, ai_index, payload))
-        if not _tool_succeeded(message, payload) or payload.get("history_compacted"):
+        entry = _cached_history_entry(cache, message, name, args)
+        rows.append((index, message, name, args, ai_index, entry))
+        if not entry["success"] or entry["compacted"]:
             continue
         if name in _HISTORY_SELECTION_TOOLS:
             latest_selection_batch = max(latest_selection_batch, ai_index)
-        elif name == "query_primitives" and isinstance(payload.get("records"), list):
+        elif name == "query_primitives" and entry["has_query_records"]:
             latest_query_batch = max(latest_query_batch, ai_index)
     if latest_query_batch < 0 and latest_selection_batch < 0:
         return request
 
     replacements: dict[int, str] = {}
-    for index, message, name, args, ai_index, payload in rows:
-        if (ai_index == current_batch or not _tool_succeeded(message, payload)
-                or payload.get("history_compacted")):
+    for index, message, name, args, ai_index, entry in rows:
+        if ai_index == current_batch or not entry["success"] or entry["compacted"]:
             continue
         replacement = None
-        if name == "query_primitives" and ai_index < latest_query_batch and isinstance(payload.get("records"), list):
-            replacement = _compact_query_result(payload, message.tool_call_id)
+        if name == "query_primitives" and ai_index < latest_query_batch and entry["has_query_records"]:
+            replacement = entry["query_replacement"]
         elif name == "extract" and ai_index < latest_selection_batch:
-            summary = {key: payload[key] for key in ("status", "open_issues", "unresolved_issues",
-                                                     "topology_summary", "module_check") if key in payload}
-            replacement = _history_envelope("superseded_extract", "后续提取已替换旧结果，按最新选择核查",
-                                            summary, message.tool_call_id)
+            replacement = entry["extract_replacement"]
         elif (name == "read_artifact" and args.get("role", "topology") in _HISTORY_ARTIFACT_ROLES
               and ai_index < latest_selection_batch):
-            replacement = _compact_artifact_result(payload, args, message.tool_call_id)
+            replacement = entry["artifact_replacement"]
         if (replacement is not None
-                and len(message.content.encode("utf-8")) - len(replacement.encode("utf-8"))
+                and entry["content_bytes"] - len(replacement.encode("utf-8"))
                 > _HISTORY_MIN_SAVING_BYTES):
             replacements[index] = replacement
     if not replacements:
@@ -288,6 +344,7 @@ class _HistoryImageFilesystemMiddleware(FilesystemMiddleware):
     def __init__(self, *args: Any, compact_history: bool = False, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._compact_history = compact_history
+        self._history_cache: dict[Any, Any] = {}
 
     @property
     def name(self) -> str:
@@ -295,7 +352,9 @@ class _HistoryImageFilesystemMiddleware(FilesystemMiddleware):
 
     def _prepare(self, request: Any) -> Any:
         request = _compact_older_images(request)
-        return _compact_older_tool_history(request) if self._compact_history else request
+        if not self._compact_history:
+            return request
+        return _compact_older_tool_history(request, self._history_cache)
 
     def wrap_model_call(self, request: Any, handler: Any) -> Any:
         return super().wrap_model_call(self._prepare(request), handler)

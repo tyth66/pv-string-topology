@@ -68,6 +68,7 @@ Conventions:
   matched-pair edge metrics keep their original behavior.
 """
 
+from typing import Any
 import argparse
 from collections import Counter
 import json
@@ -388,7 +389,7 @@ def score_records(predicted, truth, *, module_map=None, module_tolerance=5.0):
     for i, clean in enumerate(truth_clean):
         if not clean or len(truth_edges[i]) != len(truth_members[i]) - 1:
             continue
-        adjacency = {m: set() for m in truth_members[i]}
+        adjacency: dict[Any, set[Any]] = {m: set() for m in truth_members[i]}
         for first, second in truth_edges[i]:
             if first not in adjacency or second not in adjacency:
                 break

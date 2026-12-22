@@ -227,6 +227,42 @@ class CadRenderTests(unittest.TestCase):
                     render_layout(path, "Model")
             self.assertEqual(close.call_count, 1)
 
+    def test_repeated_render_unit_uses_bounded_cache_with_isolated_metadata(self):
+        if not HAS_MPL:
+            self.skipTest("matplotlib unavailable")
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "unit.dxf"
+            document = ezdxf.new()
+            document.modelspace().add_line((0, 0), (10, 5))
+            document.saveas(path)
+            store = TaskStore(Path(root) / "task")
+            task_id = store.new_task_id()
+            store.task_directory(task_id, create=True)
+            store.write_artifact(task_id, "task", {
+                "source": str(path), "drawing": str(path), "references": {},
+                "sources": {"main": {"source": str(path), "drawing": str(path)}},
+            })
+            store.write_artifact(task_id, "units", {
+                "units": [{"unit_id": "L1", "kind": "layout",
+                           "source_ref": {"source_id": "main", "layout": "Model"},
+                           "signals": {}, "suggested": {"roles": ["wiring"]}}],
+                "decisions": {}, "views": [],
+            })
+            booklet._RENDER_CACHE.clear()
+            booklet._RENDER_CACHE_SIZE = 0
+            try:
+                with mock.patch.object(booklet, "render_layout", wraps=booklet.render_layout) as render:
+                    first = booklet.render_unit(store, task_id, "L1")
+                    first["meta"]["unit_id"] = "MUTATED"
+                    second = booklet.render_unit(store, task_id, "L1")
+                    self.assertEqual(render.call_count, 1)
+                    self.assertEqual(second["meta"]["unit_id"], "L1")
+                    self.assertEqual(first["data"], second["data"])
+                self.assertLessEqual(len(booklet._RENDER_CACHE), booklet._RENDER_CACHE_ENTRIES)
+            finally:
+                booklet._RENDER_CACHE.clear()
+                booklet._RENDER_CACHE_SIZE = 0
+
 
 if __name__ == "__main__":
     unittest.main()

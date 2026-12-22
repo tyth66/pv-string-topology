@@ -1,4 +1,4 @@
-"""Professional drawing observations formerly exercised only by scripted orchestration."""
+"""Professional drawing observations and deterministic measurement regressions."""
 
 import json
 import tempfile
@@ -9,9 +9,6 @@ import ezdxf
 import pymupdf
 
 from pv_topology import tools
-from pv_topology.automation.glyphs import glyph_atlas_jobs, read_glyph_map
-from pv_topology.automation.prompts import GLYPH_SYSTEM, access_prompt, triage_prompt
-from pv_topology.automation.tasks import label_payload
 from pv_topology.contracts.geometry import normalized_bounds
 from pv_topology.extract.access import native_access_conflict
 from pv_topology.tools.inspection import cad_frame_candidates
@@ -72,16 +69,6 @@ def wiring_and_native_access_pdf(path: Path) -> None:
         document.save(path)
 
 
-class GlyphVLM:
-    def __init__(self, glyphs):
-        self.glyphs = glyphs
-
-    def ask_json(self, *, system, prompt, images=None, max_tokens=None):
-        if system != GLYPH_SYSTEM:
-            raise AssertionError(f"unexpected system prompt: {system}")
-        return {"glyphs": self.glyphs}
-
-
 class ObservationTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -90,28 +77,6 @@ class ObservationTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp.cleanup()
-
-    def test_glyph_map_is_confirmed_by_two_reads(self):
-        vlm = GlyphVLM(["N", "B"])
-        mapping, reads = read_glyph_map(vlm.ask_json, [{"id": "G1"}, {"id": "G2"}], [b"atlas"])
-        self.assertEqual(mapping, {"G1": "N", "G2": "B"})
-        self.assertEqual(reads, 2)
-
-    def test_glyph_map_reads_prepared_glyph_atlas(self):
-        task_id = "a" * 32
-        region = self.store.runs / task_id / "regions" / "P1-R1"
-        region.mkdir(parents=True)
-        (region / "atlas.png").write_bytes(b"atlas")
-        (region / "prepared.json").write_text(json.dumps({
-            "glyphs": [{"id": "G1"}, {"id": "G2"}],
-            "glyph_review_sheets": ["atlas.png"],
-        }), encoding="utf-8")
-        result = {"label_candidates": 1, "region_results": {
-            "P1-R1": {"role": "wiring", "status": "done"}}}
-        job, = glyph_atlas_jobs(self.store, task_id, result)
-        mapping, reads = read_glyph_map(GlyphVLM(["N", "1"]).ask_json, job.glyphs, job.images)
-        self.assertEqual(mapping, {"G1": "N", "G2": "1"})
-        self.assertEqual(reads, 2)
 
     def test_native_access_conflict_detects_compound_string_ids(self):
         rows = [
@@ -127,19 +92,6 @@ class ObservationTests(unittest.TestCase):
             {"string_id": "S2", "mppt": "MPPT1"},
         ]))
 
-    def test_triage_prompt_separates_layout_from_wiring(self):
-        prompt = triage_prompt([{"unit_id": "P1", "kind": "page", "signals": {}}])
-        self.assertIn("组件布置图", prompt)
-        self.assertIn("沿组件阵列标有组串编号", prompt)
-        self.assertIn("单线系统图不是 access", prompt)
-        self.assertIn("不要标 wiring", prompt)
-
-    def test_access_prompt_includes_native_conflict_hint(self):
-        prompt = access_prompt(1, {"sample": {"S1": [["Q1", None, "MPPT1", "1"],
-                                                       ["Q1", None, "MPPT2", "2"]]}})
-        self.assertIn("S1", prompt)
-        self.assertIn("不要把相邻 MPPT 列混入", prompt)
-
     def test_region_bbox_conversion_handles_pdf_and_cad_axes(self):
         outer = [0.0, 0.0, 200.0, 100.0]
         self.assertEqual(normalized_bounds([250, 250, 750, 750], outer, y_up=False),
@@ -148,14 +100,6 @@ class ObservationTests(unittest.TestCase):
                          [0.0, 50.0, 200.0, 100.0])
         self.assertIsNone(normalized_bounds([100, 100, 50, 50], outer, y_up=False))
         self.assertIsNone(normalized_bounds([0, 0, 1001, 500], outer, y_up=False))
-
-    def test_label_payload_extracts_count_and_identifier(self):
-        self.assertEqual(label_payload({"found": True, "label_text": "Q1-01(2)"}),
-                         ("Q1-01", "Q1-01(2)", 2))
-        self.assertEqual(label_payload({"found": True, "string_id": "S01", "count": "14"}),
-                         ("S01", None, 14))
-        self.assertIsNone(label_payload({"found": False}))
-        self.assertIsNone(label_payload({"found": True, "label_text": None, "string_id": ""}))
 
     def test_cad_frame_candidates_filter_and_dedupe(self):
         unit = {"unit_id": "L1", "kind": "layout", "signals": {

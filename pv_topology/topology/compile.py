@@ -1,4 +1,5 @@
 """Compile one extraction manifest into PV topology; keep ownership conflicts and path gaps."""
+from typing import Any
 
 from copy import deepcopy
 import hashlib
@@ -58,7 +59,7 @@ def _ordered_ids(route, prefix):
         return None
     if route.get("ordered_module_ids") is not None:
         return list(route["ordered_module_ids"])
-    ordered = []
+    ordered: list[Any] = []
     for row, start, stop in route.get("row_runs") or []:
         step = 1 if start <= stop else -1
         ordered.extend(f"{prefix}R{row:02d}C{column:02d}" for column in range(start, stop + step, step))
@@ -190,7 +191,8 @@ def _assignment_relation(label, route, field):
     basis = assignment.get(f"{field}_basis") or "access_assignment"
     if value is None:
         return None, "unresolved", basis
-    status = _ASSIGNMENT_STATUS.get(assignment.get("status"), "confirmed")
+    status_key = assignment.get("status")
+    status = _ASSIGNMENT_STATUS.get(status_key if isinstance(status_key, str) else "", "confirmed")
     return (None if status == "unresolved" else value), status, basis
 
 
@@ -341,7 +343,7 @@ def _confirmed_path(ordered, members, shared, modules):
     confirmed_members = [mid for mid in members if mid not in shared]
     if ordered and (len(set(ordered)) != len(ordered) or set(ordered).intersection(modules) != set(members)):
         return confirmed_members, None, []
-    confirmed_ordered = [mid for mid in ordered or [] if mid in modules and mid not in shared]
+    confirmed_ordered: list[Any] | None = [mid for mid in ordered or [] if mid in modules and mid not in shared]
     if ordered is None or not confirmed_ordered:
         confirmed_ordered = None
     edges = [[a, b] for a, b in zip(ordered or [], (ordered or [])[1:])
@@ -445,7 +447,7 @@ def compile_manifest(manifest, *, cache=None):
     labels = {label["string_id"]: label for label in manifest.get("labels", [])}
     routes = {route["string_id"]: route for route in manifest.get("routes", []) if route.get("string_id")}
     prefix = inventory.get("id_prefix", "")
-    groups = {}
+    groups: dict[Any, Any] = {}
     for item in (manifest.get("source") or {}).get("inverter_groups", []):
         if item.get("group_id"):
             groups.setdefault(item["group_id"], item)
@@ -458,7 +460,9 @@ def compile_manifest(manifest, *, cache=None):
             claimers[mid].append(sid)
     shared = {mid for mid, ids in claimers.items() if len(set(ids)) > 1}
 
-    series, strings, conflicts = {}, [], []
+    series: dict[Any, Any] = {}
+    strings: list[Any] = []
+    conflicts: list[Any] = []
     for sid, (label, route, ordered, members, absent) in extracted.items():
         region_id = _region_id(route.get("source_ref"), label.get("source_ref")) or (
             (manifest.get("source") or {}).get("region_id", ""))

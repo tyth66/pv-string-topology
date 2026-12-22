@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any
 
 TASK_SCHEMA_VERSION = 2
@@ -28,6 +30,10 @@ ARTIFACT_SCHEMA_VERSIONS: dict[str, int] = {
     "result": 1,
     "task": TASK_SCHEMA_VERSION,
 }
+
+
+def fingerprint(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
 def validate_artifact(role: str, data: Any) -> int:

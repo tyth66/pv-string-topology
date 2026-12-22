@@ -1,4 +1,5 @@
 """UID-based station state shared by candidate review, queries and publication."""
+from typing import Any
 
 from collections import Counter
 from dataclasses import dataclass
@@ -7,6 +8,13 @@ from hashlib import sha256
 
 from .devices import LEVELS
 from .drawing import encode
+
+
+def delivery_quality(issues):
+    return {
+        "status": "completed_with_unresolved" if issues else "completed",
+        "unresolved_count": len(issues),
+    }
 
 
 def series_edges(series):
@@ -60,11 +68,16 @@ class StationSnapshot:
 
     @cached_property
     def _issues_by_ref(self):
-        result = {}
+        result: dict[Any, list[int]] = {}
         for index, issue in enumerate(self.issues["issues"]):
             for target in dict.fromkeys((issue["target_uid"], *issue["related_uids"])):
                 result.setdefault(target, []).append(index)
         return result
+
+    def warm_indexes(self):
+        """Build lazy lookup indexes before the snapshot size is accounted."""
+        _ = self._index
+        _ = self._issues_by_ref
 
     def strings(self, page, size, *, string_uid=None):
         strings = self._index["strings"]

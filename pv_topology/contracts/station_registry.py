@@ -1,6 +1,7 @@
 """Build a station entity registry from localized booklet snapshots."""
-
 from __future__ import annotations
+
+from typing import Any
 
 from collections import defaultdict
 from collections.abc import Mapping
@@ -142,12 +143,12 @@ def build_entity_candidate_graph(station_id, localized_booklets):
         else:
             grouped["unidentified", node["entity_kind"], None].append(node)
 
-    candidates = []
-    candidate_by_uid = {}
-    covered = set()
+    candidates: list[dict[str, Any]] = []
+    candidate_by_uid: dict[str, dict[str, Any]] = {}
+    covered: set[Any] = set()
     for group_key, group in grouped.items():
         if group_key[0] == "unidentified":
-            booklet_counts = defaultdict(int)
+            booklet_counts: defaultdict[Any, int] = defaultdict(int)
             for node in group:
                 booklet_counts[node["booklet_id"]] += 1
             groups = [node for node in group if booklet_counts[node["booklet_id"]] == 1]
@@ -245,20 +246,56 @@ def build_station_entity_registry(
     )
     decisions = _decision_map(graph, registrations, additional_evidence_ids)
     nodes = {row["uid"]: row for row in graph["nodes"]}
-    parent, find, union = _union_find(nodes)
-    candidates = {row["uid"]: row for row in graph["candidates"]}
+    _, find, union = _union_find(nodes)
+    endpoints = {
+        row["uid"]: (row["left"]["node_uid"], row["right"]["node_uid"])
+        for row in graph["candidates"]
+    }
     for decision in decisions:
-        if decision["judgment"] != "matched" or decision["status"] not in {"confirmed", "inferred"}:
+        if decision["judgment"] == "matched":
+            union(*endpoints[decision["candidate_id"]])
+
+    # Reject the entire contradictory component so traversal order cannot choose a winner.
+    conflicts = {}
+    for decision in decisions:
+        if decision["judgment"] == "not_matched":
+            left, right = endpoints[decision["candidate_id"]]
+            if find(left) == find(right):
+                conflicts[find(left)] = "跨册匹配链包含明确不匹配的对象，请复核实体身份。"
+
+    node_ids = {row["object_uid"]: row["uid"] for row in nodes.values()}
+    owners = defaultdict(set)
+    for _, snapshot in localized_booklets:
+        for series in snapshot.topology["relations"]["series"]:
+            string_node = node_ids[series["string_uid"]]
+            owner = find(string_node)
+            if owner in conflicts:
+                owner = string_node
+            for module_uid in series["module_uids"]:
+                owners[find(node_ids[module_uid])].add(owner)
+    for root, strings in owners.items():
+        if len(strings) > 1:
+            conflicts.setdefault(root, "合并组件会导致同一组件属于多条组串，请复核组件身份。")
+
+    evidence_classes = {}
+    for decision in decisions:
+        if decision["judgment"] != "matched":
             continue
-        candidate = candidates[decision["candidate_id"]]
-        union(candidate["left"]["node_uid"], candidate["right"]["node_uid"])
+        left, _ = endpoints[decision["candidate_id"]]
+        root = find(left)
+        if root in conflicts:
+            decision.update(judgment="uncertain", status="unresolved", evidence_class="unresolved",
+                            reason=conflicts[root] + decision["reason"])
+        elif root not in evidence_classes or decision["evidence_class"] == "inferred":
+            evidence_classes[root] = decision["evidence_class"]
 
     components = defaultdict(list)
     for node in nodes.values():
-        components[find(node["uid"])].append(node)
+        root = find(node["uid"])
+        components[node["uid"] if root in conflicts else root].append(node)
     source_to_station_uid = {}
     entities = []
-    for component in components.values():
+    for root, component in components.items():
         source_uids = sorted(node["object_uid"] for node in component)
         entity_uid = uid("station-entity", station_id, source_uids)
         evidence_uids = sorted({evidence for node in component for evidence in node["evidence_uids"]})
@@ -278,12 +315,7 @@ def build_station_entity_registry(
             "sources": records,
             "evidence_uids": evidence_uids,
             "identity_status": "merged" if len(component) > 1 else "booklet_local",
-            "evidence_class": "direct" if len(component) == 1 else next(
-                decision["evidence_class"] for decision in decisions
-                if decision["judgment"] == "matched"
-                and {candidates[decision["candidate_id"]]["left"]["node_uid"],
-                    candidates[decision["candidate_id"]]["right"]["node_uid"]} <= {node["uid"] for node in component}
-            ),
+            "evidence_class": evidence_classes.get(root, "direct"),
         })
 
     unresolved = [decision for decision in decisions if decision["status"] == "unresolved"]
@@ -321,6 +353,15 @@ def validate_station_entity_registry(document, *, booklet_ids=None, evidence_ids
     mappings = document["source_to_station_uid"]
     if not isinstance(mappings, Mapping) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in mappings.items()):
         raise ValueError("station entity registry has invalid source mappings")
+    by_id = {row["uid"]: row for row in graph["candidates"]}
+    for decision in decisions:
+        candidate = by_id[decision["candidate_id"]]
+        left = mappings.get(candidate["left"]["object_uid"])
+        right = mappings.get(candidate["right"]["object_uid"])
+        if left is None or right is None:
+            raise ValueError("Missing station identity mapping")
+        if decision["status"] != "unresolved" and (left == right) != (decision["judgment"] == "matched"):
+            raise ValueError("Station identity contradicts a match decision")
     unresolved = validate_match_decisions(
         document["unresolved_decisions"],
         candidate_ids=candidate_ids,
@@ -352,7 +393,7 @@ def _merge_assessment(rows):
         return None
     evidence_uids = sorted({item for row in assessments for item in row.get("evidence_uids", [])})
     confirmed = [row for row in assessments if row.get("status") == "confirmed"]
-    selected = deepcopy(confirmed[0] if confirmed else assessments[0])
+    selected: dict[str, Any] = deepcopy(dict(confirmed[0] if confirmed else assessments[0]))
     selected["evidence_uids"] = evidence_uids
     bases = []
     for row in assessments:
@@ -452,7 +493,7 @@ def _segment_signature(segments):
 
 
 def _edge_entries(rows):
-    entries = {}
+    entries: dict[Any, dict[str, Any]] = {}
     for row in rows:
         for edge in (*row.get("edge_observations", []), *row.get("unresolved_edges", [])):
             key = frozenset(edge["module_uids"])
@@ -682,8 +723,8 @@ def apply_station_entity_registry(topology, registry):
         result[collection] = [_merge_entity_rows(group) for group in grouped.values()]
         _make_codes_unique(result[collection])
 
-    conflicts = []
-    relation_mapping = {}
+    conflicts: list[Any] = []
+    relation_mapping: dict[Any, Any] = {}
     relations = {}
     for name, rows in result.get("relations", {}).items():
         relations[name] = _merge_relation_rows(

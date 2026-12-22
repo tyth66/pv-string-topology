@@ -1,8 +1,10 @@
 """Name PDF extraction regions in the original display frame."""
 
 
+from typing import Any
 def pdf_regions(config):
-    counters, regions = {}, []
+    counters: dict[Any, Any] = {}
+    regions: list[Any] = []
     for region in config["regions"]:
         page = region["page"]
         counters[page] = counters.get(page, 0) + 1

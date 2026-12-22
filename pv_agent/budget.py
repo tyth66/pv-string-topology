@@ -12,7 +12,7 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from time import time
-from typing import Any, TypeVar
+from typing import Any, TypeGuard, TypeVar
 
 from pv_topology.workspace.io import read_json, write_json_atomic
 
@@ -117,11 +117,11 @@ def task_timeout(
     return None
 
 
-def _nonnegative_int(value: Any) -> bool:
+def _nonnegative_int(value: Any) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
-def _finite_number(value: Any) -> bool:
+def _finite_number(value: Any) -> TypeGuard[int | float]:
     return (
         isinstance(value, (int, float))
         and not isinstance(value, bool)
@@ -141,14 +141,17 @@ def booklet_complexity(booklet: Mapping[str, Any] | None) -> dict[str, int]:
         return {"score": 1, "units": 0, "references": 0, "signals": 0}
     raw_units = booklet.get("units")
     units = raw_units if isinstance(raw_units, list) else []
-    inventory = booklet.get("inventory") if isinstance(booklet.get("inventory"), Mapping) else {}
-    source_ids = inventory.get("source_ids") if isinstance(inventory.get("source_ids"), list) else []
+    raw_inventory = booklet.get("inventory")
+    inventory: Mapping[str, Any] = raw_inventory if isinstance(raw_inventory, Mapping) else {}
+    raw_source_ids = inventory.get("source_ids")
+    source_ids = raw_source_ids if isinstance(raw_source_ids, list) else []
     references = max(0, len(source_ids) - 1)
     signals = 0
     for unit in units:
         if not isinstance(unit, Mapping):
             continue
-        raw = unit.get("signals") if isinstance(unit.get("signals"), Mapping) else {}
+        raw_signals = unit.get("signals")
+        raw: Mapping[str, Any] = raw_signals if isinstance(raw_signals, Mapping) else {}
         signals += _bounded_int(raw.get("label_count"), 50)
         signals += 2 * _bounded_int(raw.get("access_headings"), 20)
         signals += _bounded_int(raw.get("mppt_tokens"), 20)
@@ -457,9 +460,9 @@ class TaskBudget:
             now = self._now()
             progress_before = self._state["progress_events"]
             events = self._observe_progress_locked(now)
-            payload = _tool_payload(result)
+            payload = _tool_payload(result) if tool_name == "record_string_count" else None
             changed = bool(events) or self._state["progress_events"] != progress_before
-            if tool_name == "record_string_count" and payload is not None:
+            if payload is not None:
                 count = payload.get("count")
                 revision = payload.get("revision")
                 if _nonnegative_int(count) and _nonnegative_int(revision) and revision > 0:

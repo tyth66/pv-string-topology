@@ -1,6 +1,7 @@
 """Shared string/manifest/topology query projections and paging projections."""
 
 from __future__ import annotations
+from typing import Any
 
 from collections import Counter
 
@@ -158,7 +159,7 @@ def manifest_summary(manifest):
                 break
         if len(examples) == MANIFEST_STRING_EXAMPLE_LIMIT:
             break
-    selectors = {"topology_strings": "read_artifact(task_id, role='topology', page=1)"}
+    selectors: dict[str, Any] = {"topology_strings": "read_artifact(task_id, role='topology', page=1)"}
     if examples:
         selectors["manifest_string"] = {
             "role": "manifest",
@@ -174,7 +175,7 @@ def manifest_summary(manifest):
             "routes": len(routes),
             "labels": len(labels),
             "access_rows": len(access_rows),
-            "modules": len(modules),
+            "modules": len(modules or []),
             "unresolved": len(manifest.get("unresolved") or []),
         },
         "regions": {
@@ -248,14 +249,19 @@ def strings_reply(topology, records, page, pages):
 
 def strings_pages(topology, budget):
     """Pack the compact string rows, in topology order, into pages under the JSON budget."""
-    pages, current = [], []
-    for record in string_records(topology):
-        if current and json_size(strings_reply(topology, current + [record], 9999, 9999)) > budget:
-            pages.append(current)
-            current = []
-        current.append(record)
-    if current:
-        pages.append(current)
+    records = string_records(topology)
+    pages = []
+    start = 0
+    while start < len(records):
+        low, high = start + 1, len(records)
+        while low < high:
+            middle = (low + high + 1) // 2
+            if json_size(strings_reply(topology, records[start:middle], 9999, 9999)) <= budget:
+                low = middle
+            else:
+                high = middle - 1
+        pages.append(records[start:low])
+        start = low
     return pages
 
 
@@ -282,7 +288,7 @@ def walk_dicts(value):
 
 
 def source_record_regions(record):
-    regions = set()
+    regions: set[Any] = set()
     if not isinstance(record, dict):
         return regions
     if isinstance(record.get("region_id"), str):
@@ -381,25 +387,23 @@ def paged_string_detail(detail, role, string_id, page, source_scope):
         raise ValueError(
             f"The {role} string {string_id!r} detail outside paged modules exceeds the "
             f"{STRING_DETAIL_BUDGET}-byte page budget and cannot be delivered without loss.")
-    pages = []
-    current = []
     for module_id, module in modules:
-        candidate = [*current, (module_id, module)]
-        if json_size(page_reply(candidate, 9999, 9999)) > STRING_DETAIL_BUDGET:
-            if not current:
-                raise ValueError(
-                    f"Module {module_id!r} in {role} string {string_id!r} exceeds the "
-                    f"{STRING_DETAIL_BUDGET}-byte page budget and cannot be delivered without loss.")
-            pages.append(current)
-            current = [(module_id, module)]
-            if json_size(page_reply(current, 9999, 9999)) > STRING_DETAIL_BUDGET:
-                raise ValueError(
-                    f"Module {module_id!r} in {role} string {string_id!r} exceeds the "
-                    f"{STRING_DETAIL_BUDGET}-byte page budget and cannot be delivered without loss.")
-        else:
-            current = candidate
-    if current:
-        pages.append(current)
+        if json_size(page_reply([(module_id, module)], 9999, 9999)) > STRING_DETAIL_BUDGET:
+            raise ValueError(
+                f"Module {module_id!r} in {role} string {string_id!r} exceeds the "
+                f"{STRING_DETAIL_BUDGET}-byte page budget and cannot be delivered without loss.")
+    pages = []
+    start = 0
+    while start < len(modules):
+        low, high = start + 1, len(modules)
+        while low < high:
+            middle = (low + high + 1) // 2
+            if json_size(page_reply(modules[start:middle], 9999, 9999)) <= STRING_DETAIL_BUDGET:
+                low = middle
+            else:
+                high = middle - 1
+        pages.append(modules[start:low])
+        start = low
     if not pages:
         pages = [[]]
     selected_page = 1 if page is None else page

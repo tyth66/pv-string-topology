@@ -1,5 +1,6 @@
 """Distinguish CAD drawing views from additional strings in the same layout."""
 
+from typing import Any
 from collections import Counter, defaultdict
 import re
 from unicodedata import normalize
@@ -62,7 +63,7 @@ def repeated_arrays(frames, wiring, rectangles, template, titles, occurrences, a
 
     modules = [r["bbox"] for r in rectangles if (r["layer"], r["short"], r["long"]) == template]
     targets = [(f, grid(f)) for f in wiring if f.get("title_hints") and f["label_count"]]
-    found = []
+    found: list[Any] = []
     for frame in frames:
         bounds = frame["bbox"]
         if any(bbox_iou(bounds, r["bbox"]) for r in [*wiring, *found]):

@@ -130,7 +130,7 @@ def _region_glyph_ids(prepared, region_id):
                    if isinstance(item, dict) and item.get("region_id") == region_id), None)
     if region is None:
         return set()
-    found = set()
+    found: set[str] = set()
 
     def add(values):
         if isinstance(values, list):
@@ -248,11 +248,13 @@ def sheet_glyphs(sheets, glyphs, page):
 
 def glyph_evidence(task_id: str, region_id: str, page, *, store: TaskStore):
     """Return the glyph-sheet index, or one sheet's metadata and PNG bytes."""
-    return _sheet(*glyph_region(task_id, region_id, store=store), region_id, page)
+    directory, prepared, region = glyph_region(task_id, region_id, store=store)
+    return _sheet(directory, prepared, region, region_id, page)
 
 
 def region_glyph_evidence(root: Path, region_id: str, page, *, store: TaskStore):
-    return _sheet(*_load_region(root, region_id, store), region_id, page)
+    directory, prepared, region = _load_region(root, region_id, store)
+    return _sheet(directory, prepared, region, region_id, page)
 
 
 def _sheet(directory, prepared, region, region_id, page):

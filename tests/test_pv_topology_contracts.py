@@ -6,22 +6,18 @@ from pathlib import Path
 
 from pv_topology.topology.corrections import correction_key, review_issues
 from pv_topology.workflow.units import DECISIONS as UNIT_DECISIONS_LEGACY, ROLES as UNIT_ROLES_LEGACY
-import pv_topology.automation.tasks as automation_tasks
 from pv_topology.contracts.issues import (
     CORRECTION_TYPES,
     NON_DEFERRABLE_ISSUE_TYPES,
     issue_can_defer,
 )
-from pv_topology.contracts.units import EXTRACTION_ROLES, UNIT_DECISIONS, UNIT_ROLES
+from pv_topology.contracts.units import UNIT_DECISIONS, UNIT_ROLES
 
 
 class IssueCorrectionContractTests(unittest.TestCase):
     def test_unit_roles_and_decisions_have_one_contract_source(self):
         self.assertEqual(UNIT_ROLES_LEGACY, UNIT_ROLES)
         self.assertEqual(UNIT_DECISIONS_LEGACY, UNIT_DECISIONS)
-        self.assertEqual(automation_tasks.UNIT_ROLES, UNIT_ROLES)
-        self.assertEqual(automation_tasks.EXTRACTION_ROLES, EXTRACTION_ROLES)
-        self.assertEqual(automation_tasks.DECISIONS, UNIT_DECISIONS)
 
     def test_auto_policy_sets_use_the_shared_registry(self):
         self.assertIn("unclassified", NON_DEFERRABLE_ISSUE_TYPES)
@@ -69,7 +65,7 @@ class DocumentationAndPackagingTests(unittest.TestCase):
     root = Path(__file__).resolve().parents[1]
 
     def test_documentation_links_and_core_terms_stay_consistent(self):
-        documents = (self.root / "README.md", self.root / "docs" / "光伏电气拓扑提取架构.md")
+        documents = (self.root / "README.md", self.root / "docs" / "archive" / "光伏电气拓扑提取架构.md")
         for source in documents:
             text = source.read_text(encoding="utf-8")
             missing = [target for target in re.findall(r"\[[^\]]*\]\(([^)]+)\)", text)

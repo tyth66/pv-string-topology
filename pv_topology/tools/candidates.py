@@ -1,6 +1,8 @@
 """Station candidates stay isolated until an explicit, verified publication."""
 
 from copy import deepcopy
+import hashlib
+import json
 from pathlib import Path
 from shutil import copytree
 from tempfile import TemporaryDirectory
@@ -86,8 +88,15 @@ def _stage(root, name):
     path = root / f"{name}.json"
     if not path.is_file():
         raise ValueError(f"Candidate has no {name} data yet.")
-    data = read_json(path)
-    expected = _read_inputs(root)["artifacts"].get(name)
+    raw = path.read_bytes()
+    inputs = _read_inputs(root)
+    file_digest = (inputs.get("files") or {}).get(name)
+    data = json.loads(raw)
+    if file_digest is not None:
+        if hashlib.sha256(raw).hexdigest() != file_digest:
+            raise ValueError(f"Candidate {name} data changed after it was built.")
+        return data
+    expected = inputs["artifacts"].get(name)
     if expected != fingerprint(data):
         raise ValueError(f"Candidate {name} data changed after it was built.")
     return data
@@ -116,15 +125,21 @@ def _save_stage(store, root, inputs, name, data, *, cache=None):
     inputs = {**inputs, "cache": cache_selections} if cache_selections else {
         key: value for key, value in inputs.items() if key != "cache"}
     artifacts = dict(inputs.get("artifacts") or {})
+    files = dict(inputs.get("files") or {})
     for removed in (name, *_DOWNSTREAM_STAGES.get(name, ())):
         artifacts.pop(removed, None)
+        files.pop(removed, None)
+    inputs = {key: value for key, value in inputs.items() if key != "files"}
     inputs = {**inputs, "artifacts": artifacts}
+    if files:
+        inputs["files"] = files
     store.write_json(root / "inputs.json", inputs)
     for removed in _DOWNSTREAM_STAGES.get(name, ()):
         (root / f"{removed}.json").unlink(missing_ok=True)
     store.write_json(root / f"{name}.json", data)
     artifacts[name] = fingerprint(data)
-    inputs = {**inputs, "artifacts": artifacts}
+    files[name] = hashlib.sha256((root / f"{name}.json").read_bytes()).hexdigest()
+    inputs = {**inputs, "artifacts": artifacts, "files": files}
     store.write_json(root / "inputs.json", inputs)
     return inputs
 

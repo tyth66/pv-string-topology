@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import Any
 from io import BytesIO
 
 from PIL import Image
@@ -48,7 +49,7 @@ def merge_access_tiles(access):
     columns = access.get("columns")
     if columns is not None and (not isinstance(columns, list) or "string_id" not in columns):
         raise ValueError("Compact row tiles require a string_id column")
-    rows = []
+    rows: list[Any] = []
     for tile in tiles:
         if not isinstance(tile, list) or not tile:
             raise ValueError("Each access tile needs a non-empty row list")

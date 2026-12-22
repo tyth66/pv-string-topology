@@ -1,4 +1,5 @@
 """Recognize paired PDF outline strokes before the short end caps are discarded."""
+from typing import Any
 
 from collections import defaultdict
 from math import dist
@@ -39,7 +40,8 @@ def structural_lines(drawings, matrix):
         seats = STRtree([box(*c["rect"]) for c in supports])
         lines = [LineString(s["items"][0][1:]) for s in strokes]
         tree = STRtree(lines)
-        neighbours, contacts = defaultdict(set), defaultdict(set)
+        neighbours: Any = defaultdict(set)
+        contacts: Any = defaultdict(set)
         at_column = defaultdict(set)
         for i, line in enumerate(lines):
             ends = [Point(p) for p in line.coords]
@@ -78,7 +80,7 @@ def structural_lines(drawings, matrix):
                            bbox=list(stroke["rect"] * matrix), column_seqnos=proof)
             connected = []
             for brace in braces[style]:
-                ends = brace["items"][0][1], brace["items"][1][2]
+                ends = [brace["items"][0][1], brace["items"][1][2]]
                 if all(group.intersection(tree.query(Point(pt), predicate="dwithin", distance=width)) for pt in ends):
                     vector = tuple(b[j] - a[j] for _, a, b in brace["items"] for j in (0, 1))
                     connected.append((brace, vector))

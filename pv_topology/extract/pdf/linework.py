@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Recover candidate centerlines from filled or stroked vector PDF cable styles."""
+from typing import Any
 import argparse
 import json
 from collections import Counter, defaultdict
@@ -154,7 +155,7 @@ def _drawing_frames(paths, bounds):
 
 def dedupe_ribbon_runs(ribbons, tolerance):
     """Fold a run whose axis repeats part of a longer same-fill ribbon into that ribbon."""
-    kept = []
+    kept: list[Any] = []
     for points, seqnos in sorted(ribbons, key=lambda item: -LineString(item[0]).length):
         line = LineString(points)
         for longer, owner, _ in kept:
@@ -168,7 +169,7 @@ def dedupe_ribbon_runs(ribbons, tolerance):
 
 def ribbon_paths(paths, args):
     tolerance = getattr(args, "ribbon_join_tolerance", None)
-    unique = defaultdict(dict)
+    unique: Any = defaultdict(dict)
     for path in paths:
         if path["type"] != "fs" or path["width_pt"] != 0:
             continue
@@ -229,7 +230,7 @@ def triangle_paths(paths, args):
 
 
 def triangle_chains(strips, width_range, min_span, join_tolerance):
-    strips_by_fill = {}
+    strips_by_fill: dict[Any, Any] = {}
     used = set()
     for seq, fill, ends, width, area in strips:
         length = dist(*ends)
@@ -289,7 +290,7 @@ def stroked_subpaths(path):
     dashes = (path.get("dashes") or "[] 0").partition("]")[0]
     if path["type"] != "s" or not path["stroke"] or "".join(dashes.split()) != "[":
         return
-    points = []
+    points: list[Any] = []
     linear = True
     start = 0
     items = path["items"]
@@ -297,7 +298,7 @@ def stroked_subpaths(path):
         if points and (op not in ("l", "c") or tuple(args[0]) != points[-1]):
             if linear and len(points) > 1:
                 yield points, {"seqno": path["seqno"], "start": start, "stop": i}
-            points = []
+        points = []
         if op in ("l", "c"):
             a, b = tuple(args[0]), tuple(args[-1])
             if not points:
@@ -316,8 +317,11 @@ def stroked_subpaths(path):
 def stroke_axes(page, args):
     x0, y0, x1, y1 = args.bounds
     palette = [tuple(color) for color in args.stroke]
-    groups = defaultdict(dict)
-    candidates, unresolved, frames, rectangles = [], [], [], []
+    groups: Any = defaultdict(dict)
+    candidates: list[Any] = []
+    unresolved: list[Any] = []
+    frames: list[Any] = []
+    rectangles: list[Any] = []
 
     def record_rectangle(geometry, item):
         a, b, c, d = geometry.bounds

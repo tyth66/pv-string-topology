@@ -84,6 +84,24 @@ class AutoRepairTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_candidate_evaluation_uses_isolated_plan_copy(self):
+        from pv_topology.tools.repairs import evaluate_corrections
+
+        config = {"mode": "manual_pdf", "manifest": manual_manifest(),
+                  "auto_repair": {"disable": True}}
+        tools.extract(self.store, self.task, config)
+        plan = tools.prepare_plan(self.store, self.task, config)
+        observations = tools.measure_regions(plan)
+        before_plan, before_observations = deepcopy(plan), deepcopy(observations)
+
+        candidate, artifacts = evaluate_corrections(plan, observations, [])
+
+        self.assertEqual(plan, before_plan)
+        self.assertEqual(observations, before_observations)
+        self.assertIsNone(plan.station)
+        self.assertIsNotNone(candidate.station)
+        self.assertIn("topology", artifacts)
+
     def test_unique_route_repair_is_adopted_and_persisted(self):
         base = tools.extract(self.store, self.task, {"mode": "manual_pdf", "manifest": manual_manifest(),
                                                      "auto_repair": {"disable": True}})

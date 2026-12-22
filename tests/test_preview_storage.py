@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from collections import OrderedDict
 import hashlib
 import json
+from pathlib import Path
+import re
 import threading
 from types import SimpleNamespace
 
@@ -42,6 +45,11 @@ class FakeCollection:
         self.docs[key] = deepcopy(document)
 
     def update_one(self, query: dict, update: dict, upsert: bool = False) -> None:
+        if "$set" in update:
+            for document in self.docs.values():
+                if _matches(document, query):
+                    document.update(deepcopy(update["$set"]))
+                    return
         if "$unset" in update:
             for document in self.docs.values():
                 if _matches(document, query):
@@ -61,9 +69,35 @@ class FakeCollection:
             del self.docs[document["_id"]]
 
     def delete_many(self, query: dict) -> None:
+        thread = query["thread_id"] if isinstance(query.get("thread_id"), dict) else {}
+        regex = thread.get("$regex")
+        values = thread.get("$in")
         for key, doc in list(self.docs.items()):
-            if doc["thread_id"] in query["thread_id"]["$in"]:
+            thread_id = doc.get("thread_id")
+            matched = values is not None and thread_id in values
+            matched = matched or (isinstance(regex, str) and isinstance(thread_id, str)
+                                  and re.search(regex, thread_id) is not None)
+            if matched:
                 del self.docs[key]
+
+    def find(self, query: dict):
+        return _FakeCursor([deepcopy(doc) for doc in self.docs.values() if _matches(doc, query)])
+
+
+class _FakeCursor:
+    def __init__(self, documents: list[dict]) -> None:
+        self.documents = documents
+
+    def sort(self, field: str, direction: int = 1):
+        self.documents.sort(key=lambda doc: doc.get(field, 0), reverse=direction < 0)
+        return self
+
+    def limit(self, count: int):
+        self.documents = self.documents[:count]
+        return self
+
+    def __iter__(self):
+        return iter(self.documents)
 
 
 class FakeDatabase:
@@ -133,6 +167,8 @@ def _memory_storage():
     storage._minio = FakeMinio()
     storage._db = FakeDatabase()
     storage._inputs = storage._db["service_inputs"]
+    storage._bundle_cache = OrderedDict()
+    storage._bundle_cache_bytes = 0
     return storage
 
 
@@ -168,6 +204,160 @@ def test_workspace_snapshot_excludes_rebuildable_artifact_cache(tmp_path):
     assert ".artifacts" not in second["directories"]
     assert all(".artifacts" not in path for path in second["directories"])
     assert all(".artifacts" not in path for path in second["files"])
+
+
+def test_workspace_snapshot_reuses_unchanged_file_digests(tmp_path, monkeypatch):
+    from pv_service import storage as storage_module
+
+    storage = _memory_storage()
+    job_id = "job-incremental-digest"
+    task_id = "b" * 32
+    root = tmp_path / job_id
+    _write_workspace(storage, root, task_id)
+    task_dir = root / "runs" / task_id
+    (task_dir / "a.json").write_text('{"a":1}', encoding="utf-8")
+    (task_dir / "b.json").write_text('{"b":1}', encoding="utf-8")
+    hashed: list[str] = []
+    original = storage_module._sha256_file
+
+    def counting(path):
+        hashed.append(Path(path).relative_to(root).as_posix())
+        return original(path)
+
+    monkeypatch.setattr(storage_module, "_sha256_file", counting)
+    storage.save_work(job_id, root, recovery_writer=lambda _digest: None)
+    assert set(hashed) == {
+        "main.pdf", f"runs/{task_id}/a.json", f"runs/{task_id}/b.json",
+    }
+    hashed.clear()
+    storage.save_work(job_id, root, recovery_writer=lambda _digest: None)
+    assert hashed == []
+    (task_dir / "b.json").write_text('{"b":2}', encoding="utf-8")
+    hashed.clear()
+    storage.save_work(job_id, root, recovery_writer=lambda _digest: None)
+    assert hashed == [f"runs/{task_id}/b.json"]
+
+
+def test_cleanup_work_uses_batch_object_deletion():
+    storage = _memory_storage()
+    job_id = "job-batch-cleanup"
+    objects = storage._minio.objects
+    objects[(storage._bucket, f"jobs/{job_id}/work/objects/a")] = b"a"
+    objects[(storage._bucket, f"jobs/{job_id}/previews/old/manifest.json")] = b"p"
+    batches: list[list[str]] = []
+
+    def remove_objects(bucket, entries):
+        names = [entry.name for entry in entries]
+        batches.append(names)
+        for name in names:
+            objects.pop((bucket, name), None)
+        return []
+
+    storage._minio.remove_objects = remove_objects
+    storage._cleanup_work(job_id)
+
+    assert sorted(name for batch in batches for name in batch) == [
+        f"jobs/{job_id}/previews/old/manifest.json",
+        f"jobs/{job_id}/work/objects/a",
+    ]
+    assert not objects
+
+
+def test_cleanup_work_removes_station_review_batch_checkpoints():
+    storage = _memory_storage()
+    job_id = "job-review-batches"
+    for name in ("checkpoints", "checkpoint_writes"):
+        collection = storage._db[name]
+        collection.docs = {
+            f"main-{name}": {"thread_id": job_id},
+            f"first-{name}": {"thread_id": f"{job_id}:station-review"},
+            f"second-{name}": {"thread_id": f"{job_id}:station-review:batch-2"},
+            f"tenth-{name}": {"thread_id": f"{job_id}:station-review:batch-10"},
+            f"foreign-{name}": {"thread_id": f"{job_id}-other:station-review:batch-2"},
+        }
+
+    storage._cleanup_work(job_id)
+
+    threads = {
+        doc["thread_id"]
+        for name in ("checkpoints", "checkpoint_writes")
+        for doc in storage._db[name].docs.values()
+    }
+    assert threads == {f"{job_id}-other:station-review:batch-2"}
+
+
+def test_cleanup_unpublished_removes_inputs_registration_and_objects(tmp_path):
+    storage = _memory_storage()
+    job_id = "job-unpublished-inputs"
+    _write_workspace(storage, tmp_path / job_id, "c" * 32)
+    assert storage._find_one(storage._inputs, {"_id": job_id}) is not None
+    assert any(key[1].startswith(f"jobs/{job_id}/inputs/") for key in storage._minio.objects)
+
+    storage.cleanup_unpublished(job_id, None)
+
+    assert storage._find_one(storage._inputs, {"_id": job_id}) is None
+    assert not any(key[1].startswith(f"jobs/{job_id}/") for key in storage._minio.objects)
+
+
+def test_delete_inputs_failure_keeps_pending_marker_and_retries():
+    storage = _memory_storage()
+    job_id = "job-input-delete-retry"
+    from test_service_storage import register_inputs
+
+    register_inputs(storage, job_id, {"main.pdf": b"drawing"})
+    original = storage._minio.remove_object
+    failure = {"active": True}
+
+    def flaky_remove(bucket, key):
+        if failure["active"]:
+            raise RuntimeError("object store unavailable")
+        return original(bucket, key)
+
+    storage._minio.remove_object = flaky_remove
+    with pytest.raises(RuntimeError, match="object store unavailable"):
+        storage.delete_inputs(job_id)
+    stored = storage._find_one(storage._inputs, {"_id": job_id})
+    assert stored is not None and stored["cleanup_pending"] is True
+    assert any(key[1].startswith(f"jobs/{job_id}/inputs/") for key in storage._minio.objects)
+
+    failure["active"] = False
+    report = storage.cleanup_pending_inputs(limit=10)
+    assert (report["scanned"], report["cleaned"], report["failed"]) == (1, [job_id], [])
+    assert storage._find_one(storage._inputs, {"_id": job_id}) is None
+    assert not any(key[1].startswith(f"jobs/{job_id}/") for key in storage._minio.objects)
+    assert storage.cleanup_pending_inputs(limit=10)["scanned"] == 0
+
+
+def test_partial_upload_rollback_failure_leaves_pending_input_cleanup():
+    storage = _memory_storage()
+    job_id = "job-upload-rollback"
+    contract = {"schema_version": "2.0", "created_at": "2026-01-01T00:00:00+00:00",
+                "project": "array", "expected": 1,
+                "filenames": {"a.pdf": "a.pdf", "b.pdf": "b.pdf"}}
+    original_put_bytes = storage._put_bytes
+    original_remove = storage._minio.remove_object
+
+    def fail_second(key, data, sha256, *, content_type):
+        if key.endswith("/b.pdf"):
+            raise RuntimeError("upload interrupted")
+        return original_put_bytes(key, data, sha256, content_type=content_type)
+
+    def fail_remove(bucket, key):
+        raise RuntimeError("rollback delete failed")
+
+    storage._put_bytes = fail_second
+    storage._minio.remove_object = fail_remove
+    with pytest.raises(RuntimeError, match="upload interrupted"):
+        storage.put_inputs(job_id, {"a.pdf": b"a", "b.pdf": b"b"}, contract=contract)
+    stored = storage._find_one(storage._inputs, {"_id": job_id})
+    assert stored is not None and stored["cleanup_pending"] is True
+    assert any(key[1].endswith("/a.pdf") for key in storage._minio.objects)
+
+    storage._minio.remove_object = original_remove
+    report = storage.cleanup_pending_inputs(limit=10)
+    assert report["cleaned"] == [job_id]
+    assert storage._find_one(storage._inputs, {"_id": job_id}) is None
+    assert not storage._minio.objects
 
 
 def test_workspace_snapshot_excludes_only_rebuildable_region_prepared_cache(tmp_path):

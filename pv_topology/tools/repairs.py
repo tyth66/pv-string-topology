@@ -1,8 +1,9 @@
 """Apply deterministic repair candidates to one task working station."""
 
 from __future__ import annotations
+from typing import Any
 
-from copy import deepcopy
+from copy import copy, deepcopy
 import time
 
 from pv_topology.workflow import repair as repair_workflow
@@ -14,7 +15,7 @@ from .validation import comparison_topology, validate_station
 
 def evaluate_corrections(plan, observations, corrections, cache=None):
     """Recompute the station with extra corrections without writing workspace files."""
-    candidate = deepcopy(plan)
+    candidate = copy(plan)
     candidate.changes = [*plan.changes, *deepcopy(corrections)]
     candidate.station = None
     merged = merge_wiring(candidate, observations, cache=cache)
@@ -71,7 +72,8 @@ def _record_summary(record):
 
 
 def _independent(specs):
-    seen_keys, seen_strings = set(), set()
+    seen_keys: set[Any] = set()
+    seen_strings: set[Any] = set()
     for spec in specs:
         keys = repair_workflow.protected_targets(spec.get("corrections") or [])
         strings = {target.get("string_uid") or target.get("string_id")
@@ -154,7 +156,7 @@ def _adopt_combined(plan, artifacts, base_quality, base_digest, combined_spec, c
     return candidate_plan, candidate_artifacts
 
 
-def run_auto_repairs(store: TaskStore, task_id: str, directory, plan, observations, artifacts, *,
+def run_auto_repairs(store: TaskStore | None, task_id: str, directory, plan, observations, artifacts, *,
                      state=None, cache=None):
     """Evaluate deterministic repair candidates and adopt a unique improvement."""
     started = time.monotonic()
@@ -234,7 +236,6 @@ def run_auto_repairs(store: TaskStore, task_id: str, directory, plan, observatio
             candidate_plan = candidate_artifacts = None
             allowed, reason, after = False, f"repair evaluation failed: {error}", None
         else:
-            record["diff"] = repair_workflow.repair_diff(artifacts, candidate_artifacts)
             record["evaluation_ms"] = int(round((time.monotonic() - started_candidate) * 1000))
             comparison = _comparison_candidate(candidate_plan, artifacts, candidate_artifacts, spec)
             if not repair_workflow.station_topology_complete(comparison["topology"]):
@@ -262,7 +263,7 @@ def run_auto_repairs(store: TaskStore, task_id: str, directory, plan, observatio
     if not evaluated:
         return plan, artifacts, _finish(summary, started), state
 
-    distinct = {}
+    distinct: dict[Any, Any] = {}
     for item in evaluated:
         spec, repair_id, key, record, candidate_plan, candidate_artifacts = item
         identity = repair_workflow.canonical_json({

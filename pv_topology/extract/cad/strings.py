@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Extract a DXF view with one straight-segment polyline and two terminal blocks per string."""
+from typing import Any
 import argparse
 from collections import Counter
 import json
@@ -122,9 +123,11 @@ def match_routes(modules, wires, terminals, labels, terminal_blocks, issues,
     geometries = [poly for _, poly in modules]
     interiors = [poly.buffer(-tolerance) for poly in geometries]
     index = STRtree(interiors)
-    matches = []
-    unlabeled = []
-    pending_bindings = []
+    matches: list[Any] = []
+    unlabeled: list[Any] = []
+    pending_bindings: list[Any] = []
+    first: Any = None
+    last: Any = None
 
     for handle, line in wires:
         ranked = sorted((line.distance(center), i) for i, (center, _) in enumerate(labels))
@@ -134,7 +137,7 @@ def match_routes(modules, wires, terminals, labels, terminal_blocks, issues,
         missing_label = distance is None or distance > maximum_distance * LABEL_REACH_FACTOR
 
         if terminal_blocks is None:
-            first = last = None
+            first, last = None, None
             points = list(line.coords)
         else:
             ends = [
@@ -232,12 +235,16 @@ def match_routes(modules, wires, terminals, labels, terminal_blocks, issues,
                         "path_evidence": path_evidence,
                     })
             else:
+                if label is None:
+                    continue
                 issue = {"description": f"Cable {handle} does not cover the printed module count.",
                          "string_id": label["string_id"], "declared_count": label["expected_count"],
                          "candidate_module_ids": candidate["ordered_module_ids"]}
             issues.append({**issue, "candidate_paths": [candidate], "label_candidates": evidence})
             continue
 
+        if label is None:
+            continue
         matches.append((label_index, first[0] if first is not None else None,
                         last[0] if last is not None else None, {
             "string_id": label["string_id"], "status": "traced",
@@ -264,14 +271,15 @@ def match_routes(modules, wires, terminals, labels, terminal_blocks, issues,
             handle = path.get("source_line_handle")
             if not handle or handle in resolved_handles:
                 continue
-            hits = path.get("module_intersections") or []
-            keep, excluded = [], []
-            for hit in hits:
-                mid = hit["module_id"]
+            bridge_hits = path.get("module_intersections") or []
+            keep: list[Any] = []
+            excluded: list[Any] = []
+            for hit_record in bridge_hits:
+                mid = hit_record["module_id"]
                 if mid in owner_by_module:
                     excluded.append({"module_id": mid, "owner": owner_by_module[mid]})
                 else:
-                    keep.append(hit)
+                    keep.append(hit_record)
             if len(keep) != issue["declared_count"] or not keep:
                 continue
             label_index = next((i for i, (_, label) in enumerate(labels)
@@ -285,16 +293,16 @@ def match_routes(modules, wires, terminals, labels, terminal_blocks, issues,
             evidence = (f"DXF cable {handle}; excluded neighbourhood modules "
                         f"{[item['module_id'] for item in excluded]} already owned by other strings.")
             transitions = []
-            for first_hit, second_hit in zip(keep, keep[1:]):
-                a0, a1 = first_hit["stations"]
-                b0, b1 = second_hit["stations"]
+            for first_record, second_record in zip(keep, keep[1:]):
+                a0, a1 = first_record["stations"]
+                b0, b1 = second_record["stations"]
                 if b0 <= a1:
                     continue
                 section = substring(line, (a0 + a1) / 2, (b0 + b1) / 2)
                 bent = section.length > Point(section.coords[0]).distance(Point(section.coords[-1])) + tolerance
-                if bent or polygons[first_hit["module_id"]].distance(
-                        polygons[second_hit["module_id"]]) > width * 0.1:
-                    transitions.append({"from": first_hit["module_id"], "to": second_hit["module_id"],
+                if bent or polygons[first_record["module_id"]].distance(
+                        polygons[second_record["module_id"]] ) > width * 0.1:
+                    transitions.append({"from": first_record["module_id"], "to": second_record["module_id"],
                                         "kind": "turn" if bent else "cross-gap", "evidence": evidence})
             terminals = path.get("terminal_handles") or []
             matches.append((label_index, terminals[0] if len(terminals) == 2 else None,
@@ -303,13 +311,13 @@ def match_routes(modules, wires, terminals, labels, terminal_blocks, issues,
                 "direction_basis": path["direction_basis"],
                 "direction_evidence": path["direction_evidence"],
                 "trace_evidence": [evidence, "All modules are exclusively owned by this trace."],
-                "ordered_module_ids": [hit["module_id"] for hit in keep],
+                "ordered_module_ids": [hit_record["module_id"] for hit_record in keep],
                 "source_line_handle": handle, "source_polyline_xy": points,
                 "terminal_handles": terminals,
                 "bridge_exclusions": excluded, "transitions": transitions,
             }))
-            for hit in keep:
-                owner_by_module[hit["module_id"]] = issue["string_id"]
+            for hit_record in keep:
+                owner_by_module[hit_record["module_id"]] = issue["string_id"]
             resolved_handles.add(handle)
             changed = True
 
@@ -423,7 +431,7 @@ def build_manifest(args):
     doc, audit = load_dxf_document(args.drawing)
     layout = doc.layout(args.layout)
     diagnostics = [{"kind": "dxf_audit", "message": item.message} for item in audit.errors]
-    issues = []
+    issues: list[Any] = []
     modules, wires, terminals, labels = inspect_view(layout, args, issues)
     if not modules or not wires:
         raise ValueError("Selected view must contain module outlines and cable polylines")

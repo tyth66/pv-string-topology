@@ -1,6 +1,7 @@
 """Deep Agents runtime for autonomous booklet extraction and independent review."""
 
 from __future__ import annotations
+from pv_topology.contracts.boundary import DELIVERY_BOUNDARY_ERRORS, boundary_adapter
 
 import asyncio
 from collections.abc import Mapping
@@ -28,7 +29,7 @@ from langchain.agents.middleware import (
 )
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 from langgraph.errors import GraphRecursionError
 from opentelemetry import trace
@@ -231,7 +232,7 @@ class AgentAudit:
 
     def summary(self) -> dict[str, Any]:
         """Summarize this run. The task budget and the append-only log span retries."""
-        events = []
+        events: list[dict[str, Any]] = []
         with self._lock:
             if self.path.is_file():
                 with self.path.open(encoding="utf-8") as stream:
@@ -298,17 +299,21 @@ def _agent_identity(metadata: Any) -> tuple[str, str]:
 
 
 def _with_budget_note(request: Any, note: str) -> Any:
-    current = getattr(request, "system_message", None)
-    if current is None:
-        return request.override(system_message=SystemMessage(content=note))
-    content = current.content
-    if isinstance(content, str):
-        merged = f"{content}\n\n{note}" if content.strip() else note
-    elif isinstance(content, list):
-        merged = [*content, {"type": "text", "text": note}]
+    messages = list(getattr(request, "messages", ()))
+    if messages and isinstance(messages[-1], HumanMessage):
+        current = messages[-1]
+        content = current.content
+        merged: Any
+        if isinstance(content, str):
+            merged = f"{content}\n\n{note}" if content.strip() else note
+        elif isinstance(content, list):
+            merged = [*content, {"type": "text", "text": note}]
+        else:
+            merged = note
+        messages[-1] = current.model_copy(update={"content": merged})
     else:
-        merged = note
-    return request.override(system_message=current.model_copy(update={"content": merged}))
+        messages.append(HumanMessage(content=note))
+    return request.override(messages=messages)
 
 
 class _TaskBudgetMiddleware(AgentMiddleware[Any, Any, Any]):
@@ -359,7 +364,7 @@ class _TaskBudgetMiddleware(AgentMiddleware[Any, Any, Any]):
 
     async def awrap_model_call(self, request: Any, handler: Any) -> Any:
         try:
-            snapshot, events = self.budget.begin_model_call(self.agent_role)
+            snapshot, events = await asyncio.to_thread(self.budget.begin_model_call, self.agent_role)
         except TaskBudgetExceeded as exc:
             self._audit_exceeded(exc)
             raise
@@ -374,7 +379,7 @@ class _TaskBudgetMiddleware(AgentMiddleware[Any, Any, Any]):
 
     async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
         try:
-            events = self.budget.reserve_tool_call(self.agent_role)
+            events = await asyncio.to_thread(self.budget.reserve_tool_call, self.agent_role)
         except TaskBudgetExceeded as exc:
             self._audit_exceeded(exc)
             raise
@@ -386,7 +391,10 @@ class _TaskBudgetMiddleware(AgentMiddleware[Any, Any, Any]):
             raise
         tool_call = getattr(request, "tool_call", None)
         tool_name = tool_call.get("name", "") if isinstance(tool_call, Mapping) else ""
-        self._audit_events(self.budget.after_tool_call(self.agent_role, str(tool_name), result))
+        events = await asyncio.to_thread(
+            self.budget.after_tool_call, self.agent_role, str(tool_name), result
+        )
+        self._audit_events(events)
         return result
 
 
@@ -580,6 +588,7 @@ class _ModelAuditCallback(BaseCallbackHandler):
         self._finish(run_id, error=error)
 
 
+@boundary_adapter
 def _telemetry(
     settings: AgentSettings,
     audit: AgentAudit,
@@ -610,6 +619,7 @@ def _telemetry(
     return callbacks, client
 
 
+@boundary_adapter
 def _close_telemetry(client: Any | None, audit: AgentAudit) -> None:
     if client is None:
         return
@@ -1154,6 +1164,69 @@ def _delegation_observation(
     return _last_ai_text({"messages": [final]}) if final is not None else ""
 
 
+_DELEGATION_SESSION_LIMIT = 32
+_DELEGATION_HISTORY_MAX_MESSAGES = 120
+_DELEGATION_HISTORY_MAX_BYTES = 256 * 1024
+_DELEGATION_FILE_LIMIT = 32
+_DELEGATION_FILE_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _history_message_size(message: BaseMessage) -> int:
+    content = getattr(message, "content", "")
+    if isinstance(content, str):
+        size = len(content.encode("utf-8"))
+    else:
+        size = len(json.dumps(content, ensure_ascii=False, default=str).encode("utf-8"))
+    tool_calls = getattr(message, "tool_calls", None)
+    if tool_calls:
+        size += len(json.dumps(tool_calls, ensure_ascii=False, default=str).encode("utf-8"))
+    return size + 64
+
+
+def _bounded_session_history(messages: tuple[BaseMessage, ...]) -> tuple[tuple[BaseMessage, ...], bool]:
+    if not messages:
+        return (), False
+    kept: list[BaseMessage] = []
+    total = 0
+    for message in reversed(messages):
+        size = _history_message_size(message)
+        if kept and (len(kept) >= _DELEGATION_HISTORY_MAX_MESSAGES
+                     or total + size > _DELEGATION_HISTORY_MAX_BYTES):
+            break
+        kept.append(message)
+        total += size
+    kept.reverse()
+    while kept and isinstance(kept[0], ToolMessage):
+        kept.pop(0)
+    if not kept:
+        kept = [messages[-1]]
+    bounded = tuple(kept)
+    return bounded, bounded != messages
+
+
+def _bounded_session_files(files: Any, skill_files: Mapping[str, Any]) -> dict[str, Any]:
+    if not isinstance(files, Mapping):
+        return {}
+    sized = []
+    for path, data in files.items():
+        if not isinstance(path, str) or path in skill_files:
+            continue
+        try:
+            size = len(json.dumps(data, ensure_ascii=False, default=str).encode("utf-8"))
+        except (TypeError, ValueError):
+            continue
+        sized.append((path, data, size))
+    kept: dict[str, Any] = {}
+    total = 0
+    for path, data, size in reversed(sized):
+        if kept and (len(kept) >= _DELEGATION_FILE_LIMIT
+                     or total + size > _DELEGATION_FILE_MAX_BYTES):
+            break
+        kept[path] = data
+        total += size
+    return dict(reversed(kept.items()))
+
+
 def _delegation_tool(
     gateway: Gateway,
     settings: AgentSettings,
@@ -1178,11 +1251,15 @@ def _delegation_tool(
         session_key = (gateway.task, role, frozenset(scope))
         session = sessions.get(session_key)
         if session is None:
+            if len(sessions) >= _DELEGATION_SESSION_LIMIT:
+                sessions.pop(next(iter(sessions)))
             session = {
                 "lock": asyncio.Lock(),
                 "agent": None,
                 "messages": (),
+                "files": {},
                 "revision": None,
+                "truncated": False,
             }
             sessions[session_key] = session
         async with session["lock"]:
@@ -1211,12 +1288,16 @@ def _delegation_tool(
                     "引用旧结论前仍请核对最新证据，不要只凭旧记录下结论。"
                     "历史图像已压缩，回看时按前文原工具调用及参数重新获取。"
                 )
+            if prior_messages and session.get("truncated"):
+                continuity += "较早历史已按会话上限裁剪，仅保留最近完整记录。"
             prompt = (
                 "本次委派授权单元（结构化标识）：" + json.dumps(scope, ensure_ascii=False) + "\n"
                 + continuity + "\n"
                 "委派任务：\n" + description
             )
             prompt_message = HumanMessage(content=prompt)
+            inherited_files = dict(skill_files)
+            inherited_files.update(session.get("files") or {})
             subagent = session["agent"]
             graph_reused = subagent is not None
             if subagent is None:
@@ -1247,7 +1328,7 @@ def _delegation_tool(
             result = await subagent.ainvoke(
                 {
                     "messages": [*prior_messages, prompt_message],
-                    "files": dict(skill_files),
+                    "files": inherited_files,
                 },
                 config={
                     "recursion_limit": settings.recursion_limit,
@@ -1270,10 +1351,14 @@ def _delegation_tool(
             if not observations:
                 raise ValueError("Scoped subagent returned no observations; retry the task")
             if not outcome.last_failed:
-                session["messages"] = tuple(
-                    _compact_image_message(message) for message in result_messages
-                )
+                compacted_messages = tuple(_compact_image_message(message) for message in result_messages)
+                bounded_messages, history_truncated = _bounded_session_history(compacted_messages)
+                session["messages"] = bounded_messages
+                raw_files = result.get("files") if isinstance(result, Mapping) else None
+                if isinstance(raw_files, Mapping):
+                    session["files"] = _bounded_session_files(raw_files, skill_files)
                 session["revision"] = current_revision
+                session["truncated"] = bool(session.get("truncated")) or history_truncated
         return json.dumps(
             {"subagent_type": role, "unit_ids": scope, "observations": observations},
             ensure_ascii=False,
@@ -1541,6 +1626,7 @@ def _input_path(root: Path, name: str, label: str) -> None:
         raise FileNotFoundError(f"{label} is missing: {name}")
 
 
+@boundary_adapter
 async def _freeze_delivery(root: Path, task_id: str, delivery: DeliveryReceipt, audit: AgentAudit) -> None:
     """Best-effort local finalization; a freeze failure must not invalidate the accepted delivery."""
     provenance = delivery.provenance if isinstance(delivery.provenance, dict) else {}
@@ -1559,7 +1645,7 @@ async def _freeze_delivery(root: Path, task_id: str, delivery: DeliveryReceipt, 
             candidate_id,
             selection_digest=selection_digest,
         )
-    except Exception as exc:
+    except DELIVERY_BOUNDARY_ERRORS as exc:
         audit.record(
             "runtime",
             "candidate_freeze_failed",
@@ -1601,7 +1687,9 @@ def _investigation_prompt(scope):
               "已分类单元无需看图、查图元或重报分类。")
     if not scope["pending"]:
         return prefix + "没有待分类单元，直接调用 extract。按 review.focus 和 first_trial 差异复核局部证据。"
-    whole, crops, frames = {}, {}, {}
+    whole: dict[str, list[str]] = {}
+    crops: dict[str, Any] = {}
+    frames: dict[str, Any] = {}
     for uid, question in scope["pending"].items():
         if "bbox" in question:
             crops[uid] = question["bbox"]
@@ -1786,7 +1874,7 @@ async def run_booklet(
                     budget = TaskBudget(root, settings)
                 except (OSError, ValueError) as exc:
                     status = "incomplete"
-                    problems = [{"type": "budget_state_error", "detail": str(exc)[:500]}]
+                    problems: list[dict[str, Any]] = [{"type": "budget_state_error", "detail": str(exc)[:500]}]
                     audit.record("runtime", "budget_error", error=type(exc).__name__)
                     _record_run_end(audit, status=status, delivery=None, problems=1,
                                     seconds=round(monotonic() - started, 3))
@@ -1802,16 +1890,20 @@ async def run_booklet(
                         if enable_model_confirmation is not None:
                             enable_model_confirmation()
                         await gateway.bind(source, references)
-                        budget.configure_booklet(gateway.booklet)
+                        bound_task = gateway.task
+                        bound_booklet = gateway.booklet
+                        if bound_task is None or bound_booklet is None:
+                            raise ValueError("Gateway did not bind a task")
+                        budget.configure_booklet(bound_booklet)
                         budget.ensure_open()
                         if span is not None:
-                            span.set_attribute("pv.task_id", gateway.task)
-                        audit.record("runtime", "booklet_bound", task_id=gateway.task, units=len(gateway.units))
+                            span.set_attribute("pv.task_id", bound_task)
+                        audit.record("runtime", "booklet_bound", task_id=bound_task, units=len(gateway.units))
 
                         async def finish_accepted(delivery):
                             nonlocal status
                             if freeze_after_delivery:
-                                await _freeze_delivery(root, gateway.task, delivery, audit)
+                                await _freeze_delivery(root, bound_task, delivery, audit)
                             status = "delivered"
                             _record_run_end(audit, status=status, delivery=delivery.version,
                                             problems=0, seconds=round(monotonic() - started, 3))
@@ -1820,14 +1912,14 @@ async def run_booklet(
                         accepted, accepted_issues = await asyncio.to_thread(
                             delivery_module.recover_delivery,
                             root,
-                            gateway.task,
+                            bound_task,
                             expected,
                             settings,
                         )
                         if accepted is not None and getattr(gateway, "require_model_confirmation", False):
                             try:
                                 confirmations.validate_complete(
-                                    tools.TaskStore(root), gateway.task, gateway.units
+                                    tools.TaskStore(root), bound_task, gateway.units
                                 )
                             except (OSError, TypeError, ValueError, KeyError) as exc:
                                 accepted = None
@@ -1838,7 +1930,7 @@ async def run_booklet(
                         budget.ensure_open()
 
                         automatic_result = None
-                        scope = gateway.booklet.get("investigation")
+                        scope = bound_booklet.get("investigation")
                         if (scope and scope["automatic"] + len(scope["pending"]) == scope["total"]
                                 and (not scope["pending"] or scope["extractable"])
                                 and not accepted_issues
@@ -1874,13 +1966,13 @@ async def run_booklet(
                             budget=budget,
                             audit=audit,
                         )
-                        config = _run_config(thread_id, settings, gateway.task, callbacks)
+                        config = _run_config(thread_id, settings, bound_task, callbacks)
 
                         snapshot = await agent.aget_state(config) if checkpointer is not None else None
                         messages = snapshot.values.get("messages", []) if snapshot is not None and snapshot.values else []
                         pending = bool(snapshot is not None and snapshot.next)
                         resumed = pending or bool(messages)
-                        state_issues = _recovery_issues(snapshot, root, gateway.task)
+                        state_issues = _recovery_issues(snapshot, root, bound_task)
                         recovery_issues = [*state_issues, *accepted_issues]
                         if (
                             accepted is not None
@@ -2087,7 +2179,7 @@ async def run_booklet(
                             problems: list[dict[str, Any]] = []
                             status = "delivered"
                             if freeze_after_delivery:
-                                await _freeze_delivery(root, gateway.task, delivery, audit)
+                                await _freeze_delivery(root, bound_task, delivery, audit)
                         else:
                             problems = [*recovery_issues, *_cleaned_problems(gateway.gaps)]
                             if model_failure is not None:
@@ -2139,4 +2231,16 @@ async def run_booklet(
                         Status(StatusCode.OK if status in {"delivered", "incomplete"} else StatusCode.ERROR)
                     )
     finally:
-        _close_telemetry(langfuse_client, audit)
+        try:
+            _close_telemetry(langfuse_client, audit)
+        finally:
+            from pv_topology.extract.sources import clear_source_caches
+            from pv_topology.tools.booklet import clear_render_cache
+
+            try:
+                clear_source_caches()
+            finally:
+                try:
+                    delivery_module.clear_verified_regions()
+                finally:
+                    clear_render_cache()

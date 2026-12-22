@@ -1,0 +1,112 @@
+from typing import Any
+
+"""Reconcile model observations with compiled electrical relations."""
+
+from collections import Counter
+
+from .artifacts import fingerprint
+from .registration import registration_metrics
+
+RELATION_FIELDS = {
+    "series": ("membership", "order"),
+    "string_connections": ("inverter", "mppt", "terminal"),
+    "terminal_mppts": ("target",),
+    "mppt_inverters": ("target",),
+}
+
+
+def _relation_assessments(topology):
+    relations = topology["relations"]
+    return {
+        (row["uid"], field): row[field]
+        for name, fields in RELATION_FIELDS.items()
+        for row in relations.get(name, [])
+        for field in fields
+    }
+
+
+def required_relation_decisions(topology):
+    return list(_relation_assessments(topology))
+
+
+def validate_relation_statuses(decisions, topology):
+    assessments = _relation_assessments(topology)
+    for decision in decisions:
+        key = (decision["target_object"], decision["field"])
+        if key not in assessments:
+            raise ValueError(f"Unknown topology relation: {key[0]}.{key[1]}")
+        actual = assessments[key]["status"]
+        observed = decision["status"]
+        # The 2.0 contract represents resolved targets separately from the evidence class.
+        if (observed == "unresolved") != (actual == "unresolved"):
+            raise ValueError(
+                f"Recheck {key[0]}.{key[1]} against the drawing: model={observed}, topology={actual}. "
+                "Correct the extraction or review the field again before confirming."
+            )
+
+
+def validate_relation_coverage(document, topology):
+    required = set(required_relation_decisions(topology))
+    decisions: dict[Any, Any] = {}
+    for batch in document.get("batches") or []:
+        for decision in batch.get("decisions") or []:
+            key = (decision["target_object"], decision["field"])
+            previous = decisions.get(key)
+            if previous is not None and previous != decision:
+                raise ValueError(f"model confirmation has conflicting decisions for {key[0]}.{key[1]}")
+            decisions[key] = decision
+    missing = sorted(required - decisions.keys())
+    if missing:
+        raise ValueError(f"model confirmation is missing topology relations: {missing[:20]}")
+    validate_relation_statuses(decisions.values(), topology)
+    return {
+        "required_relation_count": len(required),
+        "confirmed_relation_count": sum(
+            decisions[key]["status"] == "confirmed" for key in required
+        ),
+        "inferred_relation_count": sum(
+            decisions[key]["status"] == "inferred" for key in required
+        ),
+        "unresolved_relation_count": sum(
+            decisions[key]["status"] == "unresolved" for key in required
+        ),
+    }
+
+def confirmation_digest(batches):
+    return fingerprint({"schema_version": 1, "batches": batches})
+
+
+def station_evidence_counts(topology, evidence):
+    counts = Counter(registration_metrics(topology["cross_file_registrations"]))
+    for record in evidence.get("model_confirmation", {}).get("booklets", []):
+        for batch in record["batches"]:
+            counts.update(row["evidence_class"] for row in batch["decisions"])
+    return dict(counts)
+
+
+def validate_confirmation_evidence(topology, evidence, report):
+    record = evidence.get("model_confirmation")
+    if not record:
+        return
+    if "batches" in record:
+        if record["digest"] != confirmation_digest(record["batches"]):
+            raise ValueError("confirmation document digest mismatch")
+        validate_relation_coverage(record, topology)
+        return
+    # Older 2.0 station bundles rewrote booklet-local identifiers in place.
+    if "relation_uids" not in record:
+        return
+    fields = _relation_assessments(topology)
+    for document in record["booklets"]:
+        if not document["batches"]:
+            continue
+        if document["digest"] != confirmation_digest(document["batches"]):
+            raise ValueError("booklet confirmation document digest mismatch")
+        targets = record["relation_uids"][document["booklet_id"]]
+        for batch in document["batches"]:
+            for decision in batch["decisions"]:
+                target = targets.get(decision["target_object"])
+                if (target, decision["field"]) not in fields:
+                    raise ValueError("Missing station relation for booklet confirmation")
+    if report["evidence_summary"] != station_evidence_counts(topology, evidence):
+        raise ValueError("Station evidence summary differs from confirmation records")

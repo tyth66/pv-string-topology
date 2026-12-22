@@ -1,19 +1,28 @@
 """Relational task ledger and publication index for the extraction service."""
 
 from __future__ import annotations
+from pv_topology.contracts.boundary import boundary_adapter
 
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
+import logging
 import threading
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import DateTime, Integer, JSON, String, create_engine, select, text, update
-from sqlalchemy.engine import Engine
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.engine import CursorResult, Engine
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 from sqlalchemy.pool import StaticPool
+
+
+def _rowcount(result: Any) -> int:
+    return int(cast(CursorResult[Any], result).rowcount or 0)
+
+
+logger = logging.getLogger(__name__)
 
 
 TERMINAL_STATUSES = frozenset({"completed", "completed_with_unresolved", "incomplete", "failed", "cancelled"})
@@ -105,6 +114,7 @@ def _make_engine(url: str) -> Engine:
     return create_engine(url, connect_args=connect_args)
 
 
+@boundary_adapter
 def _initialize_schema(engine: Engine) -> None:
     if engine.dialect.name not in {"mysql", "mariadb"}:
         Base.metadata.create_all(engine)
@@ -129,7 +139,7 @@ def _initialize_schema(engine: Engine) -> None:
                 connection.rollback()
                 connection.execute(text("SELECT RELEASE_LOCK(:name)"), {"name": lock_name})
                 connection.commit()
-            except Exception:
+            except (SQLAlchemyError, OSError):
                 # Closing the DBAPI connection also releases its session-level advisory lock.
                 connection.invalidate()
 
@@ -143,7 +153,7 @@ class Repository:
         self._sqlite_lock = threading.RLock() if self.database_url.startswith("sqlite") else None
         try:
             _initialize_schema(self.engine)
-        except Exception:
+        except (SQLAlchemyError, OSError):
             self.engine.dispose()
             raise
 
@@ -181,16 +191,16 @@ class Repository:
                 with session.begin_nested():
                     session.add(User(username=owner, created_at=_utcnow()))
                     session.flush()
-            except IntegrityError:
-                pass
+            except IntegrityError as error:
+                logger.debug("Concurrent user insert for %s: %s", owner, type(error).__name__)
         project_row = session.get(Project, (owner, project))
         if project_row is None:
             try:
                 with session.begin_nested():
                     session.add(Project(owner=owner, name=project, created_at=_utcnow()))
                     session.flush()
-            except IntegrityError:
-                pass
+            except IntegrityError as error:
+                logger.debug("Concurrent project insert for %s/%s: %s", owner, project, type(error).__name__)
         permission = session.get(ProjectPermission, (owner, project, owner))
         if permission is None:
             try:
@@ -203,8 +213,8 @@ class Repository:
                         created_at=_utcnow(),
                     ))
                     session.flush()
-            except IntegrityError:
-                pass
+            except IntegrityError as error:
+                logger.debug("Concurrent permission insert for %s/%s: %s", owner, project, type(error).__name__)
 
     def create(self, owner: str, project: str, job_id: str, inputs: dict, expected: int | None) -> None:
         if not owner or not project or not job_id:
@@ -237,7 +247,8 @@ class Repository:
             job = session.scalar(query)
             return self._job_dict(job) if job is not None else None
 
-    def cancel(self, job_id: str, owner: str) -> bool:
+    def cancel_with_claim_state(self, job_id: str, owner: str) -> tuple[bool, bool]:
+        """Cancel a nonterminal job and report whether it had ever been claimed."""
         with self._guard(), Session(self.engine) as session:
             with session.begin():
                 result = session.execute(
@@ -245,13 +256,49 @@ class Repository:
                     .where(Job.id == job_id, Job.owner == owner, Job.status.not_in(TERMINAL_STATUSES))
                     .values(status="cancelled", result_index=None, updated_at=_utcnow())
                 )
-                if not result.rowcount:
-                    return False
+                if not _rowcount(result):
+                    return False, False
                 job = session.get(Job, job_id)
-                if job.attempt is not None:
-                    job.progress = {**job.progress, "cleanup_pending": True}
-                    job.attempt = None
-                return True
+                if job is None:
+                    raise RuntimeError("Job disappeared during cancellation")
+                was_claimed = job.attempt is not None
+                job.progress = {**_json_dict(job.progress), "cleanup_pending": True}
+                job.attempt = None
+                return True, was_claimed
+
+    def cancel(self, job_id: str, owner: str) -> bool:
+        changed, _was_claimed = self.cancel_with_claim_state(job_id, owner)
+        return changed
+
+    def pending_cleanups(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Return terminal jobs whose storage/checkpoint cleanup still needs retrying."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("limit must be a positive integer")
+        with self._guard(), Session(self.engine) as session:
+            jobs = session.scalars(
+                select(Job)
+                .where(
+                    Job.status.in_(sorted(TERMINAL_STATUSES)),
+                    Job.progress["cleanup_pending"].as_boolean().is_(True),
+                )
+                .order_by(Job.updated_at)
+                .limit(limit)
+            )
+            return [self._job_dict(job) for job in jobs]
+
+    def defer_cleanup(self, job_id: str) -> bool:
+        """Move a repeatedly failing cleanup task behind other pending cleanups."""
+        with self._guard(), Session(self.engine) as session, session.begin():
+            result = session.execute(
+                update(Job)
+                .where(
+                    Job.id == job_id,
+                    Job.status.in_(sorted(TERMINAL_STATUSES)),
+                    Job.progress["cleanup_pending"].as_boolean().is_(True),
+                )
+                .values(updated_at=_utcnow())
+            )
+            return bool(_rowcount(result))
 
     def claim(self, job_id: str, attempt: str) -> dict[str, Any] | None:
         if not attempt:
@@ -263,7 +310,7 @@ class Repository:
                     .where(Job.id == job_id, Job.status.not_in(TERMINAL_STATUSES))
                     .values(attempt=attempt, status="running", updated_at=_utcnow())
                 )
-                if not result.rowcount:
+                if not _rowcount(result):
                     return None
                 job = session.get(Job, job_id)
                 return self._job_dict(job) if job is not None else None
@@ -304,6 +351,35 @@ class Repository:
                 ledger.role_calls = calls
             return calls
 
+    def call_budget_batch(self, job_id, attempt, previous, increments):
+        """Apply several per-role call counter increments in one fenced transaction."""
+        with self._guard(), Session(self.engine) as session, session.begin():
+            job = session.get(Job, job_id, with_for_update=True)
+            if not job or job.attempt != attempt or job.status in TERMINAL_STATUSES:
+                return None
+            ledger = session.get(CallBudget, job_id, with_for_update=True)
+            if ledger is None:
+                ledger = CallBudget(job_id=job_id, role_calls=previous)
+                session.add(ledger)
+            calls = {key: dict(values) for key, values in ledger.role_calls.items()}
+            if calls != previous:
+                raise RuntimeError("Concurrent task budget reservation")
+            changed = False
+            for role, counters in increments.items():
+                if role not in calls:
+                    raise ValueError(f"Unknown call budget role: {role}")
+                for counter, count in counters.items():
+                    if counter not in calls[role]:
+                        raise ValueError(f"Unknown call budget counter: {counter}")
+                    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+                        raise ValueError("Call budget increments must be nonnegative integers")
+                    if count:
+                        calls[role][counter] += count
+                        changed = True
+            if changed:
+                ledger.role_calls = calls
+            return calls
+
     def abort_enqueue(self, job_id: str, owner: str, reason: str = "enqueue_failed") -> bool:
         """Fail only a never-claimed queued job after a broker publish error."""
         with self._guard(), Session(self.engine) as session:
@@ -318,12 +394,31 @@ class Repository:
                     )
                     .values(
                         status="failed",
-                        progress={"error": reason},
+                        progress={"error": reason, "cleanup_pending": True},
                         result_index=None,
                         updated_at=_utcnow(),
                     )
                 )
-                return bool(result.rowcount)
+                return bool(_rowcount(result))
+
+    def abort_unclaimed(self, job_id: str, reason: str = "worker_claim_failed") -> bool:
+        """Fail a queued job whose worker exhausted claim attempts without taking it."""
+        with self._guard(), Session(self.engine) as session, session.begin():
+            result = session.execute(
+                update(Job)
+                .where(
+                    Job.id == job_id,
+                    Job.status == "queued",
+                    Job.attempt.is_(None),
+                )
+                .values(
+                    status="failed",
+                    progress={"error": reason, "cleanup_pending": True},
+                    result_index=None,
+                    updated_at=_utcnow(),
+                )
+            )
+            return bool(_rowcount(result))
 
     def progress(self, job_id: str, attempt: str, status: str, data: dict) -> bool:
         if not status or status in TERMINAL_STATUSES:
@@ -341,7 +436,7 @@ class Repository:
                     )
                     .values(status=status, progress=dict(data), updated_at=_utcnow())
                 )
-                return bool(result.rowcount)
+                return bool(_rowcount(result))
 
     def cleanup_complete(self, job_id: str, version: str | None) -> None:
         with self._guard(), Session(self.engine) as session, session.begin():
@@ -385,4 +480,4 @@ class Repository:
                         updated_at=_utcnow(),
                     )
                 )
-                return bool(result.rowcount)
+                return bool(_rowcount(result))

@@ -23,9 +23,19 @@ description: 用 pv_topology MCP 调查 PDF、DXF 或 DWG，提取逆变器、MP
 - `view_unit(task_id, unit_id, bbox, scale, overlay)` 返回原图 PNG 和 `source_ref`。整页或布局用不带 `bbox` 的视图，局部裁剪用清单或问题给出的范围；`unit_id` 可传最多 8 个整页 ID，批量返回各幅独立原图，逐张判定，只有成功返回图片的页记为已看。
 - `classify_units(task_id, units)` 保存每页、布局和区域的用途与范围，返回 `classified` 和按原因分组的 `pending_review`。
 - `extract(task_id, config)` 测量并试提取，融合全部区域后检查整站，返回按根因分组的 `issue_groups`；分类未完成时也返回 `pending_review`。
-- `read_artifact(task_id, role, region_id, string_id, page, group, unit_id)` 读取已保存产物、单个问题组或分段清单，role 取 `task`、`discovery`、`units`、`corrections`、`manifest`、`labels`、`issues`、`topology`、`result`、`glyphs`、`skill`。大 `manifest` 不带 `string_id` 时返回摘要，单串详情必须再用 `string_id` 读取。超限单串详情按返回的 `pages`/`next_page` 用同一 `string_id` 加 `page=N` 继续翻页。超限 `discovery` 记录按返回的 `pages`/`next_page` 用 `unit_id=<单元>` 加 `page=N` 翻页，合并各页 `record`（`record_slices` 的 `field/start/end/total` 标明切片列表，按页拼接即可还原；单独 `page=N` 仍指定第 N 个单元）。盲代理用 `read_artifact(role="skill")` 取本 Skill 正文。
+- `read_artifact(task_id, role, region_id, string_id, page, group, unit_id)` 读取已保存产物、单个问题组或分段清单，role 取 `task`、`discovery`、`units`、`corrections`、`manifest`、`labels`、`issues`、`topology`、`result`、`glyphs`、`skill`、`first_trial`、`station`、`review_groups`。大 `manifest` 不带 `string_id` 时返回摘要，单串详情必须再用 `string_id` 读取。超限单串详情按返回的 `pages`/`next_page` 用同一 `string_id` 加 `page=N` 继续翻页。超限 `discovery` 记录按返回的 `pages`/`next_page` 用 `unit_id=<单元>` 加 `page=N` 翻页，合并各页 `record`（`record_slices` 的 `field/start/end/total` 标明切片列表，按页拼接即可还原；单独 `page=N` 仍指定第 N 个单元）。盲代理用 `read_artifact(role="skill")` 取本 Skill 正文。
 
 只批量查看要求整幅核验的待查单元。每批看图后即可提交该批，或把已看多批一次提交 `classify_units`；每页只记一处已见事实。`read_artifact(role="units")` 的 `views` 只反映成功返回图片的实看记录，批量中未返回的页要单张补看，最终用 `classified`、`units` 和 `pending_review` 核对覆盖。无新证据不重复相同调用。放大 PDF 局部时按整页预览的 `bbox`、`scale` 用 `x = bbox[0] + px / scale`、`y = bbox[1] + py / scale` 换算，证据位置复用返回的 `source_ref`。
+
+## 智能体工作流工具
+
+- `list_candidates`、`diff_candidates` 列出并比较有效候选；`select_candidate` 用已查看的非叠加原图 `source_ref` 记录择优依据，`commit_candidate` 提交经原图确认的候选版本。
+- `task(subagent_type, unit_ids, prompt)` 委派只读调查或专项分析子智能体；必须提供 `subagent_type` 和本次授权的 `unit_ids`。同角色同范围的后续委派复用子图与调查记录，不继承主稿、候选、其他范围或失效状态。
+- `run_python(code, data, artifacts)` 在隔离沙箱中做临时分析；结果只作分析，不替代正式拓扑或原图证据。
+- `independent_review(unit_ids)` 启动全新上下文的独立复核者，只传结构化单元标识，不传候选、预测或已有结论；复核结果可返回 `independent_observation`（`observation_id`、`count`、`basis`）。
+- `record_string_count(count, unit_id, source_ref, basis, difference_basis=None, independent_review_id=None)` 由主智能体记录或修订整册预期组串数。`source_ref` 必须来自已查看的非叠加整页/布局原图；改变外部或既有预期时必须提供 `difference_basis` 和数量一致、覆盖相应范围的 `independent_review_id`。修订后必须重新 `extract` 或 `commit_candidate` 再申请交付。
+- `confirm_booklet(unit_ids, region_ids, source_refs, observation, decisions)` 在申请交付前逐批确认全册覆盖和关系。`source_refs` 来自实际查看的非叠加原图；`decisions` 逐项覆盖每条组串的 `membership`、`order`，连接字段 `inverter`、`mppt`、`terminal`，以及设备关系 `terminal_mppts`、`mppt_inverters` 的 `target`；区分 `direct`、`inferred`、`unresolved` 证据类别。
+- `request_delivery(decision)` 申请当前工作版本的确定性交付校验；只有返回 `accepted` 才表示版本通过，返回问题或 `invalidations` 时按位置修正、复核或重新选择候选后再次申请。
 
 ## 覆盖与分类
 
@@ -113,4 +123,4 @@ description: 用 pv_topology MCP 调查 PDF、DXF 或 DWG，提取逆变器、MP
 
 ## 交付
 
-状态取 `needs_classification`（仍有 `pending_units`）、`needs_correction`（`open_issues > 0`）、`completed`、`completed_with_unresolved` 或 `failed`（原图变更或区域计算失败，优先于其他状态，其他区域结果保留）。说明和简报只引用成功保存的 `topology` 与 `result` 摘要，中间态不得写成已生效关系。交付一份本册整站拓扑，说明覆盖和排除范围、逐串成员、已确认与推断的设备关系、未决位置及原因；提取中断时只报已返回的结果和待核位置，未返回表位时不报表内端口关系。
+状态取 `needs_classification`（仍有 `pending_units`）、`needs_correction`（`open_issues > 0`）、`completed`、`completed_with_unresolved` 或 `failed`（原图变更或区域计算失败，优先于其他状态，其他区域结果保留）。说明和简报只引用成功保存的 `topology` 与 `result` 摘要，中间态不得写成已生效关系。交付前必须完成全册覆盖的 `confirm_booklet` 批次，再调用 `request_delivery(decision=...)` 申请确定性验收；只有返回 `accepted` 才向用户报告已交付。交付一份本册整站拓扑，说明覆盖和排除范围、逐串成员、已确认与推断的设备关系、未决位置及原因；提取中断时只报已返回的结果和待核位置，未返回表位时不报表内端口关系。

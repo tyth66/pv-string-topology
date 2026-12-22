@@ -1,8 +1,10 @@
 """Inspect, compare, select and finally freeze isolated station candidates."""
 
 from __future__ import annotations
+from typing import Any
 
 from copy import deepcopy
+import logging
 from pathlib import Path
 import re
 from shutil import rmtree
@@ -17,6 +19,7 @@ from .evidence import _nonoverlay_view_matches, _view_reference_error
 from .trials import selected_observations
 
 
+logger = logging.getLogger(__name__)
 _ID = re.compile(r"[a-f0-9]{32}")
 _VALID_STATUSES = frozenset({"completed", "completed_with_unresolved"})
 _STAGES = ("merged", "connected", "compiled", "validated")
@@ -193,6 +196,8 @@ def _verify_selection(selection: dict, data: dict, competition: list[dict] | Non
     if selection.get("validation_status") != data["validation_status"]:
         raise ValueError("Candidate validation changed after selection. Compare and select again.")
     evidence_refs = selection.get("evidence_refs")
+    if not isinstance(evidence_refs, list):
+        raise ValueError("Candidate selection evidence must be a list")
     _validate_evidence_refs(data["plan"].ledger, evidence_refs)
     if selection.get("evidence_digest") != fingerprint(evidence_refs):
         raise ValueError("Candidate selection evidence changed after it was recorded.")
@@ -422,6 +427,8 @@ def _publish_selection(store: TaskStore, task_id: str, candidate_id: str, *,
             return None, selection is not None and selection.get("candidate_id") != candidate_id
         if (rationale is None) != (evidence_refs is None):
             raise ValueError("Provide both rationale and evidence_refs, or neither.")
+        if rationale is None or evidence_refs is None:
+            raise ValueError("Provide both rationale and evidence_refs, or neither.")
         return _build_selection(
             store, task_id, candidate_id, rationale=rationale, evidence_refs=evidence_refs), False
 
@@ -585,12 +592,13 @@ def _remove_generated(store: TaskStore, directory: Path, frozen: dict, names: li
     if claims_root.is_dir() and not claims_root.is_symlink():
         try:
             claims_root.rmdir()
-        except OSError:
-            pass
+        except OSError as error:
+            logger.debug("Could not remove empty claims directory: %s", type(error).__name__)
 
 
 def _prune_cache(directory: Path, inputs: dict) -> dict:
-    snapshots = inputs.get("cache") if isinstance(inputs.get("cache"), dict) else {}
+    raw_snapshots = inputs.get("cache")
+    snapshots = raw_snapshots if isinstance(raw_snapshots, dict) else {}
     selections = [snapshots[name] for name in sorted(snapshots) if isinstance(snapshots[name], dict)]
     if not selections:
         return {"pruned": False, "reason": "no_cache_selection"}
@@ -664,7 +672,8 @@ def freeze_candidate_selection(store: TaskStore, task_id: str, candidate_id: str
 
         candidates_root = directory / "candidates"
         selected_trials = set(data["inputs"]["selections"].values())
-        removed_candidates, eliminated_trials = [], set()
+        removed_candidates: list[Any] = []
+        eliminated_trials: set[Any] = set()
         for other_id in _generated_ids(candidates_root):
             if other_id == candidate_id:
                 continue

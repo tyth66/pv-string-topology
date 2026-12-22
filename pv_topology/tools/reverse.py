@@ -1,4 +1,5 @@
 """Check drawing paths independently of the forward region plan and calibration."""
+from typing import Any
 
 from collections import Counter, defaultdict
 from functools import cache as memoize
@@ -100,7 +101,7 @@ def _filled_chains(segments):
 def _ribbon_lines(paths, matrix):
     import pymupdf
 
-    by_fill = defaultdict(dict)
+    by_fill: Any = defaultdict(dict)
     for path in paths:
         if path["type"] != "fs" or path["width"] != 0 or max(path["rect"].width, path["rect"].height) < 3:
             continue
@@ -121,7 +122,7 @@ def _ribbon_lines(paths, matrix):
         by_fill[path["fill"]][min(key, key[::-1])] = (width, points)
 
     for unique in by_fill.values():
-        bands = []
+        bands: list[Any] = []
         for width, points in sorted(unique.values()):
             if not bands or width > 1.3 * bands[-1][0]:
                 bands.append((width, []))
@@ -142,10 +143,12 @@ def _pdf_shapes(page, paths, *, bands=None, symbol_ink=()):
     import pymupdf
 
     matrix = page.rotation_matrix
-    borders = defaultdict(set)
+    borders: Any = defaultdict(set)
     axes, turns = defaultdict(list), defaultdict(list)
-    packed_ends, stroke_layers = set(), {}
-    footprints, fills = {}, defaultdict(list)
+    packed_ends: set[Any] = set()
+    stroke_layers: dict[Any, Any] = {}
+    footprints: dict[Any, Any] = {}
+    fills: Any = defaultdict(list)
     strips = list(triangle_strips(paths, footprints=footprints))
     layers = {mark["seqno"]: mark["layer"] for mark in paths if mark["type"] == "f"}
     outlines = list(outlined_bands(paths, matrix, strips))
@@ -175,7 +178,8 @@ def _pdf_shapes(page, paths, *, bands=None, symbol_ink=()):
                 bands.append(dict(kind="annotation_leader", seqnos=[path["seqno"]], bbox=list(path["rect"] * matrix)))
             continue
         strokes = borders[path["color"], path["width"]]
-        parts, points = [], []
+        parts: list[Any] = []
+        points: list[Any] = []
         for item in path["items"]:
             if item[0] in ("re", "qu"):
                 rect = (item[1] if item[0] == "re" else item[1].rect) * matrix
@@ -218,8 +222,8 @@ def _pdf_shapes(page, paths, *, bands=None, symbol_ink=()):
         lines.extend(_filled_chains(segments))
     lines.extend(_ribbon_lines(paths, matrix))
     for strokes in borders.values():
-        segments = sorted({tuple((round(x, 2), round(y, 2)) for x, y in pair) for pair in strokes})
-        for face in polygonize(segments):
+        stroke_segments = sorted({tuple((round(x, 2), round(y, 2)) for x, y in pair) for pair in strokes})
+        for face in polygonize(stroke_segments):
             x0, y0, x1, y1 = face.bounds
             if module_size_like((x1 - x0, y1 - y0)) and Polygon(face.exterior).area >= .99 * (x1 - x0) * (y1 - y0):
                 rectangles.append(face.bounds)
@@ -263,7 +267,7 @@ def _paths(rectangles, lines):
         dims = tuple(sorted((round(x1 - x0, 6), round(y1 - y0, 6))))
         exact[dims].append(box(x0, y0, x1, y1))
     # A single symbol drawn first must not split a row of near-identical panels.
-    groups = defaultdict(list)
+    groups: Any = defaultdict(list)
     for short, long in sorted(exact, key=lambda dims: (-len(exact[dims]), dims)):
         size = next((s for s in groups if abs(short - s[0]) <= s[0] * .05 and abs(long - s[1]) <= s[1] * .05),
                     (short, long))
@@ -310,7 +314,7 @@ def _observe(path, units, semantics=None):
         doc, _ = load_dxf_document(path)
         for unit in units:
             layout = doc.layout(unit["source_ref"]["layout"])
-            bands = []
+            bands: list[Any] = []
             found[unit["unit_id"]] = dict(paths=_cad_paths(layout, bands=bands), bands=bands,
                                           cad_grids=observe_grids(layout, semantics), cad_devices=observe_devices(layout),
                                           **cad_text(layout, semantics))
@@ -525,7 +529,9 @@ def _verified_access_views(sid, label, units, observed, member_ids, label_paths,
 def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, access_rows=(),
                   verified_labels=None, devices=None):
     """Return located conflicts and distinguish supported from unmeasurable edges."""
-    issues, supported, seen = [], defaultdict(set), set()
+    issues: list[Any] = []
+    supported: Any = defaultdict(set)
+    seen: set[Any] = set()
     members = _module_boxes(plan, topology, issues)
     observed = _original_observations(plan, cache)
     access = check_access(plan, topology, observed, access_rows, issues)
@@ -564,19 +570,19 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
         access["repeated_wiring"] = repeats
         access["registered_captions"] = len(verified_captions)
     auxiliary, excluded_paths = {}, 0
-    paths_by_members = defaultdict(dict)
+    paths_by_members: Any = defaultdict(dict)
     cad_passages = defaultdict(list)
     view_pairs = topology["source"].get("unit_merge", {}).get("view_matches", [])
     passages = defaultdict(list)
     member_views = defaultdict(set)
     paths_at = defaultdict(list)
-    label_checks = Counter()
-    label_paths = defaultdict(dict)
+    label_checks: Any = Counter()
+    label_paths: Any = defaultdict(dict)
     labels_by_unit = {key: STRtree([box(*r["bbox"]) for r in data["labels"]]) for key, data in observed.items()}
     labels_by_handle = {(uid, label["handle"]): label for uid, data in observed.items()
                         for label in data["labels"] if "handle" in label}
-    owners = {}
-    ambiguous = set()
+    owners: dict[Any, Any] = {}
+    ambiguous: set[Any] = set()
     for string in topology["strings"]:
         for mid in string["member_ids"]:
             if mid in owners:
@@ -676,8 +682,8 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
             by_unit=dict(Counter(uid for uid, _ in auxiliary)))
     if outcomes is None:
         outcomes = {}
-    membership_counts = Counter()
-    multi_view = Counter()
+    membership_counts: Any = Counter()
+    multi_view: Any = Counter()
     access_disputes = {item["string_id"] for item in topology["unresolved"]
                        if item.get("reason") in {"access_row_missing", "access_table_conflict",
                                                 "access_table_count_conflict"} and item.get("string_id")}
@@ -765,7 +771,7 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
                 proof = _verified_access_views(sid, label, measured_views, observed, member_ids, label_paths, candidates)
                 if proof:
                     access.setdefault("verified_access_views", {})[sid] = proof
-        result = {"membership_reverse_status": member_status, "label_binding_status": binding}
+        result: dict[str, Any] = {"membership_reverse_status": member_status, "label_binding_status": binding}
         conflicts = list(_order_conflicts(sid, edges, missing, candidates, paths_at))
         membership = None
         if not candidates and not conflicts and string["member_ids"]:

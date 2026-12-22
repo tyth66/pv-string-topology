@@ -1,4 +1,5 @@
 """Derive region extraction parameters from measured primitives and rank manifests."""
+from typing import Any
 
 from collections import Counter
 from itertools import pairwise
@@ -40,7 +41,7 @@ def score(manifest, outline_count=None):
     modules = (manifest.get("inventory") or {}).get("modules") or []
     module_ids = {module.get("module_id") for module in modules}
     routes = manifest.get("routes") or []
-    claimed = Counter()
+    claimed: Counter[Any] = Counter()
     invalid = broken = 0
     for route in routes:
         members = route.get("ordered_module_ids") or route.get("member_ids") or []
@@ -52,7 +53,7 @@ def score(manifest, outline_count=None):
             claimed[member] += 1
     unassigned = sum(1 for module_id in module_ids if module_id not in claimed)
     conflicts = sum(1 for count in claimed.values() if count > 1)
-    routes_by_id = {}
+    routes_by_id: dict[Any, Any] = {}
     for route in routes:
         routes_by_id.setdefault(route.get("string_id"), route)
     mismatched = 0
@@ -138,7 +139,7 @@ def pdf_overlap_review(drawing, pages):
             label_counts[unit_id] = sum(
                 1 for bins, _ in fragmented_runs(page["paths"], config, page["display_bbox_pt"], fills)
                 if all(bins))
-    largest = max(counts, key=counts.get)
+    largest = max(counts, key=lambda key: counts[key])
     if counts[largest] * 2 == sum(counts.values()):
         review = {"overview": largest, "outline_counts": counts}
         if label_counts:
@@ -208,7 +209,7 @@ def exclude_hatched_openings(drawing, region, candidate, manifest):
     excluded = {m["module_id"] for m in marked}
     printed = {label["string_id"]: label["count_claims"][0]["count"] for label in manifest["labels"]
                if len(label.get("count_claims", [])) == 1}
-    claimed = Counter()
+    claimed: Counter[Any] = Counter()
     for route in manifest["routes"]:
         members = [mid for mid in route.get("ordered_module_ids", []) if mid not in excluded]
         if not members or printed.get(route["string_id"]) != len(members):
@@ -237,8 +238,8 @@ def exclude_hatched_openings(drawing, region, candidate, manifest):
 
 
 def _pdf_modules(paths, bounds):
-    sizes = Counter()
-    opposite_sides = {}
+    sizes: Counter[Any] = Counter()
+    opposite_sides: dict[Any, Any] = {}
     for path in paths:
         if path["type"] != "s" or len(path["items"]) != 1 or path["stroke"] is None:
             continue
@@ -262,7 +263,7 @@ def _pdf_modules(paths, bounds):
         other = opposite_sides.setdefault(key, [short, long])
         if edges[1] - short <= .1 and edges[3] - long <= .1:
             other[0], other[1] = max(other[0], edges[1]), max(other[1], edges[3])
-    clusters = []
+    clusters: list[Any] = []
     for (color, short, long), count in sizes.most_common():
         match = next((entry for entry in clusters if entry["color"] == color
                       and math.isclose(short, entry["short"], rel_tol=.004, abs_tol=.1)
@@ -275,7 +276,7 @@ def _pdf_modules(paths, bounds):
         match["spread"] = max(match["spread"], abs(short - match["short"]), abs(long - match["long"]),
                               abs(a - match["short"]), abs(b - match["long"]))
     clusters.sort(key=lambda entry: -entry["count"])
-    rectangles = Counter()
+    rectangles: Counter[Any] = Counter()
     for (left, top, right, bottom), _ in rectangle_outlines(paths, bounds):
         short, long = sorted((right - left, bottom - top))
         if _module_like(short, long):
@@ -300,7 +301,8 @@ def _module_config(entry):
 
 
 def _pdf_cables(paths, bounds, module_span, index):
-    stroked, filled = {}, {}
+    stroked: dict[Any, Any] = {}
+    filled: dict[Any, Any] = {}
     for path in paths:
         if not _overlaps(bounds, path["bbox_pt"]):
             continue
@@ -327,8 +329,8 @@ def _pdf_cables(paths, bounds, module_span, index):
         widths = cable_widths(path) if encoding == "filled-triangles" else [width for _, width in axes]
         if not widths:
             continue
-        key = encoding, tuple(path["fill"])
-        entry = filled.setdefault(key, {"encoding": encoding, "fill": list(path["fill"]),
+        filled_key = encoding, tuple(path["fill"])
+        entry = filled.setdefault(filled_key, {"encoding": encoding, "fill": list(path["fill"]),
                                          "min_width": min(widths), "max_width": max(widths),
                                          "min_span": span, "count": 0, "ribbon_widths": [], "straight_widths": []})
         if axes and span >= module_span and any(
@@ -462,7 +464,11 @@ def _cad_extents(layout):
 
 
 def _cad_scan(layout, bounds):
-    modules, blocks, wires, labels, counted_labels = {}, {}, {}, {}, {}
+    modules: dict[Any, Any] = {}
+    blocks: dict[Any, Any] = {}
+    wires: dict[Any, Any] = {}
+    labels: dict[Any, Any] = {}
+    counted_labels: dict[Any, Any] = {}
     for entity in layout:
         kind = entity.dxftype()
         layer = entity.dxf.layer

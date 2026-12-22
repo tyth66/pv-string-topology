@@ -276,7 +276,7 @@ def test_repository_owner_attempt_and_publication_guards(tmp_path):
     assert repo.abort_enqueue("job-3", "alice")
     failed = repo.get("job-3", owner="alice")
     assert failed["status"] == "failed"
-    assert failed["progress"] == {"error": "enqueue_failed"}
+    assert failed["progress"] == {"error": "enqueue_failed", "cleanup_pending": True}
     assert failed["index"] is None
 
     repo.create("alice", "site-a", "job-4", inputs, None)
@@ -301,7 +301,7 @@ def test_cancel_and_publish_race_has_one_winner_and_never_publishes_cancelled(tm
             barrier.wait(timeout=5)
             try:
                 outcome["cancel"] = repo_a.cancel(job_id, "alice")
-            except BaseException as exc:  # pragma: no cover - surfaced below
+            except BaseException as exc:
                 errors.append(exc)
 
         def publish() -> None:
@@ -314,7 +314,7 @@ def test_cancel_and_publish_race_has_one_winner_and_never_publishes_cancelled(tm
                     {"published": True},
                     index={"version": f"v-{position}"},
                 )
-            except BaseException as exc:  # pragma: no cover - surfaced below
+            except BaseException as exc:
                 errors.append(exc)
 
         threads = [threading.Thread(target=cancel), threading.Thread(target=publish)]
@@ -544,6 +544,8 @@ def test_api_cancel_blocks_worker_publish_and_enqueue_failure_is_reported(tmp_pa
         assert cancelled.status_code == 200
         assert cancelled.json()["status"] == "cancelled"
         assert cancelled.json()["version"] is None
+        assert job_id in storage.inputs
+        assert repo.get(job_id, owner="alice")["progress"]["cleanup_pending"] is True
         assert not repo.progress(job_id, "attempt-cancel", "validating", {"late": True})
         assert not repo.finish(job_id, "attempt-cancel", "completed", {}, index={"version": "v1"})
         assert client.get(f"/jobs/{job_id}/results", headers=ALICE_HEADERS).status_code == 409
@@ -555,6 +557,8 @@ def test_api_cancel_blocks_worker_publish_and_enqueue_failure_is_reported(tmp_pa
         queued_id = _upload(client).json()["job_id"]
         queued_cancel = client.post(f"/jobs/{queued_id}/cancel", headers=ALICE_HEADERS)
         assert queued_cancel.status_code == 200
+        assert queued_id not in storage.inputs
+        assert repo.get(queued_id, owner="alice")["progress"]["cleanup_pending"] is True
         assert repo.claim(queued_id, "attempt-late") is None
 
         def failing_enqueue(failed_job_id: str) -> None:
@@ -570,8 +574,31 @@ def test_api_cancel_blocks_worker_publish_and_enqueue_failure_is_reported(tmp_pa
             failed_job = repo.get(failed_id, owner="alice")
             assert failed_job is not None
             assert failed_job["status"] == "failed"
-            assert failed_job["progress"] == {"error": "enqueue_failed"}
+            assert failed_job["progress"] == {"error": "enqueue_failed", "cleanup_pending": True}
             assert failed_job["index"] is None
+            assert failed_id not in storage.inputs
+
+
+def test_enqueue_ack_loss_after_worker_claims_preserves_active_inputs(tmp_path):
+    settings = _settings(tmp_path)
+    repo = Repository(settings)
+    storage = FakeStorage()
+
+    def racing_enqueue(job_id: str) -> None:
+        assert repo.claim(job_id, "attempt-delivered") is not None
+        raise RuntimeError("broker ack lost after delivery")
+
+    app = create_app(settings, repository=repo, storage=storage, enqueue=racing_enqueue)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = _upload(client)
+
+    assert response.status_code == 503
+    job_id = response.json()["detail"]["job_id"]
+    job = repo.get(job_id, owner="alice")
+    assert job["status"] == "running"
+    assert job["attempt"] == "attempt-delivered"
+    assert not job["progress"].get("cleanup_pending")
+    assert job_id in storage.inputs
 
 
 def test_api_preview_status_paging_download_and_invalidation(tmp_path):

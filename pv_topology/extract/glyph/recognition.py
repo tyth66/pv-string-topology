@@ -1,4 +1,5 @@
 """Read vector labels from measured ink, without site codes or access-table answers."""
+from typing import Any
 
 from functools import lru_cache
 import re
@@ -128,7 +129,7 @@ def _scan_templates():
     # Engineering lettering often uses a single stroke instead of filled font outlines.
     strokes = []
     for char in digits + ascii_uppercase:
-        ink = np.zeros((120, 120), np.uint8)
+        ink: Any = np.zeros((120, 120), np.uint8)
         cv2.putText(ink, char, (8, 90), cv2.FONT_HERSHEY_SIMPLEX, 3, 1, 4)
         strokes.append(_normalize(ink))
     return np.concatenate((_templates(), [strokes]))
@@ -153,7 +154,7 @@ def read_scan_char(bits):
 
 def atlas_readings(regions, atlas):
     masks = {entry["id"]: entry["bits"] for entry in atlas}
-    readings = {}
+    readings: dict[Any, Any] = {}
     for region in regions:
         config = region["calibration"]["label"]
         if region["calibration"].get("raster_evidence"):
@@ -243,7 +244,10 @@ def original_labels(page):
             token = read_code(masks)
             if token:
                 seen.add(anchor)
-                code, mppt, count = PLAN_LABEL.fullmatch(token).groups()
+                label_match = PLAN_LABEL.fullmatch(token)
+                if label_match is None:
+                    continue
+                code, mppt, count = label_match.groups()
                 parts = [p for slot in slots for p in slot]
                 x, y, u, v = zip(*(part["bbox_pt"] for part in parts))
                 yield dict(code=code, mppt="MPPT" + mppt, count=int(count), text=token,

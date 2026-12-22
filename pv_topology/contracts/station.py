@@ -2,11 +2,12 @@
 
 from collections import Counter, defaultdict
 from pathlib import Path
+from typing import Any
 
 from .devices import build_devices, entity, number
 from .drawing import Drawing, assessment, uid
 from .integrity import validate_references
-from .snapshot import StationSnapshot, series_edges
+from .snapshot import StationSnapshot, delivery_quality, series_edges
 from .station_job import booklet_inputs
 
 
@@ -75,10 +76,10 @@ def _number_strings(strings, connections, checks, issue):
 
 
 def _reviews(data, strings, station, drawing, issue, preview):
-    reviews = {}
-    contract_reviews = {}
-    unassigned = {}
-    reviewed_refs = set()
+    reviews: dict[Any, Any] = {}
+    contract_reviews: dict[str, Any] = {}
+    unassigned: dict[str, Any] = {}
+    reviewed_refs: set[Any] = set()
     for row in data["issues"]["issues"]:
         if not preview and (row["status"] != "unresolved" or not row.get("checked_refs") or not row.get("resolution")):
             raise ValueError("Issue requires original drawing review")
@@ -152,11 +153,11 @@ def _split_segments(paths, gaps):
 
 
 def _series(work, modules, strings, drawing, issue, reviews, unassigned, preview):
-    claims = []
-    series = []
-    assigned = set()
-    observations = defaultdict(set)
-    member_observations = defaultdict(set)
+    claims: list[dict[str, Any]] = []
+    series: list[dict[str, Any]] = []
+    assigned: set[str] = set()
+    observations: defaultdict[Any, set[Any]] = defaultdict(set)
+    member_observations: defaultdict[Any, set[Any]] = defaultdict(set)
     for path in work.get("original_paths", []):
         evidence = drawing.observe(path["source_ref"], "原图连续线路依次穿过组件轮廓")
         member_observations[frozenset(m for edge in path["edges"] for m in edge)].add(evidence)
@@ -209,7 +210,7 @@ def _series(work, modules, strings, drawing, issue, reviews, unassigned, preview
         membership_refs = refs
         membership_reason = reason if members else order_reason
         if verified:
-            membership_refs = refs + sorted(observed)
+            membership_refs = refs + sorted(observed or ())
             membership_reason = "原图连续走线覆盖相同的完整组件集合"
         elif member_status:
             membership_refs = refs + order_refs
@@ -354,7 +355,7 @@ def compile_station(job_id, data, inputs, *, preview) -> StationSnapshot:
     drawing = Drawing(job_id, inputs["files"], data["scope"], data["manifest"])
     work = data["topology"]
     station = dict(uid=uid("station", job_id), code=None, name=inputs.get("project"), evidence_uids=[])
-    issues = {}
+    issues: dict[str, Any] = {}
 
     def issue(kind, target, field, reason, refs=None):
         identifier = uid("issue", kind, target["uid"], field)
@@ -425,7 +426,7 @@ def compile_station(job_id, data, inputs, *, preview) -> StationSnapshot:
             identifier = item["uid"]
             if identifier not in contract_reviews:
                 raise ValueError(f"Missing drawing review: {identifier}")
-    evidence = dict(
+    evidence: dict[str, Any] = dict(
         sources=list(drawing.sources.values()),
         units=list(drawing.units.values()),
         evidence=list(drawing.evidence.values()),
@@ -447,12 +448,14 @@ def compile_station(job_id, data, inputs, *, preview) -> StationSnapshot:
         for item in issues.values():
             if reviewed_refs.intersection(item["evidence_uids"]):
                 item["status"] = "unresolved"
+    quality = delivery_quality(issues)
+    if preview:
+        quality = dict(status="preview", unresolved_count=sum(row["status"] == "unresolved" for row in issues.values()))
     report = dict(
-        status="preview" if preview else ("completed_with_unresolved" if issues else "completed"),
+        **quality,
         summary=summary,
         claims=claims,
         counts=counts,
-        unresolved_count=sum(item["status"] == "unresolved" for item in issues.values()),
         coverage=dict(
             total_units=total,
             classified_units=classified,

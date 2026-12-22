@@ -1,0 +1,20 @@
+{
+  "baseline_chars": 3201,
+  "baseline_bytes": 6349,
+  "variants": [
+    {
+      "rule": "count-reextract",
+      "claim": "服务端已通过 stale_selection 守卫拒绝旧选择；比较有无该句时的无效选择次数与恢复成本。",
+      "removed_chars": 56,
+      "prompt_chars": 3145,
+      "prompt_bytes": 6247
+    },
+    {
+      "rule": "bounded-output",
+      "claim": "比较有无该句时的续行率、截断次数、总 Token、耗时和交付成功率。",
+      "removed_chars": 46,
+      "prompt_chars": 3155,
+      "prompt_bytes": 6211
+    }
+  ]
+}

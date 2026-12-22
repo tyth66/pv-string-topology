@@ -1,5 +1,6 @@
 """Source evidence for non-string passages found in CAD drawings."""
 
+from typing import Any
 from collections import defaultdict
 from unicodedata import normalize
 
@@ -67,7 +68,7 @@ def cad_auxiliary_locations(routes, matched, labels, unit, modules):
         original = box(*frames[reference["wiring_handle"]]["bbox"])
         if sum(original.covers(box(*r)) for _, r in modules) == reference["matched_modules"]:
             views.append((box(*reference["bbox"]), reference["title"]))
-    locations = {}
+    locations: dict[Any, Any] = {}
     for route, (sequence, bounds) in zip(routes, matched, strict=True):
         key = tuple(bounds)
         kind = route.get("cad_auxiliary", {}).get("kind")

@@ -1,5 +1,6 @@
 """Recover local string membership from independent, unbranched drawing paths."""
 
+from typing import Any
 from collections import Counter, defaultdict
 
 LOCAL_MEMBERSHIP_RULE = "local_membership_from_original_paths"
@@ -57,7 +58,7 @@ def membership_candidates(artifacts, protected):
     local = {mid for sid in affected for mid in strings[sid]["member_ids"]}
     uses = Counter(mid for s in topology["strings"] for mid in s["member_ids"] if mid in local)
     routes = {r["string_uid"]: r for r in manifest["routes"] if r.get("string_uid")}
-    counts = defaultdict(set)
+    counts: Any = defaultdict(set)
     for label in manifest["labels"]:
         counts[label["string_id"]].update(c["count"] for c in label.get("count_claims", []))
     neighbors = defaultdict(set)
@@ -92,7 +93,9 @@ def membership_candidates(artifacts, protected):
         refs = [paths[i]["source_ref"] for i in indices]
         if any(i.get("type") == "unexplained_wiring" and i.get("source_ref") in refs for i in issues):
             continue
-        targets, corrections, assigned = [], [], set()
+        targets: list[Any] = []
+        corrections: list[Any] = []
+        assigned: set[Any] = set()
         basis = "自动修复：原图连续走线和标注块数唯一确定局部组件归属，保留各串已有走线证据。"
         for row in rows:
             uid, sid = row["string_uid"], row["string_id"]

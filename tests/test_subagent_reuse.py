@@ -806,3 +806,67 @@ def test_lead_graph_reuses_subagent_without_seeing_parent_draft(
     assert "PARENT_TWO" in reused_visible
     assert "PARENT_SECRET" not in reused_visible
     assert "PARENT_DRAFT_SECRET" not in reused_visible
+
+
+def test_bounded_session_history_keeps_recent_coherent_messages():
+    messages: list[BaseMessage] = [HumanMessage(content="START")]
+    for index in range(120):
+        messages.append(_tool_call("view_unit", {"unit_id": "P1"}, f"call-{index}"))
+        messages.append(ToolMessage(
+            content="observation " + "x" * 4096,
+            tool_call_id=f"call-{index}",
+            name="view_unit",
+        ))
+    bounded, truncated = runtime._bounded_session_history(tuple(messages))
+    assert truncated is True
+    assert bounded
+    assert not isinstance(bounded[0], ToolMessage)
+    assert bounded[-1] is messages[-1]
+    assert len(bounded) <= runtime._DELEGATION_HISTORY_MAX_MESSAGES
+    assert sum(runtime._history_message_size(message) for message in bounded) <= (
+        runtime._DELEGATION_HISTORY_MAX_BYTES + runtime._history_message_size(bounded[-1])
+    )
+
+
+def test_delegation_reuses_generated_state_files_between_same_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _settings()
+    gateway = _FakeGateway(tmp_path)
+    captured: list[dict[str, Any]] = []
+    generated_path = "/workspace/generated.txt"
+
+    class FakeSessionAgent:
+        async def ainvoke(self, state, config=None):
+            captured.append({
+                "messages": list(state["messages"]),
+                "files": dict(state["files"]),
+            })
+            files = dict(state["files"])
+            files[generated_path] = runtime.create_file_data("GENERATED_STATE")
+            return {
+                "messages": [*state["messages"], AIMessage(content=f"OBS_{len(captured)}")],
+                "files": files,
+            }
+
+    monkeypatch.setattr(runtime, "build_scoped_subagent_agent", lambda *args, **kwargs: FakeSessionAgent())
+    skill_files = {"/skills/test/SKILL.md": runtime.create_file_data("SKILL_TEXT")}
+    tool = runtime._delegation_tool(
+        gateway,
+        settings,
+        ScriptedChatModel(responder=lambda messages: "unused"),
+        runtime._backend(tmp_path, settings),
+        skill_files,
+        [],
+    )
+
+    async def exercise() -> None:
+        first = json.loads(await tool.ainvoke(_task_call("FIRST", ["P1"])))
+        second = json.loads(await tool.ainvoke(_task_call("SECOND", ["P1"])))
+        assert first["observations"] == "OBS_1"
+        assert second["observations"] == "OBS_2"
+
+    asyncio.run(exercise())
+    assert generated_path not in captured[0]["files"]
+    assert captured[1]["files"][generated_path]["content"] == "GENERATED_STATE"
+    assert captured[1]["files"]["/skills/test/SKILL.md"] == skill_files["/skills/test/SKILL.md"]

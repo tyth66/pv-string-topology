@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 from pathlib import Path
+from typing import Any
 from tempfile import TemporaryDirectory
 
 from pv_topology.contracts import ARTIFACT_PATHS, stamp_artifact
@@ -45,8 +46,8 @@ def publish(store: TaskStore, plan: ExtractionPlan, artifacts: dict, staging: Pa
     staged_artifacts = list((staging / ".artifacts").glob("*"))
     with ExitStack() as rollback:
         for path in [*staged_regions, *staged_artifacts, *(staging / name for name in files)]:
-            relative = path.relative_to(staging)
-            target = directory / relative
+            relative_path = path.relative_to(staging)
+            target = directory / relative_path
             missing = []
             parent = target.parent
             while parent != directory and not parent.exists():
@@ -56,7 +57,7 @@ def publish(store: TaskStore, plan: ExtractionPlan, artifacts: dict, staging: Pa
                 path_parent.mkdir()
                 rollback.callback(path_parent.rmdir)
             if target.exists():
-                backup = staging / "previous" / relative
+                backup = staging / "previous" / relative_path
                 backup.parent.mkdir(parents=True, exist_ok=True)
                 target.replace(backup)
                 rollback.callback(backup.replace, target)
@@ -74,7 +75,7 @@ def publish(store: TaskStore, plan: ExtractionPlan, artifacts: dict, staging: Pa
         (directory / "result" / "review_groups.json").unlink(missing_ok=True)
     store.stations.pop(plan.task_id, None)
     if plan.station is not None:
-        store.stations[plan.task_id] = store.station_revision(plan.task_id), plan.station
+        store.cache_station(plan.task_id, store.station_revision(plan.task_id), plan.station)
     return files[ARTIFACT_PATHS["result"]]
 
 
@@ -113,7 +114,7 @@ def extract(store: TaskStore, task_id: str, config: dict | None = None, *,
             staging = Path(work)
             cache = ArtifactCache(directory, staging=staging) if use_cache else None
             roots = task_cache_roots(directory) if use_cache else ()
-            records = {} if plan.revisions else None
+            records: dict[Any, Any] | None = {} if plan.revisions else None
             observations = run_regions(staging, plan.task, plan.ledger, plan.regions, plan.config,
                                        cache_root=directory if use_cache else None,
                                        cache_roots=roots[1:], use_cache=use_cache, collected_records=records)

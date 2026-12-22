@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from .integrity import validate_references
-from .snapshot import StationSnapshot
+from .snapshot import StationSnapshot, delivery_quality
 from .drawing import encode
 
 
@@ -79,8 +79,8 @@ def read_bundle(bundle, *, preview=False):
             raise ValueError("Invalid preview identity")
     else:
         issues = bodies["issues"]["issues"]
-        expected = "completed_with_unresolved" if issues else "completed"
-        if (bundle.get("preview") or report["status"] != expected or report["unresolved_count"] != len(issues)
+        quality = delivery_quality(issues)
+        if (bundle.get("preview") or any(report[k] != v for k, v in quality.items())
                 or any(i["status"] != "unresolved" for i in issues)):
             raise ValueError("Inconsistent delivery quality")
         validate_references(bodies)

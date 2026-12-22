@@ -2,6 +2,8 @@ import asyncio
 from datetime import timedelta
 import json
 import sys
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -247,6 +249,60 @@ def test_write_tools_persist_files_revision_and_selection_before_progress(tmp_pa
         assert all(event["preview_task_id"] is None and event["preview_invalidated"] is None
                    for event in (events[0], events[1], events[3], events[4]))
         assert json.loads(revision_path.read_text(encoding="utf-8")) == {"revision": 14}
+
+    asyncio.run(exercise())
+
+
+def test_workspace_progress_runs_off_the_event_loop(tmp_path):
+    _wiring_pdf(tmp_path / "book.pdf")
+
+    async def exercise():
+        loop_thread = threading.get_ident()
+        progress_threads = []
+        ticks = 0
+
+        def progress(status, data):
+            if "workspace_revision" in data:
+                progress_threads.append(threading.get_ident())
+                time.sleep(0.15)
+
+        gateway = Gateway(tmp_path, client_for(tmp_path), _settings(), None, progress)
+        async with gateway.client:
+            await gateway.bind("book.pdf", {})
+            task = asyncio.create_task(
+                gateway.invoke("lead", "view_unit", {"unit_id": "P1"}, gateway.units)
+            )
+            while not task.done():
+                ticks += 1
+                await asyncio.sleep(0.02)
+            result = await task
+        assert "error" not in result
+        assert progress_threads and loop_thread not in progress_threads
+        assert ticks >= 3
+
+    asyncio.run(exercise())
+
+
+def test_bind_without_survey_initializes_scope_without_starting_trial(tmp_path, monkeypatch):
+    _wiring_pdf(tmp_path / "book.pdf")
+    calls = []
+
+    async def exercise():
+        gateway = Gateway(tmp_path, client_for(tmp_path), _settings(), None, lambda status, data: None)
+        client_type = type(gateway.client)
+        original = client_type.start_survey
+
+        def spy(self, task_id, *, measure=True):
+            calls.append(measure)
+            return original(self, task_id, measure=measure)
+
+        monkeypatch.setattr(client_type, "start_survey", spy)
+        async with gateway.client:
+            await gateway.bind("book.pdf", {}, start_survey=False)
+            assert calls == [False]
+            assert gateway.client.directory.is_dir()
+            assert gateway.client.trial is None
+            assert not gateway.client.report.exists()
 
     asyncio.run(exercise())
 

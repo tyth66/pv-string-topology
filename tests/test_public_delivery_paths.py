@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import io
 import json
 from pathlib import Path
 import shutil
@@ -16,6 +17,7 @@ pytest.importorskip("pydantic")
 pymupdf = pytest.importorskip("pymupdf")
 
 from pv_agent.delivery import inspect_delivery, public_delivery_data
+from pv_service.storage import StorageIntegrityError
 from pv_topology import tools
 from test_minimal_pipeline import access_config, wiring_config
 from test_preview_storage import _memory_storage
@@ -230,6 +232,19 @@ def test_real_preview_publish_restore_and_retry_keep_workspace_private(tmp_path:
     assert "ref1.pdf" in downloaded.decode()
     assert storage.publish(job_id, delivery) == index
 
+    get_calls = []
+    original_get = storage._minio.get_object
+
+    def counted_get(*args, **kwargs):
+        get_calls.append(args)
+        return original_get(*args, **kwargs)
+
+    storage._minio.get_object = counted_get
+    assert storage.result(job_id, index, page=1, page_size=1) == page
+    assert storage.download(job_id, index) == downloaded
+    assert storage.publish(job_id, delivery) == index
+    assert get_calls == []
+
     preview_index = storage.save_work(job_id, root, preview_task_id=task_id, recovery_writer=points.append)
     preview_page = storage.preview(job_id, preview_index, page=1, page_size=1)
     preview_download = storage.download_preview(job_id, preview_index)
@@ -256,3 +271,11 @@ def test_real_preview_publish_restore_and_retry_keep_workspace_private(tmp_path:
     assert storage.download(job_id, index) == downloaded
     assert storage.result(job_id, index, page=1, page_size=1) == page
     assert storage.download_preview(job_id, preview_index) == preview_download
+
+    evidence_key = index["object_key"].replace("manifest.json", "evidence.json")
+    storage._minio.remove_object(storage._bucket, evidence_key)
+    with pytest.raises(FileNotFoundError):
+        storage.result(job_id, index, page=1, page_size=1)
+    storage._minio.put_object(storage._bucket, evidence_key, io.BytesIO(b"{}"), 2)
+    with pytest.raises(StorageIntegrityError):
+        storage.result(job_id, index, page=1, page_size=1)

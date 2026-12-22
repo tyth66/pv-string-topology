@@ -91,6 +91,7 @@ class FakeRepository:
         self.progress_calls: list[tuple[str, str, dict]] = []
         self.finish_attempts: list[tuple[str, str, dict, dict | None]] = []
         self.finish_calls: list[tuple[str, str, dict, dict | None]] = []
+        self.deferred_cleanups: list[str] = []
 
     def claim(self, job_id, attempt):
         if self.job is None or self.job["status"] in worker.TERMINAL_STATUSES:
@@ -105,11 +106,62 @@ class FakeRepository:
         return deepcopy(self.job)
 
     def cancel(self, job_id, owner):
-        if self.job is not None and self.job.get("owner") == owner:
-            self.job["status"] = "cancelled"
-            if self.job.get("attempt"):
-                self.job["progress"]["cleanup_pending"] = True
-            self.job["attempt"] = None
+        changed, _was_claimed = self.cancel_with_claim_state(job_id, owner)
+        return changed
+
+    def cancel_with_claim_state(self, job_id, owner):
+        if self.job is None or self.job.get("owner") != owner: return False, False
+        if self.job["status"] in worker.TERMINAL_STATUSES: return False, self.job.get("attempt") is not None
+        was_claimed = self.job.get("attempt") is not None
+        self.job["status"] = "cancelled"
+        if was_claimed:
+            self.job["progress"] = {**self.job.get("progress", {}), "cleanup_pending": True}
+        self.job["attempt"] = None
+        return True, was_claimed
+
+    def abort_enqueue(self, job_id, owner, reason="enqueue_failed"):
+        if self.job is None or self.job.get("owner") != owner: return False
+        if self.job["status"] != "queued" or self.job.get("attempt") is not None: return False
+        self.job["status"] = "failed"
+        self.job["progress"] = {"error": reason, "cleanup_pending": True}
+        return True
+
+    def abort_unclaimed(self, job_id, reason="worker_claim_failed"):
+        if self.job is None or self.job["status"] != "queued" or self.job.get("attempt") is not None:
+            return False
+        self.job["status"] = "failed"
+        self.job["progress"] = {"error": reason, "cleanup_pending": True}
+        return True
+
+    def pending_cleanups(self, limit=20):
+        if self.job is None or self.job["status"] not in worker.TERMINAL_STATUSES:
+            return []
+        if not (self.job.get("progress") or {}).get("cleanup_pending"):
+            return []
+        return [deepcopy(self.job)][:limit]
+
+    def defer_cleanup(self, job_id):
+        self.deferred_cleanups.append(job_id)
+        return True
+
+    def call_budget(self, job_id, attempt, previous, *, role=None, counter=None):
+        if self.job is None or self.job.get("attempt") != attempt or self.job["status"] in worker.TERMINAL_STATUSES:
+            return None
+        calls = deepcopy(dict(previous))
+        if role is not None:
+            calls[role][counter] += 1
+        return calls
+
+    def call_budget_batch(self, job_id, attempt, previous, increments):
+        if self.job is None or self.job.get("attempt") != attempt or self.job["status"] in worker.TERMINAL_STATUSES:
+            return None
+        calls = deepcopy(dict(previous))
+        for role, counters in increments.items():
+            if role not in calls:
+                calls[role] = {}
+            for counter, count in counters.items():
+                calls[role][counter] = calls[role].get(counter, 0) + count
+        return calls
 
     def progress(self, job_id, attempt, status, data):
         self.progress_attempts.append((attempt, status, deepcopy(data)))
@@ -160,6 +212,7 @@ class FakeStorage:
         self.restore_calls: list[tuple[str, dict, Path]] = []
         self.save_calls: list[dict] = []
         self.publish_calls: list[tuple[str, object]] = []
+        self.deleted_inputs: list[str] = []
         self.checkpoint = object()
         self.closed = 0
 
@@ -199,6 +252,13 @@ class FakeStorage:
 
     def cleanup_unpublished(self, job_id, preview):
         assert self.repository.get(job_id)["index"] is None
+        self.delete_inputs(job_id)
+
+    def delete_inputs(self, job_id):
+        self.deleted_inputs.append(job_id)
+
+    def cleanup_pending_inputs(self, limit=50):
+        return {"scanned": 0, "cleaned": [], "failed": []}
 
     def checkpointer(self):
         self.events.append("checkpointer")
@@ -628,7 +688,7 @@ def test_progress_retains_valid_preview_details_on_retry_not_invalidated_state(t
     assert not any(key in invalid_observed for key in compact)
 
 
-def test_progress_forces_workspace_save_for_workspace_revision(tmp_path, monkeypatch):
+def test_progress_throttles_revision_only_workspace_saves(tmp_path, monkeypatch):
     monkeypatch.setenv("PV_WORK_SAVE_INTERVAL_SECONDS", "3600")
     job_id = "job-revision-save"
     settings = Settings(work_root=tmp_path / "work")
@@ -644,6 +704,10 @@ def test_progress_forces_workspace_save_for_workspace_revision(tmp_path, monkeyp
         observed.append(len(storage.save_calls))
         progress("running", {"workspace_revision": 2})
         observed.append(len(storage.save_calls))
+        progress("running", {"workspace_revision": 2, "coverage": 1.0})
+        observed.append(len(storage.save_calls))
+        progress("running", {"workspace_revision": 2})
+        observed.append(len(storage.save_calls))
         return SimpleNamespace(problems=[], delivery=None)
 
     worker.execute_job(
@@ -651,13 +715,48 @@ def test_progress_forces_workspace_save_for_workspace_revision(tmp_path, monkeyp
         dependencies=make_dependencies(settings, redis_client, repository, storage, runtime),
     )
 
-    assert observed == [1, 2, 3]
+    assert observed == [0, 0, 0, 1, 1]
     revisions = [
         data["workspace_revision"]
         for _, _, data in repository.progress_calls
         if "workspace_revision" in data
     ]
-    assert revisions == [1, 1, 2]
+    assert revisions == [1, 1, 2, 2, 2]
+    # The terminal incomplete path still persists the final workspace.
+    assert len(storage.save_calls) == 2
+
+
+def test_progress_saves_dirty_workspace_after_interval(tmp_path, monkeypatch):
+    monkeypatch.setenv("PV_WORK_SAVE_INTERVAL_SECONDS", "0.1")
+    job_id = "job-revision-interval"
+    settings = Settings(work_root=tmp_path / "work")
+    redis_client = FakeRedis()
+    repository = FakeRepository(make_job(job_id))
+    storage = FakeStorage(redis_client, repository)
+    observed: list[int] = []
+
+    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+        import asyncio
+
+        progress("running", {"workspace_revision": 1})
+        observed.append(len(storage.save_calls))
+        await asyncio.sleep(0.12)
+        progress("running", {"workspace_revision": 2})
+        observed.append(len(storage.save_calls))
+        return SimpleNamespace(problems=[], delivery=None)
+
+    worker.execute_job(
+        job_id,
+        dependencies=make_dependencies(settings, redis_client, repository, storage, runtime),
+    )
+
+    assert observed == [0, 1]
+    revisions = [
+        data["workspace_revision"]
+        for _, _, data in repository.progress_calls
+        if "workspace_revision" in data
+    ]
+    assert revisions == [1, 2]
 
 
 def test_settings_failure_is_sanitized_before_celery_logging():
@@ -1462,6 +1561,223 @@ def test_lease_compare_delete_never_removes_new_owner():
     assert client.values[worker.lock_key("job-lock")] == "new-owner"
 
 
+def test_sweep_pending_cleanups_retries_terminal_cleanup_and_deletes_inputs(tmp_path):
+    job_id = "job-cleanup-sweep"
+    settings = Settings(work_root=tmp_path / "work")
+    redis_client = FakeRedis()
+    job = make_job(job_id)
+    job["status"] = "failed"
+    job["progress"] = {"error": "runtime failure", "cleanup_pending": True}
+    repository = FakeRepository(job)
+    repository.pending_cleanups = lambda limit=20: (
+        [repository.get(job_id)] if repository.job["progress"].get("cleanup_pending") else []
+    )
+    storage = FakeStorage(redis_client, repository)
+
+    result = worker.sweep_pending_cleanups(
+        dependencies=make_dependencies(settings, redis_client, repository, storage, None),
+        limit=5,
+    )
+
+    assert result["cleaned"] == [job_id]
+    assert result["failed"] == []
+    assert storage.deleted_inputs == [job_id]
+    assert not repository.job["progress"].get("cleanup_pending")
+
+
+def test_sweep_pending_cleanups_removes_orphan_inputs_without_jobs(tmp_path):
+    from test_preview_storage import _memory_storage
+    from test_service_storage import register_inputs
+
+    storage = _memory_storage()
+    job_id = "job-orphan-input"
+    register_inputs(storage, job_id, {"main.pdf": b"drawing"})
+    original_remove = storage._minio.remove_object
+    failure = {"active": True}
+
+    def flaky_remove(bucket, key):
+        if failure["active"]:
+            raise RuntimeError("object store unavailable")
+        return original_remove(bucket, key)
+
+    storage._minio.remove_object = flaky_remove
+    with pytest.raises(RuntimeError, match="object store unavailable"):
+        storage.delete_inputs(job_id)
+    failure["active"] = False
+    repository = SimpleNamespace(pending_cleanups=lambda limit=20: [])
+    settings = Settings(work_root=tmp_path / "work")
+    redis_client = FakeRedis()
+    dependencies = worker.WorkerDependencies(
+        settings_factory=lambda: settings,
+        repository_factory=lambda _: repository,
+        storage_factory=lambda _: storage,
+        runtime=None,
+        redis_factory=lambda _: redis_client,
+    )
+
+    result = worker.sweep_pending_cleanups(dependencies=dependencies, limit=10)
+
+    assert result["cleaned"] == [job_id]
+    assert result["failed"] == []
+    assert storage._find_one(storage._inputs, {"_id": job_id}) is None
+    assert not any(key[1].startswith(f"jobs/{job_id}/") for key in storage._minio.objects)
+
+
+def test_unpublished_terminal_cleanup_deletes_inputs(tmp_path):
+    job_id = "job-failed-cleanup"
+    settings = Settings(work_root=tmp_path / "work")
+    redis_client = FakeRedis()
+    repository = FakeRepository(make_job(job_id))
+    storage = FakeStorage(redis_client, repository)
+
+    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+        return SimpleNamespace(problems=[], delivery=None)
+
+    result = worker.execute_job(
+        job_id,
+        dependencies=make_dependencies(settings, redis_client, repository, storage, runtime),
+    )
+
+    assert result["status"] == "incomplete"
+    assert storage.deleted_inputs == [job_id]
+
+
+def test_exhausted_claim_failure_marks_queued_job_failed_for_cleanup(tmp_path):
+    from pv_service.database import Repository
+
+    job_id = "job-claim-exhausted"
+    settings = _service_settings(tmp_path)
+    repository = Repository(settings)
+    repository.create("alice", "site-a", job_id, {"main.pdf": "a" * 64}, None)
+
+    def fail_claim(target, attempt):
+        raise TimeoutError("claim transaction timed out")
+
+    repository.claim = fail_claim
+    redis_client = FakeRedis()
+    storage = FakeStorage(redis_client, repository)
+    dependencies = make_dependencies(settings, redis_client, repository, storage, None)
+
+    with pytest.raises(worker.RetryableJobError):
+        worker.execute_job(job_id, can_retry=False, dependencies=dependencies)
+
+    job = repository.get(job_id, owner="alice")
+    assert job["status"] == "failed"
+    assert job["attempt"] is None
+    assert job["progress"] == {"error": "worker_claim_failed", "cleanup_pending": True}
+
+    sweep_redis = FakeRedis()
+    sweep_storage = FakeStorage(sweep_redis, repository)
+    sweep = worker.sweep_pending_cleanups(
+        dependencies=make_dependencies(settings, sweep_redis, repository, sweep_storage, None),
+        limit=5,
+    )
+    assert job_id in sweep["cleaned"]
+    assert sweep_storage.deleted_inputs == [job_id]
+    assert not repository.get(job_id, owner="alice")["progress"].get("cleanup_pending")
+
+
+def test_backup_directory_failure_keeps_cleanup_pending_and_retries(tmp_path, monkeypatch):
+    job_id = "job-backup-failure"
+    settings = Settings(work_root=tmp_path / "work")
+    job = make_job(job_id)
+    job["status"] = "failed"
+    job["progress"] = {"error": "runtime failure", "cleanup_pending": True}
+    repository = FakeRepository(job)
+    repository.pending_cleanups = lambda limit=20: (
+        [repository.get(job_id)] if repository.job["progress"].get("cleanup_pending") else []
+    )
+    root = settings.work_root / job_id
+    root.mkdir(parents=True)
+    (root / "partial").write_text("x", encoding="utf-8")
+    old = settings.work_root / f".{job_id}.old-1"
+    restore = settings.work_root / f".{job_id}.restore-2"
+    for path in (old, restore):
+        path.mkdir()
+        (path / "leftover").write_text("x", encoding="utf-8")
+    real_rmtree = shutil.rmtree
+    failures = {"active": True}
+
+    def flaky_rmtree(path, *args, **kwargs):
+        if failures["active"] and Path(path).name.startswith(f".{job_id}."):
+            raise PermissionError("backup directory is not removable")
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(worker.shutil, "rmtree", flaky_rmtree)
+    first_redis = FakeRedis()
+    first_storage = FakeStorage(first_redis, repository)
+    first = worker.sweep_pending_cleanups(
+        dependencies=make_dependencies(settings, first_redis, repository, first_storage, None),
+        limit=5,
+    )
+    assert first["failed"]
+    assert old.is_dir() and restore.is_dir()
+    assert repository.job["progress"].get("cleanup_pending") is True
+
+    failures["active"] = False
+    second_redis = FakeRedis()
+    second_storage = FakeStorage(second_redis, repository)
+    second = worker.sweep_pending_cleanups(
+        dependencies=make_dependencies(settings, second_redis, repository, second_storage, None),
+        limit=5,
+    )
+    assert second["cleaned"] == [job_id]
+    assert not old.exists() and not restore.exists() and not root.exists()
+    assert not repository.job["progress"].get("cleanup_pending")
+
+
+def test_failing_cleanup_candidates_rotate_without_starving_later_jobs(tmp_path):
+    from datetime import datetime, timezone
+
+    from sqlalchemy import update
+    from sqlalchemy.orm import Session
+
+    from pv_service.database import Job, Repository
+
+    settings = _service_settings(tmp_path)
+    repository = Repository(settings)
+    job_ids = [f"job-cleanup-{index}" for index in range(6)]
+    for job_id in job_ids:
+        repository.create("alice", "site-a", job_id, {"main.pdf": "a" * 64}, None)
+        repository.claim(job_id, "attempt")
+        repository.finish(job_id, "attempt", "failed", {"error": "x", "cleanup_pending": True})
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    with Session(repository.engine) as session, session.begin():
+        for index, job_id in enumerate(job_ids):
+            session.execute(
+                update(Job).where(Job.id == job_id)
+                .values(updated_at=base + timedelta(seconds=index))
+            )
+    failing = set(job_ids[:5])
+
+    class SelectiveStorage(FakeStorage):
+        def cleanup_unpublished(self, job_id, preview):
+            if job_id in failing:
+                raise RuntimeError("object store unavailable")
+            super().cleanup_unpublished(job_id, preview)
+
+    def dependencies(redis_client):
+        return worker.WorkerDependencies(
+            settings_factory=lambda: settings,
+            repository_factory=lambda _: repository,
+            storage_factory=lambda _: SelectiveStorage(redis_client, repository),
+            runtime=None,
+            redis_factory=lambda _: redis_client,
+        )
+
+    first_redis = FakeRedis()
+    first = worker.sweep_pending_cleanups(dependencies=dependencies(first_redis), limit=3)
+    assert first["cleaned"] == []
+    assert len(first["failed"]) == 3
+    assert repository.get(job_ids[5])["progress"].get("cleanup_pending") is True
+
+    second_redis = FakeRedis()
+    second = worker.sweep_pending_cleanups(dependencies=dependencies(second_redis), limit=3)
+    assert second["cleaned"] == [job_ids[5]]
+    assert not repository.get(job_ids[5])["progress"].get("cleanup_pending")
+    assert all(repository.get(job_id)["progress"].get("cleanup_pending") for job_id in failing)
+
+
 def test_celery_task_retries_with_sanitized_error(monkeypatch):
     task = worker.extract_booklet
     assert task.name == worker.TASK_NAME
@@ -1540,8 +1856,10 @@ def test_compose_declares_services_and_never_packages_env():
     dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
     dockerignore = (root / ".dockerignore").read_text(encoding="utf-8").splitlines()
 
-    for service in ("mysql", "redis", "mongodb", "minio", "api", "worker"):
+    for service in ("mysql", "redis", "mongodb", "minio", "api", "worker", "beat"):
         assert re.search(rf"^  {service}:\s*$", compose, re.MULTILINE), service
+    assert re.search(r"^  beat:", compose, re.MULTILINE)
+    assert re.search(r'command:.*"beat"', compose)
     assert re.search(r"^  opensandbox:\s*$", compose, re.MULTILINE) is None
     assert "PV_SANDBOX_DOMAIN" in compose
     assert "COPY ." not in dockerfile

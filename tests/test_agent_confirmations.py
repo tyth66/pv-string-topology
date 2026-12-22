@@ -168,6 +168,97 @@ def test_confirmation_gate_requires_each_topology_relation():
         {"target_object": "mppt-parent-1", "field": "target", "status": "confirmed",
          "evidence_class": "direct", "reason": "direct"},
     ]
+    for rows in topology["relations"].values():
+        for row in rows:
+            for decision in document["batches"][0]["decisions"]:
+                if row["uid"] == decision["target_object"]:
+                    state = "unresolved" if decision["status"] == "unresolved" else "confirmed"
+                    row[decision["field"]] = {"status": state}
     from pv_agent.confirmations import validate_relation_coverage
 
     assert validate_relation_coverage(document, topology)["required_relation_count"] == 7
+
+
+def test_delivery_rejects_conflicting_model_status_and_allows_recheck(tmp_path):
+    from pv_agent.gateway import Gateway, client_for
+    from pv_agent.settings import AgentSettings
+    from test_agent_automatic_delivery import booklet
+
+    booklet(tmp_path / "book.pdf")
+
+    async def exercise():
+        settings = AgentSettings(_env_file=None, otel_enabled=False)
+        async with client_for(tmp_path) as client:
+            gateway = Gateway(tmp_path, client, settings, None, lambda *_: None)
+            gateway.enable_model_confirmation()
+            await gateway.bind("book.pdf", {})
+            assert (await gateway.extract_automatically())["status"] == "completed"
+            refs = []
+            for unit_id in sorted(gateway.units):
+                response = await gateway.invoke("lead", "view_unit", {"unit_id": unit_id}, gateway.units)
+                payload = next(item["text"] for item in response if item["type"] == "text")
+                refs.append(json.loads(payload)["source_ref"])
+            topology = gateway.store.read_artifact(gateway.task, "topology")
+            decisions = [
+                dict(target_object=uid, field=field, status="unresolved",
+                     evidence_class="unresolved", reason="原图存疑")
+                for uid, field in confirmations.required_relation_decisions(topology)
+            ]
+            assert len(decisions) == 14
+            batch = dict(unit_ids=sorted(gateway.units), region_ids=[], source_refs=refs,
+                         observation="复查接线和接入表", decisions=decisions)
+            await gateway.confirm_booklet(**batch)
+            refused = await gateway.request_delivery("申请交付")
+            assert "accepted" not in refused
+            assert not (tmp_path / "accepted.json").exists()
+            for row in decisions:
+                row.update(status="confirmed", evidence_class="direct", reason="核对原图确认")
+            await gateway.confirm_booklet(**batch)
+            assert "accepted" in await gateway.request_delivery("已重新复核")
+            assert gateway.delivery.status == "completed"
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("status,evidence", [("confirmed", "direct"), ("inferred", "inferred")])
+def test_model_cannot_resolve_missing_target_by_confirmation_alone(status, evidence):
+    topology = {"relations": {"mppt_inverters": [{"uid": "parent", "target": {"status": "unresolved"}}]}}
+    decision = dict(target_object="parent", field="target", status=status, evidence_class=evidence, reason="观察")
+    with pytest.raises(ValueError, match="parent.target"):
+        confirmations.validate_relation_coverage({"batches": [{"decisions": [decision]}]}, topology)
+
+
+def test_station_keeps_original_confirmation_documents_and_counts_each_observation(tmp_path):
+    from copy import deepcopy
+    from pv_topology.contracts import merge_station_snapshots
+    from pv_topology.contracts.bundle import build_bundle, read_bundle
+    from test_station_registry import _mergeable_snapshot, _confirmed_registrations
+
+    store, task, refs = _prepare(tmp_path)
+    snapshot = _mergeable_snapshot("dc")
+    decisions = []
+    for name, rows in snapshot.topology["relations"].items():
+        for row in rows:
+            fields = ("membership", "order") if name == "series" else ("inverter", "mppt", "terminal")
+            for field in fields:
+                status = row[field]["status"]
+                decisions.append(dict(target_object=row["uid"], field=field, status=status,
+                                      evidence_class="direct" if status == "confirmed" else "unresolved",
+                                      reason="原图复核"))
+    confirmations.record_batch(store, task, unit_ids=list(refs), region_ids=[], source_refs=list(refs.values()),
+                               observation="复核两页", decisions=decisions, model="test")
+    original = confirmations.load_document(store, task)
+    snapshot.evidence["model_confirmation"] = deepcopy(original)
+    books = [("a", snapshot), ("b", snapshot)]
+    pending = merge_station_snapshots("job-1", "site", books)
+    registrations = _confirmed_registrations(pending)
+    merged = merge_station_snapshots("job-1", "site", books, registrations=registrations)
+    checked = read_bundle(build_bundle("job-1", merged, "2026-12-22"))
+    for record in checked.evidence["model_confirmation"]["booklets"]:
+        document = {k: v for k, v in record.items() if k != "booklet_id"}
+        assert confirmations.validate_document(document)["decision_count"] == 5
+        assert document == original
+    assert checked.report["evidence_summary"] == {"direct": 6, "inferred": 0, "unresolved": 6}
+    checked.evidence["model_confirmation"]["booklets"][0]["batches"][0]["observation"] = "changed"
+    with pytest.raises(ValueError, match="digest"):
+        read_bundle(build_bundle("job-1", checked, "2026-12-22"))

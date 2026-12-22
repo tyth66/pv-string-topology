@@ -1,9 +1,9 @@
 """Measure and extract a single drawing region, keeping its original evidence reusable."""
+from typing import Any
 
 import base64
 import binascii
 import hashlib
-import json
 from argparse import Namespace
 from collections import defaultdict
 from copy import deepcopy
@@ -12,6 +12,7 @@ from shutil import copy2, copytree
 from tempfile import TemporaryDirectory
 
 import pv_topology.extract.calibration as calibration
+from pv_topology.contracts.artifacts import fingerprint
 from pv_topology.contracts.drawing import module_uid
 from pv_topology.extract.cad.segmented import build_manifest as build_segmented_manifest
 from pv_topology.extract.cad.strings import build_manifest as build_polyline_manifest
@@ -29,10 +30,6 @@ from pv_topology.workflow.units import access_spec_error
 _CACHE_SCHEMA = 4
 _PDF_PREPROCESS_VERSION = "pdf-preprocess-v8"
 _PREPARED_CACHE_PREFIX = "prepared-cache-"
-
-
-def fingerprint(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
 def _cache_content_digest(record):
@@ -217,8 +214,12 @@ def _load_prepared_file(directory, region_id):
         prepared = read_json(path)
     except (OSError, TypeError, ValueError):
         return None
-    metadata = prepared.get("preprocessing") if isinstance(prepared, dict) else None
-    input_key = metadata.get("input") if isinstance(metadata, dict) else None
+    if not isinstance(prepared, dict):
+        return None
+    metadata = prepared.get("preprocessing")
+    if not isinstance(metadata, dict):
+        return None
+    input_key = metadata.get("input")
     if not _is_sha256(input_key) or not _prepared_metadata_valid(prepared, region_id, input_key):
         return None
     for name, expected in metadata["products"].items():
@@ -487,7 +488,7 @@ def _select(drawing, region, settings, directory, *, drawing_digest=None, prepar
             default = "cad_segmented" if "module_size" in candidate else "cad_polyline"
             candidate = {"mode": region.get("mode") or default, **candidate}
             output = Path(work) / str(index)
-            trial = {"parameters": candidate}
+            trial: dict[str, Any] = {"parameters": candidate}
             trials.append(trial)
             try:
                 manifest, glyph_review = _trial(drawing, region, candidate, settings, output,
@@ -520,7 +521,7 @@ def _select(drawing, region, settings, directory, *, drawing_digest=None, prepar
             ])
             if best is None or score < best:
                 best, winner, tied = score, (manifest, trial, signature, output, glyph_review), False
-            elif score == best and signature != winner[2]:
+            elif score == best and winner is not None and signature != winner[2]:
                 tied = True
         write_json(directory / "calibration.json", {"trials": trials, "ambiguous": tied,
                                                      "selected": winner[1] if winner else None})
@@ -571,7 +572,7 @@ def _select(drawing, region, settings, directory, *, drawing_digest=None, prepar
 
 def region_settings(drawing, region, config, digest, *, drawing_digest=None):
     """Derive a shared cache identity for the same measurement in any workspace."""
-    settings = {}
+    settings: dict[str, Any] = {}
     if region["role"] == "access":
         settings["semantic_profile"] = resolve_profile(config.get("semantic_profile")).as_dict()
     if region["role"] == "wiring":

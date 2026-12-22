@@ -1,4 +1,5 @@
 """Recognize endpoint circles carrying native vector plus/minus bars in PDF paths."""
+from typing import Any
 
 from collections import defaultdict
 import math
@@ -10,7 +11,8 @@ from shapely.strtree import STRtree
 
 
 def _flatten(path):
-    subpaths, current = [], []
+    subpaths: list[Any] = []
+    current: list[Any] = []
     for item in path["items"]:
         op = item[0]
         if op == "l":
@@ -109,7 +111,7 @@ def _bbox_iou(first, second):
 
 
 def _bars(pieces, center, radius):
-    clusters = []
+    clusters: list[Any] = []
     for seqno, polygon in pieces:
         bounds = polygon.bounds
         for cluster in clusters:
@@ -151,7 +153,7 @@ def _bars(pieces, center, radius):
             orientation = "other"
         bars.append({"seqnos": sorted(seqno for seqno, _ in cluster["pieces"]), "center": bar_center,
                      "length": length, "thickness": thickness, "angle": angle, "orientation": orientation})
-    merged = []
+    merged: list[Any] = []
     for bar in bars:
         duplicate = next((kept for kept in merged
                           if math.dist(bar["center"], kept["center"]) <= 0.08 * radius
@@ -182,7 +184,7 @@ def _circles(paths, bounds):
     if not circles:
         return []
     circles.sort(key=lambda item: item["seqnos"][0])
-    groups = []
+    groups: list[Any] = []
     for circle in circles:
         for group in groups:
             tolerance = 0.05 * min(circle["radius"], group["radius"])
@@ -247,7 +249,8 @@ def annotate_polarity(routes, paths, *, page, region_id, bounds):
     circles = _circles(paths, bounds)
     if not circles:
         return
-    endpoints, owners = [], defaultdict(set)
+    endpoints: list[Any] = []
+    owners: Any = defaultdict(set)
     for route_index, route in enumerate(routes):
         points = route.get("source_polyline_pt")
         if not points or len(points) < 2:

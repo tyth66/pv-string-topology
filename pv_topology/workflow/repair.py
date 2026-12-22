@@ -8,6 +8,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+from typing import Any
 
 from pv_topology.contracts.issues import NON_DEFERRABLE_ISSUE_TYPES
 from pv_topology.topology.compile import _SOURCE_LOCATOR_FIELDS, _locator
@@ -94,10 +95,11 @@ def repair_quality(artifacts):
     result = artifacts.get("result") or {}
     reverse = result.get("reverse_check") or {}
     issues_doc = artifacts.get("issues") or {}
-    issues = issues_doc.get("issues") if isinstance(issues_doc, dict) else []
+    raw_issues = issues_doc.get("issues") if isinstance(issues_doc, dict) else []
+    issues = raw_issues if isinstance(raw_issues, list) else []
     if not isinstance(issues, list):
         issues = []
-    issue_types = Counter()
+    issue_types: Counter[str] = Counter()
     open_count = unresolved_count = 0
     for issue in issues:
         if not isinstance(issue, dict):
@@ -198,7 +200,8 @@ def _connection_signature(topology):
             continue
         entry = {}
         for level in ("inverter", "mppt", "terminal"):
-            target = link.get(level) if isinstance(link.get(level), dict) else {}
+            raw_target = link.get(level)
+            target = raw_target if isinstance(raw_target, dict) else {}
             entry[level] = {
                 "status": target.get("status"),
                 "target_uid": target.get("target_uid"),
@@ -217,7 +220,8 @@ def _device_relation_signature(topology):
         for row in (relations.get(name) if isinstance(relations, dict) else None) or []:
             if not isinstance(row, dict):
                 continue
-            target = row.get("target") if isinstance(row.get("target"), dict) else {}
+            raw_target = row.get("target")
+            target = raw_target if isinstance(raw_target, dict) else {}
             rows.append({
                 "uid": row.get("uid"), "source_uid": row.get("source_uid"),
                 "target": {
@@ -246,7 +250,8 @@ def _canonical_order(order):
 
 def _hard_issue_signatures(artifacts):
     issues_doc = artifacts.get("issues") or {}
-    issues = issues_doc.get("issues") if isinstance(issues_doc, dict) else []
+    raw_issues = issues_doc.get("issues") if isinstance(issues_doc, dict) else []
+    issues = raw_issues if isinstance(raw_issues, list) else []
     result = set()
     for issue in issues or []:
         if not isinstance(issue, dict) or issue.get("type") not in HARD_ISSUE_TYPES:
@@ -254,9 +259,9 @@ def _hard_issue_signatures(artifacts):
         signature = {field: deepcopy(issue.get(field)) for field in (
             "type", "string_id", "string_uid", "route_id", "region_id", "row_id", "module_id", "field")
             if issue.get(field) is not None}
-        if issue.get("module_ids") is not None:
-            modules = issue.get("module_ids")
-            signature["module_ids"] = sorted(modules) if isinstance(modules, list) else deepcopy(modules)
+        modules_value: Any = issue.get("module_ids")
+        if modules_value is not None:
+            signature["module_ids"] = sorted(modules_value) if isinstance(modules_value, list) else deepcopy(modules_value)
         if isinstance(issue.get("source_ref"), dict):
             ref = issue["source_ref"]
             signature["source_ref"] = {field: deepcopy(ref.get(field)) for field in (
@@ -451,7 +456,8 @@ def _candidate_relations_complete(topology, *, base_series=None, allowed=None):
             continue
         ordered = row.get("ordered_module_uids")
         segments = row.get("confirmed_segments") or []
-        order_assessment = row.get("order") if isinstance(row.get("order"), dict) else {}
+        raw_order = row.get("order")
+        order_assessment = raw_order if isinstance(raw_order, dict) else {}
         expected = set()
         if isinstance(ordered, list) and len(ordered) >= 2:
             expected = {tuple(sorted((left, right))) for left, right in zip(ordered, ordered[1:])}
@@ -590,7 +596,7 @@ def _access_repair_problem(base, candidate, baseline, candidate_topology, allowe
                    for target in candidate_spec.get("targets") or []
                    if isinstance(target, dict) and target.get("kind") == "access_row"}
     allowed_codes = set()
-    allowed_by_string = {}
+    allowed_by_string: dict[Any, dict[str, set[str]]] = {}
     base_strings = _strings_by_uid({"topology": baseline})
     string_by_id = {info.get("string_id"): uid for uid, info in base_strings.items()
                     if isinstance(info, dict) and info.get("string_id")}
@@ -639,15 +645,18 @@ def _access_repair_problem(base, candidate, baseline, candidate_topology, allowe
         return result
 
     def parent_map(topology):
-        relations = topology.get("relations") or {}
-        result = {"mppt": {}, "terminal": {}}
+        raw_relations = topology.get("relations")
+        relations = raw_relations if isinstance(raw_relations, dict) else {}
+        result: dict[str, dict[Any, Any]] = {"mppt": {}, "terminal": {}}
         for row in relations.get("mppt_inverters") or []:
             if isinstance(row, dict) and row.get("source_uid"):
-                target = row.get("target") if isinstance(row.get("target"), dict) else {}
+                raw_target = row.get("target")
+                target = raw_target if isinstance(raw_target, dict) else {}
                 result["mppt"][row["source_uid"]] = target.get("target_uid")
         for row in relations.get("terminal_mppts") or []:
             if isinstance(row, dict) and row.get("source_uid"):
-                target = row.get("target") if isinstance(row.get("target"), dict) else {}
+                raw_target = row.get("target")
+                target = raw_target if isinstance(raw_target, dict) else {}
                 result["terminal"][row["source_uid"]] = target.get("target_uid")
         return result
 
@@ -699,17 +708,17 @@ def _access_repair_problem(base, candidate, baseline, candidate_topology, allowe
                     expected_parent = (candidate_row.get("mppt") or {}).get("target_uid")
                     if candidate_parents["terminal"].get(target_uid) != expected_parent:
                         return "terminal parent does not match target mppt"
-    expected_refs = {}
+    expected_refs: dict[Any, dict[str, list[Any]]] = {}
     for row in target_rows:
         string_uid = string_by_id.get(row.get("string_id"))
         if not string_uid:
             continue
-        entry = expected_refs.setdefault(string_uid, {})
+        expected_entry = expected_refs.setdefault(string_uid, {})
         for field, opposite in (("mppt", "terminal"), ("terminal", "mppt")):
             reference = row.get(f"{opposite}_source_ref")
             locator = _locator(reference, _SOURCE_LOCATOR_FIELDS)
-            if locator and locator not in entry.setdefault(field, []):
-                entry[field].append(locator)
+            if locator and locator not in expected_entry.setdefault(field, []):
+                expected_entry[field].append(locator)
     expected_refs = {uid: entry for uid, entry in expected_refs.items() if any(entry.values())}
     candidate_observations = {row.get("string_uid") or row.get("uid"): row
                               for row in candidate_topology.get("connection_observations") or []
@@ -741,7 +750,7 @@ def _access_repair_problem(base, candidate, baseline, candidate_topology, allowe
 
     def relation_rows(topology):
         relations = topology.get("relations") or {}
-        rows = Counter()
+        rows: Counter[Any] = Counter()
         for name in ("terminal_mppts", "mppt_inverters"):
             for row in relations.get(name) or []:
                 if isinstance(row, dict):
@@ -754,7 +763,8 @@ def _access_repair_problem(base, candidate, baseline, candidate_topology, allowe
         changed = list((base_rows - candidate_rows).elements()) + list((candidate_rows - base_rows).elements())
         for name, payload in changed:
             row = json.loads(payload)
-            target = row.get("target") if isinstance(row.get("target"), dict) else {}
+            raw_target = row.get("target")
+            target = raw_target if isinstance(raw_target, dict) else {}
             source_uid, target_uid = row.get("source_uid"), target.get("target_uid")
             source_code = candidate_codes.get(source_uid) or base_codes.get(source_uid)
             target_code = (candidate_codes.get(target_uid) or base_codes.get(target_uid)
@@ -975,13 +985,14 @@ def _route_candidates(plan, artifacts):
     routes = [item for item in (manifest.get("routes") if isinstance(manifest, dict) else []) or []
               if isinstance(item, dict)]
     issues_doc = artifacts.get("issues") or {}
-    issues = issues_doc.get("issues") if isinstance(issues_doc, dict) else []
+    raw_issues = issues_doc.get("issues") if isinstance(issues_doc, dict) else []
+    issues = raw_issues if isinstance(raw_issues, list) else []
     candidates, seen = [], set()
     for issue in sorted((item for item in issues or [] if isinstance(item, dict)), key=lambda item: str(item.get("issue_id"))):
         if issue.get("type") != "original_order_conflict" or issue.get("status") == "unresolved":
             continue
         observed = issue.get("observed_order")
-        if not _valid_order(observed):
+        if not isinstance(observed, list) or not _valid_order(observed):
             continue
         string_id = issue.get("string_id")
         matches = [item for item in strings if item.get("string_id") == string_id] if string_id else []
@@ -1008,7 +1019,7 @@ def _route_candidates(plan, artifacts):
             existing_order = route.get("ordered_module_ids")
             if existing_order == observed:
                 continue
-            if existing_order is not None and set(existing_order) != set(observed):
+            if existing_order is not None and (not isinstance(existing_order, list) or set(existing_order) != set(observed)):
                 continue
         correction = {
             "type": "route", "region_id": region_id, "route_id": route_id,
@@ -1042,7 +1053,8 @@ def _duplicate_member_candidates(plan, artifacts):
     routes = [item for item in (manifest.get("routes") if isinstance(manifest, dict) else []) or []
               if isinstance(item, dict)]
     issues_doc = artifacts.get("issues") or {}
-    issues = issues_doc.get("issues") if isinstance(issues_doc, dict) else []
+    raw_issues = issues_doc.get("issues") if isinstance(issues_doc, dict) else []
+    issues = raw_issues if isinstance(raw_issues, list) else []
     candidates = []
     for issue in sorted((item for item in issues or [] if isinstance(item, dict)), key=lambda item: str(item.get("issue_id"))):
         if issue.get("type") != "duplicate_member_in_route" or issue.get("status") == "unresolved":
@@ -1088,13 +1100,15 @@ def _route_splice_candidates(plan, artifacts):
     protected = protected_targets(plan.changes)
     topology = artifacts.get("topology") or {}
     manifest = artifacts.get("manifest") or {}
-    modules = topology.get("modules") if isinstance(topology.get("modules"), dict) else {}
+    raw_modules = topology.get("modules")
+    modules = raw_modules if isinstance(raw_modules, dict) else {}
     strings = [item for item in (topology.get("strings") if isinstance(topology, dict) else []) or []
                if isinstance(item, dict)]
     routes = [item for item in (manifest.get("routes") if isinstance(manifest, dict) else []) or []
               if isinstance(item, dict)]
     issues_doc = artifacts.get("issues") or {}
-    issues = issues_doc.get("issues") if isinstance(issues_doc, dict) else []
+    raw_issues = issues_doc.get("issues") if isinstance(issues_doc, dict) else []
+    issues = raw_issues if isinstance(raw_issues, list) else []
     owners = {}
     for string in strings:
         sid = string.get("string_id")
@@ -1112,7 +1126,7 @@ def _route_splice_candidates(plan, artifacts):
         rule_name = (MODULE_COMPENSATION_RULE if issue.get("type") == "original_path_membership"
                      else ROUTE_SPLICE_RULE)
         observed = issue.get("observed_order")
-        if not _valid_order(observed):
+        if not isinstance(observed, list) or not _valid_order(observed):
             continue
         string_id = issue.get("string_id")
         matches = [item for item in strings if item.get("string_id") == string_id] if string_id else []
@@ -1184,7 +1198,8 @@ def _label_rematch_candidates(plan, artifacts):
     manifest = artifacts.get("manifest") or {}
     topology = artifacts.get("topology") or {}
     issues_doc = artifacts.get("issues") or {}
-    issues = issues_doc.get("issues") if isinstance(issues_doc, dict) else []
+    raw_issues = issues_doc.get("issues") if isinstance(issues_doc, dict) else []
+    issues = raw_issues if isinstance(raw_issues, list) else []
     routes = [item for item in (manifest.get("routes") if isinstance(manifest, dict) else []) or []
               if isinstance(item, dict)]
     labels = [item for item in (manifest.get("labels") if isinstance(manifest, dict) else []) or []
@@ -1257,7 +1272,8 @@ def _label_rematch_candidates(plan, artifacts):
         for route in route_candidates:
             if declared is not None and _route_member_count(route) != declared:
                 continue
-            route_ref = route.get("source_ref") if isinstance(route.get("source_ref"), dict) else {}
+            raw_route_ref = route.get("source_ref")
+            route_ref = raw_route_ref if isinstance(raw_route_ref, dict) else {}
             region_id = route_ref.get("region_id") or issue.get("region_id") or label_ref.get("region_id")
             route_id = route.get("route_id") or route.get("string_id")
             if not region_id or not route_id or ("route", region_id, route_id) in protected:
@@ -1279,7 +1295,7 @@ def _label_rematch_candidates(plan, artifacts):
             "token": token_text, "bbox": list(bbox), "declared": declared,
             "label_key": (label_id, token_text, tuple(bbox)), "entries": entries,
         })
-    by_route = {}
+    by_route: dict[Any, list[Any]] = {}
     for relation in relations:
         for entry in relation["entries"]:
             by_route.setdefault(entry["route_key"], []).append(relation)
@@ -1334,8 +1350,9 @@ def _access_column_candidates(plan, artifacts):
     rows = [row for row in (manifest.get("access_rows") if isinstance(manifest, dict) else []) or []
             if isinstance(row, dict)]
     issues_doc = artifacts.get("issues") or {}
-    issues = issues_doc.get("issues") if isinstance(issues_doc, dict) else []
-    groups = {}
+    raw_issues = issues_doc.get("issues") if isinstance(issues_doc, dict) else []
+    issues = raw_issues if isinstance(raw_issues, list) else []
+    groups: dict[Any, list[Any]] = {}
     for row in rows:
         if row.get("blank") or row.get("reserved"):
             continue

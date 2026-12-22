@@ -1,5 +1,6 @@
 """Read single-line CAD stroke lettering in INV…的S…串接入MPPT… notes."""
 
+from typing import Any
 from collections import defaultdict
 from decimal import Decimal
 import re
@@ -62,7 +63,8 @@ def _tokens(paths):
 
 def connection_notes(paths, inverters):
     groups = defaultdict(list)
-    current, pending = None, []
+    current: Any = None
+    pending: list[Any] = []
     for kind, code, box in _tokens(paths):
         if kind == "INV":
             current = code if code in inverters else None

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from typing import Any
 from collections import Counter
 from pathlib import Path
 from uuid import uuid4
 
-from pv_topology.extract.region_extraction import fingerprint
+from pv_topology.contracts.confirmations import confirmation_digest as _digest
 from pv_topology.tools.evidence import _nonoverlay_view_matches
 from pv_topology.workspace.io import read_json, write_json_atomic
 
@@ -20,10 +21,6 @@ BASIS_FIELDS = frozenset({"title", "number", "geometry"})
 
 def record_path(root: str | Path) -> Path:
     return Path(root) / RECORD_NAME
-
-
-def _digest(batches):
-    return fingerprint({"schema_version": SCHEMA_VERSION, "batches": batches})
 
 
 def _text(value, label):
@@ -88,7 +85,7 @@ def validate_document(document, *, expected_ids=None, ledger=None):
     if not isinstance(batches, list):
         raise ValueError("station confirmation batches must be a list")
     seen = set()
-    seen_registrations = set()
+    seen_registrations: set[Any] = set()
     expected = set(expected_ids) if expected_ids is not None else None
     known_units = (
         {row["unit_id"] for row in ledger.get("units") or []}
@@ -170,7 +167,7 @@ def validate_complete(store, root, task_id, expected_ids):
     ledger = _load_units(store, task_id)
     document = _load_document(root)
     validate_document(document, expected_ids=expected_ids, ledger=ledger)
-    decisions = {}
+    decisions: dict[Any, Any] = {}
     for batch in document["batches"]:
         for decision in batch["decisions"]:
             key = decision["registration_id"]

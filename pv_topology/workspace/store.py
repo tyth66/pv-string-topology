@@ -98,7 +98,7 @@ class TaskStore:
         self.root = Path(root).resolve()
         self.runs = Path(runs).resolve() if runs is not None else self.root / "runs"
         runs_path = self.runs
-        self.stations = BoundedCache(
+        self.stations: BoundedCache[str, Any] = BoundedCache(
             max_entries=_STATION_CACHE_ENTRIES,
             max_bytes=_STATION_CACHE_BYTES,
             is_valid=lambda task_id: (runs_path / task_id).is_dir(),
@@ -179,3 +179,10 @@ class TaskStore:
     def invalidate_results(self, task_id: str) -> None:
         invalidate_result_files(self.task_directory(task_id))
         self.stations.pop(task_id, None)
+
+    def cache_station(self, task_id: str, revision: Any, snapshot: Any) -> None:
+        """Cache a compiled station after materializing its lazy lookup indexes."""
+        warm = getattr(snapshot, "warm_indexes", None)
+        if callable(warm):
+            warm()
+        self.stations[task_id] = (revision, snapshot)

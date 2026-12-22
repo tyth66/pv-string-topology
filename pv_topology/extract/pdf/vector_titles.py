@@ -1,5 +1,6 @@
 """Recover bounded title evidence on PDF sheets made of paths rather than text."""
 
+from typing import Any
 from pathlib import Path
 import re
 from unicodedata import normalize
@@ -80,7 +81,7 @@ def _title_cell(paths, page):
 
 def _frame_only(paths, page):
     w, h = page.rect.br
-    edges = set()
+    edges: set[Any] = set()
     for path in paths:
         r = path["rect"] * page.rotation_matrix
         if len(path["items"]) == 1 and path["type"] == "s" and r.width >= 0.9 * w and r.height >= 0.9 * h:

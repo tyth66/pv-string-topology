@@ -1,4 +1,5 @@
 """Reproduce the working station and freeze exactly the evidence accepted for release."""
+from pv_topology.contracts.boundary import boundary_adapter
 
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -7,9 +8,10 @@ from math import isfinite
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from pv_topology import tools
+from pv_topology.contracts.boundary import DELIVERY_BOUNDARY_ERRORS
 from pv_topology.contracts import (
     ISSUE_CANDIDATE_FIELDS, issue_can_defer, validate_unresolved_candidates,
 )
@@ -33,7 +35,9 @@ from .settings import AgentSettings
 from .verified_delivery import VerifiedRegionCache
 
 
-class DeliveryReceipt(BaseModel, extra="forbid"):
+
+class DeliveryReceipt(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     inputs_digest: str
     version: str
     status: Literal["completed", "completed_with_unresolved"]
@@ -67,6 +71,11 @@ _ACCESS_ROW_REF_FIELDS = ("label_source_ref", "mppt_source_ref", "terminal_sourc
                           "count_source_ref", "row_source_ref")
 DELIVERY_RULES_VERSION = 14
 _VERIFIED_REGIONS = VerifiedRegionCache()
+
+
+def clear_verified_regions() -> None:
+    """Drop process-local verified region proofs after a task run completes."""
+    _VERIFIED_REGIONS.clear()
 
 
 def _issue_problem(issue, detail):
@@ -434,7 +443,9 @@ def _check_strings(topology, expected, result, problems, *, reviewed=()):
                          "rows": len(strings)})
 
     table_only = {i.get("string_id") for i in reviewed if i["type"] == "missing_route"}
-    assigned, route_ids, paths = set(), {}, {}
+    assigned: set[Any] = set()
+    route_ids: dict[Any, Any] = {}
+    paths: dict[Any, Any] = {}
     for string in strings:
         sid = string.get("string_id")
         members = string.get("member_ids")
@@ -757,13 +768,13 @@ def _access_row_reference(row, unit_box, fallback=None):
 
 
 def _append_evidence_problems(problems, records, glyph_reviews, row_counts, unmatched_counts):
-    groups = {}
+    groups: dict[Any, list[dict[str, Any]]] = {}
     for record in records:
         groups.setdefault((record["cause"], record.get("region_id") or ""), []).append(record)
     for (cause, _), rows in sorted(groups.items()):
         rows.sort(key=lambda item: (str(item.get("issue_type")), str(item.get("issue_id"))))
         region_id = rows[0].get("region_id")
-        issue_types = {}
+        issue_types: dict[Any, int] = {}
         for row in rows:
             issue_types[row["issue_type"]] = issue_types.get(row["issue_type"], 0) + 1
         if cause == "unmapped_glyphs":
@@ -801,11 +812,14 @@ def _check_unresolved_evidence(plan, verified, problems):
                  if isinstance(item, dict) and item.get("type") == "unresolved"}
     regions = {region["region_id"]: region for region in plan.regions}
     result = verified.get("result") if isinstance(verified.get("result"), dict) else {}
-    glyph_summary = result.get("glyph_review") if isinstance(result.get("glyph_review"), dict) else {}
-    glyph_reviews = glyph_summary.get("regions") if isinstance(glyph_summary.get("regions"), dict) else {}
+    raw_glyph_summary = result.get("glyph_review")
+    glyph_summary: dict[str, Any] = raw_glyph_summary if isinstance(raw_glyph_summary, dict) else {}
+    raw_glyph_reviews = glyph_summary.get("regions")
+    glyph_reviews: dict[str, Any] = raw_glyph_reviews if isinstance(raw_glyph_reviews, dict) else {}
     rows = [row for row in (verified.get("manifest") or {}).get("access_rows") or []
             if isinstance(row, dict) and not row.get("reserved") and not row.get("blank")]
-    row_counts, unmatched_counts = {}, {}
+    row_counts: dict[Any, int] = {}
+    unmatched_counts: dict[Any, int] = {}
     for row in rows:
         region_id = row.get("region_id") or (row.get("source_ref") or {}).get("region_id")
         row_counts[region_id] = row_counts.get(region_id, 0) + 1
@@ -824,7 +838,8 @@ def _check_unresolved_evidence(plan, verified, problems):
         if not isinstance(decision, dict):
             continue
         kind = issue.get("type")
-        issue_ref = issue.get("source_ref") if isinstance(issue.get("source_ref"), dict) else {}
+        raw_issue_ref = issue.get("source_ref")
+        issue_ref: dict[str, Any] = raw_issue_ref if isinstance(raw_issue_ref, dict) else {}
         region_id = issue.get("region_id") or issue_ref.get("region_id")
         if kind == "pdf_label_route_match":
             if region_id not in glyph_reviews:
@@ -1013,15 +1028,16 @@ def public_delivery_data(
     return walk(data)
 
 
+@boundary_adapter
 def inspect_delivery(store: tools.TaskStore, task_id: str, expected: int | None, decision: str,
                      provenance: dict, *, use_verified_cache: bool = True) -> Review:
     """Check both extract and commit_candidate without changing their working artifacts."""
     with store.lock(task_id):
         try:
             task = store.read_task(task_id)
-        except Exception as error:
+        except DELIVERY_BOUNDARY_ERRORS as error:
             return Review([{"type": "missing_task", "detail": str(error)[:500]}])
-        problems = []
+        problems: list[dict[str, Any]] = []
         if not isinstance(decision, str) or not decision.strip():
             problems.append({"type": "decision", "detail": "A non-empty selection decision is required."})
         if not isinstance(provenance, dict):
@@ -1041,12 +1057,12 @@ def inspect_delivery(store: tools.TaskStore, task_id: str, expected: int | None,
         try:
             for name, message in source_errors(task).items():
                 problems.append({"type": "source_changed", "source_id": name, "detail": message})
-        except Exception as error:
+        except DELIVERY_BOUNDARY_ERRORS as error:
             problems.append({"type": "source_changed", "source_id": "main", "detail": str(error)[:500]})
 
         try:
             plan = tools.prepare_plan(store, task_id)
-        except Exception as error:
+        except DELIVERY_BOUNDARY_ERRORS as error:
             problems.append({"type": "stale_version", "detail": str(error)[:500]})
             return Review(problems)
         if plan.mode == "manual_pdf":
@@ -1061,7 +1077,7 @@ def inspect_delivery(store: tools.TaskStore, task_id: str, expected: int | None,
         for role in ("result", "topology", "issues", "manifest", "labels", "corrections"):
             try:
                 saved[role] = store.read_artifact(task_id, role)
-            except Exception as error:
+            except DELIVERY_BOUNDARY_ERRORS as error:
                 problems.append({"type": "missing_artifact", "artifact": role, "detail": str(error)[:300]})
         if problems:
             return Review(problems)
@@ -1168,7 +1184,7 @@ def inspect_delivery(store: tools.TaskStore, task_id: str, expected: int | None,
             except OSError as error:
                 problems.append({"type": "source_changed", "source_id": "main", "detail": str(error)[:500]})
                 return Review(problems)
-            except Exception as error:
+            except DELIVERY_BOUNDARY_ERRORS as error:
                 problems.append({"type": "replay_error", "detail": str(error)[:500]})
                 return Review(problems)
             for region_id, dependency in dependencies.items():
@@ -1176,7 +1192,7 @@ def inspect_delivery(store: tools.TaskStore, task_id: str, expected: int | None,
                 if record is not None:
                     reused_records[region_id] = record
 
-        collected_records = {}
+        collected_records: dict[Any, Any] = {}
         try:
             observations = tools.measure_regions(
                 plan,
@@ -1190,7 +1206,7 @@ def inspect_delivery(store: tools.TaskStore, task_id: str, expected: int | None,
             if plan.invalidations:
                 return Review([{"type": "revision_invalidations", "source": "verified_replay",
                                 "count": len(plan.invalidations), "invalidations": plan.invalidations[:10]}])
-        except Exception as error:
+        except DELIVERY_BOUNDARY_ERRORS as error:
             problems.append({"type": "replay_error", "detail": str(error)[:500]})
             return Review(problems)
         for role in ("result", "topology", "issues", "manifest", "labels"):
@@ -1199,7 +1215,7 @@ def inspect_delivery(store: tools.TaskStore, task_id: str, expected: int | None,
         try:
             for name, message in source_errors(plan.task).items():
                 problems.append({"type": "source_changed", "source_id": name, "detail": message})
-        except Exception as error:
+        except DELIVERY_BOUNDARY_ERRORS as error:
             problems.append({"type": "source_changed", "source_id": "main", "detail": str(error)[:500]})
         if problems:
             return Review(problems)
@@ -1324,15 +1340,7 @@ def recover_delivery(
     }
     try:
         if "model_confirmation_record" in delivery.provenance:
-            document = confirmations.load_document(store, task_id)
-            ledger = store.read_artifact(task_id, "units")
-            provenance["model_confirmation"] = confirmations.validate_document(
-                document, ledger, {unit["unit_id"] for unit in ledger["units"]}
-            )
-            provenance["model_relation_confirmation"] = confirmations.validate_relation_coverage(
-                document, store.read_artifact(task_id, "topology")
-            )
-            provenance["model_confirmation_record"] = document
+            provenance.update(confirmations.delivery_evidence(store, task_id))
         review = inspect_delivery(store, task_id, expected, delivery.decision, provenance)
     except (OSError, ValueError, TypeError, KeyError) as exc:
         return None, [{"type": "validation_error", "detail": str(exc)[:1000]}]

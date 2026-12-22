@@ -2,6 +2,7 @@
 
 from collections import Counter
 
+from .confirmations import validate_confirmation_evidence
 from .devices import LEVELS
 from .registration import validate_cross_file_registrations
 from .snapshot import series_edges
@@ -14,6 +15,7 @@ def validate_references(bodies):
     relations = topology["relations"]
     station = topology["station"]
     issues = bodies["issues"]["issues"]
+    validate_confirmation_evidence(topology, evidence, bodies["report"])
     objects = [station, *issues]
     for name in ("booklets", "modules", "strings", "inverters", "mppts", "terminals", "coordinate_frames", "coordinate_transforms",
                  "cross_file_registrations"):
@@ -120,7 +122,7 @@ def validate_references(bodies):
     for field in ("series", "string_connections"):
         require(Counter(r["string_uid"] for r in relations[field]) == Counter(strings), f"Incomplete {field}")
     modules = {m["uid"] for m in topology["modules"]}
-    assigned = set()
+    assigned: set[str] = set()
     checked = unsupported = 0
     verification = bodies["report"].get("reverse_check")
     for series in relations["series"]:

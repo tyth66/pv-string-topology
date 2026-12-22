@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Build PDF string topology from calibrated quadrilaterals, cables and outlined labels."""
+from typing import Any
 
 import argparse
 from contextlib import ExitStack
@@ -47,7 +48,7 @@ def module_outlines(paths, module, bounds):
     tolerance = module["size_tolerance_pt"]
     if not strokes:
         raise ValueError("module.stroke or module.strokes is required")
-    outlines = {}
+    outlines: dict[Any, Any] = {}
     for path in paths:
         if path["type"] != "s" or len(path["items"]) != 1 or path["items"][0][0] not in ("qu", "re"):
             continue
@@ -92,7 +93,7 @@ def crosshatched_outlines(paths, modules, outlines, short_side):
     for module, outline in zip(modules, outlines, strict=True):
         a, b = list(outline.exterior.coords)[:2]
         axis = math.atan2(b[1] - a[1], b[0] - a[0])
-        counts = Counter()
+        counts: Counter[Any] = Counter()
         for i in index.query(outline.buffer(0.01), predicate="covers"):
             a, b = lines[i].coords
             angle = math.degrees(math.atan2(b[1] - a[1], b[0] - a[0]) - axis) % 180
@@ -134,9 +135,9 @@ def native_labels(words, config, group_id, bounds, source_ref):
             "source_ref": {**source_ref, "bbox": list(bbox)},
         }
 
-    labels = []
+    labels: list[Any] = []
     for line in lines.values():
-        best = [None] * (len(line) + 1)
+        best: list[Any] = [None] * (len(line) + 1)
         best[0] = []
         for i, chosen in enumerate(best):
             if chosen is None:
@@ -160,7 +161,7 @@ def region_labels(page, region, bounds, atlas=None, glyph_tolerance=None):
     source_ref = {"page": page["page"], "region_id": region["region_id"], "coordinate_frame": "pdf_display_pt"}
     if style == "manual":
         scope = box(*bounds)
-        labels = []
+        labels: list[Any] = []
         for item in config["labels"]:
             if not scope.intersects(box(*item["bbox"])):
                 continue
@@ -385,7 +386,7 @@ def prepare_region(page, source, region, x_offset, atlas, glyph_tolerance, multi
     if cable["encoding"] == "filled-triangles" and modules and (shared or not routes):
         strips, bands = triangle_width_bands(page, bounds, cable)
         for band in bands:
-            claims = Counter()
+            claims: Counter[Any] = Counter()
             with_components = 0
             examples = []
             for _, seqnos, points, _ in triangle_chains(strips, band, cable["min_span"], cable["join_tolerance"]):
@@ -515,7 +516,8 @@ def read_access_tables(source_path, config, *, tables_only=False):
 
 def prepare(source_path, config, output, *, quiet=False):
     source = source_info(source_path)
-    atlas, regions = [], []
+    atlas: list[Any] = []
+    regions: list[Any] = []
     offset = 0
     configured = pdf_regions(config)
     duplicates = Counter(region["page"] for region in configured)
@@ -766,7 +768,7 @@ def _terminal_members(region, matched):
         elif issue.get("source_ref", {}).get("bbox"):
             axes.append(box(*issue["source_ref"]["bbox"]))
     index = STRtree(axes)
-    tips = defaultdict(lambda: defaultdict(list))
+    tips: Any = defaultdict(lambda: defaultdict(list))
     for mid in unowned:
         cell = Polygon([(x - region["offset_x_pt"], region["page_height_pt"] - y)
                         for x, y in modules[mid]["polygon"]])
@@ -796,8 +798,12 @@ def _terminal_members(region, matched):
 
 
 def build_manifest(prepared, glyph_map):
-    issues, linked, modules, source_regions = [], [], [], []
-    labels, routes = [], []
+    issues: list[Any] = []
+    linked: list[Any] = []
+    modules: list[Any] = []
+    source_regions: list[Any] = []
+    labels: list[Any] = []
+    routes: list[Any] = []
     geometry_verified = True
     for region in prepared["regions"]:
         issues.extend(region["unresolved"])
@@ -872,7 +878,7 @@ def build_manifest(prepared, glyph_map):
             label["inverter_claims"] = reading["inverter_claims"]
         if raw is not None:
             label["label_text"] = raw
-            if sid != reading["parsed_id"]:
+            if reading is not None and sid != reading["parsed_id"]:
                 label["original_string_id"] = reading["parsed_id"]
         if reading is not None and ("plan_count" in reading or "plan_mppt" in reading):
             claimed = reading.get("plan_count")
@@ -902,18 +908,18 @@ def build_manifest(prepared, glyph_map):
                               if key not in ("ordered_module_ids", "ambiguous_crossings")}})
         else:
             match = reading.get("match_evidence") if reading is not None else None
-            evidence = [f"PDF page {page}, cable sequences {seqnos} and ordered interior crossings."]
+            route_evidence = [f"PDF page {page}, cable sequences {seqnos} and ordered interior crossings."]
             if path.get("terminal_module_ids"):
-                evidence.append("Terminal strokes enter the next aligned cells at the measured row spacing "
-                                "and complete the independently matched label count.")
+                route_evidence.append("Terminal strokes enter the next aligned cells at the measured row spacing "
+                                      "and complete the independently matched label count.")
             if match:
                 if match["method"] == "unique_bbox_declared_count":
-                    evidence.append("Only one cable was near the label bounds and matched the printed module count.")
+                    route_evidence.append("Only one cable was near the label bounds and matched the printed module count.")
                 else:
-                    evidence.append("One nearby cable matched the printed string count among disjoint candidate paths.")
+                    route_evidence.append("One nearby cable matched the printed string count among disjoint candidate paths.")
                 label["match_evidence"] = match
             routes.append({"string_id": sid, "status": "inferred" if match else "traced", "direction_basis": "canonical",
-                           "trace_evidence": evidence, **path})
+                           "trace_evidence": route_evidence, **path})
 
     identity = prepared["source"]
     source = {

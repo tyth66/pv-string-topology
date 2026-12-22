@@ -1,6 +1,7 @@
 """Input contract for one station containing one or more drawing booklets."""
-
 from __future__ import annotations
+
+from typing import Any
 
 from collections.abc import Mapping
 from copy import deepcopy
@@ -40,9 +41,9 @@ def validate_station_job(document, *, expected_job_id=None):
     booklets = document.get("booklets")
     if not isinstance(booklets, list) or not booklets:
         raise ValueError("station job needs at least one booklet")
-    ids = set()
-    files = set()
-    normalized = []
+    ids: set[str] = set()
+    files: set[str] = set()
+    normalized: list[dict[str, Any]] = []
     for item in booklets:
         if not isinstance(item, Mapping) or set(item) != BOOKLET_FIELDS:
             raise ValueError("station booklet has an invalid shape")

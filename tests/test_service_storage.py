@@ -1,9 +1,11 @@
 """Integration tests for the service storage against isolated MongoDB and MinIO instances."""
 
 from __future__ import annotations
+from contextlib import suppress
 
 import hashlib
 import json
+import os
 import secrets
 import shutil
 import subprocess
@@ -27,8 +29,8 @@ from pv_service.settings import ServiceSettings
 from pv_service.storage import Storage
 
 
-MONGO_IMAGE = "mongo:8.0"
-MINIO_IMAGE = "harbor.djicorp.com/es310/public/minio:latest"
+MONGO_IMAGE = os.environ.get("PV_TEST_MONGO_IMAGE", "mongo:8.0")
+MINIO_IMAGE = os.environ.get("PV_TEST_MINIO_IMAGE", "minio/minio:latest")
 MAX_BSON_DOCUMENT = 16 * 1024 * 1024
 
 
@@ -84,6 +86,7 @@ def services(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     mongo_client: MongoClient | None = None
     minio_client: Minio | None = None
     try:
+        containers.append(mongo_name)
         started = _docker(
             "run", "--rm", "-d", "--name", mongo_name,
             "--label", "pv-storage-test=1", "--publish", "127.0.0.1::27017",
@@ -93,7 +96,7 @@ def services(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         )
         if started.returncode != 0:
             pytest.skip("Could not start an isolated MongoDB container")
-        containers.append(mongo_name)
+        containers.append(minio_name)
         started = _docker(
             "run", "--rm", "-d", "--name", minio_name,
             "--label", "pv-storage-test=1", "--publish", "127.0.0.1::9000",
@@ -105,7 +108,6 @@ def services(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         )
         if started.returncode != 0:
             pytest.skip("Could not start an isolated MinIO container")
-        containers.append(minio_name)
 
         mongo_port = _published_port(mongo_name, 27017)
         minio_port = _published_port(minio_name, 9000)
@@ -165,22 +167,25 @@ def services(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         }
     finally:
         if minio_client is not None:
-            try:
+            with suppress(Exception):
                 if minio_client.bucket_exists(bucket):
                     for item in minio_client.list_objects(bucket, recursive=True):
                         if item.object_name:
                             minio_client.remove_object(bucket, item.object_name)
                     minio_client.remove_bucket(bucket)
-            except Exception:
-                pass
         if mongo_client is not None:
-            try:
+            with suppress(Exception):
                 mongo_client.drop_database(database_name)
-            except Exception:
-                pass
             mongo_client.close()
-        for container in reversed(containers):
-            _docker("rm", "-f", "-v", container, check=False)
+        pending_removal = list(reversed(containers))
+        for _ in range(2):
+            retry = []
+            for container in pending_removal:
+                try:
+                    _docker("rm", "-f", "-v", container, check=False)
+                except Exception:
+                    retry.append(container)
+            pending_removal = retry
 
 
 def _job_id() -> str:

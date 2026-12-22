@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
-from typing import Any, TypeVar
+from typing import Any, TypeGuard, TypeVar
 
 from .io import read_json
 from .store import _task_lock
@@ -40,7 +40,7 @@ def _sha256(value: Any) -> str:
     return _sha256_text(_ordered_json(value))
 
 
-def _is_sha256(value: Any) -> bool:
+def _is_sha256(value: Any) -> TypeGuard[str]:
     return isinstance(value, str) and bool(_SHA256.fullmatch(value))
 
 
@@ -206,9 +206,8 @@ def _write_json_text_atomic(path: Path, payload: str) -> None:
             stream.write(payload + "\n")
             stream.flush()
         os.replace(temp_path, path)
-    except BaseException:
+    finally:
         temp_path.unlink(missing_ok=True)
-        raise
 
 
 class ArtifactCache:
@@ -387,11 +386,11 @@ class ArtifactCache:
 
         requested: dict[tuple[str, str], dict[str, Any]] = {}
         for selection in selections:
-            for key, entry in _selection_entries(selection, self._task_identity).items():
+            for key, selected_entry in _selection_entries(selection, self._task_identity).items():
                 existing = requested.get(key)
-                if existing is not None and existing != entry:
+                if existing is not None and existing != selected_entry:
                     raise ValueError("Conflicting artifact cache selection entries")
-                requested[key] = entry
+                requested[key] = selected_entry
 
         if not self.task_dir.is_dir():
             return {
@@ -430,11 +429,11 @@ class ArtifactCache:
                                 continue
                             cache_key = payload["cache_key"]
                             cache_files.append((name, path, cache_key))
-                            entry = _entry_from_mapping(
+                            loaded_entry = _entry_from_mapping(
                                 payload, name, task_identity=self._task_identity, expected_key=cache_key
                             )
-                            if entry is not None:
-                                available[(name, cache_key)] = entry
+                            if loaded_entry is not None:
+                                available[(name, cache_key)] = loaded_entry
                         else:
                             legacy_name = item.name[:-5] if item.name.endswith(".json") else None
                             if legacy_name is not None and _NODE_NAME.fullmatch(legacy_name):
@@ -450,19 +449,19 @@ class ArtifactCache:
                     continue
                 visited.add(key)
                 selected = requested[key]
-                entry = available.get(key)
-                if entry is None:
+                current_entry = available.get(key)
+                if current_entry is None:
                     missing.add(key)
                     continue
                 if (
-                    entry["version"] != selected["version"]
-                    or entry["dependencies_sha256"] != selected["dependencies_sha256"]
-                    or entry["result_sha256"] != selected["result_sha256"]
+                    current_entry["version"] != selected["version"]
+                    or current_entry["dependencies_sha256"] != selected["dependencies_sha256"]
+                    or current_entry["result_sha256"] != selected["result_sha256"]
                 ):
                     missing.add(key)
                     continue
-                retained[key] = entry
-                for reference in entry.get("references", []):
+                retained[key] = current_entry
+                for reference in current_entry.get("references", []):
                     reference_key = (reference["name"], reference["cache_key"])
                     existing = requested.get(reference_key)
                     if existing is not None and existing != reference:

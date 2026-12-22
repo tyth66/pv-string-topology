@@ -1,4 +1,5 @@
 """Cross-sheet inverter identity and device-local MPPT observations."""
+from typing import Any
 
 from collections import Counter, defaultdict
 import re
@@ -79,7 +80,7 @@ def native_devices(words):
 
 def system_views(plan, observed):
     """Pair device labels only within a single source. Local S01 labels can repeat per inverter."""
-    views = defaultdict(lambda: defaultdict(list))
+    views: Any = defaultdict(lambda: defaultdict(list))
     for unit in plan.ledger["units"]:
         uid = unit["unit_id"]
         decision = plan.ledger["decisions"].get(uid, {})
@@ -244,7 +245,7 @@ def _symbol_zones(topology, strings, device, verified_labels):
 
 
 def _symbol_assignments(topology, devices, verified_labels, issues):
-    by_region = defaultdict(dict)
+    by_region: Any = defaultdict(dict)
     for device in devices:
         by_region[device["source_refs"][0]["region_id"]][device["inverter_id"]] = device
     links = {row["string_uid"]: row for row in topology["connection_observations"]}
@@ -276,7 +277,7 @@ def _symbol_assignments(topology, devices, verified_labels, issues):
                 if unresolved:
                     yield uid, dict(row, inverter_candidates=choices)
                 continue
-            refs = device["source_refs"]
+            refs = device["source_refs"] if isinstance(device, dict) else []
             if row["inverter_status"] == "confirmed" and row["inverter_id"] != code:
                 issues.append(dict(type="original_access_conflict", field="inverter_id",
                                    string_id=s["string_id"], source_ref=s["source_ref"],
@@ -448,7 +449,8 @@ def apply_system_links(plan, topology, manifest, markers, verified_labels, issue
             if row["inverter_basis"] != "inverter_unresolved" or row["inverter_id"] is not None:
                 continue
             # A cable colour can veto an outlier. It never identifies a device on its own.
-            count = counts[colours.get(sid)]
+            colour = colours.get(sid)
+            count = counts[colour] if colour is not None else 0
             if s["membership_reverse_status"] == "supported" and count >= 2 and count * 2 > len(members):
                 updates[key] = dict(row, inverter_id=code, inverter_status="confirmed",
                                     inverter_basis="cross_page_inverter_legend", inverter_source_ref=locations[0])

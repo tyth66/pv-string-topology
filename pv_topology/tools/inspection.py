@@ -1,6 +1,8 @@
 """Read neutral drawing primitives and measured parameter choices before classification."""
 
+from typing import Any
 from collections import Counter, defaultdict
+from copy import deepcopy
 import json
 from pathlib import Path
 
@@ -10,7 +12,9 @@ from pv_topology.extract.access.pdf_tables import (
     RASTER_ACCESS_FRACTION, native_access_search, raster_region_fraction,
 )
 from pv_topology.extract.region_extraction import source_ref
-from pv_topology.extract.sources import CAD_TYPES, cad_entity, load_dxf_document, load_pdf_page
+from pv_topology.extract.sources import (
+    CAD_TYPES, _load_pdf_page_readonly, cad_entity, load_dxf_document,
+)
 from pv_topology.workflow.issues import json_size
 from pv_topology.workflow.units import _bounds, _plan_region
 from pv_topology.workspace import TaskStore
@@ -22,7 +26,7 @@ def record_page(records, offset=0, limit=50, fragment=0):
     """Bound tool replies by row count and bytes, including a lossless large-record fallback."""
     if any(type(value) is not int or value < 0 for value in (offset, limit, fragment)) or not 1 <= limit <= 200:
         raise ValueError("Use nonnegative offset and fragment, and limit in 1..200.")
-    page = []
+    page: list[Any] = []
     size = 0
     for index, record in enumerate(records):
         if index < offset:
@@ -96,9 +100,10 @@ def query_primitives(store: TaskStore, task_id: str, unit_id: str, kind: str, bo
         if unit["kind"] == "page":
             if layers:
                 raise ValueError("Layer filters apply to CAD layouts.")
-            page = load_pdf_page(drawing, ref["page"])
+            page = _load_pdf_page_readonly(drawing, ref["page"])
             items = page["words" if kind == "text" else "paths"]
-            records = (item for item in items if not bounds or _intersects(item["bbox_pt"], bounds))
+            records = (deepcopy(item) for item in items
+                       if not bounds or _intersects(item["bbox_pt"], bounds))
         else:
             records = _entities(drawing, ref["layout"], kind, bounds, layers)
         return {"source_ref": ref, "kind": kind, **record_page(records, offset, limit, fragment)}
@@ -186,7 +191,7 @@ def _access_duplicates(rows):
 
 def _pdf_access_calibration(unit, drawing, unit_id, bounds, offset, limit, fragment):
     number = unit["source_ref"]["page"]
-    page = load_pdf_page(drawing, number, detailed=True)
+    page = _load_pdf_page_readonly(drawing, number, detailed=True)
     effective = list(bounds) if bounds is not None else list(page["display_bbox_pt"])
     source_id = unit["source_ref"].get("source_id", "main")
     reference = source_ref({"source_id": source_id, "unit_id": unit_id, "page": number, "bounds": effective})
@@ -329,7 +334,7 @@ def cad_frame_candidates(unit: dict) -> list[dict]:
         return []
     peak = max(frame["component_like"] for frame in frames)
     eligible = [frame for frame in frames if frame["component_like"] >= max(20, peak * 0.5)]
-    kept = []
+    kept: list[Any] = []
     for frame in eligible:
         if any(bbox_iou(frame["bbox"], other["bbox"]) >= 0.95 for other in kept):
             continue

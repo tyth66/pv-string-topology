@@ -122,6 +122,13 @@ def load_dxf_document(path):
     return _dxf_document_cached(str(path.resolve()), _file_identity(stat))
 
 
+def clear_source_caches():
+    """Drop drawing-derived caches when a task no longer uses the source files."""
+    _source_info_cached.cache_clear()
+    _pdf_page_cached.cache_clear()
+    _dxf_document_cached.cache_clear()
+
+
 def inspect_pdf(path, page_number):
     import pymupdf
 

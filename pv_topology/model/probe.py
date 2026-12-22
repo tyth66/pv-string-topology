@@ -1,6 +1,7 @@
 """Send a tiny image to the configured vision API and print its JSON response."""
 
 from __future__ import annotations
+from pv_topology.contracts.boundary import boundary_adapter
 
 import argparse
 from base64 import b64encode
@@ -40,6 +41,7 @@ def probe(client: Any) -> dict:
     return result
 
 
+@boundary_adapter
 def main(argv: list[str] | None = None) -> int:
     from pv_agent.model import build_model
     from pv_agent.settings import AgentSettings

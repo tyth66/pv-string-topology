@@ -713,6 +713,7 @@ def apply_geometry(manifests, changes):
     resolved = {}
     skipped = {}
     module_backups = []
+    completed = False
     try:
         for index, change in enumerate(changes):
             if change["type"] != "route":
@@ -732,9 +733,10 @@ def apply_geometry(manifests, changes):
             conflict = _route_geometry_conflict(manifest, route, change)
             if conflict:
                 raise ValueError(conflict)
-    except Exception:
-        _restore_module_updates(module_backups)
-        raise
+        completed = True
+    finally:
+        if not completed:
+            _restore_module_updates(module_backups)
     problems = []
     for index, change in enumerate(changes):
         if index in skipped:

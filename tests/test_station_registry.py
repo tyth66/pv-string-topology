@@ -648,3 +648,26 @@ def test_entity_validation_normalizes_large_id_sets_once():
     validate_station_entity_registry(registry, booklet_ids=booklets, evidence_ids=evidence)
     assert booklets.iterations == 1
     assert evidence.iterations == 1
+
+
+@pytest.mark.parametrize("order", ["ABC", "CBA"])
+@pytest.mark.parametrize("negative", ["all", "string"])
+def test_negative_identity_blocks_transitive_merge_and_double_membership(order, negative):
+    from pv_topology.contracts.bundle import build_bundle, read_bundle
+
+    books = [(key, _mergeable_snapshot(key)) for key in order]
+    pending = merge_station_snapshots("job-1", "site", books)
+    registrations = _confirmed_registrations(pending)
+    strings = {row["object_uid"] for row in pending.topology["entity_candidate_graph"]["nodes"]
+               if row["entity_kind"] == "string"}
+    for reg in registrations:
+        if {reg[side]["booklet_id"] for side in ("left", "right")} == {"A", "C"}:
+            if negative == "all" or reg["left"]["object_uid"] in strings:
+                reg.update(judgment="not_matched", reason="原图明确为不同对象")
+    merged = merge_station_snapshots("job-1", "site", books, registrations=registrations)
+    checked = read_bundle(build_bundle("job-1", merged, "2026-12-22"))
+    assert len(checked.topology["strings"]) == len(checked.topology["modules"]) == 3
+    assert checked.report["validation"]["cross_file_registration_complete"] is False
+    assert any(row["field"] == "identity_match" for row in checked.issues["issues"])
+    assert all(row["judgment"] != "matched" for row in checked.topology["cross_file_registrations"])
+    assert all(row["status"] == "confirmed" for row in registrations)

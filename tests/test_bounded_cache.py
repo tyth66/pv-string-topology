@@ -63,6 +63,22 @@ def test_bounded_cache_limits_entries_bytes_and_prunes_invalid_keys():
     assert cache.current_bytes == 2
 
 
+def test_station_cache_accounts_for_lazy_indexes_before_insert(tmp_path):
+    task_id = "a" * 32
+    (tmp_path / "runs" / task_id).mkdir(parents=True)
+    store = TaskStore(tmp_path)
+    snapshot = _station_snapshot(task_id, "payload" * 100)
+    before = estimate_memory(((), snapshot))
+
+    store.cache_station(task_id, (), snapshot)
+
+    after = estimate_memory(((), snapshot))
+    assert after > before
+    assert store.stations.current_bytes == after
+    assert snapshot._index["strings"] == {}
+    assert snapshot._issues_by_ref == {}
+
+
 def test_task_store_station_cache_evicts_by_memory_and_rebuilds(tmp_path, monkeypatch):
     payload = "x" * 100_000
     budget = estimate_memory(((), _station_snapshot("a" * 32, payload))) + 4096

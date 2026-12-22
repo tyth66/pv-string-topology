@@ -26,6 +26,8 @@ jobs:
             extra: mcp
           - python-version: "3.13"
             extra: service
+          - python-version: "3.14"
+            extra: service
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -45,6 +47,71 @@ jobs:
       - name: Run tests
         run: .venv/bin/python -B -m pytest -q
 
+  integration:
+    name: service integration (Python 3.13)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: pv
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Install service dependencies
+        run: uv sync --extra service --frozen --no-install-project --python 3.13
+      - name: Pull isolated service images
+        run: |
+          for image in alpine:3.19 mongo:8.0 redis:7-alpine; do
+            pulled=0
+            for attempt in 1 2 3; do
+              if docker pull "$image"; then pulled=1; break; fi
+              sleep 5
+            done
+            if [ "$pulled" -ne 1 ]; then echo "failed to pull $image" >&2; exit 1; fi
+          done
+      - name: Build MinIO image from source
+        run: ./verification/minio/build.sh
+      - name: Run real-service integration tests
+        env:
+          PV_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+          PV_TEST_MYSQL_URL: mysql+pymysql://root:root@127.0.0.1:3306/pv?charset=utf8mb4
+          PV_REAL_BACKEND_EVIDENCE: real-backend-evidence.json
+        run: .venv/bin/python -B -m pytest -q tests/test_real_storage_faults.py tests/test_service_storage.py tests/test_service_integration.py tests/test_service_api.py tests/test_service_worker.py tests/test_contract_v2.py tests/test_service_evaluation.py
+      - name: Generate service lifecycle evidence
+        run: .venv/bin/python -B -m pv_service.lab suite --output-dir evidence
+      - uses: actions/upload-artifact@v4
+        with:
+          name: service-lifecycle-evidence
+          path: |
+            evidence/*.json
+            real-backend-evidence.json
+          if-no-files-found: error
+
   lint:
     name: ruff
     runs-on: ubuntu-latest
@@ -61,6 +128,18 @@ jobs:
       - name: Check lockfile
         run: uv lock --check
       - name: Sync environment
-        run: uv sync --extra mcp --frozen --no-install-project --python 3.13
+        run: uv sync --extra service --frozen --no-install-project --python 3.13
       - name: Lint
         run: uv run --no-sync --python 3.13 ruff check pv_topology pv_agent pv_service tests
+      - name: Type check
+        run: .venv/bin/python -m mypy
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Model-check job lifecycle
+        env:
+          TLA2TOOLS_JAR: /tmp/tla2tools.jar
+        run: |
+          curl -fL https://github.com/tlaplus/tlaplus/releases/download/v1.7.1/tla2tools.jar -o "$TLA2TOOLS_JAR"
+          ./verification/check-tla.sh

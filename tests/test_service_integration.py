@@ -1,8 +1,10 @@
 """Cross-layer service tests from FastAPI through Celery to the real agent runtime."""
 
 from __future__ import annotations
+from contextlib import suppress
 
 import json
+import os
 import secrets
 import shutil
 import subprocess
@@ -47,12 +49,15 @@ from pv_service.settings import ServiceSettings
 from pv_service.storage import Storage
 
 
-MONGO_IMAGE = "mongo:8.0"
-REDIS_IMAGE = "redis:7-alpine"
-MINIO_IMAGE_CANDIDATES = (
-    "harbor.djicorp.com/es310/public/minio:latest",
-    "minio/minio:latest",
-)
+MONGO_IMAGE = os.environ.get("PV_TEST_MONGO_IMAGE", "mongo:8.0")
+REDIS_IMAGE = os.environ.get("PV_TEST_REDIS_IMAGE", "redis:7-alpine")
+MINIO_IMAGE_CANDIDATES = tuple(dict.fromkeys(
+    image for image in (
+        os.environ.get("PV_TEST_MINIO_IMAGE"),
+        "minio/minio:latest",
+        "harbor.djicorp.com/es310/public/minio:latest",
+    ) if image
+))
 
 
 def _docker(*arguments: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -126,11 +131,12 @@ def isolated_services(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any
                 REDIS_IMAGE, "redis-server", "--appendonly", "no",
             ), REDIS_IMAGE),
         ):
+            containers.append(arguments[4])
             started = _docker(*arguments, check=False)
             if started.returncode != 0:
                 pytest.skip(f"Could not start isolated {label} container")
-            containers.append(arguments[4])
 
+        containers.append(minio_name)
         started = _docker(
             "run", "--rm", "-d", "--name", minio_name,
             "--label", "pv-service-integration=1", "--publish", "127.0.0.1::9000",
@@ -142,7 +148,6 @@ def isolated_services(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any
         )
         if started.returncode != 0:
             pytest.skip("Could not start an isolated MinIO container")
-        containers.append(minio_name)
 
         mongo_port = _published_port(mongo_name, 27017)
         redis_port = _published_port(redis_name, 6379)
@@ -201,27 +206,28 @@ def isolated_services(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any
         }
     finally:
         if redis_client is not None:
-            try:
+            with suppress(Exception):
                 redis_client.close()
-            except Exception:
-                pass
         if minio_client is not None:
-            try:
+            with suppress(Exception):
                 if minio_client.bucket_exists(bucket):
                     for item in minio_client.list_objects(bucket, recursive=True):
                         if item.object_name:
                             minio_client.remove_object(bucket, item.object_name)
                     minio_client.remove_bucket(bucket)
-            except Exception:
-                pass
         if mongo_client is not None:
-            try:
+            with suppress(Exception):
                 mongo_client.drop_database(database_name)
-            except Exception:
-                pass
             mongo_client.close()
-        for container in reversed(containers):
-            _docker("rm", "-f", "-v", container, check=False)
+        pending_removal = list(reversed(containers))
+        for _ in range(2):
+            retry = []
+            for container in pending_removal:
+                try:
+                    _docker("rm", "-f", "-v", container, check=False)
+                except Exception:
+                    retry.append(container)
+            pending_removal = retry
 
 
 def _tool_call(name: str, args: dict[str, Any], index: int) -> AIMessage:
@@ -278,8 +284,69 @@ def _booklet_responses() -> list[AIMessage]:
             },
         }}, 3),
         _tool_call("extract", {}, 4),
-        _tool_call("request_delivery", {"decision": "validated synthetic booklet"}, 5),
+        _tool_call("read_artifact", {"role": "topology"}, 5),
     ]
+
+
+def _confirmation_tool_call(messages: list[Any], index: int) -> AIMessage:
+    payloads = _message_payloads(messages)
+    topology = next(
+        (payload for payload in reversed(payloads)
+         if isinstance(payload.get("relations"), dict)),
+        None,
+    )
+    if topology is None:
+        raise AssertionError("topology artifact was not visible to the scripted model")
+    refs: dict[str, dict[str, Any]] = {}
+    for payload in payloads:
+        unit_id = payload.get("unit_id")
+        reference = payload.get("source_ref")
+        if isinstance(unit_id, str) and isinstance(reference, dict):
+            if reference.get("coordinate_frame"):
+                refs.setdefault(unit_id, reference)
+    expected_units = set(refs)
+    if not expected_units:
+        raise AssertionError("missing original view refs for confirmation")
+    relations = topology.get("relations") or {}
+    decisions: list[dict[str, Any]] = []
+
+    def add_decision(row: dict[str, Any], field: str) -> None:
+        assessment = row.get(field) if isinstance(row.get(field), dict) else {}
+        actual = assessment.get("status")
+        if actual == "unresolved":
+            status, evidence_class = "unresolved", "unresolved"
+        elif actual == "inferred":
+            status, evidence_class = "inferred", "inferred"
+        else:
+            status, evidence_class = "confirmed", "direct"
+        decisions.append({
+            "target_object": row["uid"], "field": field, "status": status,
+            "evidence_class": evidence_class,
+            "reason": "scripted integration observation matching compiled relation status",
+        })
+
+    for row in relations.get("series") or []:
+        for field in ("membership", "order"):
+            add_decision(row, field)
+    for row in relations.get("string_connections") or []:
+        for field in ("inverter", "mppt", "terminal"):
+            add_decision(row, field)
+    for name in ("terminal_mppts", "mppt_inverters"):
+        for row in relations.get(name) or []:
+            add_decision(row, "target")
+    region_ids = sorted({
+        item.get("region_id")
+        for string in topology.get("strings") or []
+        for item in string.get("source_refs") or []
+        if isinstance(item, dict) and isinstance(item.get("region_id"), str)
+    })
+    return _tool_call("confirm_booklet", {
+        "unit_ids": sorted(expected_units),
+        "region_ids": region_ids,
+        "source_refs": [refs[unit_id] for unit_id in sorted(expected_units)],
+        "observation": "整页原图确认可见组件、串联路径与接入表对应关系。",
+        "decisions": decisions,
+    }, index)
 
 
 class ScriptedBookletModel(BaseChatModel):
@@ -302,9 +369,14 @@ class ScriptedBookletModel(BaseChatModel):
         run_manager: Any = None,
         **kwargs: Any,
     ) -> ChatResult:
-        if self.index >= len(self.responses):
+        if self.index < len(self.responses):
+            message = self.responses[self.index]
+        elif self.index == len(self.responses):
+            message = _confirmation_tool_call(messages, 6)
+        elif self.index == len(self.responses) + 1:
+            message = _tool_call("request_delivery", {"decision": "validated synthetic booklet"}, 7)
+        else:
             raise AssertionError("Scripted model received an unexpected extra model call")
-        message = self.responses[self.index]
         self.index += 1
         return ChatResult(generations=[ChatGeneration(message=message)])
 
@@ -373,7 +445,11 @@ class DeferUnresolvedBookletModel(BaseChatModel):
             ]
             message = _tool_call("extract", {"extraction_config": {"corrections": corrections}}, 5)
         elif stage == 5:
-            message = _tool_call("request_delivery", {"decision": "checked the three unresolved fields"}, 6)
+            message = _tool_call("read_artifact", {"role": "topology"}, 6)
+        elif stage == 6:
+            message = _confirmation_tool_call(messages, 7)
+        elif stage == 7:
+            message = _tool_call("request_delivery", {"decision": "checked the three unresolved fields"}, 8)
         else:
             raise AssertionError("DeferUnresolvedBookletModel received an unexpected extra model call")
         return ChatResult(generations=[ChatGeneration(message=message)])

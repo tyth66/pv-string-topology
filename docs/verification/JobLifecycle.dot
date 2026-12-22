@@ -1,0 +1,78 @@
+strict digraph DiskGraph {
+nodesep=0.35;
+subgraph cluster_graph {
+color="white";
+1874151908969638370 [label="/\\ objects = FALSE\n/\\ cleanupPending = FALSE\n/\\ inputs = FALSE\n/\\ status = \"new\"\n/\\ attempt = FALSE",style = filled]
+1874151908969638370 -> 8737302552873294774 [label="Create",color="black",fontcolor="black"];
+8737302552873294774 [label="/\\ objects = TRUE\n/\\ cleanupPending = FALSE\n/\\ inputs = TRUE\n/\\ status = \"queued\"\n/\\ attempt = FALSE"];
+8737302552873294774 -> 6652495608222743450 [label="Claim",color="black",fontcolor="black"];
+6652495608222743450 [label="/\\ objects = TRUE\n/\\ cleanupPending = FALSE\n/\\ inputs = TRUE\n/\\ status = \"running\"\n/\\ attempt = TRUE"];
+8737302552873294774 -> -7031100852899605885 [label="AbortEnqueue",color="black",fontcolor="black"];
+-7031100852899605885 [label="/\\ objects = TRUE\n/\\ cleanupPending = TRUE\n/\\ inputs = TRUE\n/\\ status = \"failed\"\n/\\ attempt = FALSE"];
+8737302552873294774 -> -7031100852899605885 [label="AbortUnclaimed",color="black",fontcolor="black"];
+-7031100852899605885 -> -7527067317207084440 [label="PartialDelete",color="black",fontcolor="black"];
+-7527067317207084440 [label="/\\ objects = FALSE\n/\\ cleanupPending = TRUE\n/\\ inputs = TRUE\n/\\ status = \"failed\"\n/\\ attempt = FALSE"];
+6652495608222743450 -> -8960394927552676067 [label="Finish",color="black",fontcolor="black"];
+-8960394927552676067 [label="/\\ objects = TRUE\n/\\ cleanupPending = TRUE\n/\\ inputs = TRUE\n/\\ status = \"completed\"\n/\\ attempt = TRUE"];
+-7527067317207084440 -> -2317646175807034429 [label="SweepClean",color="black",fontcolor="black"];
+6652495608222743450 -> 7393695005413137452 [label="Finish",color="black",fontcolor="black"];
+7393695005413137452 [label="/\\ objects = TRUE\n/\\ cleanupPending = TRUE\n/\\ inputs = TRUE\n/\\ status = \"incomplete\"\n/\\ attempt = TRUE"];
+-7031100852899605885 -> -2317646175807034429 [label="SweepClean",color="black",fontcolor="black"];
+-2317646175807034429 [label="/\\ objects = FALSE\n/\\ cleanupPending = FALSE\n/\\ inputs = FALSE\n/\\ status = \"failed\"\n/\\ attempt = FALSE"];
+8737302552873294774 -> 8401941867790837653 [label="CancelUnclaimed",color="black",fontcolor="black"];
+8401941867790837653 [label="/\\ objects = TRUE\n/\\ cleanupPending = TRUE\n/\\ inputs = TRUE\n/\\ status = \"cancelled\"\n/\\ attempt = FALSE"];
+-7031100852899605885 -> -7031100852899605885 [label="SweepRetry",color="black",fontcolor="black"];
+6652495608222743450 -> 2036586257120985799 [label="Finish",color="black",fontcolor="black"];
+2036586257120985799 [label="/\\ objects = TRUE\n/\\ cleanupPending = TRUE\n/\\ inputs = TRUE\n/\\ status = \"failed\"\n/\\ attempt = TRUE"];
+7393695005413137452 -> -4052884486163066458 [label="PartialDelete",color="black",fontcolor="black"];
+-4052884486163066458 [label="/\\ objects = FALSE\n/\\ cleanupPending = TRUE\n/\\ inputs = TRUE\n/\\ status = \"incomplete\"\n/\\ attempt = TRUE"];
+-7527067317207084440 -> -7527067317207084440 [label="SweepRetry",color="black",fontcolor="black"];
+7393695005413137452 -> -8549533364333452672 [label="SweepClean",color="black",fontcolor="black"];
+-8549533364333452672 [label="/\\ objects = FALSE\n/\\ cleanupPending = FALSE\n/\\ inputs = FALSE\n/\\ status = \"incomplete\"\n/\\ attempt = TRUE"];
+6652495608222743450 -> -669247495733430319 [label="Finish",color="black",fontcolor="black"];
+-669247495733430319 [label="/\\ objects = TRUE\n/\\ cleanupPending = TRUE\n/\\ inputs = TRUE\n/\\ status = \"cancelled\"\n/\\ attempt = TRUE"];
+-8960394927552676067 -> 2793517812067067250 [label="PartialDelete",color="black",fontcolor="black"];
+2793517812067067250 [label="/\\ objects = FALSE\n/\\ cleanupPending = TRUE\n/\\ inputs = TRUE\n/\\ status = \"completed\"\n/\\ attempt = TRUE"];
+6652495608222743450 -> 8401941867790837653 [label="CancelClaimed",color="black",fontcolor="black"];
+-8960394927552676067 -> -6130881780963740980 [label="SweepClean",color="black",fontcolor="black"];
+-6130881780963740980 [label="/\\ objects = FALSE\n/\\ cleanupPending = FALSE\n/\\ inputs = FALSE\n/\\ status = \"completed\"\n/\\ attempt = TRUE"];
+7393695005413137452 -> 7393695005413137452 [label="SweepRetry",color="black",fontcolor="black"];
+-2317646175807034429 -> -2317646175807034429 [label="Done",color="black",fontcolor="black"];
+-8960394927552676067 -> -8960394927552676067 [label="SweepRetry",color="black",fontcolor="black"];
+8401941867790837653 -> -3315941859227927046 [label="PartialDelete",color="black",fontcolor="black"];
+-3315941859227927046 [label="/\\ objects = FALSE\n/\\ cleanupPending = TRUE\n/\\ inputs = TRUE\n/\\ status = \"cancelled\"\n/\\ attempt = FALSE"];
+-4052884486163066458 -> -8549533364333452672 [label="SweepClean",color="black",fontcolor="black"];
+8401941867790837653 -> 6761383345731988036 [label="SweepClean",color="black",fontcolor="black"];
+6761383345731988036 [label="/\\ objects = FALSE\n/\\ cleanupPending = FALSE\n/\\ inputs = FALSE\n/\\ status = \"cancelled\"\n/\\ attempt = FALSE"];
+2036586257120985799 -> 1559819183555985964 [label="PartialDelete",color="black",fontcolor="black"];
+1559819183555985964 [label="/\\ objects = FALSE\n/\\ cleanupPending = TRUE\n/\\ inputs = TRUE\n/\\ status = \"failed\"\n/\\ attempt = TRUE"];
+8401941867790837653 -> 8401941867790837653 [label="SweepRetry",color="black",fontcolor="black"];
+-4052884486163066458 -> -4052884486163066458 [label="SweepRetry",color="black",fontcolor="black"];
+-8549533364333452672 -> -8549533364333452672 [label="Done",color="black",fontcolor="black"];
+-669247495733430319 -> 6040597162130435518 [label="PartialDelete",color="black",fontcolor="black"];
+6040597162130435518 [label="/\\ objects = FALSE\n/\\ cleanupPending = TRUE\n/\\ inputs = TRUE\n/\\ status = \"cancelled\"\n/\\ attempt = TRUE"];
+2036586257120985799 -> 6771718920230419335 [label="SweepClean",color="black",fontcolor="black"];
+6771718920230419335 [label="/\\ objects = FALSE\n/\\ cleanupPending = FALSE\n/\\ inputs = FALSE\n/\\ status = \"failed\"\n/\\ attempt = TRUE"];
+-669247495733430319 -> -2307345785382864384 [label="SweepClean",color="black",fontcolor="black"];
+-2307345785382864384 [label="/\\ objects = FALSE\n/\\ cleanupPending = FALSE\n/\\ inputs = FALSE\n/\\ status = \"cancelled\"\n/\\ attempt = TRUE"];
+-6130881780963740980 -> -6130881780963740980 [label="Done",color="black",fontcolor="black"];
+2793517812067067250 -> -6130881780963740980 [label="SweepClean",color="black",fontcolor="black"];
+-3315941859227927046 -> 6761383345731988036 [label="SweepClean",color="black",fontcolor="black"];
+-669247495733430319 -> -669247495733430319 [label="SweepRetry",color="black",fontcolor="black"];
+2036586257120985799 -> 2036586257120985799 [label="SweepRetry",color="black",fontcolor="black"];
+-3315941859227927046 -> -3315941859227927046 [label="SweepRetry",color="black",fontcolor="black"];
+2793517812067067250 -> 2793517812067067250 [label="SweepRetry",color="black",fontcolor="black"];
+1559819183555985964 -> 6771718920230419335 [label="SweepClean",color="black",fontcolor="black"];
+6761383345731988036 -> 6761383345731988036 [label="Done",color="black",fontcolor="black"];
+1559819183555985964 -> 1559819183555985964 [label="SweepRetry",color="black",fontcolor="black"];
+6771718920230419335 -> 6771718920230419335 [label="Done",color="black",fontcolor="black"];
+6040597162130435518 -> -2307345785382864384 [label="SweepClean",color="black",fontcolor="black"];
+-2307345785382864384 -> -2307345785382864384 [label="Done",color="black",fontcolor="black"];
+6040597162130435518 -> 6040597162130435518 [label="SweepRetry",color="black",fontcolor="black"];
+{rank = same; 1874151908969638370;}
+{rank = same; 8737302552873294774;}
+{rank = same; -7031100852899605885;8401941867790837653;6652495608222743450;}
+{rank = same; -8960394927552676067;7393695005413137452;-669247495733430319;-2317646175807034429;-3315941859227927046;6761383345731988036;-7527067317207084440;2036586257120985799;}
+{rank = same; -4052884486163066458;1559819183555985964;6040597162130435518;-2307345785382864384;6771718920230419335;-8549533364333452672;-6130881780963740980;2793517812067067250;}
+}
+}

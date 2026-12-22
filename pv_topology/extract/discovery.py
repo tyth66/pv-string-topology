@@ -1,4 +1,5 @@
 """Collect source evidence for selecting drawing views and calibrating extractors."""
+from typing import Any
 
 from collections import Counter, defaultdict
 import hashlib
@@ -148,9 +149,13 @@ def pdf_candidates(source, out, semantics=None):
                 crop = (rect + (-pad, -pad, pad, pad)) & page.rect
                 if 0 < crop.get_area() < page.rect.get_area() / 2:
                     heading_bounds = list(pymupdf.Rect(crop.irect) & page.rect)
-            signatures, examples, fills, fill_examples = Counter(), {}, Counter(), {}
-            stroke_counts = Counter()
-            bbox_sides, strip_widths = defaultdict(list), defaultdict(list)
+            signatures: Counter[Any] = Counter()
+            examples: dict[Any, Any] = {}
+            fills: Counter[Any] = Counter()
+            fill_examples: dict[Any, Any] = {}
+            stroke_counts: Counter[Any] = Counter()
+            bbox_sides: Any = defaultdict(list)
+            strip_widths: Any = defaultdict(list)
             strokes = multisegment = 0
             min_span = max(8, min(page.rect.width, page.rect.height) * .018)
             paths = page.get_drawings()
@@ -164,7 +169,7 @@ def pdf_candidates(source, out, semantics=None):
                             dimensions = (round(dist(quad.ul, quad.ur), 1), round(dist(quad.ul, quad.ll), 1))
                         else:
                             dimensions = (round(rect.width, 1), round(rect.height, 1))
-                        key = dimensions, path.get("color")
+                        key: Any = dimensions, path.get("color")
                         signatures[key] += 1
                         examples.setdefault(key, {"seqno": path["seqno"], "bbox_pt": list(rect)})
                     elif any(item[0] == "l" for item in items):
@@ -294,7 +299,7 @@ def cad_access_tables(layout, text_candidates, grid, header_boxes, *, semantics=
     from pv_topology.extract.access.dxf_tables import extract_tables, region_options
 
     semantics = resolve_profile(semantics)
-    role_layers = {role: Counter() for role in ("access_header", "mppt", "count")}
+    role_layers: dict[str, Counter[Any]] = {role: Counter() for role in ("access_header", "mppt", "count")}
     for (role, layer), entry in text_candidates.items():
         if role in role_layers:
             role_layers[role][layer] += entry.get("count", 0)
@@ -312,7 +317,9 @@ def cad_access_tables(layout, text_candidates, grid, header_boxes, *, semantics=
             "count_layers": dict(role_layers["count"]),
         },
     }
-    candidates, errors, row_labels = {}, [], set()
+    candidates: dict[Any, Any] = {}
+    errors: list[Any] = []
+    row_labels: set[Any] = set()
     for table_layer in table_layers:
         try:
             _, _, tolerance, _ = region_options({"access": {
@@ -323,7 +330,7 @@ def cad_access_tables(layout, text_candidates, grid, header_boxes, *, semantics=
                 tables, _ = extract_tables(layout, table_layer, set(text_layers), tolerance)
             else:
                 tables, _ = extract_tables(layout, table_layer, set(text_layers), tolerance, semantics=semantics)
-        except Exception as error:
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
             # One malformed table layer must not suppress the rest of discover.
             errors.append(f"{table_layer}: {type(error).__name__}: {error}")
             continue
@@ -349,7 +356,8 @@ def cad_access_tables(layout, text_candidates, grid, header_boxes, *, semantics=
 
 
 def cad_rectangles(layout):
-    rectangles, modules = [], Counter()
+    rectangles: list[Any] = []
+    modules: Counter[Any] = Counter()
     for entity in layout:
         if entity.dxftype() != "LWPOLYLINE":
             continue
@@ -371,7 +379,7 @@ def _cad_wiring_frames(frames, rectangles, template, occurrences, titles, wiring
         return [text for text, hits in occurrences.items() for hit in hits if inside(hit["anchor_xy"], bounds)]
 
     layer, _, long = template
-    selected = []
+    selected: list[Any] = []
     # Assess the titled sheet before inner roof borders that enclose the same array.
     for frame in sorted(frames, key=lambda f: -f["size"][0] * f["size"][1]):
         bounds = frame["bbox"]
@@ -482,17 +490,20 @@ def cad_candidates(drawing, pattern=None, semantics=None):
     doc, audit = load_dxf_document(drawing)
     layouts = []
     for layout in doc.layouts:
-        text_candidates = {}
-        modules, wires, blocks, grid = Counter(), Counter(), Counter(), Counter()
+        text_candidates: dict[Any, Any] = {}
+        modules: Counter[Any] = Counter()
+        wires: Counter[Any] = Counter()
+        blocks: Counter[Any] = Counter()
+        grid: Counter[Any] = Counter()
         rectangles = []
         wire_centers = []
         titles = []
-        block_samples = defaultdict(list)
-        occurrences = defaultdict(list)
+        block_samples: Any = defaultdict(list)
+        occurrences: Any = defaultdict(list)
         generic_codes = set()
         access_header_boxes = {}
         system_tokens = 0
-        signature = []
+        signature: list[Any] = []
         for entity in layout:
             kind, layer, handle = entity.dxftype(), entity.dxf.layer, entity.dxf.handle
             if kind in ("TEXT", "MTEXT"):
@@ -525,7 +536,7 @@ def cad_candidates(drawing, pattern=None, semantics=None):
                 if "access_header" in roles:
                     try:
                         extent = bbox.extents([entity], fast=True)
-                    except Exception:
+                    except (ValueError, TypeError, AttributeError, RuntimeError):
                         extent = None
                     if extent is not None and extent.has_data:
                         access_header_boxes[handle] = [

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Mapping
 import inspect
 import json
@@ -75,7 +76,7 @@ def _load_station_progress(root: Path, booklet_ids: list[str]) -> dict[str, Any]
     return progress
 
 
-def _record_progress(root: Path, state: dict[str, Any], progress, phase: str, booklet_id=None, **detail):
+async def _record_progress(root: Path, state: dict[str, Any], progress, phase: str, booklet_id=None, **detail):
     state["phase"] = phase
     if booklet_id is not None:
         state["booklets"][booklet_id] = {"status": phase, **detail}
@@ -90,7 +91,9 @@ def _record_progress(root: Path, state: dict[str, Any], progress, phase: str, bo
         booklet_id=booklet_id,
         detail=detail,
     )
-    progress("running", {"phase": phase, "booklet_id": booklet_id, "booklets": state["booklets"], **detail})
+    await asyncio.to_thread(
+        progress, "running", {"phase": phase, "booklet_id": booklet_id, "booklets": state["booklets"], **detail}
+    )
 
 
 def _registration_targets(snapshot):
@@ -123,16 +126,19 @@ def _station_review_inputs(document: Mapping[str, Any]):
 
 
 def _station_review_index(gateway: Gateway, snapshot, source_booklets: Mapping[str, str]):
+    task_id = gateway.task
+    if task_id is None:
+        raise ValueError("Gateway task is not bound")
     ledger_units = [
-        row for row in gateway.store.read_artifact(gateway.task, "units").get("units") or []
+        row for row in gateway.store.read_artifact(task_id, "units").get("units") or []
         if isinstance(row, Mapping) and isinstance(row.get("unit_id"), str)
     ]
     unit_rows = {row["unit_id"]: row for row in ledger_units}
-    main_sources = {}
+    main_sources: dict[Any, list[Any]] = {}
     for source in snapshot.evidence.get("sources", []):
         if source.get("role") == "main" and isinstance(source.get("booklet_id"), str):
             main_sources.setdefault(source["booklet_id"], []).append(source.get("uid"))
-    station_units_by_key = {}
+    station_units_by_key: dict[Any, list[Any]] = {}
     station_units = {}
     for unit in snapshot.evidence.get("units", []):
         booklet_id = unit.get("booklet_id")
@@ -143,7 +149,7 @@ def _station_review_index(gateway: Gateway, snapshot, source_booklets: Mapping[s
             station_units_by_key.setdefault(key, []).append(unit)
     by_review_unit = {}
     errors = {}
-    review_units_by_booklet = {}
+    review_units_by_booklet: dict[Any, list[Any]] = {}
     for review_unit_id, row in unit_rows.items():
         unit_ref = row.get("source_ref") or {}
         source_id = unit_ref.get("source_id", "main")
@@ -165,7 +171,7 @@ def _station_review_index(gateway: Gateway, snapshot, source_booklets: Mapping[s
             continue
         by_review_unit[review_unit_id] = candidates[0]
         review_units_by_booklet.setdefault(source_booklet, []).append(review_unit_id)
-    station_to_review = {}
+    station_to_review: dict[Any, list[Any]] = {}
     for review_unit_id, unit in by_review_unit.items():
         station_to_review.setdefault(unit["uid"], []).append(review_unit_id)
     for identifiers in station_to_review.values():
@@ -233,8 +239,8 @@ def _registration_review_units(registration, review_index):
 
 
 def _next_station_review_batch(registrations, units_by_registration):
-    selected = []
-    selected_units = []
+    selected: list[Any] = []
+    selected_units: list[Any] = []
     for registration in registrations:
         registration_units = units_by_registration.get(registration["uid"], [])
         combined = list(dict.fromkeys([*selected_units, *registration_units]))
@@ -251,8 +257,8 @@ def _next_station_review_batch(registrations, units_by_registration):
 
 
 def _apply_registration_decisions(snapshot, document, review_index, station_id):
-    decisions = {}
-    evidence_by_registration = {}
+    decisions: dict[Any, Any] = {}
+    evidence_by_registration: dict[Any, dict[Any, Any]] = {}
     for batch in document["batches"]:
         refs = [_map_review_ref(source_ref, review_index, station_id) for source_ref in batch["source_refs"]]
         for decision in batch["decisions"]:
@@ -267,7 +273,7 @@ def _apply_registration_decisions(snapshot, document, review_index, station_id):
     if missing:
         raise ValueError(f"Station registration confirmation is missing registrations: {missing[:20]}")
     registrations = []
-    evidence_rows = {}
+    evidence_rows: dict[Any, Any] = {}
     for registration in snapshot.topology["cross_file_registrations"]:
         decision = decisions[registration["uid"]]
         refs = list(evidence_by_registration[registration["uid"]].values())
@@ -324,7 +330,7 @@ async def _review_station_registrations(
     source, references, source_booklets = _station_review_inputs(document)
     async with client_for(review_root) as client:
         gateway = Gateway(review_root, client, settings, None, progress)
-        await gateway.bind(source, references)
+        await gateway.bind(source, references, start_survey=False)
         expected_ids = _registration_targets(snapshot)
         review_index = _station_review_index(gateway, snapshot, source_booklets)
         document_record = None
@@ -372,7 +378,7 @@ async def _review_station_registrations(
         )
         booklet_units = {
             row["unit_id"]: row
-            for row in gateway.booklet.get("units") or []
+            for row in (gateway.booklet or {}).get("units") or []
             if isinstance(row, Mapping) and isinstance(row.get("unit_id"), str)
         }
         while pending_registration_ids:
@@ -413,7 +419,7 @@ async def _review_station_registrations(
                     model=settings.vlm_model,
                     expected_ids=expected_ids,
                 )
-                gateway._commit_workspace(status="running", detail={
+                await gateway._commit_workspace(status="running", detail={
                     "phase": "station_registration_review",
                     "confirmation_id": batch["confirmation_id"],
                     "confirmed_units": len(batch["unit_ids"]),
@@ -555,18 +561,27 @@ async def run_station(
 ) -> Review:
     """Run every booklet, then compile one station snapshot from accepted booklet snapshots."""
     with station_shared_budget():
-        return await _run_station(
-            root,
-            station_job,
-            settings,
-            expected,
-            thread_id,
-            checkpointer,
-            progress,
-            booklet_runtime=booklet_runtime,
-            freeze_after_delivery=freeze_after_delivery,
-            model=model,
-        )
+        try:
+            return await _run_station(
+                root,
+                station_job,
+                settings,
+                expected,
+                thread_id,
+                checkpointer,
+                progress,
+                booklet_runtime=booklet_runtime,
+                freeze_after_delivery=freeze_after_delivery,
+                model=model,
+            )
+        finally:
+            from pv_topology.extract.sources import clear_source_caches
+            from pv_topology.tools.booklet import clear_render_cache
+
+            try:
+                clear_source_caches()
+            finally:
+                clear_render_cache()
 
 
 async def _run_station(
@@ -610,13 +625,13 @@ async def _run_station(
     station_state = _load_station_progress(root, booklet_ids)
     StationReviewStateStore(root, booklet_ids).load()
     StationReviewStateStore(root, booklet_ids).transition(phase="booklet_processing")
-    accepted = []
-    problems = []
+    accepted: list[Any] = []
+    problems: list[dict[str, Any]] = []
     booklet_expected = expected if len(document["booklets"]) == 1 else None
     for booklet in document["booklets"]:
         timeout_problem = _station_timeout_problem(settings)
         if timeout_problem is not None:
-            _record_progress(root, station_state, progress, "failed", detail=timeout_problem)
+            await _record_progress(root, station_state, progress, "failed", detail=timeout_problem)
             return Review([*problems, timeout_problem])
         booklet_id = booklet["booklet_id"]
         booklet_root = root / "booklets" / booklet_id
@@ -628,10 +643,10 @@ async def _run_station(
             ))
         timeout_problem = _station_timeout_problem(settings)
         if timeout_problem is not None:
-            _record_progress(root, station_state, progress, "failed", booklet_id,
-                             problem_count=1, detail=timeout_problem)
+            await _record_progress(root, station_state, progress, "failed", booklet_id,
+                                   problem_count=1, detail=timeout_problem)
             problems.append(_booklet_problem(booklet_id, timeout_problem))
-            _record_progress(root, station_state, progress, "failed", problem_count=len(problems))
+            await _record_progress(root, station_state, progress, "failed", problem_count=len(problems))
             return Review(problems)
         references = {f"ref{index}": name for index, name in enumerate(booklet["references"], start=1)}
         delivery = None
@@ -651,12 +666,12 @@ async def _run_station(
         if delivery is None:
             timeout_problem = _station_timeout_problem(settings)
             if timeout_problem is not None:
-                _record_progress(root, station_state, progress, "failed", booklet_id,
-                                 problem_count=1, detail=timeout_problem)
+                await _record_progress(root, station_state, progress, "failed", booklet_id,
+                                       problem_count=1, detail=timeout_problem)
                 problems.append(_booklet_problem(booklet_id, timeout_problem))
-                _record_progress(root, station_state, progress, "failed", problem_count=len(problems))
+                await _record_progress(root, station_state, progress, "failed", problem_count=len(problems))
                 return Review(problems)
-            _record_progress(root, station_state, progress, "running", booklet_id)
+            await _record_progress(root, station_state, progress, "running", booklet_id)
             kwargs = {"freeze_after_delivery": freeze_after_delivery}
             if model is not None:
                 kwargs["model"] = model
@@ -681,8 +696,8 @@ async def _run_station(
             delivery = result.delivery
             booklet_problems = list(result.problems)
         if delivery is None:
-            _record_progress(root, station_state, progress, "failed", booklet_id,
-                             problem_count=len(booklet_problems))
+            await _record_progress(root, station_state, progress, "failed", booklet_id,
+                                   problem_count=len(booklet_problems))
             problems.extend(_booklet_problem(booklet_id, problem) for problem in booklet_problems)
             if not booklet_problems:
                 problems.append(_booklet_problem(booklet_id, "Booklet did not produce an accepted delivery"))
@@ -691,7 +706,7 @@ async def _run_station(
                 and problem.get("type") in {"budget_exceeded", "task_timeout"}
                 for problem in booklet_problems
             ):
-                _record_progress(root, station_state, progress, "failed", problem_count=len(problems))
+                await _record_progress(root, station_state, progress, "failed", problem_count=len(problems))
                 return Review(problems)
             continue
         confirmation = delivery.snapshot.evidence.get("model_confirmation")
@@ -701,19 +716,19 @@ async def _run_station(
                 "type": "model_confirmation_required",
                 "detail": "Accepted booklet snapshot has no complete model confirmation record",
             }
-            _record_progress(root, station_state, progress, "failed", booklet_id, problem_count=1)
+            await _record_progress(root, station_state, progress, "failed", booklet_id, problem_count=1)
             problems.append(problem)
             continue
-        _record_progress(root, station_state, progress, "completed", booklet_id,
-                         version=delivery.version)
+        await _record_progress(root, station_state, progress, "completed", booklet_id,
+                               version=delivery.version)
         accepted.append((booklet_id, delivery.snapshot))
 
     if problems:
-        _record_progress(root, station_state, progress, "failed", problem_count=len(problems))
+        await _record_progress(root, station_state, progress, "failed", problem_count=len(problems))
         return Review(problems)
-    _record_progress(root, station_state, progress, "booklet_barrier")
-    _record_progress(root, station_state, progress, "candidate_generation")
-    _record_progress(root, station_state, progress, "merging")
+    await _record_progress(root, station_state, progress, "booklet_barrier")
+    await _record_progress(root, station_state, progress, "candidate_generation")
+    await _record_progress(root, station_state, progress, "merging")
     snapshot = merge_station_snapshots(
         document["job_id"], document["project"], accepted, expected=document["expected"]
     )
@@ -726,9 +741,9 @@ async def _run_station(
     if active_model is not None and snapshot.topology.get("cross_file_registrations"):
         timeout_problem = _station_timeout_problem(settings)
         if timeout_problem is not None:
-            _record_progress(root, station_state, progress, "failed", detail=timeout_problem)
+            await _record_progress(root, station_state, progress, "failed", detail=timeout_problem)
             return Review([timeout_problem])
-        _record_progress(root, station_state, progress, "station_registration_review")
+        await _record_progress(root, station_state, progress, "station_registration_review")
         station_thread_id = _station_review_thread_id(document["job_id"])
         registrations, registration_evidence, review = await _review_station_registrations(
             root,
@@ -741,7 +756,7 @@ async def _run_station(
             station_thread_id,
         )
         if isinstance(review, dict) and review.get("type"):
-            _record_progress(root, station_state, progress, "failed", detail=review)
+            await _record_progress(root, station_state, progress, "failed", detail=review)
             return Review([review])
         station_confirmation = review
         snapshot = merge_station_snapshots(
@@ -754,7 +769,7 @@ async def _run_station(
             station_confirmation=station_confirmation,
         )
     elif snapshot.topology.get("cross_file_registrations"):
-        _record_progress(root, station_state, progress, "failed", detail={
+        await _record_progress(root, station_state, progress, "failed", detail={
             "type": "station_model_confirmation_required",
             "detail": "Multiple booklets require station-level model confirmation before delivery",
         })
@@ -762,7 +777,7 @@ async def _run_station(
             "type": "station_model_confirmation_required",
             "detail": "Multiple booklets require station-level model confirmation before delivery",
         }])
-    _record_progress(root, station_state, progress, "merged", booklet_count=len(accepted))
+    await _record_progress(root, station_state, progress, "merged", booklet_count=len(accepted))
     normalized_inputs = station_inputs(document["job_id"], inputs)
     version = snapshot.version(document["job_id"], inputs["created_at"])
     return Review([], AcceptedStation(

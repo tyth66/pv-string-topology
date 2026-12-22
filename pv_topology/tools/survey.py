@@ -1,4 +1,5 @@
 """Neutral booklet groups and isolated first measurements over original drawings."""
+from typing import Any
 
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -26,7 +27,7 @@ def observation_groups(units):
     result = []
     for (kind, outline, line, labels, table, raster), entries in groups.items():
         # Sparse or dense outliers get a closer look, never an automatic exclusion.
-        attention = set()
+        attention: set[Any] = set()
         for feature in ("array_like", "linework", "label_count"):
             values = [u["signals"].get(feature) or 0 for u in entries]
             typical = median(values)
@@ -236,7 +237,8 @@ def investigation(ledger):
 
 def trial_plan(task_id, task, units, *, inputs):
     regions = []
-    counters, registry = {}, set()
+    counters: dict[Any, Any] = {}
+    registry: set[Any] = set()
     for unit in units:
         signals = unit["signals"]
         if unit["kind"] == "page" and (signals.get("access_headings") or signals.get("mppt_tokens")):
@@ -261,7 +263,7 @@ def trial_summary(plan, batches, directory=None):
         observations.results.update(batch.results)
         observations.references.update(batch.references)
     results = observations.results
-    summary = {"regions": [{"unit_id": r["unit_id"], "region_id": key, "status": r["status"],
+    summary: dict[str, Any] = {"regions": [{"unit_id": r["unit_id"], "region_id": key, "status": r["status"],
                             "role": r["role"], "routes": r.get("routes"), "modules": r.get("modules"), "rows": r.get("rows"),
                             "source_ref": observations.references[key]} for key, r in results.items()],
                "problems": observations.problems, "topology": None}

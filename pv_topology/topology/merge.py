@@ -1,4 +1,5 @@
 """Resolve physical module identity before matching or joining string routes."""
+from typing import Any
 
 from collections import Counter, defaultdict
 from copy import deepcopy
@@ -47,7 +48,8 @@ def _unique(base, suffix, used):
 
 
 def _modules(manifests, output):
-    locations, used = {}, set()
+    locations: dict[Any, Any] = {}
+    used: set[Any] = set()
     for manifest in manifests:
         source = manifest["source"]
         region_id = source["region_id"]
@@ -60,7 +62,7 @@ def _modules(manifests, output):
             reference = module.get("source_ref") or {}
             entity = reference.get("entity_handles") or reference.get("seqnos")
             scope = source.get("source_id", "main"), source.get("page"), source.get("layout")
-            keys = []
+            keys: list[Any] = []
             if entity:
                 keys.append(("entity", scope, tuple(entity), polygon))
             if counts[polygon] == 1:
@@ -100,12 +102,12 @@ def _records(manifests):
                 by_route[label["route_id"]] = index
             by_name[label["string_id"]].append(index)
         for route in manifest["routes"]:
-            index = by_route.get(route["route_id"])
-            if index is None:
-                index = next((number for number in by_name[route["string_id"]] if number in available), None)
-            if index in available:
-                available.remove(index)
-                label = labels[index]
+            route_index = by_route.get(route["route_id"])
+            if route_index is None:
+                route_index = next((number for number in by_name[route["string_id"]] if number in available), None)
+            if route_index in available:
+                available.remove(route_index)
+                label = labels[route_index]
             else:
                 label = {"string_id": route["string_id"], "source_ref": route.get("source_ref")}
             label["route_id"] = route["route_id"]
@@ -116,7 +118,7 @@ def _records(manifests):
 
 def _join(records, decisions, issues, summary):
     paths = {route["route_id"]: (label, route) for _, label, route in records if route}
-    removed = set()
+    removed: set[Any] = set()
     for item in decisions:
         first, second = item["from_route_id"], item["to_route_id"]
         if first not in paths or second not in paths or first == second or {first, second} & removed:
@@ -255,7 +257,8 @@ def _merge_assignment_claims(kept, incoming):
 
 
 def _deduplicate(records, issues, summary):
-    unique, signatures = [], {}
+    unique: list[Any] = []
+    signatures: dict[Any, Any] = {}
     for source, label, route in records:
         ordered = tuple(route.get("ordered_module_ids") or []) if route else ()
         members = tuple(sorted(route.get("member_ids") or [])) if route else ()
@@ -316,12 +319,12 @@ def merge_manifests(manifests, continuations=()):
     frames.discard(None)
     if len(frames) > 1:
         raise ValueError(f"Mixed geometry coordinate frames: {sorted(frames)}")
-    source = {"regions": [], "inverter_groups": []}
+    source: dict[str, Any] = {"regions": [], "inverter_groups": []}
     if frames:
         source["coordinate_frame"] = frames.pop()
-    merged = {"source": source, "inventory": {"type": "explicit", "modules": []},
-              "routes": [], "labels": [], "unresolved": []}
-    summary = {"duplicate_routes": 0, "continuations": 0, "conflicts": 0, "renamed": []}
+    merged: dict[str, Any] = {"source": source, "inventory": {"type": "explicit", "modules": []},
+                             "routes": [], "labels": [], "unresolved": []}
+    summary: dict[str, Any] = {"duplicate_routes": 0, "continuations": 0, "conflicts": 0, "renamed": []}
     for manifest in manifests:
         current = manifest["source"]
         region = {**next(iter(current.get("regions", [])), {}),
@@ -334,7 +337,9 @@ def merge_manifests(manifests, continuations=()):
     _merge_views(records, merged["inventory"]["modules"], manifests, summary)
     records = _deduplicate(records, issues, summary)
     counts = Counter(label["string_id"] for _, label, _ in records)
-    names, used, repeated = defaultdict(dict), set(), defaultdict(list)
+    names: Any = defaultdict(dict)
+    used: set[Any] = set()
+    repeated: Any = defaultdict(list)
     for region, label, route in records:
         region_id = region["region_id"]
         raw = label["string_id"]

@@ -1,5 +1,6 @@
 """Corroborate native CAD inverter tags, printed string configurations and single-line capacities."""
 
+from typing import Any
 from collections import Counter, defaultdict
 from decimal import Decimal
 import re
@@ -16,7 +17,7 @@ def _design(text):
     number = re.search(r"逆变器:[·•]?编号:(\d+)#", text)
     if not (count and capacity and number):
         return
-    lengths = Counter()
+    lengths: Any = Counter()
     for term in count[2].split("+"):
         length, _, times = term.partition("×")
         lengths[int(length)] += int(times or 1)
@@ -68,7 +69,7 @@ def observe_devices(layout):
             codes.append((code[1], extent.center, extent.size.y, ref))
         elif rating:
             rated.append((extent.center, ref))
-        else:
+        elif total:
             totals.append((Decimal(total[1]) * 1000, extent.center, ref))
     devices = []
     if tags and rules and designs:

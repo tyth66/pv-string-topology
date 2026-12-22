@@ -1,4 +1,5 @@
 """Shared Python operations, presentation and paging for local and external callers."""
+from typing import Any
 
 from dataclasses import dataclass
 import json
@@ -28,7 +29,7 @@ class Image:
     format: str = "png"
 
 
-bound_store = ContextVar("professional_store")
+bound_store: ContextVar[Any] = ContextVar("professional_store")
 
 
 def task_store():
@@ -158,7 +159,7 @@ def _render_views(task_id, unit_ids, bbox, scale, overlay):
     for name in unit_ids:
         try:
             records.append(render_unit(task_store(), task_id, name, bbox, scale, overlay))
-        except Exception as error:
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
             records.append({"unit_id": name, "error": str(error)})
     return records
 
@@ -204,7 +205,7 @@ def view_unit(task_id: str, unit_id: str | list[str], bbox: list[float] | None =
         if not 1 <= len(unit_id) <= VIEW_BATCH_LIMIT or not all(isinstance(item, str) for item in unit_id):
             raise ValueError(f"View 1..{VIEW_BATCH_LIMIT} unit_id strings per call.")
         records = _fit_views(task_id, unit_id, None, scale, overlay)
-        content = []
+        content: list[Any] = []
         used = 0
         for record in records:
             if "error" in record:
@@ -363,7 +364,7 @@ def review_evidence(task_id: str, groups: list[str], mode: str = "original", pag
     """
     result = tools.review_evidence(task_store(), task_id, groups, mode, page)
     meta = result["meta"]
-    content = [TextContent(type="text", text=json.dumps(meta, ensure_ascii=False))]
+    content: list[Any] = [TextContent(type="text", text=json.dumps(meta, ensure_ascii=False))]
     for tile in result["tiles"]:
         content.append(TextContent(type="text", text=json.dumps(tile["meta"], ensure_ascii=False)))
         content.append(Image(data=tile["image"], format="png"))
@@ -397,7 +398,8 @@ def _pack_issue_records(document, issues, budget):
     records = []
     for issue in issues:
         records.extend(_issue_records(document, issue, budget))
-    pages, current = [], []
+    pages: list[Any] = []
+    current: list[Any] = []
     for record in records:
         if current and _reply_size(document, current + [record]) > budget:
             pages.append(current)
@@ -627,7 +629,9 @@ def _discovery_pages(unit_id, source_ref, record):
         raise ValueError(
             f"Discovery wrapper for unit {unit_id!r} exceeds the {DISCOVERY_RECORD_BUDGET}-byte "
             "page budget and cannot be delivered without loss.")
-    pages, current, current_slices = [], {}, []
+    pages: list[Any] = []
+    current: dict[Any, Any] = {}
+    current_slices: list[Any] = []
 
     def flush():
         nonlocal current, current_slices

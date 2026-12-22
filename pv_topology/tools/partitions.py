@@ -1,4 +1,5 @@
 """Distinguish roof partitions from independently captioned electrical paths."""
+from typing import Any
 
 from collections import Counter, defaultdict
 from math import dist
@@ -71,7 +72,8 @@ def _dimensioned_rules(marks, layers, spans):
 
 def _filled_partitions(marks, layers, minimum):
     """A heavy closed polygon shares walls with adjacent, separately inked areas."""
-    strips, ink = {}, {}
+    strips: dict[Any, Any] = {}
+    ink: dict[Any, Any] = {}
     triangles = (mark for mark in marks if mark["type"] == "f" and len(mark["items"]) == 3)
     for seq, color, ends, width, area in triangle_strips(triangles, footprints=ink):
         (x, y), (u, v) = sorted(ends)
@@ -144,7 +146,7 @@ def separate_partitions(data, original, drawings):
     multiplicity = Counter(keys)
     tree = STRtree([box(*label["bbox"]) for label in labels])
     counts = {tuple(label["bbox"]): label["count"] for label in labels}
-    nearby = defaultdict(dict)
+    nearby: Any = defaultdict(dict)
     for key, route in zip(keys, routes):
         if key in candidates:
             axis = route["axis"]
@@ -177,7 +179,7 @@ def separate_partitions(data, original, drawings):
         if cells and all(len(matches) == 1 for matches in cells):
             codes = {code for matches in cells for code, _ in matches}
             if len(codes) > 1:
-                data["bands"].append(dict(evidence, bbox=route["bbox"], supporting_labels=sorted(codes)))
+                data["bands"].append(dict(evidence or {}, bbox=route["bbox"], supporting_labels=sorted(codes)))
                 continue
         retained.append(route)
     data["paths"] = retained

@@ -4,6 +4,7 @@ Revisions wrap the existing corrections contract. They keep stable identity,
 base/dependency bindings, supersede/revoke history and invalidation feedback
 while keeping plan.changes as the flat correction list consumed downstream.
 """
+from typing import Any
 
 from copy import deepcopy
 
@@ -223,7 +224,8 @@ def _route_uid(route):
 
 
 def _uid_index(state):
-    scoped, global_index = {}, {}
+    scoped: dict[Any, Any] = {}
+    global_index: dict[Any, Any] = {}
     for (region_id, route_id), route in state["objects"]["route"].items():
         uid = _route_uid(route)
         if not uid:
@@ -391,11 +393,11 @@ def semantic_state(manifest=None, topology=None, issues=None):
     for name, value in (("manifest", manifest), ("topology", topology), ("issues", issues)):
         if value is not None and not isinstance(value, dict):
             raise ValueError(f"{name} must be an object or None.")
-    state = {
+    state: dict[str, Any] = {
         "available": any(value is not None for value in (manifest, topology, issues)),
         "objects": {kind: {} for kind in _OBJECT_KINDS},
     }
-    objects = state["objects"]
+    objects: dict[str, Any] = state["objects"]
     manifest = _clean(manifest) if manifest is not None else None
     topology = _clean(topology) if topology is not None else None
     issues = _clean(issues) if issues is not None else None
@@ -445,7 +447,7 @@ def semantic_state(manifest=None, topology=None, issues=None):
                     objects["access_row"][(region_id, row["row_id"])] = {
                         **deepcopy(row), "region_id": region_id, "row_id": row["row_id"],
                     }
-    route_regions = {}
+    route_regions: dict[Any, Any] = {}
     for region_id, route_id in objects["route"]:
         route_regions.setdefault(route_id, set()).add(region_id)
     if topology is not None:
@@ -476,9 +478,9 @@ def semantic_state(manifest=None, topology=None, issues=None):
             module_id = module["module_id"]
             region_id = _region_of(module)
             if not region_id:
-                matches = {region for region, mid in objects["module"] if mid == module_id}
-                if len(matches) == 1:
-                    region_id = next(iter(matches))
+                module_regions = {region for region, mid in objects["module"] if mid == module_id}
+                if len(module_regions) == 1:
+                    region_id = next(iter(module_regions))
             if not region_id:
                 continue
             target = objects["module"].setdefault((region_id, module_id), {
@@ -620,12 +622,12 @@ def _project_object(kind, value):
                if field not in ("region_id", "route_id", "string_uid", "string_id", "inverter_claims")},
         })
     if kind == "issue":
-        fields = (
+        issue_fields = (
             "issue_id", "type", "reason", "status", "description", "question",
             "region_id", "route_id", "string_id", "source_ref", "checked_refs",
             "resolution", "candidate_inverter_ids", "candidate_mppts", "candidate_terminals",
         )
-        return _clean({field: deepcopy(value.get(field)) for field in fields if field in value})
+        return _clean({field: deepcopy(value.get(field)) for field in issue_fields if field in value})
     return _clean(value)
 
 
@@ -738,7 +740,7 @@ def _change_conflict_keys(change, state):
     kind = change["type"]
     if kind == "route":
         region_id = change["region_id"]
-        keys = set()
+        keys: set[tuple[Any, ...]] = set()
         if change.get("ordered_module_ids") or change.get("member_ids"):
             keys.add(("route_members", region_id, change["route_id"]))
         for update in change.get("module_updates") or []:
@@ -833,7 +835,7 @@ def _apply_with_restore(changes, change, issues, evidence):
     keys = {_change_storage_key(entry) for entry in applied}
     updated = [entry for entry in changes if _change_storage_key(entry) not in keys]
     updated.extend(deepcopy(applied))
-    restore = []
+    restore: list[Any] = []
     for entry in applied:
         key = _change_storage_key(entry)
         if any(item["key"] == list(key) for item in restore):
@@ -1494,7 +1496,7 @@ def _dependency_digests(state, dependencies):
 
 def _effective_state(official_state, history, changes=()):
     state = deepcopy(official_state)
-    snapshots = {}
+    snapshots: dict[Any, Any] = {}
     for record in history:
         for field in ("base_objects", "post_objects"):
             for entry in record.get(field) or []:
@@ -1678,7 +1680,7 @@ def _validate_history(history):
                 raise ValueError(f"Stored revoke {revision_id!r} must not carry change.")
             if content.get("change") is not None:
                 raise ValueError(f"Stored revoke {revision_id!r} content must not carry change.")
-            expected_by_key = {}
+            expected_by_key: dict[Any, Any] = {}
         else:
             if not isinstance(change, dict) or content.get("change") != change:
                 raise ValueError(f"Stored revision {revision_id!r} has invalid change.")
@@ -1884,7 +1886,7 @@ def apply_revisions(previous_history, previous_changes, incoming, issues, *, evi
     for record in history:
         if record.get("status") != "active":
             _scrub_restores(history, record)
-    invalidations = []
+    invalidations: list[Any] = []
     changes, state_now = _revalidate_active(official_state, history, changes, history_by_id, invalidations)
     for raw in incoming:
         prepared = _prepare_revision(raw, history_by_id, changes, issues, evidence, state_now)

@@ -1,4 +1,5 @@
 """Bind professional calls to one booklet and expose only the tools allowed for each role."""
+from pv_topology.contracts.boundary import DELIVERY_BOUNDARY_ERRORS, boundary_adapter
 
 import asyncio
 from contextlib import contextmanager
@@ -9,6 +10,7 @@ from pathlib import Path
 import re
 from time import monotonic, time
 import uuid
+from typing import Any
 
 from pv_topology.interfaces.local import LocalTools
 from jsonschema import Draft202012Validator
@@ -37,6 +39,7 @@ ANALYSIS = ORIGINAL | {"plan_regions", "trial_regions", "read_trial", "trial_gly
 LEAD = ANALYSIS | {"classify_units", "extract", "commit_candidate", "select_candidate", "read_artifact",
                     "review_evidence"}
 ROLE_TOOLS = {"lead": LEAD, "analyst": ANALYSIS, "reviewer": ORIGINAL}
+AGENT_TOOLS = LEAD | {"task", "run_python", "record_string_count", "confirm_booklet", "independent_review", "request_delivery"}
 WRITE_TOOLS = frozenset({
     "view_unit",
     "classify_units",
@@ -113,7 +116,7 @@ _PROGRESS_DETAIL_KEYS = ("coverage", "open_issues", "topology_summary", "region_
 # Workspace persistence failures must instead abort the execution attempt.
 _MODEL_TOOL_ERRORS = (ValueError, TypeError, TimeoutError, ConnectionError, OSError)
 TRACER = trace.get_tracer(__name__)
-_REVIEW_SESSION = ContextVar("pv_independent_review_session", default=None)
+_REVIEW_SESSION: ContextVar[str | None] = ContextVar("pv_independent_review_session", default=None)
 
 _TASK_ID = re.compile(r"[0-9a-f]{32}")
 _REGION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
@@ -262,21 +265,26 @@ class Gateway:
         self.expected = expected
         self.progress = progress
         self.lock = asyncio.Lock()
-        self.delivery = None
-        self.gaps = []
-        self.schemas = {}
-        self.booklet = None
-        self.task = None
-        self.units = set()
+        self.delivery: Any = None
+        self.gaps: list[dict[str, Any]] = []
+        self.schemas: dict[Any, Any] = {}
+        self.booklet: dict[str, Any] | None = None
+        self.task: str | None = None
+        self.units: set[str] = set()
         self.receipt = self.root / "selection.json"
         self.revision_path = self.root / "workspace_revision.json"
         self.revision, self.effective_revision = workspace_revisions(self.root)
-        self._view_keys = None
-        self._review_view_keys = {}
+        self._view_keys: set[Any] | None = None
+        self._review_view_keys: dict[str, set[Any]] = {}
         self.require_model_confirmation = False
 
     def enable_model_confirmation(self):
         self.require_model_confirmation = True
+
+    def _bound_task(self) -> str:
+        if self.task is None:
+            raise ValueError("Gateway task is not bound")
+        return self.task
 
     def _progress(self, status, data):
         try:
@@ -284,7 +292,10 @@ class Gateway:
         except _MODEL_TOOL_ERRORS as exc:
             raise WorkspacePersistenceError("Workspace progress save failed") from exc
 
-    def _commit_workspace(self, *, status="running", detail=None, effective_progress=True):
+    async def _aprog(self, status, data):
+        await asyncio.to_thread(self._progress, status, data)
+
+    async def _commit_workspace(self, *, status="running", detail=None, effective_progress=True):
         revision = self.revision + 1
         effective_revision = self.effective_revision + (1 if effective_progress else 0)
         stored = {"revision": revision}
@@ -298,10 +309,10 @@ class Gateway:
         self.effective_revision = effective_revision
         payload = dict(detail or {})
         payload["workspace_revision"] = revision
-        self._progress(status, payload)
+        await self._aprog(status, payload)
 
-    def _record_tool_commit(self, name, args, data, *, effective_progress=True):
-        detail = {}
+    async def _record_tool_commit(self, name, args, data, *, effective_progress=True):
+        detail: dict[str, Any] = {}
         try:
             if name in _SELECTION_TOOLS and isinstance(data, dict):
                 receipt = {"tool": name, "candidate": args.get("candidate_id")}
@@ -317,13 +328,13 @@ class Gateway:
             raise WorkspacePersistenceError("Workspace receipt save failed") from exc
         if name in _SELECTION_TOOLS and isinstance(data, dict):
             detail.update({key: data[key] for key in _PROGRESS_DETAIL_KEYS if key in data})
-        self._commit_workspace(
+        await self._commit_workspace(
             status="running",
             detail=detail,
             effective_progress=effective_progress,
         )
 
-    def _record_string_count(self, args):
+    async def _record_string_count(self, args):
         try:
             result = coverage.record_count(
                 self.store,
@@ -338,7 +349,7 @@ class Gateway:
             )
         except OSError as exc:
             raise WorkspacePersistenceError("String count record save failed") from exc
-        self._commit_workspace(status="running", detail={
+        await self._commit_workspace(status="running", detail={
             "string_count": result["count"],
             "string_count_revision": result["revision"],
         })
@@ -377,7 +388,7 @@ class Gateway:
             self._review_view_keys.pop(review_session, None)
 
     def _ledger_view_keys(self):
-        ledger = self.store.read_artifact(self.task, "units")
+        ledger = self.store.read_artifact(self._bound_task(), "units")
         return {
             _view_key(view)
             for view in ledger.get("views") or []
@@ -421,7 +432,7 @@ class Gateway:
             except (OSError, TypeError, ValueError, KeyError) as exc:
                 self.record("lead", "confirm_booklet", error=type(exc).__name__)
                 return {"error": str(exc)[:1500]}
-            self._commit_workspace(status="running", detail={
+            await self._commit_workspace(status="running", detail={
                 "confirmation_id": batch["confirmation_id"],
                 "confirmed_units": len(batch["unit_ids"]),
                 "confirmation_batches": batch["summary"]["batch_count"],
@@ -471,7 +482,7 @@ class Gateway:
             return monotonic() + timeout
         return monotonic() + float(started_at) + timeout - time()
 
-    async def bind(self, source, references):
+    async def bind(self, source, references, *, start_survey=True):
         async with self.lock:
             source_name, source_path = self._input_file(source, "source")
             if references is None:
@@ -540,9 +551,12 @@ class Gateway:
                     entry.pop("priority", None)
                     entry.pop("suggested", None)
                 booklet["investigation"], booklet["observation_groups"] = investigation(ledger)
-                self.client.start_survey(task_id)
-                if not booklet["investigation"]["pending"] and not self.client.scope.exists():
-                    self.client.freeze_scope(task_id, coverage.load_record(self.store, task_id))
+                if start_survey:
+                    self.client.start_survey(task_id)
+                    if not booklet["investigation"]["pending"] and not self.client.scope.exists():
+                        self.client.freeze_scope(task_id, coverage.load_record(self.store, task_id))
+                else:
+                    self.client.start_survey(task_id, measure=False)
             if created:
                 write_json_atomic(path, booklet)
             return self.booklet
@@ -570,11 +584,11 @@ class Gateway:
             return True
         if self.task is None:
             return False
-        path = self.store.task_directory(self.task) / "candidates" / "frozen.json"
+        path = self.store.task_directory(self._bound_task()) / "candidates" / "frozen.json"
         return path.is_file() and not path.is_symlink()
 
     def _plan(self, config=None):
-        return tools.plan_regions(self.store, self.task, config)
+        return tools.plan_regions(self.store, self._bound_task(), config)
 
     def _region_units(self, config=None):
         plan = self._plan(config)
@@ -585,7 +599,7 @@ class Gateway:
             raise ValueError("Invalid trial id")
         if not isinstance(region_id, str) or not _REGION_ID.fullmatch(region_id):
             raise ValueError("Invalid region id")
-        path = self.store.task_directory(self.task) / "trials" / trial_id / "regions" / region_id / "extraction.json"
+        path = self.store.task_directory(self._bound_task()) / "trials" / trial_id / "regions" / region_id / "extraction.json"
         if not path.is_file():
             raise ValueError("Unknown trial or region")
         unit_id = (read_json(path).get("region") or {}).get("unit_id")
@@ -596,7 +610,7 @@ class Gateway:
     def _candidate_units(self, candidate_id):
         if not isinstance(candidate_id, str) or not _TASK_ID.fullmatch(candidate_id):
             raise ValueError("Invalid candidate id")
-        path = self.store.task_directory(self.task) / "candidates" / candidate_id / "inputs.json"
+        path = self.store.task_directory(self._bound_task()) / "candidates" / candidate_id / "inputs.json"
         if not path.is_file():
             raise ValueError("Unknown candidate id")
         selections = read_json(path).get("selections")
@@ -677,7 +691,8 @@ class Gateway:
         if not isinstance(data, dict):
             return data
         filtered = dict(data)
-        regions = data.get("regions") if isinstance(data.get("regions"), list) else []
+        raw_regions = data.get("regions")
+        regions = raw_regions if isinstance(raw_regions, list) else []
         filtered["regions"] = [region for region in regions
                                if isinstance(region, dict) and region.get("unit_id") in units]
         if isinstance(data.get("pending_units"), list):
@@ -685,7 +700,7 @@ class Gateway:
         if isinstance(data.get("duplicates"), list):
             allowed_regions = {region.get("region_id") for region in regions
                                if isinstance(region, dict) and region.get("unit_id") in units}
-            ledger = self.store.read_artifact(self.task, "units")
+            ledger = self.store.read_artifact(self._bound_task(), "units")
             for unit_id in units:
                 decision = (ledger.get("decisions") or {}).get(unit_id) or {}
                 for region in decision.get("regions") or []:
@@ -722,11 +737,18 @@ class Gateway:
         selection = data.get("selection")
         competition = selection.get("competition") if isinstance(selection, dict) else None
         evidence_refs = selection.get("evidence_refs") if isinstance(selection, dict) else None
-        evidence_in_scope = isinstance(evidence_refs, list) and all(
-            isinstance(item, dict)
-            and (item.get("source_ref") if isinstance(item.get("source_ref"), dict) else item).get("unit_id") in units
-            for item in evidence_refs
-        )
+        evidence_in_scope = False
+        if isinstance(evidence_refs, list):
+            evidence_in_scope = True
+            for item in evidence_refs:
+                if not isinstance(item, dict):
+                    evidence_in_scope = False
+                    break
+                source_ref = item.get("source_ref")
+                reference = source_ref if isinstance(source_ref, dict) else item
+                if reference.get("unit_id") not in units:
+                    evidence_in_scope = False
+                    break
         if (isinstance(selection, dict) and selection.get("candidate_id") in allowed
                 and isinstance(competition, list)
                 and all(isinstance(item, dict) and item.get("candidate_id") in allowed
@@ -738,6 +760,7 @@ class Gateway:
         filtered["frozen"] = None
         return filtered
 
+    @boundary_adapter
     async def invoke(self, role, name, args, scope, *, automatic=False):
         actor = "runtime" if automatic else role
         async with self.lock:
@@ -767,7 +790,7 @@ class Gateway:
 
             if name == STRING_COUNT_TOOL:
                 try:
-                    data = self._record_string_count(args)
+                    data = await self._record_string_count(args)
                 except (ValueError, TypeError, KeyError) as exc:
                     self.record(actor, name, error=type(exc).__name__)
                     return {"error": str(exc)[:1500]}
@@ -775,7 +798,7 @@ class Gateway:
                 return json.dumps(data, ensure_ascii=False)
 
             if name not in WRITE_TOOLS:
-                self._progress("running", {})
+                await self._aprog("running", {})
             try:
                 if name in {"view_unit", "review_evidence"} and self._view_keys is None:
                     self._view_keys = self._ledger_view_keys()
@@ -785,7 +808,9 @@ class Gateway:
                         comparison = await self.client.compare(wait=True)
                     elif name == "extract" and not self.client.report.exists():
                         # Without an investigation phase, extraction can race the first measurement.
-                        comparison = await self.client.compare(wait=not self.booklet["investigation"]["pending"])
+                        booklet_state = self.booklet or {}
+                        investigation_state = booklet_state.get("investigation") or {}
+                        comparison = await self.client.compare(wait=not investigation_state.get("pending"))
                 reply = await self.client.call_tool(name, params)
                 if getattr(reply, "is_error", False):
                     raise ValueError(_reply_error(reply))
@@ -806,8 +831,10 @@ class Gateway:
                     _view_key(view)
                     for view in returned
                 }
-                new_view = not keys <= self._view_keys
-                self._view_keys.update(keys)
+                view_keys = self._view_keys if self._view_keys is not None else set()
+                new_view = not keys <= view_keys
+                view_keys.update(keys)
+                self._view_keys = view_keys
                 if role == "reviewer":
                     reviewer_progress = self._record_reviewer_views([v for v in returned if not v.get("overview")])
             if name == "plan_regions" and units != self.units:
@@ -829,7 +856,7 @@ class Gateway:
                     else:
                         self.client.freeze_scope(self.task, coverage.load_record(self.store, self.task))
                         data["first_trial"] = await self.client.compare()
-                self._record_tool_commit(name, args, data, effective_progress=effective_progress)
+                await self._record_tool_commit(name, args, data, effective_progress=effective_progress)
             self.record(actor, name, args=args, seconds=monotonic() - start)
             if automatic:
                 if name == "review_evidence":
@@ -872,7 +899,7 @@ class Gateway:
                 pending.extend(problem.get("invalidations") or [])
         if not pending:
             return result
-        ledger = self.store.read_artifact(self.task, "units")
+        ledger = self.store.read_artifact(self._bound_task(), "units")
         blocks = [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]
         seen = set()
         for item in pending:
@@ -966,6 +993,7 @@ class Gateway:
             available.append(self._string_count_tool(units))
         return available
 
+    @boundary_adapter
     async def run_python(self, code: str, data: dict, artifacts: list[str] | None = None) -> dict:
         """Execute Python in OpenSandbox. Read /tmp/input.json with data and optional topology/manifest/issues."""
         async with self.lock:
@@ -985,13 +1013,13 @@ class Gateway:
             if artifacts and isinstance(self.client, LocalTools) and not self.client.scope.exists():
                 return {"error": "Classify all units before reading working artifacts"}
             inputs = {"data": data}
-            self._progress("running", {})
+            await self._aprog("running", {})
             try:
-                with self.store.lock(self.task):
+                with self.store.lock(self._bound_task()):
                     for role in artifacts or []:
                         if role not in ANALYSIS_ARTIFACTS:
                             raise ValueError("Unsupported artifact")
-                        inputs[role] = self.store.read_artifact(self.task, role)
+                        inputs[role] = self.store.read_artifact(self._bound_task(), role)
             except (ValueError, OSError) as exc:
                 self.record("lead", "run_python", error=type(exc).__name__)
                 return {"error": str(exc)[:500]}
@@ -1001,7 +1029,7 @@ class Gateway:
             result = {"error": type(exc).__name__}
         async with self.lock:
             if isinstance(result, dict) and result.get("experiment"):
-                self._commit_workspace(status="running")
+                await self._commit_workspace(status="running")
             audit = {key: result.get(key) for key in ("experiment", "exit_code", "inputs", "script", "error")
                      if result.get(key) is not None}
             self.record("lead", "run_python", **audit)
@@ -1009,12 +1037,12 @@ class Gateway:
 
     def _access_review(self, reverse):
         trial = read_json(self.client.report)
-        topology = self.store.read_artifact(self.task, "topology")
+        topology = self.store.read_artifact(self._bound_task(), "topology")
         topology.pop("schema_version", None)
-        document = self.store.read_artifact(self.task, "issues")
+        document = self.store.read_artifact(self._bound_task(), "issues")
         if (trial["topology"] != topology
                 or document["issues"] != topology["unresolved"]
-                or trial["problems"] != self.store.read_artifact(self.task, "manifest")["unresolved"]):
+                or trial["problems"] != self.store.read_artifact(self._bound_task(), "manifest")["unresolved"]):
             return None
         reasons = measured_access_disputes(topology, reverse, trial["problems"])
         if reasons:
@@ -1026,7 +1054,7 @@ class Gateway:
         if not review:
             return result
         reasons, groups, before = review
-        refs = {key: [] for key in reasons}
+        refs: dict[Any, list[Any]] = {key: [] for key in reasons}
         page = 1
         while page:
             meta = await self.invoke("lead", "review_evidence", {"groups": groups, "page": page},
@@ -1062,7 +1090,9 @@ class Gateway:
 
     async def extract_automatically(self) -> dict:
         """Save the working draft before model calls. Only a complete scope can enter release checks."""
-        trial = None if self.booklet["investigation"]["pending"] else await self.client.compare(wait=True)
+        booklet_state = self.booklet or {}
+        investigation_state = booklet_state.get("investigation") or {}
+        trial = None if investigation_state.get("pending") else await self.client.compare(wait=True)
         result = await self.invoke("lead", "extract", {}, self.units, automatic=True)
         if "error" in result:
             return result
@@ -1093,26 +1123,26 @@ class Gateway:
                     trial_scope=scope_gaps, trial_problems=trial["problem_groups"], measured=measured,
                     delivery_problems=self.gaps[:3])
 
+    @boundary_adapter
     async def request_delivery(self, decision: str, *, automatic: bool = False) -> dict:
         """Submit the current station for release with the reasoning behind its selection. Correct any gaps returned."""
         actor = "runtime" if automatic else "lead"
         async with self.lock:
+            if self.task is None:
+                return {"error": "Task is not bound"}
             if self.delivery:
                 return {"accepted": self.delivery.version}
-            confirmation_summary = None
-            confirmation_document = None
-            relation_confirmation_summary = None
+            evidence = {}
             if self.require_model_confirmation:
                 try:
-                    confirmation_summary = confirmations.validate_complete(self.store, self.task, self.units)
-                    confirmation_document = confirmations.load_document(self.store, self.task)
+                    evidence = await asyncio.to_thread(confirmations.delivery_evidence, self.store, self.task)
                 except (OSError, TypeError, ValueError, KeyError) as exc:
                     self.gaps = [{
                         "type": "model_confirmation_required",
                         "detail": str(exc)[:1000],
                     }]
                     self.record(actor, "request_delivery", decision=decision, problems=1)
-                    self._progress("correcting", {"gaps": self.gaps[:20]})
+                    await self._aprog("correcting", {"gaps": self.gaps[:20]})
                     return {"count": 1, "problems": self.gaps[:20]}
             if self._task_frozen():
                 accepted, problems = await asyncio.to_thread(
@@ -1132,7 +1162,7 @@ class Gateway:
             except (OSError, ValueError, TypeError) as exc:
                 self.gaps = [{"type": "selection", "detail": str(exc)[:500]}]
                 self.record(actor, "request_delivery", decision=decision, problems=1)
-                self._progress("correcting", {"gaps": self.gaps[:20]})
+                await self._aprog("correcting", {"gaps": self.gaps[:20]})
                 return {"count": 1, "problems": self.gaps[:20]}
             if receipt.get("string_count_digest") != current_digest:
                 self.gaps = [{
@@ -1143,28 +1173,14 @@ class Gateway:
                     ),
                 }]
                 self.record(actor, "request_delivery", decision=decision, problems=1)
-                self._progress("correcting", {"gaps": self.gaps[:20]})
+                await self._aprog("correcting", {"gaps": self.gaps[:20]})
                 return {"count": 1, "problems": self.gaps[:20]}
-            if self.require_model_confirmation:
-                try:
-                    topology = self.store.read_artifact(self.task, "topology")
-                    relation_confirmation_summary = confirmations.validate_relation_coverage(
-                        confirmation_document, topology
-                    )
-                except (OSError, TypeError, ValueError, KeyError) as exc:
-                    self.gaps = [{
-                        "type": "model_relation_confirmation_required",
-                        "detail": str(exc)[:1000],
-                    }]
-                    self.record(actor, "request_delivery", decision=decision, problems=1)
-                    self._progress("correcting", {"gaps": self.gaps[:20]})
-                    return {"count": 1, "problems": self.gaps[:20]}
             try:
                 plan = await asyncio.to_thread(tools.prepare_plan, self.store, self.task)
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 self.gaps = [{"type": "stale_version", "detail": str(exc)[:500]}]
                 self.record(actor, "request_delivery", decision=decision, problems=1)
-                self._progress("correcting", {"gaps": self.gaps[:20]})
+                await self._aprog("correcting", {"gaps": self.gaps[:20]})
                 return {"count": 1, "problems": self.gaps[:20]}
             invalidations = getattr(plan, "invalidations", None)
             if invalidations:
@@ -1176,27 +1192,22 @@ class Gateway:
                     "detail": "Resolved revision invalidations are required before delivery.",
                 }]
                 self.record(actor, "request_delivery", decision=decision, problems=1)
-                self._progress("correcting", {"gaps": self.gaps[:20]})
+                await self._aprog("correcting", {"gaps": self.gaps[:20]})
                 return {"count": 1, "problems": self.gaps[:20]}
-            self._progress("validating", {})
+            await self._aprog("validating", {})
             provenance = {
                 **receipt,
+                **evidence,
                 "model": None if automatic else self.settings.vlm_model,
                 "rules": DELIVERY_RULES_VERSION,
             }
-            if confirmation_summary is not None:
-                provenance["model_confirmation"] = confirmation_summary
-            if relation_confirmation_summary is not None:
-                provenance["model_relation_confirmation"] = relation_confirmation_summary
-            if confirmation_document is not None:
-                provenance["model_confirmation_record"] = confirmation_document
             delivery = None
             try:
                 review = await asyncio.to_thread(inspect_delivery, self.store, self.task, self.expected,
                                                  decision, provenance)
                 delivery = review.delivery
                 self.gaps = review.problems
-            except Exception as exc:
+            except DELIVERY_BOUNDARY_ERRORS as exc:
                 self.gaps = [{"type": "validation_error", "detail": str(exc)[:1000]}]
             self.record(actor, "request_delivery", decision=decision, problems=len(self.gaps))
             if delivery is not None:
@@ -1204,8 +1215,8 @@ class Gateway:
                     write_json_atomic(self.root / "accepted.json", delivery.model_dump(mode="json"))
                 except _MODEL_TOOL_ERRORS as exc:
                     raise WorkspacePersistenceError("Accepted delivery save failed") from exc
-                self._commit_workspace(status="validating")
+                await self._commit_workspace(status="validating")
                 self.delivery = delivery
                 return {"accepted": delivery.version}
-            self._progress("correcting", {"gaps": self.gaps[:20]})
+            await self._aprog("correcting", {"gaps": self.gaps[:20]})
             return {"count": len(self.gaps), "problems": self.gaps[:20]}

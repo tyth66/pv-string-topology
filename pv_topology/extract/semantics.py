@@ -129,7 +129,7 @@ class SemanticProfile:
         return {
             "access_titles": list(self.access_titles), "wiring_titles": list(self.wiring_titles),
             "reference_titles": list(self.reference_titles), "system_terms": list(self.system_terms),
-            "headers": {key: list(values) for key, values in self.headers.items()},
+            "headers": {key: list(values) for key, values in (self.headers or {}).items()},
             "string_patterns": list(self.string_patterns),
             "cad_access_header_patterns": list(self.cad_access_header_patterns),
             "cad_mppt_patterns": list(self.cad_mppt_patterns),
@@ -143,7 +143,7 @@ ACCESS_TITLE_ALIASES = DEFAULT_PROFILE.access_titles
 WIRING_TITLE_ALIASES = DEFAULT_PROFILE.wiring_titles
 REFERENCE_TITLE_ALIASES = DEFAULT_PROFILE.reference_titles
 SYSTEM_TERMS = DEFAULT_PROFILE.system_terms
-HEADER_ALIASES = DEFAULT_PROFILE.headers
+HEADER_ALIASES: dict[str, tuple[str, ...]] = DEFAULT_PROFILE.headers or {}
 
 
 def resolve_profile(value: SemanticProfile | Mapping[str, Any] | None = None) -> SemanticProfile:
@@ -161,7 +161,7 @@ def semantic_hits(text: str, aliases: tuple[str, ...], profile: SemanticProfile 
 
 
 def header_field(text: str, profile: SemanticProfile | None = None) -> str | None:
-    for field, aliases in resolve_profile(profile).headers.items():
+    for field, aliases in (resolve_profile(profile).headers or {}).items():
         if compact_text(text) in {compact_text(alias) for alias in aliases}:
             return field
     return None

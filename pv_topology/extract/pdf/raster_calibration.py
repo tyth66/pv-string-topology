@@ -1,4 +1,5 @@
 """Measure a single bank of horizontal string rows from the original scan."""
+from typing import Any
 
 from collections import Counter, defaultdict
 from itertools import pairwise
@@ -36,7 +37,7 @@ def _banks(mask, scale):
         similar = [key for key in by_size if abs(key[0] - width) <= max(1, .1 * width)
                    and abs(key[1] - height) <= max(1, .1 * height)]
         boxes = [b for key in similar for b in by_size.pop(key)]
-        rows = []
+        rows: list[Any] = []
         for bounds in sorted(boxes, key=lambda b: b[1]):
             if not rows or bounds[1] - rows[-1][0][1] > height / 3:
                 rows.append([])
@@ -101,7 +102,7 @@ def _measure_bank(page, rows, rect, preview, ink_level, threshold, semantics):
     runs = list(outlined_text_runs(paths, options["label"], labels, {(0, 0, 0)}))
     if len(runs) != len(rows):
         return
-    atlas = []
+    atlas: list[Any] = []
     label_ids = [[record_glyph(p, page.number + 1, atlas, .1) for p in run] for run in runs]
     glyphs = {item["id"]: read_scan_char(item["bits"]) for item in atlas}
     numbers = {glyph_text(ids, glyphs) for ids in label_ids}
@@ -117,7 +118,7 @@ def _measure_bank(page, rows, rect, preview, ink_level, threshold, semantics):
     label_boxes = [[op(p["bbox_pt"][i] for p in run) for i, op in enumerate((min, min, max, max))]
                    for run in runs]
     centers = [(a + b) / 2 for _, a, _, b in map(scan.pixel_box, label_boxes)]
-    columns = []
+    columns: list[Any] = []
     for bracket in sorted(bracket_boxes(scan, ink, config)):
         if not columns or bracket[0] - columns[-1][0][0] > margin * SCALE:
             columns.append([])
@@ -141,7 +142,8 @@ def _measure_bank(page, rows, rect, preview, ink_level, threshold, semantics):
     names = {glyph_text(p["readings"][0]["glyphs"], glyphs) for p in ports}
     if len(names) != len(ports) or not all(re.fullmatch(r"MPPT[0-9]+", name) for name in names):
         return
-    claimed, traced = Counter(), 0
+    claimed: Any = Counter()
+    traced = 0
     for bounds in label_boxes:
         row = trace_row(scan, ink, {"source_ref": {"bbox": bounds}}, modules, brackets, options)
         if row["status"] == "ambiguous" or not row.get("spans") or len(row["module_indices"]) < 2:

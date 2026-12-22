@@ -1,4 +1,5 @@
 """Audit the printed grid independently of layer selection and nearest-row assignments."""
+from typing import Any
 
 from collections import Counter, defaultdict
 from itertools import pairwise
@@ -75,7 +76,7 @@ def _read_grid(header, words, horizontal, vertical, ink, semantics=None):
             not high > (a + b) / 2 > low
             for (high, low), (a, b) in zip(pairwise(levels), pairwise(count_levels))):
         return
-    numbered = []
+    numbered: list[tuple[Any, Any, Any, Any, Any]] = []
     for seq, (high, low) in enumerate(pairwise(levels[1:]), 1):
         serial = cells(0, high, low)
         codes = cells(1, high, low)
@@ -96,7 +97,8 @@ def _read_grid(header, words, horizontal, vertical, ink, semantics=None):
                 if len(ink.query(rect, predicate="intersects")):
                     return
             numbered.append((high, low, None, None, serial[0][1]))
-    rows, blanks = [], []
+    rows: list[Any] = []
+    blanks: list[Any] = []
     for high, low in pairwise(tracks[1:]):
         group_rows = [r for r in numbered if r[0] <= high + eps and r[1] >= low - eps]
         inputs = [(cad_mppt(t, semantics), h) for t, h in cells(2, high, low)]

@@ -1,5 +1,6 @@
 """Bounded model projections of the full review tool responses."""
 
+from typing import Any
 from collections import Counter
 
 
@@ -33,7 +34,7 @@ def group_index(data):
 
 
 def _example(issue):
-    result = {}
+    result: dict[Any, Any] = {}
     for key, value in issue.items():
         if key in ("source_ref", "question", "description") or value is None:
             continue
@@ -68,7 +69,7 @@ def evidence_summary(meta):
             continue
         # Show one example per type before repeating common missing fields.
         local.sort(key=lambda i: (i["status"] == "unresolved", i["can_defer"]))
-        examples = {}
+        examples: dict[Any, Any] = {}
         for issue in local:
             examples.setdefault(issue["type"], issue)
         selected = list(examples.values())[:4]

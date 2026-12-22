@@ -1,4 +1,5 @@
 """Original drawing coordinates, observation identity and evidence for contract 2.0."""
+from typing import Any
 
 import hashlib
 import json
@@ -172,7 +173,7 @@ class Drawing:
 
     def register(self, regions):
         # Explicit region transforms operate on extraction coordinates (PDF y up).
-        groups = {}
+        groups: dict[Any, list[Any]] = {}
         for region in regions:
             if region.get("physical_id") and region.get("role") == "wiring":
                 groups.setdefault(region["physical_id"], []).append(region)
@@ -181,7 +182,7 @@ class Drawing:
         selected = next(iter(groups.values()))
         if not any(r.get("transform") for r in selected):
             return
-        matrices = {}
+        matrices: dict[Any, Any] = {}
         for r in selected:
             key = r["unit_id"]
             frame = self.frames[key]

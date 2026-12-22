@@ -1,5 +1,6 @@
 """Separate CAD construction grids and exploded copies by their original vertices."""
 
+from typing import Any
 from collections import Counter, defaultdict
 from math import dist
 from unicodedata import normalize
@@ -63,7 +64,8 @@ def _exploded_copies(layout, panels, short, long, grids):
     def edge(a, b, dx=0, dy=0):
         return tuple(sorted((round((x - dx) / step), round((y - dy) / step)) for x, y in (a, b)))
 
-    lines, source = [], Counter()
+    lines: list[Any] = []
+    source: Any = Counter()
     grid_axes = {h for mark in grids for h in mark["handles"][1:]}
     marks = {}
     for e in layout.query("LINE LWPOLYLINE"):
