@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+pytest.importorskip("pydantic_settings")
 
 from pv_topology import tools
 from pv_topology.tools import candidate_versions as versions

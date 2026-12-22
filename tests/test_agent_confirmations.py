@@ -3,6 +3,8 @@ import asyncio
 
 import pymupdf
 import pytest
+pytest.importorskip("langchain_core")
+pytest.importorskip("pydantic_settings")
 
 from pv_agent import confirmations
 from pv_topology import tools
