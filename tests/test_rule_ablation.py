@@ -71,24 +71,6 @@ def test_documented_ablation_plan_matches_current_prompt():
     assert documented == rule_ablation.plan()
 
 
-def test_count_and_delivery_guidance_stays_consistent_across_surfaces():
-    from pv_agent.experience import METHOD_LIBRARY
-
-    skill = (Path(__file__).parents[1] / "SKILL.md").read_text(encoding="utf-8")
-    booklet = (Path(__file__).parents[1] / "pv_agent" / "skills" / "pv-booklet" / "SKILL.md").read_text(encoding="utf-8")
-    body = METHOD_LIBRARY["record_string_count"]["body"]
-    surfaces = {"runtime": runtime.LEAD_PROMPT, "skill": skill, "booklet": booklet, "experience": body}
-    for token in ("record_string_count", "source_ref", "difference_basis", "independent_review_id"):
-        assert all(token in value for value in surfaces.values()), token
-    for surface in ("booklet", "experience"):
-        assert "整幅非叠加原图" in surfaces[surface]
-    for surface in ("runtime", "skill", "experience"):
-        assert "数量一致" in surfaces[surface]
-    for token in ("confirm_booklet", "request_delivery", "record_string_count", "independent_review"):
-        for surface in ("runtime", "skill", "booklet"):
-            assert token in surfaces[surface]
-
-
 def test_documented_real_ablation_artifact_matches_plan_and_has_metrics():
     artifact = json.loads(
         (Path(__file__).parents[1] / "docs" / "verification" / "rule-ablation-real-2026-12-22.json").read_text(encoding="utf-8")

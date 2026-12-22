@@ -2,8 +2,6 @@
 
 import hashlib
 import json
-from pathlib import Path
-import re
 
 import pytest
 
@@ -167,23 +165,6 @@ def test_review_and_publish_partial_booklet(services, tmp_path):
         with pytest.raises(FileNotFoundError):
             storage.download_preview(job_id, preview)
     storage.close()
-
-
-def test_specimen_is_readable_and_closed():
-    from pv_topology.contracts.snapshot import StationSnapshot
-    from pv_topology.contracts.integrity import validate_references
-
-    path = Path(__file__).parents[1] / "docs" / "光伏电气拓扑统一数据契约与字段规范.md"
-    bundle = json.loads(re.findall(r"```json\n(.*?)\n```", path.read_text(), re.S)[-1])
-    bodies = {k.removesuffix(".json"): v for k, v in bundle.items()}
-    validate_references(bodies)
-    snapshot = StationSnapshot(**{k: bodies[k] for k in ("topology", "issues", "evidence", "report")})
-    assert len(snapshot.strings(1, 10)["items"]) == 1
-    for entry in bodies["manifest"]["artifacts"]:
-        assert hashlib.sha256(encode(bundle[entry["file"]])).hexdigest() == entry["sha256"]
-    bodies["topology"]["relations"]["series"][0]["module_uids"].append("unknown")
-    with pytest.raises(ValueError, match="membership"):
-        validate_references(bodies)
 
 
 def test_paths_and_registration():

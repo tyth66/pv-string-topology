@@ -564,7 +564,7 @@ def test_load_skill_files_adds_verified_experience_with_limits(
     assert any("already exists in bundled skills" in warning for warning in warnings)
     assert any("exceeds 4096 bytes" in warning for warning in warnings)
 
-    small_files, warnings = runtime.load_skill_files(settings.model_copy(update={"skill_max_bytes": 256}))
+    small_files, warnings = runtime.load_skill_files(settings.model_copy(update={"skill_max_bytes": 16}))
     assert "/skills/pv-booklet/SKILL.md" not in small_files
     assert any("already exists in bundled skills" in warning for warning in warnings)
 

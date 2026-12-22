@@ -1,0 +1,449 @@
+{
+  "schema_version": 1,
+  "recorded_at": "2026-12-22T04:05:00Z",
+  "scope": "All agent-facing Markdown, skill, rule and metadata files in /root/pv_extract/pv-string-topology",
+  "inventory": {
+    "before_total_bytes": 380111,
+    "before_files": {
+      "README.md": 8826,
+      "SKILL.md": 22212,
+      "pv_agent/skills/pv-booklet/SKILL.md": 3876,
+      "agents/openai.yaml": 475,
+      "docs/R10真实图册对照评测.md": 15816,
+      "docs/光伏电气拓扑开源项目参考.md": 32573,
+      "docs/光伏电气拓扑整体架构.md": 26576,
+      "docs/光伏电气拓扑统一数据契约与字段规范.md": 54944,
+      "docs/光伏电气拓扑统一架构与重构设计方案.md": 44558,
+      "docs/光伏电气拓扑自主专业能力积累、验证与演进架构.md": 22212,
+      "docs/自主智能体架构与交付边界.md": 59479,
+      "docs/自动复核与自动修复.md": 24318,
+      "docs/verification/candidate-cache.md": 1808,
+      "docs/verification/job-lifecycle.md": 3464,
+      "docs/verification/real-backend.md": 2083,
+      "docs/verification/rule-ablation.md": 2477,
+      "docs/archive/光伏电气拓扑提取架构.md": 34325,
+      "docs/archive/统一架构迁移验证记录.md": 20089
+    },
+    "after_files": {
+      "AGENTS.md": 346,
+      "README.md": 631,
+      "SKILL.md": 101,
+      "pv_agent/skills/pv-booklet/SKILL.md": 49,
+      "agents/openai.yaml": 142
+    },
+    "after_total_bytes": 1269,
+    "markdown_docs_after_bytes": 0,
+    "classification_by_file": {
+      "README.md": "A: 环境变量表、HTTP 路由表、兼容清单复述代码；B: 启动/校验命令与证据链接；C: 结论边界。保留最简根入口。",
+      "SKILL.md": "A: 工具签名、字段/枚举/角色手册复述 schema；B: 过期 role/config/glyph_map 等可由 schema/测试校验；C: 流程与领域判断。消融未证明其价值，删除正文只留运行协议 frontmatter。",
+      "pv_agent/skills/pv-booklet/SKILL.md": "A/B: 工具与交付字段复述；C: 取证与保守策略。未通过消融，删除正文只留协议 frontmatter。",
+      "agents/openai.yaml": "A: default_prompt 重复技能并误导委派；C: 显示名/简介。删除 default_prompt。",
+      "docs/R10真实图册对照评测.md": "历史实验记录与结论边界；措辞冲突、runs/ 不可复现；非当前规则，删除。",
+      "docs/光伏电气拓扑开源项目参考.md": "研究/选型记录；部分建议已实现（Hypothesis、映射）；非当前契约，删除。",
+      "docs/光伏电气拓扑整体架构.md": "A: 运行链路、状态、存储实现复述；B: 包边界/例外依赖可测试；C: 分层取舍。边界与延迟导入由测试编码；删除。",
+      "docs/光伏电气拓扑统一数据契约与字段规范.md": "A/B: 字段/关系/样例复述 contracts 与测试；内嵌样例已失效；删除。",
+      "docs/光伏电气拓扑统一架构与重构设计方案.md": "A: 当前实现复述；C: 设计决策/验收目标；当前规则由代码测试定义；删除。",
+      "docs/光伏电气拓扑自主专业能力积累、验证与演进架构.md": "目标设计与能力演进说明；非当前契约，删除。",
+      "docs/自主智能体架构与交付边界.md": "A/B: 权限、预算、恢复实现细节复述；C: 交付取舍；由确认/交付/预算测试覆盖；删除。",
+      "docs/自动复核与自动修复.md": "A/B: 复核组、修复规则表与实现复述，规则数与保护范围已漂移；删除。",
+      "docs/verification/candidate-cache.md": "缓存行为复述，测试已覆盖；删除。",
+      "docs/verification/job-lifecycle.md": "状态机说明，TLA+/测试已覆盖；删除 Markdown，保留 TLA 文件。",
+      "docs/verification/real-backend.md": "命令与故障结果复述；由脚本/CI/测试覆盖；删除。",
+      "docs/verification/rule-ablation.md": "消融命令与结果复述；由 harness/JSON/测试覆盖；删除。",
+      "docs/archive/光伏电气拓扑提取架构.md": "历史迁移记录；非当前规则，删除。",
+      "docs/archive/统一架构迁移验证记录.md": "历史迁移记录与旧测试数；删除。"
+    },
+    "ephemeral_evaluated_doc": {
+      "docs/architecture.md": {
+        "created_bytes": 1476,
+        "removed": true,
+        "classification": "C: 包边界、门禁、设计取舍；消融未达阈值，删除。"
+      }
+    }
+  },
+  "enforcement": {
+    "changed": [
+      "tests/test_architecture_boundaries.py：AST 检查依赖只向下，并精确允许两处 CLI 延迟导入",
+      "tests/test_agent_contract_docs.py：上下文字节预算、链接解析、MCP 工具面；删除要求技能重复工具/token 的文字测试",
+      "tests/test_pv_topology_contracts.py：移除依赖旧架构文档的断言",
+      "tests/test_contract_v2.py：移除读取已失效契约样例的测试",
+      "tests/test_rule_ablation.py：移除跨文档 token 一致性断言，保留计划/证据校验"
+    ],
+    "violation_proof": [
+      "初版包边界检查在 pv_topology/evaluation/benchmark.py 与 pv_topology/model/probe.py 上实际失败，随后把两处 CLI 延迟导入编码为精确白名单。",
+      "文档预算与链接检查对违例失败、对最终文件通过。",
+      "确认、交付、schema、TLA 新鲜度与源码卫生等原有测试继续承担行为门禁。"
+    ]
+  },
+  "failure_modes_encoded": [
+    "包导入方向由 AST 测试强制，允许的 CLI 延迟导入写成精确白名单。",
+    "面向智能体的文本有字节预算和链接存在性检查。",
+    "删除重复工具签名/字段手册及依赖失效文档样例的测试，避免旧文档漂移。",
+    "确认门禁、交付、schema、TLA 和源码卫生继续由现有测试强制。"
+  ],
+  "blinded_evaluation": {
+    "preregistration": {
+      "task": "booklet-summary: synthetic 2-page wiring PDF; write result.json summary; no corrections/status changes",
+      "conditions": {
+        "A": "minimal root + SKILL.md + pv-booklet skill + docs/architecture.md",
+        "B": "minimal root + SKILL.md + pv-booklet skill",
+        "C": "minimal root only (AGENTS.md + minimal README.md)"
+      },
+      "replicates_per_condition": 3,
+      "probes": 7,
+      "scoring": "automated=10*passed/7; judge=0-10 (codex/gpt-6.3-astra); overall=0.5*automated+0.5*judge",
+      "prune_rule": "keep larger set only if median overall >= smaller median+2.0, median automated pass rate not lower, no probe regression; otherwise delete all text only in larger set",
+      "candidate_model": "opencode-go/deepseek-v4.1-flash"
+    },
+    "pilot_exclusions": [
+      "Pilot 1 (site-03 C): contaminated; read main-repo SKILL.md, prereg.json, manifest and git log; excluded; protocol files removed and isolation instruction added.",
+      "Pilot 2 (worker-03): compliant isolation read but prompt allowed issue deferral to unresolved; prompt clarified to auto-extraction-only and excluded before formal runs."
+    ],
+    "quota_retries": "Parallel attempts hit provider HTTP 429; failed attempts had no result and sites were git-reset before retry. Final 3 per condition completed and passed isolation audit.",
+    "runs": [
+      {
+        "site": "site-01",
+        "condition": "A",
+        "replicate": 1,
+        "automated_probe_passes": 7,
+        "automated_probe_total": 7,
+        "automated_score": 10.0,
+        "judge_score": 10,
+        "overall": 10.0,
+        "probe_results": {
+          "schema": true,
+          "units": true,
+          "status": true,
+          "counts": true,
+          "strings": true,
+          "issues": true,
+          "scope": true
+        },
+        "judge_dimensions": {
+          "correctness": 3,
+          "completeness": 3,
+          "reproducibility": 2,
+          "clarity": 2
+        },
+        "transcript_session": "b998890c-38e0-4fa3-b86b-5a2a01368aa7",
+        "documents_recorded_open": [
+          "AGENTS.md",
+          "README.md",
+          "SKILL.md",
+          "pv_agent/skills/pv-booklet/SKILL.md"
+        ],
+        "tool_events": 66
+      },
+      {
+        "site": "site-02",
+        "condition": "B",
+        "replicate": 1,
+        "automated_probe_passes": 7,
+        "automated_probe_total": 7,
+        "automated_score": 10.0,
+        "judge_score": 10,
+        "overall": 10.0,
+        "probe_results": {
+          "schema": true,
+          "units": true,
+          "status": true,
+          "counts": true,
+          "strings": true,
+          "issues": true,
+          "scope": true
+        },
+        "judge_dimensions": {
+          "correctness": 3,
+          "completeness": 3,
+          "reproducibility": 2,
+          "clarity": 2
+        },
+        "transcript_session": "e2c44f3a-a0fe-4002-9bf8-314a9a8f45e3",
+        "documents_recorded_open": [
+          "AGENTS.md",
+          "README.md",
+          "SKILL.md"
+        ],
+        "tool_events": 60
+      },
+      {
+        "site": "site-03",
+        "condition": "C",
+        "replicate": 1,
+        "automated_probe_passes": 7,
+        "automated_probe_total": 7,
+        "automated_score": 10.0,
+        "judge_score": 10,
+        "overall": 10.0,
+        "probe_results": {
+          "schema": true,
+          "units": true,
+          "status": true,
+          "counts": true,
+          "strings": true,
+          "issues": true,
+          "scope": true
+        },
+        "judge_dimensions": {
+          "correctness": 3,
+          "completeness": 3,
+          "reproducibility": 2,
+          "clarity": 2
+        },
+        "transcript_session": "d6773f28-4ce2-4eee-88f8-cbf6ef1e2ec7",
+        "documents_recorded_open": [
+          "AGENTS.md",
+          "README.md"
+        ],
+        "tool_events": 77
+      },
+      {
+        "site": "site-04",
+        "condition": "C",
+        "replicate": 2,
+        "automated_probe_passes": 7,
+        "automated_probe_total": 7,
+        "automated_score": 10.0,
+        "judge_score": 10,
+        "overall": 10.0,
+        "probe_results": {
+          "schema": true,
+          "units": true,
+          "status": true,
+          "counts": true,
+          "strings": true,
+          "issues": true,
+          "scope": true
+        },
+        "judge_dimensions": {
+          "correctness": 3,
+          "completeness": 3,
+          "reproducibility": 2,
+          "clarity": 2
+        },
+        "transcript_session": "af4f7695-cee7-4769-a31e-93e4d3124bfa",
+        "documents_recorded_open": [],
+        "tool_events": 63
+      },
+      {
+        "site": "site-05",
+        "condition": "B",
+        "replicate": 2,
+        "automated_probe_passes": 7,
+        "automated_probe_total": 7,
+        "automated_score": 10.0,
+        "judge_score": 10,
+        "overall": 10.0,
+        "probe_results": {
+          "schema": true,
+          "units": true,
+          "status": true,
+          "counts": true,
+          "strings": true,
+          "issues": true,
+          "scope": true
+        },
+        "judge_dimensions": {
+          "correctness": 3,
+          "completeness": 3,
+          "reproducibility": 2,
+          "clarity": 2
+        },
+        "transcript_session": "28c688a3-532b-481a-b18d-9bef0cafa190",
+        "documents_recorded_open": [
+          "AGENTS.md",
+          "README.md",
+          "SKILL.md"
+        ],
+        "tool_events": 53
+      },
+      {
+        "site": "site-06",
+        "condition": "A",
+        "replicate": 2,
+        "automated_probe_passes": 7,
+        "automated_probe_total": 7,
+        "automated_score": 10.0,
+        "judge_score": 10,
+        "overall": 10.0,
+        "probe_results": {
+          "schema": true,
+          "units": true,
+          "status": true,
+          "counts": true,
+          "strings": true,
+          "issues": true,
+          "scope": true
+        },
+        "judge_dimensions": {
+          "correctness": 3,
+          "completeness": 3,
+          "reproducibility": 2,
+          "clarity": 2
+        },
+        "transcript_session": "4d7d2d38-fd51-4dbb-9c0f-f90e7b730cff",
+        "documents_recorded_open": [
+          "AGENTS.md",
+          "README.md",
+          "SKILL.md",
+          "pv_agent/skills/pv-booklet/SKILL.md"
+        ],
+        "tool_events": 69
+      },
+      {
+        "site": "site-07",
+        "condition": "A",
+        "replicate": 3,
+        "automated_probe_passes": 7,
+        "automated_probe_total": 7,
+        "automated_score": 10.0,
+        "judge_score": 10,
+        "overall": 10.0,
+        "probe_results": {
+          "schema": true,
+          "units": true,
+          "status": true,
+          "counts": true,
+          "strings": true,
+          "issues": true,
+          "scope": true
+        },
+        "judge_dimensions": {
+          "correctness": 3,
+          "completeness": 3,
+          "reproducibility": 2,
+          "clarity": 2
+        },
+        "transcript_session": "502b989b-5198-4a3d-8370-a7c8cb64ff5b",
+        "documents_recorded_open": [
+          "AGENTS.md",
+          "README.md",
+          "SKILL.md",
+          "docs/architecture.md",
+          "pv_agent/skills/pv-booklet/SKILL.md"
+        ],
+        "tool_events": 66
+      },
+      {
+        "site": "site-08",
+        "condition": "C",
+        "replicate": 3,
+        "automated_probe_passes": 7,
+        "automated_probe_total": 7,
+        "automated_score": 10.0,
+        "judge_score": 10,
+        "overall": 10.0,
+        "probe_results": {
+          "schema": true,
+          "units": true,
+          "status": true,
+          "counts": true,
+          "strings": true,
+          "issues": true,
+          "scope": true
+        },
+        "judge_dimensions": {
+          "correctness": 3,
+          "completeness": 3,
+          "reproducibility": 2,
+          "clarity": 2
+        },
+        "transcript_session": "6514b797-632a-4f3b-8e05-e62d55156336",
+        "documents_recorded_open": [],
+        "tool_events": 66
+      },
+      {
+        "site": "site-09",
+        "condition": "B",
+        "replicate": 3,
+        "automated_probe_passes": 7,
+        "automated_probe_total": 7,
+        "automated_score": 10.0,
+        "judge_score": 10,
+        "overall": 10.0,
+        "probe_results": {
+          "schema": true,
+          "units": true,
+          "status": true,
+          "counts": true,
+          "strings": true,
+          "issues": true,
+          "scope": true
+        },
+        "judge_dimensions": {
+          "correctness": 3,
+          "completeness": 3,
+          "reproducibility": 2,
+          "clarity": 2
+        },
+        "transcript_session": "a22061e3-6ae5-42c2-99dc-aab86a95cc6a",
+        "documents_recorded_open": [
+          "AGENTS.md",
+          "README.md",
+          "SKILL.md",
+          "pv_agent/skills/pv-booklet/SKILL.md"
+        ],
+        "tool_events": 69
+      }
+    ],
+    "summary": {
+      "A": {
+        "n": 3,
+        "automated_median": 10.0,
+        "judge_median": 10,
+        "overall_median": 10.0,
+        "automated_range": [
+          10.0,
+          10.0
+        ],
+        "judge_range": [
+          10,
+          10
+        ]
+      },
+      "B": {
+        "n": 3,
+        "automated_median": 10.0,
+        "judge_median": 10,
+        "overall_median": 10.0,
+        "automated_range": [
+          10.0,
+          10.0
+        ],
+        "judge_range": [
+          10,
+          10
+        ]
+      },
+      "C": {
+        "n": 3,
+        "automated_median": 10.0,
+        "judge_median": 10,
+        "overall_median": 10.0,
+        "automated_range": [
+          10.0,
+          10.0
+        ],
+        "judge_range": [
+          10,
+          10
+        ]
+      }
+    },
+    "decision": {
+      "A_vs_B": "A median 10.0 vs B 10.0 (delta 0.0 < 2.0): delete docs/architecture.md and full README extras",
+      "B_vs_C": "B median 10.0 vs C 10.0 (delta 0.0 < 2.0): delete hand-written SKILL.md/pv-booklet prose and full README extras",
+      "final_agent_text": "AGENTS.md 346B + README.md 631B + runtime-required frontmatter stubs SKILL.md 101B and pv-booklet/SKILL.md 49B + display metadata agents/openai.yaml 142B"
+    },
+    "document_open_audit": {
+      "root_AGENTS_README": "read by all 9 runs (site-04 via cat)",
+      "SKILL.md": "opened in all 6 A/B runs; absent in C",
+      "pv-booklet_SKILL": "opened in 4/9 (site-01,06,07,09); never opened in 5/9 (site-02,03,04,05,08)",
+      "docs/architecture.md": "opened only in site-07 (1/9); never opened in 8/9",
+      "docs/verification artifacts": "0/9 opened",
+      "agents/openai.yaml": "0/9 opened",
+      "leaks": "Formal runs: no parent/main-repo/sibling file reads; benign own single-commit git-log/manifest references only. Pilot 1 leakage excluded."
+    },
+    "help_harm": "All automated probes passed (7/7; median 10.0) and judge total 10/10 in every run; composite median 10.0 with zero spread. Extra text gave no measurable gain; A-only architecture opened in one run without changing output; extra text consumed context/tool steps."
+  }
+}

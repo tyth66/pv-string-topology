@@ -1,6 +1,5 @@
 """Tests for centralized issue and correction contract rules."""
 
-import re
 import unittest
 from pathlib import Path
 
@@ -12,6 +11,9 @@ from pv_topology.contracts.issues import (
     issue_can_defer,
 )
 from pv_topology.contracts.units import UNIT_DECISIONS, UNIT_ROLES
+from pv_topology.contracts.evidence import EVIDENCE_CLASSES, EVIDENCE_FOR_STATUS, RESOLUTION_STATUSES
+from pv_topology.contracts import entity_candidates, registration
+from pv_agent import station_confirmations
 
 
 class IssueCorrectionContractTests(unittest.TestCase):
@@ -21,6 +23,18 @@ class IssueCorrectionContractTests(unittest.TestCase):
 
     def test_auto_policy_sets_use_the_shared_registry(self):
         self.assertIn("unclassified", NON_DEFERRABLE_ISSUE_TYPES)
+
+    def test_status_and_evidence_mapping_has_one_contract_source(self):
+        self.assertIs(registration.REGISTRATION_STATUSES, RESOLUTION_STATUSES)
+        self.assertIs(registration.EVIDENCE_CLASSES, EVIDENCE_CLASSES)
+        self.assertIs(entity_candidates.EVIDENCE_CLASSES, EVIDENCE_CLASSES)
+        self.assertIs(station_confirmations.STATUSES, RESOLUTION_STATUSES)
+        self.assertIs(station_confirmations.EVIDENCE_CLASSES, EVIDENCE_CLASSES)
+        self.assertEqual(EVIDENCE_FOR_STATUS, {
+            "confirmed": "direct",
+            "inferred": "inferred",
+            "unresolved": "unresolved",
+        })
 
     def test_defer_rule_is_shared_by_review_issues(self):
         self.assertFalse(issue_can_defer("unclassified"))
@@ -64,24 +78,6 @@ class IssueCorrectionContractTests(unittest.TestCase):
 class DocumentationAndPackagingTests(unittest.TestCase):
     root = Path(__file__).resolve().parents[1]
 
-    def test_documentation_links_and_core_terms_stay_consistent(self):
-        documents = (self.root / "README.md", self.root / "docs" / "archive" / "光伏电气拓扑提取架构.md")
-        for source in documents:
-            text = source.read_text(encoding="utf-8")
-            missing = [target for target in re.findall(r"\[[^\]]*\]\(([^)]+)\)", text)
-                       if not target.startswith(("http:", "https:", "#"))
-                       and not (source.parent / target).resolve().exists()]
-            self.assertEqual(missing, [], source)
-        architecture = documents[1].read_text(encoding="utf-8")
-        readme = documents[0].read_text(encoding="utf-8")
-        self.assertIn("pv_topology/", architecture)
-        self.assertIn("TaskStore", architecture)
-        self.assertIn("阶段 1", architecture)
-        self.assertIn("阶段 2", architecture)
-        self.assertNotIn("状态：待评审", architecture)
-        self.assertIn("uv sync --frozen --extra mcp --no-install-project", readme)
-        self.assertIn("pv_topology", readme)
-
     def test_pyproject_configures_the_installable_package(self):
         pyproject = (self.root / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn("[build-system]", pyproject)
@@ -94,6 +90,7 @@ class DocumentationAndPackagingTests(unittest.TestCase):
             self.assertIn(script, pyproject)
         self.assertTrue((self.root / "tests").is_dir())
         self.assertFalse((self.root / "scripts").exists())
+
 
 
 if __name__ == "__main__":

@@ -385,7 +385,7 @@ def test_continuation_without_checkpointer_preserves_context_and_files(
     assert "长度上限" in _text(model.calls[1])
     tool_messages = [message for message in model.calls[2] if isinstance(message, ToolMessage)]
     assert tool_messages
-    assert "组串拓扑交付规则" in _text(tool_messages)
+    assert "name: pv-booklet" in _text(tool_messages)
 
 
 def test_stage_stop_after_tool_progress_continues_structurally(
