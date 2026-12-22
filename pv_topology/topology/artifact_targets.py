@@ -1,7 +1,7 @@
 """Address business values by their JSON fields without exposing workspace paths."""
 
 from pv_topology.contracts import ARTIFACT_PATHS
-from pv_topology.extract.region_extraction import fingerprint
+from pv_topology.contracts.artifacts import fingerprint
 
 
 ROLES = (set(ARTIFACT_PATHS) - {"task"}) | {"settings", "region"}

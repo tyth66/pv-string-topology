@@ -312,6 +312,9 @@ def measure_batch(plan, directory, regions):
     if failures:
         failed = collect_regions(failures, [])
         measured.results.update(failed.results)
+        measured = measured._replace(results={
+            region["region_id"]: measured.results[region["region_id"]] for region in regions
+        })
         measured.references.update(failed.references)
         measured.problems.extend(failed.problems)
     return measured

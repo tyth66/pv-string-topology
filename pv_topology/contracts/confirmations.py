@@ -1,8 +1,7 @@
-from typing import Any
-
 """Reconcile model observations with compiled electrical relations."""
 
 from collections import Counter
+from typing import Any
 
 from .artifacts import fingerprint
 from .registration import registration_metrics
@@ -29,35 +28,54 @@ def required_relation_decisions(topology):
     return list(_relation_assessments(topology))
 
 
+class RelationConfirmationError(ValueError):
+    """The model decisions do not cover the selected electrical relations."""
+
+
+def validate_evidence_class(decision):
+    status = decision["status"]
+    evidence = {"confirmed": "direct", "inferred": "inferred", "unresolved": "unresolved"}.get(status)
+    if evidence is None:
+        raise ValueError("confirmation status must be confirmed, inferred or unresolved")
+    if decision["evidence_class"] != evidence:
+        raise ValueError(f"{status} confirmation decisions must use {evidence} evidence_class")
+
+
 def validate_relation_statuses(decisions, topology):
     assessments = _relation_assessments(topology)
     for decision in decisions:
+        validate_evidence_class(decision)
         key = (decision["target_object"], decision["field"])
         if key not in assessments:
-            raise ValueError(f"Unknown topology relation: {key[0]}.{key[1]}")
+            raise RelationConfirmationError(f"Unknown topology relation: {key[0]}.{key[1]}")
         actual = assessments[key]["status"]
         observed = decision["status"]
         # The 2.0 contract represents resolved targets separately from the evidence class.
         if (observed == "unresolved") != (actual == "unresolved"):
-            raise ValueError(
+            raise RelationConfirmationError(
                 f"Recheck {key[0]}.{key[1]} against the drawing: model={observed}, topology={actual}. "
                 "Correct the extraction or review the field again before confirming."
             )
 
 
-def validate_relation_coverage(document, topology):
-    required = set(required_relation_decisions(topology))
+def unique_decisions(document):
     decisions: dict[Any, Any] = {}
     for batch in document.get("batches") or []:
         for decision in batch.get("decisions") or []:
             key = (decision["target_object"], decision["field"])
             previous = decisions.get(key)
             if previous is not None and previous != decision:
-                raise ValueError(f"model confirmation has conflicting decisions for {key[0]}.{key[1]}")
+                raise RelationConfirmationError(f"model confirmation has conflicting decisions for {key[0]}.{key[1]}")
             decisions[key] = decision
+    return decisions
+
+
+def validate_relation_coverage(document, topology):
+    required = set(required_relation_decisions(topology))
+    decisions = unique_decisions(document)
     missing = sorted(required - decisions.keys())
     if missing:
-        raise ValueError(f"model confirmation is missing topology relations: {missing[:20]}")
+        raise RelationConfirmationError(f"model confirmation is missing topology relations: {missing[:20]}")
     validate_relation_statuses(decisions.values(), topology)
     return {
         "required_relation_count": len(required),
@@ -71,6 +89,7 @@ def validate_relation_coverage(document, topology):
             decisions[key]["status"] == "unresolved" for key in required
         ),
     }
+
 
 def confirmation_digest(batches):
     return fingerprint({"schema_version": 1, "batches": batches})
@@ -105,6 +124,7 @@ def validate_confirmation_evidence(topology, evidence, report):
         targets = record["relation_uids"][document["booklet_id"]]
         for batch in document["batches"]:
             for decision in batch["decisions"]:
+                validate_evidence_class(decision)
                 target = targets.get(decision["target_object"])
                 if (target, decision["field"]) not in fields:
                     raise ValueError("Missing station relation for booklet confirmation")

@@ -8,6 +8,7 @@ from contextvars import copy_context
 from dataclasses import dataclass
 from functools import partial
 from inspect import getdoc
+from itertools import batched
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import shutil
@@ -16,6 +17,7 @@ from types import SimpleNamespace
 
 from pydantic import TypeAdapter
 
+from pv_topology.tools.regions import source_errors
 from pv_topology.tools.survey import measure_batch, trial_plan, trial_summary, compare_scope
 from pv_topology.workspace.io import read_json, write_json_atomic
 from pv_topology.workspace import TaskStore
@@ -99,8 +101,11 @@ class LocalTools:
 
     async def _measure(self, plan):
         batches = []
-        for region in plan.regions:
-            batches.append(await self.run(measure_batch, plan, Path(self.temp.name), [region]))
+        # Bound time on the single worker so drawing views can run between batches.
+        for regions in batched(plan.regions, 4):
+            batches.append(await self.run(measure_batch, plan, Path(self.temp.name), regions))
+        if len(plan.regions) > 1 and (errors := await self.run(source_errors, plan.task)):
+            raise ValueError(next(iter(errors.values())))
         return await self.run(trial_summary, plan, batches, Path(self.temp.name))
 
     def freeze_scope(self, task_id, count):

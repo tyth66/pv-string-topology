@@ -24,6 +24,17 @@ def series_edges(series):
         yield from zip(segment, segment[1:])
 
 
+def topology_summary(topology):
+    series = topology["relations"]["series"]
+    return dict(
+        module_count=len(topology["modules"]),
+        assigned_module_count=len({mid for row in series for mid in row["module_uids"]}),
+        string_count=len(topology["strings"]),
+        series_edge_count=sum(1 for row in series for _ in series_edges(row)),
+        **{level + "_count": len(topology[level + "s"]) for level in LEVELS},
+    )
+
+
 def connection_fields(relations, devices):
     """Resolve confirmed device references for both compact inspection and scoring."""
     codes = {d["uid"]: d["original_code"] for level in LEVELS for d in devices[level + "s"]}

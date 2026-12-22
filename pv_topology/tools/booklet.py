@@ -31,7 +31,7 @@ from pv_topology.workflow.units import (
 from pv_topology.workspace import TaskStore
 from pv_topology.workspace.io import read_json
 
-from .evidence import _access_table_source_error
+from pv_topology.workflow.evidence import _access_table_source_error
 
 
 DRAWINGS = {".pdf", ".dxf", ".dwg"}

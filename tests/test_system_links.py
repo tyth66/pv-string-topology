@@ -176,8 +176,13 @@ def test_no_cross_file_or_duplicate_system_identity():
     assert len(list(system_views(plan, obs))) == 1
     units[1]["source_ref"]["source_id"] = "B"
     assert not list(system_views(plan, obs))
-    units[1]["source_ref"]["source_id"] = "A"
+    plan.ledger["joint_sources"] = ["A", "B"]
+    joint, = system_views(plan, obs)
+    assert (joint["wiring"], joint["reference"]) == ("wire", "sys")
     obs["sys"]["native_devices"].append(heading)
+    assert not list(system_views(plan, obs))
+    del plan.ledger["joint_sources"]
+    units[1]["source_ref"]["source_id"] = "A"
     assert not list(system_views(plan, obs))
 
     obs["sys"]["native_devices"].pop()

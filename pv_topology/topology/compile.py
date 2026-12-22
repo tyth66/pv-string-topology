@@ -3,20 +3,12 @@ from typing import Any
 
 from copy import deepcopy
 import hashlib
-import json
 from collections import Counter, defaultdict
-from pathlib import Path
 
 from pv_topology.topology.string_identity import derive_string_uid
-from pv_topology.workspace import write_json_atomic
+from pv_topology.workspace.io import read_json as read_json, write_json_atomic
 
-
-def write_json(path, data):
-    write_json_atomic(path, data)
-
-
-def read_json(path):
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+write_json = write_json_atomic
 
 
 def _polygon(entry):

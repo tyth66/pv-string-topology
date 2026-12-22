@@ -5,6 +5,9 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from shapely import get_parts, line_merge
+from shapely.geometry import Point
+
 
 def as_bbox(value: Any) -> list[float] | None:
     if not isinstance(value, (list, tuple)) or len(value) != 4:
@@ -72,3 +75,14 @@ def normalized_bounds(value: Any, outer: list[float], *, y_up: bool) -> list[flo
         y0 = outer[1] + (outer[3] - outer[1]) * ny0 / 1000.0
         y1 = outer[1] + (outer[3] - outer[1]) * ny1 / 1000.0
     return clamp_bbox([x0, y0, x1, y1], outer)
+
+
+def interior_passages(line, crossing, center):
+    """Rank connected interior crossings by their distance to the component center."""
+    parts = [crossing] if crossing.geom_type == "LineString" else get_parts(line_merge(crossing))
+    passages = []
+    for part in parts:
+        if part.length > 0:
+            start, end = sorted(line.project(Point(part.coords[i])) for i in (0, -1))
+            passages.append((part.distance(center), start, end))
+    return sorted(passages)

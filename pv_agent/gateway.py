@@ -21,7 +21,7 @@ from opentelemetry import trace
 from pv_topology import tools
 from pv_topology.tools.survey import initialize_survey, investigation
 from pv_topology.tools.booklet import _discovery_budget
-from pv_topology.tools.evidence import _reference_unit
+from pv_topology.workflow.evidence import _reference_unit
 from pv_topology.tools.review import measured_access_disputes
 from pv_topology.workflow.review import build_review_groups
 from pv_topology.workspace.io import read_json, write_json_atomic
@@ -1138,7 +1138,9 @@ class Gateway:
                     evidence = await asyncio.to_thread(confirmations.delivery_evidence, self.store, self.task)
                 except (OSError, TypeError, ValueError, KeyError) as exc:
                     self.gaps = [{
-                        "type": "model_confirmation_required",
+                        "type": ("model_relation_confirmation_required"
+                                 if isinstance(exc, confirmations.RelationConfirmationError)
+                                 else "model_confirmation_required"),
                         "detail": str(exc)[:1000],
                     }]
                     self.record(actor, "request_delivery", decision=decision, problems=1)

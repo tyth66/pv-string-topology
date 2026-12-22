@@ -144,7 +144,7 @@ class RequestDeliveryInput(_StrictModel):
 
 class ConfirmationDecisionInput(_StrictModel):
     target_object: str = Field(min_length=1, description="被确认的拓扑对象或关系")
-    field: str = Field(min_length=1, description="被确认的字段，例如 membership 或 series_order")
+    field: str = Field(min_length=1, description="被确认的字段，例如 membership 或 order")
     status: Literal["confirmed", "inferred", "unresolved"]
     evidence_class: Literal["direct", "inferred", "unresolved"]
     reason: str = Field(min_length=1, description="基于原图观察的简短原因")
@@ -937,6 +937,7 @@ def _confirm_booklet_tool(gateway: Gateway) -> StructuredTool:
         description=(
             "记录模型对明确单元范围的原图确认。每个 unit_id 必须出现在 source_refs 中，"
             "source_refs 必须来自已查看的非叠加原图。每个 decision 必须区分直接证据、推断和未决关系。"
+            "判断与当前拓扑的已解析或未决状态冲突时，先复查原图并修订提取结果或判断。"
         ),
         args_schema=ConfirmBookletInput,
     )

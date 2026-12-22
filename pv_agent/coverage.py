@@ -1,7 +1,7 @@
 """Persist evidence-backed whole-booklet string count expectations."""
 
-from pv_topology.extract.region_extraction import fingerprint
-from pv_topology.tools.evidence import _nonoverlay_view_matches, _reference_unit
+from pv_topology.contracts.artifacts import fingerprint
+from pv_topology.workflow.evidence import _nonoverlay_view_matches, _reference_unit
 from pv_topology.workspace.io import read_json, write_json_atomic
 
 

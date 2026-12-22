@@ -284,7 +284,7 @@ def _covered_by(source, refs):
 def _issue_evidence_progress(ledger, issue, refs):
     from shapely import box, union_all
 
-    from pv_topology.tools.evidence import (
+    from pv_topology.workflow.evidence import (
         requires_full_coverage, _issue_unit, _reference_unit, _same_original_area, _validate_evidence,
     )
 
@@ -472,7 +472,7 @@ def _valid_record_tiles(record, ledger):
     tiles = record.get("tiles")
     if not isinstance(tiles, list) or not tiles:
         raise ValueError("review_ref has no original evidence tiles")
-    from pv_topology.tools.evidence import _nonoverlay_view_matches
+    from pv_topology.workflow.evidence import _nonoverlay_view_matches
 
     refs: list[Any] = []
     for tile in tiles:

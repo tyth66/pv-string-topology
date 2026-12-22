@@ -7,20 +7,22 @@ from typing import Any
 from collections import Counter
 from uuid import uuid4
 
+from pv_topology.contracts.artifacts import fingerprint
 from pv_topology.contracts.confirmations import (
+    RelationConfirmationError,
+    unique_decisions,
+    validate_evidence_class,
     confirmation_digest,
     required_relation_decisions as required_relation_decisions,
     validate_relation_coverage as validate_relation_coverage,
     validate_relation_statuses,
 )
-from pv_topology.tools.evidence import _nonoverlay_view_matches
+from pv_topology.workflow.evidence import _nonoverlay_view_matches
 from pv_topology.workspace.io import read_json, write_json_atomic
 
 
 SCHEMA_VERSION = 1
 RECORD_NAME = "confirmations.json"
-STATUSES = frozenset({"confirmed", "inferred", "unresolved"})
-EVIDENCE_CLASSES = frozenset({"direct", "inferred", "unresolved"})
 DOCUMENT_FIELDS = frozenset({"schema_version", "batches", "digest"})
 BATCH_FIELDS = frozenset({
     "confirmation_id", "unit_ids", "region_ids", "source_refs", "observation", "decisions", "model",
@@ -73,22 +75,13 @@ def _validate_decision(decision):
         raise ValueError("confirmation target_object must be non-empty")
     if not _nonempty_text(decision.get("field")):
         raise ValueError("confirmation field must be non-empty")
-    if decision.get("status") not in STATUSES:
-        raise ValueError("confirmation status must be confirmed, inferred or unresolved")
-    if decision.get("evidence_class") not in EVIDENCE_CLASSES:
-        raise ValueError("confirmation evidence_class must be direct, inferred or unresolved")
-    if decision["status"] == "confirmed" and decision["evidence_class"] != "direct":
-        raise ValueError("confirmed confirmation decisions must use direct evidence_class")
-    if decision["status"] == "unresolved" and decision["evidence_class"] != "unresolved":
-        raise ValueError("unresolved confirmation decisions must use unresolved evidence_class")
-    if decision["status"] == "inferred" and decision["evidence_class"] != "inferred":
-        raise ValueError("inferred confirmation decisions must use inferred evidence_class")
+    validate_evidence_class(decision)
     if not _nonempty_text(decision.get("reason")):
         raise ValueError("confirmation reason must be non-empty")
 
 
 def _validate_batch(ledger, batch, *, require_id=True):
-    if not isinstance(batch, dict) or set(batch) != BATCH_FIELDS:
+    if not isinstance(batch, dict) or set(batch) - {"relations_digest"} != BATCH_FIELDS:
         raise ValueError("confirmation batch has an invalid shape")
     if require_id and not _nonempty_text(batch.get("confirmation_id")):
         raise ValueError("confirmation batch needs a confirmation_id")
@@ -169,10 +162,15 @@ def delivery_evidence(store, task_id):
     summary = validate_document(document, ledger, _unit_ids(ledger))
     evidence = {"model_confirmation": summary, "model_confirmation_record": document}
     if store.artifact_path(task_id, "topology").is_file():
-        evidence["model_relation_confirmation"] = validate_relation_coverage(
-            document, store.read_artifact(task_id, "topology")
-        )
+        topology = store.read_artifact(task_id, "topology")
+        if _relations_changed(document, fingerprint(topology["relations"])):
+            raise RelationConfirmationError("Topology changed after confirmation. Review the selected relations again.")
+        evidence["model_relation_confirmation"] = validate_relation_coverage(document, topology)
     return evidence
+
+
+def _relations_changed(document, digest):
+    return any(batch.get("relations_digest", digest) != digest for batch in document["batches"])
 
 
 def record_batch(store, task_id, *, unit_ids, region_ids, source_refs, observation, decisions, model):
@@ -192,8 +190,13 @@ def record_batch(store, task_id, *, unit_ids, region_ids, source_refs, observati
         if store.artifact_path(task_id, "topology").is_file():
             topology = store.read_artifact(task_id, "topology")
             validate_relation_statuses(decisions, topology)
+            digest = fingerprint(topology["relations"])
+            if _relations_changed(document, digest):
+                document = empty_document()
+            batch["relations_digest"] = digest
         updated = {**document, "batches": [*document["batches"], batch]}
         updated["digest"] = confirmation_digest(updated["batches"])
+        unique_decisions(updated)
         validate_document(updated, ledger)
         write_json_atomic(record_path(store, task_id), updated)
         return {**batch, "summary": confirmation_summary(updated)}

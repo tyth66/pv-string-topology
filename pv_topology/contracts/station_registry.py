@@ -42,20 +42,22 @@ def _booklet_entity_index(booklet_id, snapshot):
         row["uid"]: row["unit_uid"]
         for row in snapshot.evidence.get("evidence", [])
     }
+    unit_owners = {row["uid"]: row.get("booklet_id", booklet_id) for row in snapshot.evidence["units"]}
     nodes = []
     for entity_kind, collection in ENTITY_COLLECTIONS:
         for row in snapshot.topology.get(collection, []):
             evidence_uids = sorted(set(row.get("evidence_uids") or []))
             object_uid = row["uid"]
+            units = sorted({evidence_units[item] for item in evidence_uids if item in evidence_units})
+            owners = {unit_owners[unit] for unit in units}
+            owner = next(iter(owners)) if len(owners) == 1 else booklet_id
             nodes.append({
-                "uid": uid("entity-node", booklet_id, entity_kind, object_uid),
-                "booklet_id": booklet_id,
+                "uid": uid("entity-node", owner, entity_kind, object_uid),
+                "booklet_id": owner,
                 "object_uid": object_uid,
                 "entity_kind": entity_kind,
                 "code": row.get("code") or row.get("original_code"),
-                "unit_uids": sorted({
-                    evidence_units[item] for item in evidence_uids if item in evidence_units
-                }),
+                "unit_uids": units,
                 "evidence_uids": evidence_uids,
             })
 
@@ -166,7 +168,8 @@ def build_entity_candidate_graph(station_id, localized_booklets):
             covered.update((left["uid"], right["uid"]))
     candidates.extend(candidate_by_uid.values())
 
-    booklet_ids = [booklet_id for booklet_id, _ in localized_booklets]
+    booklet_ids = {booklet_id for booklet_id, _ in localized_booklets}
+    booklet_ids.update(node["booklet_id"] for node in nodes)
     graph = {
         "schema_version": 1,
         "nodes": nodes,
@@ -273,9 +276,16 @@ def build_station_entity_registry(
                 owner = string_node
             for module_uid in series["module_uids"]:
                 owners[find(node_ids[module_uid])].add(owner)
+        for connection in snapshot.topology["relations"]["string_connections"]:
+            terminal = connection["terminal"]["target_uid"]
+            if terminal:
+                string_node = node_ids[connection["string_uid"]]
+                owner = find(string_node)
+                owners[find(node_ids[terminal])].add(string_node if owner in conflicts else owner)
     for root, strings in owners.items():
         if len(strings) > 1:
-            conflicts.setdefault(root, "合并组件会导致同一组件属于多条组串，请复核组件身份。")
+            kind = "组件" if nodes[root]["entity_kind"] == "module" else "端子"
+            conflicts.setdefault(root, f"合并{kind}会导致多条组串共用同一{kind}，请复核对象身份。")
 
     evidence_classes = {}
     for decision in decisions:
@@ -437,7 +447,7 @@ def _merge_target(rows, field, conflicts):
     target_uids = {target.get("target_uid") for target in targets if target.get("target_uid")}
     if len(target_uids) > 1:
         evidence_uids = sorted({item for target in targets for item in target.get("evidence_uids", [])})
-        candidates = sorted({item for target in targets for item in target.get("candidates", [])})
+        candidates = sorted(target_uids | {item for target in targets for item in target.get("candidates", [])})
         result = deepcopy(targets[0])
         result.update(
             status="unresolved",

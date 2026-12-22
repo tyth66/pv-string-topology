@@ -10,7 +10,7 @@ import threading
 from typing import Any
 
 import pv_topology.extract.region_extraction as region_extraction
-from pv_topology.extract.region_extraction import fingerprint
+from pv_topology.contracts.artifacts import fingerprint
 
 
 def _json_size(value: Any) -> int:

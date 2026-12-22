@@ -16,7 +16,7 @@ import pymupdf
 from shapely.geometry import LineString, Point, Polygon, box
 from shapely.strtree import STRtree
 
-from pv_topology.topology.compile import write_json
+from pv_topology.workspace.io import write_json_atomic as write_json
 from pv_topology.extract.pdf.inverter_symbols import inverter_symbols
 from pv_topology.extract.pdf.string_legend import string_legend
 from pv_topology.extract.pdf.linework import extract, triangle_chains, triangle_width_bands

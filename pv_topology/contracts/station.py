@@ -7,7 +7,7 @@ from typing import Any
 from .devices import build_devices, entity, number
 from .drawing import Drawing, assessment, uid
 from .integrity import validate_references
-from .snapshot import StationSnapshot, delivery_quality, series_edges
+from .snapshot import StationSnapshot, delivery_quality, series_edges, topology_summary
 from .station_job import booklet_inputs
 
 
@@ -289,7 +289,7 @@ def _series(work, modules, strings, drawing, issue, reviews, unassigned, preview
             raise ValueError("Missing membership review")
         reason, refs = unassigned.get(mid, ("归属待核查", []))
         issue("module_membership_unresolved", module, "membership", reason, refs + module["evidence_uids"])
-    return series, len(assigned), claims
+    return series, claims
 
 
 def _counts(data, inputs, drawing, station, strings, modules, issues, claims, preview):
@@ -382,7 +382,7 @@ def compile_station(job_id, data, inputs, *, preview) -> StationSnapshot:
     reviews, contract_reviews, unassigned, reviewed_refs = _reviews(data, strings, station, drawing, issue, preview)
     devices, relations = build_devices(work, data["manifest"], strings, drawing, issue, reviews)
     _number_strings(strings, relations["string_connections"], data["issues"]["issues"], issue)
-    series, assigned_count, claims = _series(work, modules, strings, drawing, issue, reviews, unassigned, preview)
+    series, claims = _series(work, modules, strings, drawing, issue, reviews, unassigned, preview)
     frames = {m["geometry"]["coordinate_frame_uid"] for m in modules.values()}
     if len(frames) > 1:
         for key, frame in drawing.frames.items():
@@ -433,17 +433,10 @@ def compile_station(job_id, data, inputs, *, preview) -> StationSnapshot:
     )
     if preview and "booklet_id" in inputs:
         for row in (*evidence["sources"], *evidence["units"]):
-            row["booklet_id"] = inputs["booklet_id"]
+            row.setdefault("booklet_id", inputs["booklet_id"])
     model_confirmation = data.get("provenance", {}).get("model_confirmation_record")
     if isinstance(model_confirmation, dict):
         evidence["model_confirmation"] = model_confirmation
-    summary = dict(
-        module_count=len(modules),
-        assigned_module_count=assigned_count,
-        string_count=len(strings),
-        series_edge_count=sum(1 for r in series for _ in series_edges(r)),
-        **{k[:-1] + "_count": len(v) for k, v in devices.items()},
-    )
     if preview:
         for item in issues.values():
             if reviewed_refs.intersection(item["evidence_uids"]):
@@ -453,7 +446,7 @@ def compile_station(job_id, data, inputs, *, preview) -> StationSnapshot:
         quality = dict(status="preview", unresolved_count=sum(row["status"] == "unresolved" for row in issues.values()))
     report = dict(
         **quality,
-        summary=summary,
+        summary=topology_summary(topology),
         claims=claims,
         counts=counts,
         coverage=dict(

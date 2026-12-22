@@ -94,7 +94,10 @@ def booklet_inputs(inputs, booklet, *, expected=None):
         role = "main" if index == 0 else f"ref{index}"
         if name not in inputs["files"]:
             raise ValueError(f"Booklet input is not registered: {name}")
-        files[role + Path(name).suffix.lower()] = {"filename": name, **inputs["files"][name]}
+        item = {"filename": name, **inputs["files"][name]}
+        if "source_booklets" in booklet:
+            item.update(booklet["source_booklets"][name])
+        files[role + Path(name).suffix.lower()] = item
     return {
         "project": inputs.get("project"),
         "expected": expected,
@@ -110,3 +113,16 @@ def legacy_station_job(job_id, project, expected, source, references):
         expected,
         [{"booklet_id": "booklet-1", "source": source, "references": list(references)}],
     )
+
+
+def joint_booklet(booklets, primary):
+    """Keep the wiring aliases stable, then append each supplementary drawing in input order."""
+    references = list(primary["references"])
+    for booklet in booklets:
+        if booklet["booklet_id"] != primary["booklet_id"]:
+            references.extend([booklet["source"], *booklet["references"]])
+    origins = {
+        name: {"booklet_id": row["booklet_id"], "source_role": "main" if name == row["source"] else "reference"}
+        for row in booklets for name in (row["source"], *row["references"])
+    }
+    return {**primary, "references": references, "source_booklets": origins}

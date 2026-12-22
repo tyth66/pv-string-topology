@@ -8,7 +8,7 @@ from typing import Any
 
 from copy import deepcopy
 
-from pv_topology.extract.region_extraction import fingerprint
+from pv_topology.contracts.artifacts import fingerprint
 from pv_topology.topology.artifact_targets import artifact_address, artifact_key
 from pv_topology.topology.corrections import (
     apply_module_update, normalize_changes, stored_change_key, update_changes,

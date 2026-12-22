@@ -9,11 +9,12 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from pv_topology.contracts import ARTIFACT_PATHS
-from pv_topology.extract.region_extraction import fingerprint
+from pv_topology.contracts.artifacts import fingerprint
 from pv_topology.extract.sources import source_info
 from pv_topology.workflow.issues import issue_groups_summary
 from pv_topology.workflow.query import paged_strings, string_detail
 from pv_topology.workspace import TaskStore
+from pv_topology.workspace.freeze import require_unfrozen
 from pv_topology.workspace.artifacts import ArtifactCache
 from pv_topology.workspace.io import read_json
 
@@ -193,17 +194,11 @@ def _require_stable_config(inputs):
         raise ValueError("Candidate config changed after it was built.")
 
 
-def _require_unfrozen(directory):
-    from .candidate_versions import require_unfrozen
-
-    require_unfrozen(directory)
-
-
 def merge_regions(store: TaskStore, task_id: str, selections: dict[str, str], config: dict | None = None) -> dict:
     """Combine a region_id to trial_id selection in booklet order, preserving unjoined tables."""
     with store.lock(task_id):
         directory = store.task_directory(task_id)
-        _require_unfrozen(directory)
+        require_unfrozen(directory)
         plan = prepare_plan(store, task_id, config)
         require_originals(plan.task)
         observations = selected_observations(directory, plan, selections)
@@ -243,7 +238,7 @@ def match_candidate(store: TaskStore, task_id: str, candidate_id: str) -> dict:
     """Join access evidence and apply electrical corrections to the merged station."""
     with store.lock(task_id):
         directory = store.task_directory(task_id)
-        _require_unfrozen(directory)
+        require_unfrozen(directory)
         root, plan, inputs = _candidate_state(store, task_id, candidate_id)
         _require_stable_config(inputs)
         cache = ArtifactCache(directory)
@@ -259,7 +254,7 @@ def compile_candidate(store: TaskStore, task_id: str, candidate_id: str) -> dict
     """Compile the matched station to ordered strings, edges and electrical connections."""
     with store.lock(task_id):
         directory = store.task_directory(task_id)
-        _require_unfrozen(directory)
+        require_unfrozen(directory)
         root, plan, inputs = _candidate_state(store, task_id, candidate_id)
         _require_stable_config(inputs)
         cache = ArtifactCache(directory)
@@ -282,7 +277,7 @@ def validate_candidate(store: TaskStore, task_id: str, candidate_id: str) -> dic
     """Evaluate whole-book coverage, conflicts, counts and connection status before publication."""
     with store.lock(task_id):
         directory = store.task_directory(task_id)
-        _require_unfrozen(directory)
+        require_unfrozen(directory)
         root, plan, inputs = _candidate_state(store, task_id, candidate_id)
         _require_stable_config(inputs)
         cache = ArtifactCache(directory)
@@ -333,7 +328,7 @@ def commit_candidate(store: TaskStore, task_id: str, candidate_id: str, *, ratio
     """Rebuild from verified trial evidence, compare with the reviewed station and publish."""
     with store.lock(task_id):
         directory = store.task_directory(task_id)
-        _require_unfrozen(directory)
+        require_unfrozen(directory)
         root, plan, inputs = _candidate_state(store, task_id, candidate_id)
         config_changed = bool(inputs.get("_config_changed"))
         if not config_changed:

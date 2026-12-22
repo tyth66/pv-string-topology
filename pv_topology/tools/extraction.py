@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 from pv_topology.contracts import ARTIFACT_PATHS, stamp_artifact
 from pv_topology.extract.access.region import apply_region_access
 from pv_topology.workspace import TaskStore
+from pv_topology.workspace.freeze import require_unfrozen
 from pv_topology.workspace.artifacts import ArtifactCache
 from pv_topology.workflow import review as review_workflow
 
@@ -24,8 +25,6 @@ def publish(store: TaskStore, plan: ExtractionPlan, artifacts: dict, staging: Pa
             extra_files: dict[str, object] | None = None) -> dict:
     """Install a complete station under the task lock, rolling back failed replacements."""
     directory = store.task_directory(plan.task_id)
-    from .candidate_versions import require_unfrozen
-
     require_unfrozen(directory)
     if selection is not None and clear_selection:
         raise ValueError("A publication cannot both install and clear candidate selection.")
@@ -103,8 +102,6 @@ def extract(store: TaskStore, task_id: str, config: dict | None = None, *,
         raise ValueError("auto_repair.reject must be a list")
     with store.lock(task_id):
         directory = store.task_directory(task_id)
-        from .candidate_versions import require_unfrozen
-
         require_unfrozen(directory)
         excluded_repairs, repair_state = set(), None
         if rejections:

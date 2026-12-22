@@ -91,6 +91,7 @@ def _confirmed_snapshot(name: str) -> StationSnapshot:
 class _StationReviewModel(BaseChatModel):
     calls: list[list[BaseMessage]] = Field(default_factory=list)
     index: int = 0
+    judgment: str = "matched"
 
     @property
     def _llm_type(self) -> str:
@@ -127,7 +128,7 @@ class _StationReviewModel(BaseChatModel):
                     "observation": "两册原图的标题、编号和几何位置均支持匹配。",
                     "decisions": [{
                         "registration_id": row["uid"],
-                        "judgment": "matched",
+                        "judgment": self.judgment,
                         "status": "confirmed",
                         "evidence_class": "direct",
                         "basis": ["title"],
@@ -461,3 +462,75 @@ def test_station_runtime_recovers_completed_booklet_after_later_booklet_failure(
     progress = json.loads((root / "station_progress.json").read_text(encoding="utf-8"))
     assert progress["booklets"]["dc"]["status"] == "completed"
     assert progress["booklets"]["ac"]["status"] == "completed"
+
+
+@pytest.mark.parametrize("matched", [True, False])
+def test_station_combines_separate_access_and_wiring_drawings(tmp_path, matched):
+    import hashlib
+    from pv_agent.gateway import Gateway, client_for
+    from pv_agent.confirmations import required_relation_decisions
+    from pv_topology.contracts.bundle import read_bundle
+    from test_agent_automatic_delivery import booklet
+
+    booklet(tmp_path / "both.pdf")
+    files = {}
+    with pymupdf.open(tmp_path / "both.pdf") as original:
+        for index, name in enumerate(("dc.pdf", "table.pdf")):
+            with pymupdf.open() as part:
+                part.insert_pdf(original, from_page=index, to_page=index)
+                part.save(tmp_path / name)
+            raw = (tmp_path / name).read_bytes()
+            files[name] = dict(object_key=name, content_type="application/pdf",
+                               sha256=hashlib.sha256(raw).hexdigest(), size=len(raw))
+    job = dict(schema_version=1, job_id="split", project="test", expected=2, booklets=[
+        dict(booklet_id=name, source=name + ".pdf", references=[]) for name in ("table", "dc")
+    ])
+    inputs = dict(job_id="split", project="test", expected=2, files=files,
+                  station_job=job, created_at="2026-12-22T00:00:00+00:00")
+    (tmp_path / ".station-inputs.json").write_text(json.dumps(inputs))
+    settings = AgentSettings(_env_file=None, otel_enabled=False, model_retries=0)
+    calls = []
+
+    async def extract(root, source, references, settings, expected, thread, checkpointer, progress, **kwargs):
+        calls.append(source)
+        assert source == "dc.pdf" and references == {"ref1": "table.pdf"}
+        async with client_for(root) as client:
+            gateway = Gateway(root, client, settings, expected, progress)
+            gateway.enable_model_confirmation()
+            await gateway.bind(source, references)
+            assert (await gateway.extract_automatically())["status"] == "completed"
+            refs = []
+            for unit_id in sorted(gateway.units):
+                response = await gateway.invoke("lead", "view_unit", {"unit_id": unit_id}, gateway.units)
+                refs.append(json.loads(next(row["text"] for row in response if row["type"] == "text"))["source_ref"])
+            topology = gateway.store.read_artifact(gateway.task, "topology")
+            await gateway.confirm_booklet(
+                unit_ids=sorted(gateway.units), region_ids=[], source_refs=refs, observation="两串接线与表格相符",
+                decisions=[dict(target_object=target, field=field, status="confirmed",
+                                evidence_class="direct", reason="已查阅原图")
+                           for target, field in required_relation_decisions(topology)],
+            )
+            assert "accepted" in await gateway.request_delivery("原图与表格均已确认")
+            return Review([], gateway.delivery)
+
+    def run(model):
+        return asyncio.run(run_station(tmp_path, job, settings, 2, "split", None, lambda *_: None,
+                                       booklet_runtime=extract, model=model))
+
+    result = run(_StationReviewModel(judgment="matched" if matched else "not_matched"))
+    if not matched:
+        assert result.delivery is None
+        assert result.problems[0]["type"] == "joint_booklet_match_required"
+        return
+    assert not result.problems
+    checked = read_bundle(result.delivery.bundle("split", inputs))
+    assert checked.report["booklet_count"] == 2
+    assert {row["booklet_id"] for row in checked.evidence["units"]} == {"dc", "table"}
+    assert {(row["booklet_id"], row["filename"], row["role"]) for row in checked.evidence["sources"]} == {
+        ("dc", "dc.pdf", "main"), ("table", "table.pdf", "main")}
+    assert len(checked.topology["modules"]) == 8
+    connections = checked.topology["relations"]["string_connections"]
+    assert len(connections) == 2
+    assert all(row["mppt"]["target_uid"] and row["terminal"]["target_uid"] for row in connections)
+    assert run(_UnexpectedStationReviewCall()).delivery.version == result.delivery.version
+    assert calls == ["dc.pdf"]

@@ -8,7 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from pv_topology.contracts.confirmations import confirmation_digest as _digest
-from pv_topology.tools.evidence import _nonoverlay_view_matches
+from pv_topology.workflow.evidence import _nonoverlay_view_matches
 from pv_topology.workspace.io import read_json, write_json_atomic
 
 
@@ -58,6 +58,8 @@ def _validate_decision(decision, expected_ids):
     evidence_class = decision["evidence_class"]
     if status not in STATUSES or evidence_class not in EVIDENCE_CLASSES:
         raise ValueError("station registration status or evidence class is invalid")
+    if (decision["judgment"] == "uncertain") != (status == "unresolved"):
+        raise ValueError("station registration judgment and status disagree")
     if evidence_class != {"confirmed": "direct", "inferred": "inferred", "unresolved": "unresolved"}[status]:
         raise ValueError("station registration status and evidence class disagree")
     basis = decision["basis"]

@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from itertools import combinations
 
-from .confirmations import station_evidence_counts
+from .confirmations import RELATION_FIELDS, station_evidence_counts
 from .drawing import uid
 from .integrity import validate_references
 from .registration import (
@@ -16,7 +16,7 @@ from .registration import (
     registration_metrics,
     validate_cross_file_registrations,
 )
-from .snapshot import StationSnapshot, delivery_quality, series_edges
+from .snapshot import StationSnapshot, delivery_quality, topology_summary
 from .station_registry import (
     apply_station_entity_registry,
     build_entity_candidate_graph,
@@ -206,9 +206,7 @@ def _station_reverse_check(series_rows, reports, string_count):
     return verification
 
 
-def _anchor_evidence(station_id, booklet_id, snapshot):
-    units = snapshot.evidence.get("units") or []
-    frames = {row["uid"]: row for row in snapshot.topology.get("coordinate_frames", [])}
+def _anchor_evidence(station_id, booklet_id, units, frames):
     if not units:
         raise ValueError(f"Booklet {booklet_id} has no page evidence for cross-file review")
     unit = units[0]
@@ -266,16 +264,21 @@ def merge_station_snapshots(
     for booklet_id, source_snapshot in booklets:
         snapshot = _namespace_snapshot(source_snapshot, station_id, booklet_id)
         localized_booklets.append((booklet_id, snapshot))
-        booklet_sources = snapshot.evidence.get("sources") or []
-        source_uids = [source["uid"] for source in booklet_sources]
-        topology["booklets"].append({
-            "uid": uid("booklet", station_id, booklet_id),
-            "booklet_id": booklet_id,
-            "source_uids": source_uids,
-            "status": snapshot.report["status"],
-        })
-        evidence["sources"].extend({**deepcopy(row), "booklet_id": booklet_id} for row in booklet_sources)
-        evidence["units"].extend({**deepcopy(row), "booklet_id": booklet_id} for row in snapshot.evidence.get("units", []))
+        sources_by_booklet: dict[str, list[str]] = {}
+        for row in snapshot.evidence["sources"]:
+            owner = row.get("booklet_id", booklet_id)
+            sources_by_booklet.setdefault(owner, []).append(row["uid"])
+            evidence["sources"].append({"booklet_id": owner, **row})
+        for owner, source_uids in sources_by_booklet.items():
+            seen_booklets.add(owner)
+            topology["booklets"].append({
+                "uid": uid("booklet", station_id, owner),
+                "booklet_id": owner,
+                "source_uids": source_uids,
+                "status": snapshot.report["status"],
+            })
+        for unit in snapshot.evidence["units"]:
+            evidence["units"].append({"booklet_id": booklet_id, **unit})
         evidence["evidence"].extend(deepcopy(snapshot.evidence.get("evidence", [])))
         for key in ("coordinate_frames", "coordinate_transforms", "modules", "strings", "inverters", "mppts", "terminals"):
             topology[key].extend(deepcopy(snapshot.topology.get(key, [])))
@@ -289,7 +292,10 @@ def merge_station_snapshots(
         reports.append(snapshot.report)
         record = source_snapshot.evidence.get("model_confirmation")
         if isinstance(record, dict):
-            confirmation_records.append({"booklet_id": booklet_id, **deepcopy(record)})
+            confirmation = {"booklet_id": booklet_id, **deepcopy(record)}
+            if len(sources_by_booklet) > 1:
+                confirmation["booklet_ids"] = list(sources_by_booklet)
+            confirmation_records.append(confirmation)
 
     evidence["evidence"].extend(deepcopy(row) for row in registration_evidence)
     if isinstance(station_confirmation, dict):
@@ -331,7 +337,31 @@ def merge_station_snapshots(
     }
     topology["cross_file_registrations"].extend(all_registrations)
     booklet_uids = {row["booklet_id"]: row["uid"] for row in topology["booklets"]}
-    for registration in all_registrations:
+    if len(seen_booklets) > 1:
+        frames = {row["uid"]: row for row in topology["coordinate_frames"]}
+        units_by_booklet: dict[str, list[Any]] = {key: [] for key in booklet_uids}
+        for unit in evidence["units"]:
+            units_by_booklet[unit["booklet_id"]].append(unit)
+        anchors = {
+            key: _anchor_evidence(station_id, key, units, frames)
+            for key, units in units_by_booklet.items()
+        }
+        evidence["evidence"].extend(anchors.values())
+        for left, right in combinations(booklet_uids, 2):
+            if frozenset((left, right)) in explicit_pairs:
+                continue
+            registration = build_cross_file_registration(
+                station_id,
+                {"booklet_id": left, "unit_uid": anchors[left]["unit_uid"], "region_id": None, "object_uid": None},
+                {"booklet_id": right, "unit_uid": anchors[right]["unit_uid"], "region_id": None, "object_uid": None},
+                judgment="uncertain",
+                status="unresolved",
+                evidence_uids=[anchors[left]["uid"], anchors[right]["uid"]],
+                reason="尚未完成两册图纸之间的对象匹配，关系保留为未决。",
+            )
+            topology["cross_file_registrations"].append(registration)
+
+    for registration in topology["cross_file_registrations"]:
         if registration["status"] != "unresolved" or registration["uid"] in candidate_ids:
             continue
         issues.append({
@@ -348,36 +378,6 @@ def merge_station_snapshots(
             "candidate_uids": [],
             "evidence_uids": registration["evidence_uids"],
         })
-    if len(booklets) > 1:
-        anchors = {
-            booklet_id: _anchor_evidence(station_id, booklet_id, snapshot)
-            for booklet_id, snapshot in localized_booklets
-        }
-        evidence["evidence"].extend(anchors.values())
-        for left, right in combinations((booklet_id for booklet_id, _ in localized_booklets), 2):
-            if frozenset((left, right)) in explicit_pairs:
-                continue
-            registration = build_cross_file_registration(
-                station_id,
-                {"booklet_id": left, "unit_uid": anchors[left]["unit_uid"], "region_id": None, "object_uid": None},
-                {"booklet_id": right, "unit_uid": anchors[right]["unit_uid"], "region_id": None, "object_uid": None},
-                judgment="uncertain",
-                status="unresolved",
-                evidence_uids=[anchors[left]["uid"], anchors[right]["uid"]],
-                reason="尚未完成两册图纸之间的对象匹配，关系保留为未决。",
-            )
-            topology["cross_file_registrations"].append(registration)
-            issues.append({
-                "uid": uid("issue", registration["uid"], "match"),
-                "type": "cross_file_registration_unresolved",
-                "status": "unresolved",
-                "target_uid": registration["uid"],
-                "field": "match",
-                "reason": registration["reason"],
-                "related_uids": [booklet_uids[left], booklet_uids[right]],
-                "candidate_uids": [],
-                "evidence_uids": registration["evidence_uids"],
-            })
 
     registry = build_station_entity_registry(
         station_id,
@@ -420,7 +420,17 @@ def merge_station_snapshots(
         claim["target_uid"] = _rewrite_compiled_reference(
             claim["target_uid"], source_to_station_uid, relation_uid_mapping,
         )
-    issues = _merge_issues(issues)
+    resolved = {
+        (row["uid"], field)
+        for name, fields in RELATION_FIELDS.items()
+        for row in topology["relations"][name]
+        for field in fields if row[field]["status"] == "confirmed"
+    }
+    issues = _merge_issues([
+        issue for issue in issues
+        if issue["type"] not in {"connection_unresolved", "device_parent_unresolved"}
+        or (issue["target_uid"], issue["field"]) not in resolved
+    ])
     existing_issue_keys = {
         (item["target_uid"], item["field"], item["type"]) for item in issues
     }
@@ -468,18 +478,7 @@ def merge_station_snapshots(
         report_summary.update({key: value for key, value in report.get("summary", {}).items() if isinstance(value, int)})
         coverage.update({key: value for key, value in report.get("coverage", {}).items() if isinstance(value, int)})
     series_rows = topology["relations"].get("series", [])
-    summary = {**dict(report_summary)}
-    summary.update(
-        module_count=len(topology["modules"]),
-        assigned_module_count=len({
-            module_uid for row in series_rows for module_uid in row.get("module_uids", [])
-        }),
-        string_count=len(topology["strings"]),
-        series_edge_count=sum(1 for row in series_rows for _ in series_edges(row)),
-        inverter_count=len(topology["inverters"]),
-        mppt_count=len(topology["mppts"]),
-        terminal_count=len(topology["terminals"]),
-    )
+    summary = {**report_summary, **topology_summary(topology)}
     if expected is not None and summary["string_count"] != expected:
         evidence_uids = [row["uid"] for row in evidence["evidence"][:1]]
         if not evidence_uids:
@@ -501,12 +500,12 @@ def merge_station_snapshots(
     reverse_check = _station_reverse_check(series_rows, reports, summary["string_count"])
     report = {
         **delivery_quality(issues),
-        "summary": {**summary, "booklet_count": len(booklets),
+        "summary": {**summary, "booklet_count": len(seen_booklets),
                     "cross_file_registration_count": len(topology["cross_file_registrations"])},
         "claims": claims,
-        "counts": {"booklets": len(booklets)},
+        "counts": {"booklets": len(seen_booklets)},
         "coverage": dict(coverage),
-        "booklet_count": len(booklets),
+        "booklet_count": len(seen_booklets),
         "page_coverage": dict(coverage),
         "direct_evidence_count": evidence_summary["direct"],
         "inferred_evidence_count": evidence_summary["inferred"],

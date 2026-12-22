@@ -12,7 +12,7 @@ from pv_topology.extract.sources import source_info
 from pv_topology.workflow.glyph_evidence import GlyphBindingError
 from pv_topology.workflow.units import _safe_region_id
 
-from .evidence import _validate_access_table_sources
+from pv_topology.workflow.evidence import _validate_access_table_sources
 from .planning import ExtractionPlan
 
 

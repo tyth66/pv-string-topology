@@ -9,13 +9,14 @@ from pathlib import Path
 import re
 from shutil import rmtree
 
-from pv_topology.extract.region_extraction import fingerprint
+from pv_topology.contracts.artifacts import fingerprint
 from pv_topology.workspace import TaskStore
 from pv_topology.workspace.artifacts import ArtifactCache
 from pv_topology.workspace.io import read_json
+from pv_topology.workspace.freeze import _freeze_digest, _read_frozen, require_unfrozen
 
 from .candidates import _candidate_state, _require_stable_config, _stage
-from .evidence import _nonoverlay_view_matches, _view_reference_error
+from pv_topology.workflow.evidence import _nonoverlay_view_matches, _view_reference_error
 from .trials import selected_observations
 
 
@@ -115,11 +116,6 @@ def _selection_digest(record: dict) -> str:
     return fingerprint({key: value for key, value in record.items() if key != "selection_digest"})
 
 
-def _freeze_digest(record: dict) -> str:
-    return fingerprint({key: value for key, value in record.items()
-                        if key not in ("freeze_digest", "cleanup_complete")})
-
-
 def _read_selection(directory: Path) -> dict | None:
     path = directory / "candidates" / "selection.json"
     if not path.is_file():
@@ -130,24 +126,6 @@ def _read_selection(directory: Path) -> dict | None:
     if record.get("selection_digest") != _selection_digest(record):
         raise ValueError("Candidate selection record changed after it was written.")
     return record
-
-
-def _read_frozen(directory: Path) -> dict | None:
-    path = directory / "candidates" / "frozen.json"
-    if not path.is_file():
-        return None
-    record = read_json(path)
-    if not isinstance(record, dict) or record.get("schema_version") != 1:
-        raise ValueError("Frozen candidate record is invalid.")
-    if record.get("freeze_digest") != _freeze_digest(record):
-        raise ValueError("Frozen candidate record changed after it was written.")
-    return record
-
-
-def require_unfrozen(directory: Path) -> None:
-    """Reject workspace mutations once a candidate has been formally frozen."""
-    if _read_frozen(directory) is not None:
-        raise ValueError("Task is frozen to a delivered candidate; further workspace modifications are not allowed.")
 
 
 def _competition(store: TaskStore, task_id: str) -> list[dict]:

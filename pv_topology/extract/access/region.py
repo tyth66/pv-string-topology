@@ -474,3 +474,17 @@ def apply_region_access(manifest, tables):
                          region_id=row.get("region_id"))
         issue["source_ref"] = row.get("source_ref")
         manifest["unresolved"].append(issue)
+
+
+def access_spec_error(region):
+    try:
+        if "page" in region:
+            if (region.get("access") or {}).get("rows") is not None:
+                explicit_access_rows(region)
+            else:
+                region_spec({"access": {}, **region})
+        else:
+            from pv_topology.extract.access.dxf_tables import region_options
+            region_options(region)
+    except ValueError as error:
+        return str(error)

@@ -16,7 +16,7 @@ from pv_topology.workflow.units import _safe_region_id, access_spec_error, plan_
 from pv_topology.workspace import TaskStore
 from pv_topology.workspace.io import read_json
 
-from .evidence import _nonoverlay_view_matches, _validate_access_table_sources, _validate_declared_total_source, _validate_evidence
+from pv_topology.workflow.evidence import _nonoverlay_view_matches, _validate_access_table_sources, _validate_declared_total_source, _validate_evidence
 
 
 @dataclass
@@ -234,6 +234,9 @@ def _prepare_plan(store, task_id, config, region_ids, excluded_repair_ids=None):
     if mode == "manual_pdf" and not isinstance(config.get("manifest"), dict):
         raise ValueError("manual_pdf needs manifest as an object.")
     ledger = read_json(directory / "units.json")
+    joint_sources = [Path(name).stem for name, item in inputs["files"].items() if item.get("source_role") == "main"]
+    if joint_sources:
+        ledger["joint_sources"] = joint_sources
     _validate_declared_total_source(config, ledger)
     for item in config.get("registration_controls", []):
         if not item.get("basis") or not all(_nonoverlay_view_matches(ledger, item[field])

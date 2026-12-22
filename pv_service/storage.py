@@ -39,7 +39,7 @@ from pymongo.errors import (
 from urllib3.exceptions import HTTPError as Urllib3HTTPError
 
 from pv_agent.delivery import AcceptedStation, public_delivery_data
-from pv_topology.contracts.station_job import booklet_inputs
+from pv_topology.contracts.station_job import booklet_inputs, joint_booklet
 
 from .errors import error_category
 from pv_topology.workspace.io import link_drawing
@@ -695,13 +695,8 @@ class Storage:
 
         prefix = ""
         if booklet_id is not None:
-            booklets = inputs["station_job"]["booklets"]
-            booklet = next((row for row in booklets if row["booklet_id"] == booklet_id), None)
-            if booklet is None:
-                raise ValueError("Preview belongs to an unknown booklet")
             prefix = f"booklets/{_validate_input_name(booklet_id)}/"
-            inputs = booklet_inputs(inputs, booklet)
-            inputs["booklet_id"] = booklet_id
+
         data = {}
         for role in ("result", "topology", "issues", "manifest", "task", "units", "settings"):
             path = "settings.json" if role == "settings" else ARTIFACT_PATHS[role]
@@ -710,6 +705,15 @@ class Storage:
             raise ValueError("Preview result belongs to a different task")
         data["scope"] = data.pop("units")
         task = data.pop("task")
+        if booklet_id is not None:
+            booklets = inputs["station_job"]["booklets"]
+            booklet = next((row for row in booklets if row["booklet_id"] == booklet_id), None)
+            if booklet is None:
+                raise ValueError("Preview belongs to an unknown booklet")
+            if len(task["sources"]) > 1 + len(booklet["references"]):
+                booklet = joint_booklet(booklets, booklet)
+            inputs = booklet_inputs(inputs, booklet)
+            inputs["booklet_id"] = booklet_id
         public = public_delivery_data(data, task=task, root=root / prefix)
         index = self._save_bundle(job_id, public, inputs, preview=True)
         if booklet_id is not None:
@@ -748,6 +752,7 @@ class Storage:
         snapshot_files: dict[str, dict[str, Any]] = {}
         for directory, names, filenames in os.walk(resolved, topdown=True, followlinks=False):
             current = Path(directory)
+            relative_directory = current.relative_to(resolved)
             for name in list(names):
                 path = current / name
                 if path.is_symlink():
@@ -763,10 +768,8 @@ class Storage:
                 stats = path.lstat()
                 if stat.S_ISLNK(stats.st_mode) or not stat.S_ISREG(stats.st_mode):
                     raise ValueError("Workspace must contain only regular files and directories")
-                relative_path = path.relative_to(resolved)
-                relative = relative_path.as_posix()
-                _validate_relative_path(relative)
-                parts = relative_path.parts
+                relative = (relative_directory / name).as_posix()
+                parts = _validate_relative_path(relative).parts
                 if (len(parts) >= 3 and parts[-3] == "regions"
                         and parts[-1].startswith("prepared-cache-")
                         and parts[-1].endswith(".json")):
@@ -788,7 +791,7 @@ class Storage:
                 digests[identity] = digest
                 snapshot_files[relative] = {"sha256": digest, "size": stats.st_size}
             if current != resolved:
-                directories.append(current.relative_to(resolved).as_posix())
+                directories.append(relative_directory.as_posix())
 
         input_binding = {name: row["sha256"] for name, row in input_document["files"].items()}
         for name, digest in input_binding.items():

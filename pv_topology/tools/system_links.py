@@ -12,7 +12,7 @@ from pv_topology.extract.pdf.connection_notes import capacity_rows, connection_n
 from pv_topology.extract.pdf.system_strings import first_string
 from pv_topology.extract.pdf.vector_titles import _read
 
-from .evidence import _nonoverlay_view_matches
+from pv_topology.workflow.evidence import _nonoverlay_view_matches
 from .string_partition import string_partitions
 
 
@@ -79,7 +79,7 @@ def native_devices(words):
 
 
 def system_views(plan, observed):
-    """Pair device labels only within a single source. Local S01 labels can repeat per inverter."""
+    """Pair unique device labels within a drawing or a jointly reviewed set of main drawings."""
     views: Any = defaultdict(lambda: defaultdict(list))
     for unit in plan.ledger["units"]:
         uid = unit["unit_id"]
@@ -91,8 +91,11 @@ def system_views(plan, observed):
         # A capacity schedule can repeat every inverter ID without depicting any MPPT connections.
         if "system" in roles and not any(d["tracks"] for d in devices):
             continue
+        source = unit["source_ref"]["source_id"]
+        if source in plan.ledger.get("joint_sources", ()):
+            source = plan.ledger["joint_sources"][0]
         for device in devices:
-            views[unit["source_ref"]["source_id"], device["code"]][next(iter(roles))].append((uid, device))
+            views[source, device["code"]][next(iter(roles))].append((uid, device))
     for (source, code), pages in sorted(views.items()):
         if len(pages["wiring"]) != 1 or len(pages["system"]) != 1:
             continue

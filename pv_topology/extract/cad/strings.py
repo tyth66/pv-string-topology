@@ -16,7 +16,7 @@ from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import substring
 from shapely.strtree import STRtree
 
-from pv_topology.topology.compile import write_json
+from pv_topology.workspace.io import write_json_atomic as write_json
 from pv_topology.extract.sources import load_dxf_document, source_info
 from pv_topology.extract.linework_chains import interior_passages
 from pv_topology.extract.access.region import apply_region_access, read_region_access

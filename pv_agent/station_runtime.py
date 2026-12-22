@@ -15,8 +15,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from typing import Literal
 
 from pv_topology.contracts import merge_station_snapshots, validate_station_job
-from pv_topology.contracts.station_job import booklet_inputs
-from pv_topology.extract.region_extraction import fingerprint
+from pv_topology.contracts.station_job import booklet_inputs, joint_booklet
+from pv_topology.contracts.artifacts import fingerprint
 from pv_topology.workspace.io import link_drawing, read_json, write_json_atomic
 from pv_topology.workspace.store import bind_station, station_inputs
 
@@ -123,6 +123,29 @@ def _station_review_inputs(document: Mapping[str, Any]):
         references[alias] = booklet["source"]
         source_booklets[alias] = booklet["booklet_id"]
     return booklets[0]["source"], references, source_booklets
+
+
+async def _wiring_booklet(root, document, settings, progress):
+    """Reuse the station review inventory to identify an unambiguous joint extraction."""
+    review_root = root / "station-review"
+    _copy_station_review_inputs(root, review_root, document)
+    source, references, owners = _station_review_inputs(document)
+    async with client_for(review_root) as client:
+        gateway = Gateway(review_root, client, settings, None, progress)
+        await gateway.bind(source, references, start_survey=False)
+        ledger = gateway.store.read_artifact(gateway._bound_task(), "units")
+    roles: dict[str, set[str]] = {owner: set() for owner in owners.values()}
+    for unit in ledger["units"]:
+        decision = ledger["decisions"].get(unit["unit_id"])
+        if not decision:
+            return None
+        roles[owners[unit["source_ref"]["source_id"]]].update(decision["roles"])
+    wiring = [key for key, values in roles.items() if "wiring" in values]
+    if len(wiring) != 1:
+        return None
+    if any(not values.intersection({"access", "system"}) for key, values in roles.items() if key != wiring[0]):
+        return None
+    return next(row for row in document["booklets"] if row["booklet_id"] == wiring[0])
 
 
 def _station_review_index(gateway: Gateway, snapshot, source_booklets: Mapping[str, str]):
@@ -628,7 +651,14 @@ async def _run_station(
     accepted: list[Any] = []
     problems: list[dict[str, Any]] = []
     booklet_expected = expected if len(document["booklets"]) == 1 else None
-    for booklet in document["booklets"]:
+    groups = document["booklets"]
+    primary = None
+    if (len(groups) > 1 and has_input_contract and isinstance(settings, AgentSettings)
+            and _station_timeout_problem(settings) is None):
+        primary = await _wiring_booklet(root, document, settings, progress)
+        if primary is not None:
+            groups = [joint_booklet(groups, primary)]
+    for booklet in groups:
         timeout_problem = _station_timeout_problem(settings)
         if timeout_problem is not None:
             await _record_progress(root, station_state, progress, "failed", detail=timeout_problem)
@@ -719,8 +749,9 @@ async def _run_station(
             await _record_progress(root, station_state, progress, "failed", booklet_id, problem_count=1)
             problems.append(problem)
             continue
-        await _record_progress(root, station_state, progress, "completed", booklet_id,
-                               version=delivery.version)
+        for member in booklet_ids if primary else [booklet_id]:
+            await _record_progress(root, station_state, progress, "completed", member,
+                                   version=delivery.version)
         accepted.append((booklet_id, delivery.snapshot))
 
     if problems:
@@ -730,7 +761,7 @@ async def _run_station(
     await _record_progress(root, station_state, progress, "candidate_generation")
     await _record_progress(root, station_state, progress, "merging")
     snapshot = merge_station_snapshots(
-        document["job_id"], document["project"], accepted, expected=document["expected"]
+        document["job_id"], document["project"], accepted, expected=document["expected"],
     )
     station_confirmation = None
     registration_evidence = []
@@ -758,6 +789,15 @@ async def _run_station(
         if isinstance(review, dict) and review.get("type"):
             await _record_progress(root, station_state, progress, "failed", detail=review)
             return Review([review])
+        if primary and any(
+            (row["judgment"] != "matched" or row["status"] == "unresolved") and primary["booklet_id"] in {
+                row["left"]["booklet_id"], row["right"]["booklet_id"]
+            } for row in registrations
+        ):
+            problem = {"type": "joint_booklet_match_required",
+                       "detail": "辅助图册与接线图的对应关系尚未确认，请复核原图。"}
+            await _record_progress(root, station_state, progress, "failed", detail=problem)
+            return Review([problem])
         station_confirmation = review
         snapshot = merge_station_snapshots(
             document["job_id"],
@@ -777,7 +817,7 @@ async def _run_station(
             "type": "station_model_confirmation_required",
             "detail": "Multiple booklets require station-level model confirmation before delivery",
         }])
-    await _record_progress(root, station_state, progress, "merged", booklet_count=len(accepted))
+    await _record_progress(root, station_state, progress, "merged", booklet_count=len(booklet_ids))
     normalized_inputs = station_inputs(document["job_id"], inputs)
     version = snapshot.version(document["job_id"], inputs["created_at"])
     return Review([], AcceptedStation(
@@ -786,10 +826,10 @@ async def _run_station(
         status=snapshot.report["status"],
         input_hashes={name: row["sha256"] for name, row in inputs["files"].items()},
         result={"task_id": document["job_id"], "source": "station"},
-        decision="已完成各册独立验收并合并站级快照，跨册未决关系已显式登记。",
+        decision="已完成各册原图复核并合并站级快照，跨册未决关系已显式登记。",
         provenance={
             "tool": "run_station",
-            "booklets": [booklet_id for booklet_id, _ in accepted],
+            "booklets": booklet_ids,
             "evidence_summary": snapshot.report["evidence_summary"],
             "station_confirmation": station_confirmation["summary"] if station_confirmation else None,
         },

@@ -13,7 +13,7 @@ from opensandbox.config.connection import ConnectionConfig
 from opensandbox.models.execd import RunCommandOpts
 from opensandbox.models.sandboxes import NetworkPolicy
 
-from pv_topology.extract.region_extraction import fingerprint
+from pv_topology.contracts.artifacts import fingerprint
 from pv_topology.workspace.io import write_json_atomic
 
 from .settings import AgentSettings

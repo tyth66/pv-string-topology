@@ -9,11 +9,12 @@ from functools import lru_cache
 from math import isfinite
 from pathlib import Path
 
-from pv_topology.topology.compile import read_json, write_json
+from pv_topology.workspace.freeze import require_unfrozen
+from pv_topology.workspace.io import read_json, write_json_atomic as write_json
 from pv_topology.extract.access import merge_access_tiles
 from pv_topology.extract.discovery import module_size_like
 from pv_topology.contracts.geometry import clamp_bbox, same_bbox
-from pv_topology.extract.access.pdf_tables import explicit_access_rows, region_spec
+from pv_topology.extract.access.region import access_spec_error as access_spec_error
 from pv_topology.extract.sources import _dxf_document_cached, load_dxf_document
 from pv_topology.contracts.units import UNIT_DECISIONS as DECISIONS, UNIT_ROLES as ROLES
 
@@ -181,8 +182,6 @@ def pending_review(ledger, pending):
 
 
 def _write_ledger(directory, ledger):
-    from pv_topology.tools.candidate_versions import require_unfrozen
-
     require_unfrozen(directory)
     write_json(directory / "units.json", ledger)
 
@@ -929,20 +928,6 @@ def _pending_region(region):
     if region["role"] == "access":
         return region.get("decision") in ("extract", "reference")
     return False
-
-
-def access_spec_error(region):
-    try:
-        if "page" in region:
-            if (region.get("access") or {}).get("rows") is not None:
-                explicit_access_rows(region)
-            else:
-                region_spec({"access": {}, **region})
-        else:
-            from pv_topology.extract.access.dxf_tables import region_options
-            region_options(region)
-    except ValueError as error:
-        return str(error)
 
 
 def _access_layer_candidates(directory, units, unit_ids):

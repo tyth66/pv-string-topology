@@ -19,12 +19,11 @@ from pv_topology.extract.cad.strings import build_manifest as build_polyline_man
 from pv_topology.extract.pdf.strings import build_manifest as build_pdf_manifest
 from pv_topology.extract.pdf.strings import prepare as prepare_pdf
 from pv_topology.extract.semantics import resolve_profile
-from pv_topology.topology.compile import read_json, write_json
-from pv_topology.extract.access.region import read_region_access
-from pv_topology.workflow.glyph_evidence import (
+from pv_topology.workspace.io import read_json, write_json_atomic as write_json
+from pv_topology.extract.access.region import access_spec_error, read_region_access
+from pv_topology.extract.glyph.binding import (
     GlyphBindingError, region_glyph_review, resolve_glyph_map, validate_glyph_chars,
 )
-from pv_topology.workflow.units import access_spec_error
 
 
 _CACHE_SCHEMA = 4

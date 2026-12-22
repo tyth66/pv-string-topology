@@ -18,8 +18,8 @@ from pv_topology.contracts import (
 from pv_topology.contracts.bundle import build_bundle
 from pv_topology.contracts.snapshot import StationSnapshot, relation_metrics
 from pv_topology.contracts.station import compile_station
-from pv_topology.extract.region_extraction import fingerprint
-from pv_topology.tools.evidence import _reference_unit, _source_matches, _validate_evidence
+from pv_topology.contracts.artifacts import fingerprint
+from pv_topology.workflow.evidence import _reference_unit, _source_matches, _validate_evidence
 from pv_topology.tools.planning import reconcile_revisions, revision_state
 from pv_topology.tools.regions import region_dependency, source_errors
 from pv_topology.topology.corrections import _validate_module_updates

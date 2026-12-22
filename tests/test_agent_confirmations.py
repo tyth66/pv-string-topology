@@ -140,12 +140,14 @@ def test_runtime_delivery_requires_confirmation_before_selection_validation(tmp_
 
 
 def test_confirmation_gate_requires_each_topology_relation():
+    resolved = {"status": "confirmed"}
+    missing = {"status": "unresolved"}
     topology = {
         "relations": {
-            "series": [{"uid": "series-1"}],
-            "string_connections": [{"uid": "connection-1"}],
-            "terminal_mppts": [{"uid": "terminal-parent-1"}],
-            "mppt_inverters": [{"uid": "mppt-parent-1"}],
+            "series": [{"uid": "series-1", "membership": resolved, "order": resolved}],
+            "string_connections": [{"uid": "connection-1", "inverter": missing, "mppt": missing, "terminal": missing}],
+            "terminal_mppts": [{"uid": "terminal-parent-1", "target": resolved}],
+            "mppt_inverters": [{"uid": "mppt-parent-1", "target": resolved}],
         }
     }
     document = {
@@ -168,12 +170,6 @@ def test_confirmation_gate_requires_each_topology_relation():
         {"target_object": "mppt-parent-1", "field": "target", "status": "confirmed",
          "evidence_class": "direct", "reason": "direct"},
     ]
-    for rows in topology["relations"].values():
-        for row in rows:
-            for decision in document["batches"][0]["decisions"]:
-                if row["uid"] == decision["target_object"]:
-                    state = "unresolved" if decision["status"] == "unresolved" else "confirmed"
-                    row[decision["field"]] = {"status": state}
     from pv_agent.confirmations import validate_relation_coverage
 
     assert validate_relation_coverage(document, topology)["required_relation_count"] == 7
@@ -262,3 +258,21 @@ def test_station_keeps_original_confirmation_documents_and_counts_each_observati
     checked.evidence["model_confirmation"]["booklets"][0]["batches"][0]["observation"] = "changed"
     with pytest.raises(ValueError, match="digest"):
         read_bundle(build_bundle("job-1", checked, "2026-12-22"))
+
+
+def test_new_target_requires_fresh_confirmations_even_when_status_is_unchanged(tmp_path):
+    store, task, refs = _prepare(tmp_path)
+    parent = {"uid": "parent", "target": {"status": "confirmed", "target_uid": "inv-1"}}
+    topology = {"relations": {"mppt_inverters": [parent]}}
+    store.write_artifact(task, "topology", topology)
+    batch = dict(unit_ids=list(refs), region_ids=[], source_refs=list(refs.values()), observation="复核设备编号",
+                 decisions=[dict(target_object="parent", field="target", status="confirmed",
+                                 evidence_class="direct", reason="对应逆变器 1")], model="test")
+    confirmations.record_batch(store, task, **batch)
+    parent["target"]["target_uid"] = "inv-2"
+    store.write_artifact(task, "topology", topology)
+    with pytest.raises(ValueError, match="Topology changed"):
+        confirmations.delivery_evidence(store, task)
+    batch["decisions"][0]["reason"] = "修订后对应逆变器 2"
+    confirmations.record_batch(store, task, **batch)
+    assert confirmations.delivery_evidence(store, task)["model_confirmation"]["batch_count"] == 1

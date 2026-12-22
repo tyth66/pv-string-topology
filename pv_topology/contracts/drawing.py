@@ -106,7 +106,8 @@ class Drawing:
             self.sources[key] = dict(
                 uid=uid("source", job_id, key),
                 object_id=item["object_key"],
-                role="main" if key == "main" else "reference",
+                role=item.get("source_role", "main" if key == "main" else "reference"),
+                **({"booklet_id": item["booklet_id"]} if "booklet_id" in item else {}),
                 filename=item.get("filename", name),
                 media_type=item["content_type"],
                 sha256=item["sha256"],
@@ -157,6 +158,7 @@ class Drawing:
             self.units[key] = dict(
                 uid=uid("unit", key),
                 source_uid=self.sources[source]["uid"],
+                **({"booklet_id": self.sources[source]["booklet_id"]} if "booklet_id" in self.sources[source] else {}),
                 kind=kind,
                 page=page,
                 layout=layout,

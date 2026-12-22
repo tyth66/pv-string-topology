@@ -14,6 +14,7 @@ from pv_topology.workflow.glyph_evidence import (
 )
 from pv_topology.workflow.units import _safe_region_id
 from pv_topology.workspace import TaskStore
+from pv_topology.workspace.freeze import require_unfrozen
 from pv_topology.workspace.io import read_json
 
 from .inspection import record_page
@@ -54,8 +55,6 @@ def trial_regions(store: TaskStore, task_id: str, region_ids: list[str], config:
     if not isinstance(region_ids, list) or not region_ids or not all(map(_safe_region_id, region_ids)):
         raise ValueError("Give a nonempty list of planned region ids.")
     with store.lock(task_id):
-        from .candidate_versions import require_unfrozen
-
         require_unfrozen(store.task_directory(task_id))
         plan = prepare_plan(store, task_id, config, region_ids=set(region_ids))
         require_originals(plan.task)

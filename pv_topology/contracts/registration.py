@@ -59,6 +59,8 @@ def _validate_cross_file_registration(document, *, booklet_ids, evidence_ids):
     evidence_class = document["evidence_class"]
     if status not in REGISTRATION_STATUSES or evidence_class not in EVIDENCE_CLASSES:
         raise ValueError("cross-file registration has an invalid status or evidence class")
+    if (document["judgment"] == "uncertain") != (status == "unresolved"):
+        raise ValueError("cross-file registration judgment and status disagree")
     expected_class = {"confirmed": "direct", "inferred": "inferred", "unresolved": "unresolved"}[status]
     if evidence_class != expected_class:
         raise ValueError("cross-file registration status and evidence class disagree")

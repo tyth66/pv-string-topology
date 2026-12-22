@@ -1,19 +1,9 @@
 """Join segment endpoints while keeping geometric crossings separate."""
 
-from shapely import get_parts, line_merge
 from shapely.geometry import Point
 from shapely.strtree import STRtree
 
-
-def interior_passages(line, crossing, center):
-    """Rank connected interior crossings by their distance to the component center."""
-    parts = [crossing] if crossing.geom_type == "LineString" else get_parts(line_merge(crossing))
-    passages = []
-    for part in parts:
-        if part.length > 0:
-            start, end = sorted(line.project(Point(part.coords[i])) for i in (0, -1))
-            passages.append((part.distance(center), start, end))
-    return sorted(passages)
+from pv_topology.contracts.geometry import interior_passages as interior_passages
 
 
 def endpoint_chains(segments, tolerance, *, joinable=None):
