@@ -1,6 +1,7 @@
 """Replay evidence-backed changes against the original regional extractions."""
 
 import json
+from typing import Any
 from collections import Counter
 from copy import deepcopy
 from math import isfinite
@@ -10,8 +11,8 @@ from shapely.geometry import LineString, Polygon
 from pv_topology.contracts.issues import (
     CORRECTION_TYPES, issue_can_defer, validate_unresolved_candidates,
 )
-from pv_topology.extract.linework_chains import interior_passages
-from pv_topology.extract.region_extraction import fingerprint
+from pv_topology.contracts.geometry import interior_passages
+from pv_topology.contracts.artifacts import fingerprint
 from pv_topology.topology.ids import rename_issue_ids
 
 
@@ -873,7 +874,7 @@ def review_issues(problems, changes, references):
     for problem in problems:
         item = dict(problem)
         kind = item.get("type") or item.get("reason") or "source_review"
-        reference = item.get("source_ref") or next(iter(item.get("source_refs") or []), {}) or {}
+        reference: dict[str, Any] = item.get("source_ref") or next(iter(item.get("source_refs") or []), {}) or {}
         region_id = item.get("region_id") or reference.get("region_id")
         item.update(type=kind, region_id=region_id, source_ref={**references.get(region_id, {}), **reference})
         item.setdefault("question", item.get("description") or kind)

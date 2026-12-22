@@ -1040,7 +1040,7 @@ class Storage:
                 return False
         return True
 
-    def _load_bundle(self, job_id, index, preview):
+    def _load_bundle(self, job_id, index, preview) -> dict[str, Any]:
         from pv_topology.contracts.bundle import read_bundle
 
         self._prepare()

@@ -419,7 +419,7 @@ def _build_label_candidates(dependencies):
 def _issue_references(checks, references):
     region_ids = set()
     for item in checks:
-        reference = item.get("source_ref") or next(iter(item.get("source_refs") or []), {}) or {}
+        reference: dict[str, Any] = item.get("source_ref") or next(iter(item.get("source_refs") or []), {}) or {}
         region_id = item.get("region_id") or reference.get("region_id")
         if region_id is not None:
             region_ids.add(region_id)
