@@ -1,0 +1,79 @@
+"""Compare an inverter pair in its own rank space, including conditional pairs."""
+from collections import Counter
+
+from .association_identity import resolve_scopes
+
+
+def _choices(rows, active, access):
+    if not access:
+        method = "drawing_string_no"
+    elif len(rows) == len(active):
+        method = "connection_order"
+    else:
+        method = "mppt_connection_order"
+    local = method == "mppt_connection_order"
+    positions = {(s["mpptNo"], s["mppt_active_rank"]) if local else s["active_rank"]: s["id"]
+                 for s in active}
+    keys = {sid: (row["drawing_mppt_no"], row[method]) if local else row[method] for sid, row in rows.items()}
+    counts = Counter(keys.values())
+    fixed = {sid: positions[key] for sid, key in keys.items() if key in positions and counts[key] == 1}
+    assigned = set(fixed.values())
+    remaining = [s for s in active if s["id"] not in assigned]
+    choices = {}
+    for sid, row in rows.items():
+        if sid in fixed:
+            choices[sid] = {fixed[sid]}
+        elif keys[sid] in positions:
+            choices[sid] = {positions[keys[sid]]}
+        elif row[method] is not None:
+            choices[sid] = set()
+        else:
+            choices[sid] = {s["id"] for s in remaining if not access or row["drawing_mppt_no"] in (None, s["mpptNo"])}
+    return method, choices, fixed
+
+
+def pair_strings(rows, active, access, inverter_id, confirmed, scopes, groups, conflicts):
+    method, choices, fixed = _choices(rows, active, access)
+    direct = set(fixed)
+    ranked = {s["id"]: s for s in active}
+    if scopes:
+        for scope in scopes:
+            drawing_tracks = {rows[sid]["drawing_mppt_no"] for sid in scope["drawing_uids"]}
+            tracks = {ranked[sid]["mpptNo"] for sid in scope["device_ids"] if sid in ranked}
+            if len(tracks) != 1 or drawing_tracks != tracks:
+                raise ValueError("String closure must cover one physical MPPT")
+        resolve_scopes("string", choices, fixed, scopes, ranked.keys(), groups, conflicts)
+    for sid, row in rows.items():
+        for target in sorted(choices[sid]):
+            device = ranked[target]
+            observed = row["drawing_mppt_no"]
+            yield sid, dict(
+                parent_pair=[row["drawing_inverter_uid"], inverter_id], device_inverter_id=inverter_id,
+                device_mppt_id=device["mppt_id"], device_mppt_no=device["mpptNo"], device_string_id=target,
+                stringNo=device["stringNo"], active_rank=device["active_rank"],
+                mppt_active_rank=device["mppt_active_rank"], configured_component_count=device["componentCount"],
+                drawing_count=len(rows), active_count=len(active), method=method if sid in direct else "inferred",
+                status="confirmed" if confirmed and sid in fixed else "candidate",
+                mppt_check="unobserved" if observed is None else "matched" if observed == device["mpptNo"] else "different",
+            )
+
+
+def attach_members(result, series, bindings):
+    if result["membership_status"] != "confirmed":
+        result.update(effective_component_count=None, count_basis="membership_unresolved")
+        return
+    members = series["module_uids"]
+    configured = result["configured_component_count"]
+    count = len(members)
+    if configured is None:
+        basis = "drawing"
+    elif configured == count:
+        basis = "matched"
+    elif series.get("membership_reverse_status") == "supported" and series["membership"]["evidence_uids"]:
+        basis = "drawing_corrected"
+    else:
+        basis = "conflict"
+    result.update(
+        module_uids=list(members), component_ids_by_module_uid={mid: bindings[mid] for mid in members if mid in bindings},
+        drawing_component_count=count, count_basis=basis, effective_component_count=None if basis == "conflict" else count,
+    )
