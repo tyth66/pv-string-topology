@@ -7,10 +7,10 @@ from collections.abc import Mapping
 from copy import deepcopy
 
 from .drawing import uid
+from .evidence import EVIDENCE_CLASSES, EVIDENCE_FOR_STATUS, RESOLUTION_STATUSES, validate_status_evidence
 
 
-REGISTRATION_STATUSES = frozenset({"confirmed", "inferred", "unresolved"})
-EVIDENCE_CLASSES = frozenset({"direct", "inferred", "unresolved"})
+REGISTRATION_STATUSES = RESOLUTION_STATUSES
 JUDGMENTS = frozenset({"matched", "not_matched", "uncertain"})
 BASIS_FIELDS = ("title", "number", "geometry")
 REGISTRATION_FIELDS = frozenset({
@@ -57,13 +57,9 @@ def _validate_cross_file_registration(document, *, booklet_ids, evidence_ids):
         raise ValueError("cross-file registration has an invalid judgment")
     status = document["status"]
     evidence_class = document["evidence_class"]
-    if status not in REGISTRATION_STATUSES or evidence_class not in EVIDENCE_CLASSES:
-        raise ValueError("cross-file registration has an invalid status or evidence class")
+    validate_status_evidence(status, evidence_class, label="cross-file registration")
     if (document["judgment"] == "uncertain") != (status == "unresolved"):
         raise ValueError("cross-file registration judgment and status disagree")
-    expected_class = {"confirmed": "direct", "inferred": "inferred", "unresolved": "unresolved"}[status]
-    if evidence_class != expected_class:
-        raise ValueError("cross-file registration status and evidence class disagree")
     basis = document["basis"]
     if not isinstance(basis, Mapping) or set(basis) != set(BASIS_FIELDS):
         raise ValueError("cross-file registration basis has an invalid shape")
@@ -141,7 +137,7 @@ def build_cross_file_registration(
         "right": deepcopy(right),
         "judgment": judgment,
         "status": status,
-        "evidence_class": {"confirmed": "direct", "inferred": "inferred", "unresolved": "unresolved"}[status],
+        "evidence_class": EVIDENCE_FOR_STATUS[status],
         "basis": {field: list((basis or {}).get(field, [])) for field in BASIS_FIELDS},
         "evidence_uids": list(evidence_uids or []),
         "reason": reason,

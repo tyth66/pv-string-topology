@@ -2,6 +2,8 @@
 
 `pv-string-topology` 从 PDF、DXF 或 DWG 图纸中提取组件、组串、逆变器、MPPT 和直流端子关系。
 
+[图纸拓扑与真实设备关联架构设计稿](ARCHITECTURE.md)
+
 ## 从源码运行
 
 ```bash

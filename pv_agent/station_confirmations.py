@@ -8,15 +8,17 @@ from pathlib import Path
 from uuid import uuid4
 
 from pv_topology.contracts.confirmations import confirmation_digest as _digest
+from pv_topology.contracts.evidence import EVIDENCE_CLASSES, EVIDENCE_FOR_STATUS, RESOLUTION_STATUSES
 from pv_topology.workflow.evidence import _nonoverlay_view_matches
 from pv_topology.workspace.io import read_json, write_json_atomic
 
 
 SCHEMA_VERSION = 1
 RECORD_NAME = "station_confirmations.json"
-STATUSES = frozenset({"confirmed", "inferred", "unresolved"})
-EVIDENCE_CLASSES = frozenset({"direct", "inferred", "unresolved"})
+STATUSES = RESOLUTION_STATUSES
 BASIS_FIELDS = frozenset({"title", "number", "geometry"})
+REQUIRED_DOCUMENT_FIELDS = frozenset({"schema_version", "batches", "digest"})
+OPTIONAL_DOCUMENT_FIELDS = frozenset({"topology_digest"})
 
 
 def record_path(root: str | Path) -> Path:
@@ -60,7 +62,7 @@ def _validate_decision(decision, expected_ids):
         raise ValueError("station registration status or evidence class is invalid")
     if (decision["judgment"] == "uncertain") != (status == "unresolved"):
         raise ValueError("station registration judgment and status disagree")
-    if evidence_class != {"confirmed": "direct", "inferred": "inferred", "unresolved": "unresolved"}[status]:
+    if evidence_class != EVIDENCE_FOR_STATUS[status]:
         raise ValueError("station registration status and evidence class disagree")
     basis = decision["basis"]
     if not isinstance(basis, list) or not basis or any(item not in BASIS_FIELDS for item in basis):
@@ -72,17 +74,45 @@ def _validate_decision(decision, expected_ids):
 def _load_document(root):
     path = record_path(root)
     if not path.is_file():
-        return {"schema_version": SCHEMA_VERSION, "batches": [], "digest": _digest([])}
+        return empty_document()
     document = read_json(path)
     validate_document(document)
     return document
 
 
-def validate_document(document, *, expected_ids=None, ledger=None):
-    if not isinstance(document, dict) or set(document) != {"schema_version", "batches", "digest"}:
+def empty_document(topology_digest=None):
+    document = {"schema_version": SCHEMA_VERSION, "batches": [], "digest": _digest([])}
+    if topology_digest is not None:
+        document["topology_digest"] = topology_digest
+    return document
+
+
+def reset_for_topology(root: str | Path, topology_digest: str):
+    root = Path(root)
+    previous = _load_document(root)
+    if previous.get("topology_digest") == topology_digest:
+        return previous
+    if previous["batches"]:
+        history = root / "station_confirmations.history"
+        history.mkdir(parents=True, exist_ok=True)
+        history_path = history / f"{previous['digest']}.json"
+        if not history_path.is_file():
+            write_json_atomic(history_path, previous)
+    current = empty_document(topology_digest)
+    write_json_atomic(record_path(root), current)
+    return current
+
+
+def validate_document(document, *, expected_ids=None, ledger=None, topology_digest=None):
+    if not isinstance(document, dict) or not (
+        set(document) <= REQUIRED_DOCUMENT_FIELDS | OPTIONAL_DOCUMENT_FIELDS
+        and REQUIRED_DOCUMENT_FIELDS <= set(document)
+    ):
         raise ValueError("station confirmation document has an invalid shape")
     if document["schema_version"] != SCHEMA_VERSION or document["digest"] != _digest(document["batches"]):
         raise ValueError("station confirmation document digest mismatch")
+    if topology_digest is not None and document.get("topology_digest") != topology_digest:
+        raise ValueError("station confirmation topology digest mismatch")
     batches = document["batches"]
     if not isinstance(batches, list):
         raise ValueError("station confirmation batches must be a list")
@@ -146,10 +176,27 @@ def summary(document):
     }
 
 
-def record_batch(store, root, task_id, *, unit_ids, source_refs, observation, decisions, model, expected_ids):
+def record_batch(
+    store,
+    root,
+    task_id,
+    *,
+    unit_ids,
+    source_refs,
+    observation,
+    decisions,
+    model,
+    expected_ids,
+    topology_digest=None,
+):
     ledger = _load_units(store, task_id)
     with store.lock(task_id):
         document = _load_document(root)
+        if topology_digest is not None:
+            previous_digest = document.get("topology_digest")
+            if previous_digest is not None and previous_digest != topology_digest:
+                raise ValueError("station confirmation topology digest mismatch")
+            document = {**document, "topology_digest": topology_digest}
         batch = {
             "confirmation_id": f"station-confirmation-{uuid4().hex}",
             "unit_ids": list(unit_ids),
@@ -165,10 +212,15 @@ def record_batch(store, root, task_id, *, unit_ids, source_refs, observation, de
         return {**batch, "summary": summary(updated)}
 
 
-def validate_complete(store, root, task_id, expected_ids):
+def validate_complete(store, root, task_id, expected_ids, *, topology_digest=None):
     ledger = _load_units(store, task_id)
     document = _load_document(root)
-    validate_document(document, expected_ids=expected_ids, ledger=ledger)
+    validate_document(
+        document,
+        expected_ids=expected_ids,
+        ledger=ledger,
+        topology_digest=topology_digest,
+    )
     decisions: dict[Any, Any] = {}
     for batch in document["batches"]:
         for decision in batch["decisions"]:

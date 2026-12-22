@@ -8,7 +8,6 @@ from contextvars import copy_context
 from dataclasses import dataclass
 from functools import partial
 from inspect import getdoc
-from itertools import batched
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import shutil
@@ -102,7 +101,9 @@ class LocalTools:
     async def _measure(self, plan):
         batches = []
         # Bound time on the single worker so drawing views can run between batches.
-        for regions in batched(plan.regions, 4):
+        batch_size = 4
+        for start in range(0, len(plan.regions), batch_size):
+            regions = plan.regions[start:start + batch_size]
             batches.append(await self.run(measure_batch, plan, Path(self.temp.name), regions))
         if len(plan.regions) > 1 and (errors := await self.run(source_errors, plan.task)):
             raise ValueError(next(iter(errors.values())))

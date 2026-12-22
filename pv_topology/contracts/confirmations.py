@@ -4,6 +4,7 @@ from collections import Counter
 from typing import Any
 
 from .artifacts import fingerprint
+from .evidence import validate_status_evidence
 from .registration import registration_metrics
 
 RELATION_FIELDS = {
@@ -33,12 +34,11 @@ class RelationConfirmationError(ValueError):
 
 
 def validate_evidence_class(decision):
-    status = decision["status"]
-    evidence = {"confirmed": "direct", "inferred": "inferred", "unresolved": "unresolved"}.get(status)
-    if evidence is None:
-        raise ValueError("confirmation status must be confirmed, inferred or unresolved")
-    if decision["evidence_class"] != evidence:
-        raise ValueError(f"{status} confirmation decisions must use {evidence} evidence_class")
+    validate_status_evidence(
+        decision["status"],
+        decision["evidence_class"],
+        label="confirmation",
+    )
 
 
 def validate_relation_statuses(decisions, topology):
@@ -64,8 +64,11 @@ def unique_decisions(document):
         for decision in batch.get("decisions") or []:
             key = (decision["target_object"], decision["field"])
             previous = decisions.get(key)
-            if previous is not None and previous != decision:
-                raise RelationConfirmationError(f"model confirmation has conflicting decisions for {key[0]}.{key[1]}")
+            if previous is not None:
+                detail = "repeated" if previous == decision else "conflicting"
+                raise RelationConfirmationError(
+                    f"model confirmation has {detail} decisions for {key[0]}.{key[1]}"
+                )
             decisions[key] = decision
     return decisions
 
@@ -95,12 +98,17 @@ def confirmation_digest(batches):
     return fingerprint({"schema_version": 1, "batches": batches})
 
 
-def station_evidence_counts(topology, evidence):
+def station_evidence_report(topology, evidence):
     counts = Counter(registration_metrics(topology["cross_file_registrations"]))
     for record in evidence.get("model_confirmation", {}).get("booklets", []):
         for batch in record["batches"]:
             counts.update(row["evidence_class"] for row in batch["decisions"])
-    return dict(counts)
+    return {
+        "direct_evidence_count": counts["direct"],
+        "inferred_evidence_count": counts["inferred"],
+        "unresolved_relation_count": counts["unresolved"],
+        "evidence_summary": dict(counts),
+    }
 
 
 def validate_confirmation_evidence(topology, evidence, report):
@@ -115,9 +123,13 @@ def validate_confirmation_evidence(topology, evidence, report):
     # Older 2.0 station bundles rewrote booklet-local identifiers in place.
     if "relation_uids" not in record:
         return
+    if "station_confirmation" in evidence:
+        review = evidence["station_confirmation"]["document"]
+        if review["digest"] != confirmation_digest(review["batches"]):
+            raise ValueError("station confirmation document digest mismatch")
     fields = _relation_assessments(topology)
     for document in record["booklets"]:
-        if not document["batches"]:
+        if not document["batches"] and "digest" not in document:
             continue
         if document["digest"] != confirmation_digest(document["batches"]):
             raise ValueError("booklet confirmation document digest mismatch")
@@ -128,5 +140,5 @@ def validate_confirmation_evidence(topology, evidence, report):
                 target = targets.get(decision["target_object"])
                 if (target, decision["field"]) not in fields:
                     raise ValueError("Missing station relation for booklet confirmation")
-    if report["evidence_summary"] != station_evidence_counts(topology, evidence):
+    if any(report[key] != value for key, value in station_evidence_report(topology, evidence).items()):
         raise ValueError("Station evidence summary differs from confirmation records")

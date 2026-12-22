@@ -342,6 +342,7 @@ async def _review_station_registrations(
     progress,
     checkpointer,
     station_thread_id,
+    topology_digest,
 ):
     if not snapshot.topology.get("cross_file_registrations"):
         return [], [], None
@@ -357,7 +358,7 @@ async def _review_station_registrations(
         expected_ids = _registration_targets(snapshot)
         review_index = _station_review_index(gateway, snapshot, source_booklets)
         document_record = None
-        submitted_ids = set()
+        submitted_ids: set[Any] = set()
         review_registrations = snapshot.topology["cross_file_registrations"]
         units_by_registration = {
             row["uid"]: _registration_review_units(row, review_index)
@@ -368,11 +369,20 @@ async def _review_station_registrations(
             try:
                 document_record = station_confirmations._load_document(review_root)
                 document_record, summary = station_confirmations.validate_complete(
-                    gateway.store, review_root, gateway.task, expected_ids
+                    gateway.store,
+                    review_root,
+                    gateway.task,
+                    expected_ids,
+                    topology_digest=topology_digest,
                 )
             except ValueError as exc:
                 missing_detail = str(exc)
-                if "missing registrations" not in missing_detail:
+                if "topology digest mismatch" in missing_detail:
+                    document_record = station_confirmations.reset_for_topology(
+                        review_root, topology_digest
+                    )
+                    submitted_ids = set()
+                elif "missing registrations" not in missing_detail:
                     return [], [], {
                         "type": "station_model_confirmation_required",
                         "detail": missing_detail[:1000],
@@ -387,7 +397,8 @@ async def _review_station_registrations(
                     snapshot, document_record, review_index, document["job_id"]
                 )
                 return registrations, evidence_rows, {"summary": summary, "document": document_record}
-            submitted_ids = _confirmed_registration_ids(document_record)
+            if not submitted_ids:
+                submitted_ids = _confirmed_registration_ids(document_record)
 
         pending_registration_ids = set(expected_ids) - submitted_ids
         audit = AgentAudit(review_root)
@@ -441,6 +452,7 @@ async def _review_station_registrations(
                     decisions=[item.model_dump(mode="json") for item in decisions],
                     model=settings.vlm_model,
                     expected_ids=expected_ids,
+                    topology_digest=topology_digest,
                 )
                 await gateway._commit_workspace(status="running", detail={
                     "phase": "station_registration_review",
@@ -512,7 +524,11 @@ async def _review_station_registrations(
             validation_detail = "Station review produced no new registration confirmation"
             try:
                 next_document, summary = station_confirmations.validate_complete(
-                    gateway.store, review_root, gateway.task, expected_ids
+                    gateway.store,
+                    review_root,
+                    gateway.task,
+                    expected_ids,
+                    topology_digest=topology_digest,
                 )
             except ValueError as exc:
                 validation_detail = str(exc)
@@ -545,7 +561,11 @@ async def _review_station_registrations(
             pending_registration_ids = set(expected_ids) - submitted_ids
 
         document_record, summary = station_confirmations.validate_complete(
-            gateway.store, review_root, gateway.task, expected_ids
+            gateway.store,
+            review_root,
+            gateway.task,
+            expected_ids,
+            topology_digest=topology_digest,
         )
         registrations, evidence_rows = _apply_registration_decisions(
             snapshot, document_record, review_index, document["job_id"]
@@ -769,6 +789,7 @@ async def _run_station(
     active_model = model
     if active_model is None and isinstance(settings, AgentSettings):
         active_model = build_model(settings)
+    review_topology_digest = fingerprint(snapshot.topology)
     if active_model is not None and snapshot.topology.get("cross_file_registrations"):
         timeout_problem = _station_timeout_problem(settings)
         if timeout_problem is not None:
@@ -785,6 +806,7 @@ async def _run_station(
             progress,
             checkpointer,
             station_thread_id,
+            review_topology_digest,
         )
         if isinstance(review, dict) and review.get("type"):
             await _record_progress(root, station_state, progress, "failed", detail=review)
@@ -817,9 +839,21 @@ async def _run_station(
             "type": "station_model_confirmation_required",
             "detail": "Multiple booklets require station-level model confirmation before delivery",
         }])
-    await _record_progress(root, station_state, progress, "merged", booklet_count=len(booklet_ids))
     normalized_inputs = station_inputs(document["job_id"], inputs)
     version = snapshot.version(document["job_id"], inputs["created_at"])
+    await _record_progress(
+        root,
+        station_state,
+        progress,
+        "merged",
+        booklet_count=len(booklet_ids),
+        topology_digest=fingerprint(snapshot.topology),
+        confirmation_topology_digest=(station_confirmation or {}).get("document", {}).get(
+            "topology_digest", review_topology_digest
+        ),
+        confirmation_digest=(station_confirmation or {}).get("document", {}).get("digest", "none"),
+        version=version,
+    )
     return Review([], AcceptedStation(
         inputs_digest=fingerprint(normalized_inputs),
         version=version,

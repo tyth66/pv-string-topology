@@ -7,12 +7,12 @@ from collections.abc import Mapping
 from copy import deepcopy
 
 from .drawing import uid
+from .evidence import EVIDENCE_CLASSES, EVIDENCE_FOR_STATUS
 
 
 ENTITY_KINDS = frozenset({"module", "string", "inverter", "mppt", "terminal"})
 MATCH_STATUSES = frozenset({"pending", "confirmed", "inferred", "unresolved"})
 MATCH_JUDGMENTS = frozenset({"matched", "not_matched", "uncertain"})
-EVIDENCE_CLASSES = frozenset({"direct", "inferred", "unresolved"})
 DECISION_BASIS = frozenset({"title", "number", "geometry", "kind", "hierarchy"})
 
 NODE_FIELDS = frozenset({
@@ -146,8 +146,7 @@ def _validate_match_decision(document, *, candidate_ids, evidence_ids):
         raise ValueError("match decision has an invalid status")
     if evidence_class not in EVIDENCE_CLASSES:
         raise ValueError("match decision has an invalid evidence_class")
-    expected_class = {"confirmed": "direct", "inferred": "inferred", "unresolved": "unresolved"}[status]
-    if evidence_class != expected_class:
+    if evidence_class != EVIDENCE_FOR_STATUS[status]:
         raise ValueError("match decision status and evidence_class disagree")
     if status == "unresolved" and judgment != "uncertain":
         raise ValueError("unresolved match decision must have uncertain judgment")
@@ -236,7 +235,7 @@ def build_match_decision(candidate, *, judgment, status, basis, evidence_uids, r
         "candidate_id": candidate["uid"],
         "judgment": judgment,
         "status": status,
-        "evidence_class": {"confirmed": "direct", "inferred": "inferred", "unresolved": "unresolved"}[status],
+        "evidence_class": EVIDENCE_FOR_STATUS[status],
         "basis": list(basis),
         "evidence_uids": list(evidence_uids),
         "reason": reason,

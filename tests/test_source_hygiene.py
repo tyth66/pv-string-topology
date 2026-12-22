@@ -4,6 +4,7 @@ import ast
 from pathlib import Path
 import re
 import tokenize
+import tomllib
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,6 +15,24 @@ SUPPRESSION = re.compile(r"#\s*(?:noqa\b|type:\s*ignore\b|pragma:\s*no\s*cover\b
 def _python_files():
     for name in PACKAGES:
         yield from sorted((ROOT / name).rglob("*.py"))
+
+
+def test_mypy_covers_all_production_python_files():
+    configured = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["mypy"]["files"]
+    selected = set()
+    for entry in configured:
+        path = ROOT / entry
+        if path.is_dir():
+            selected.update(item.relative_to(ROOT) for item in path.rglob("*.py"))
+        elif path.is_file():
+            selected.add(path.relative_to(ROOT))
+
+    production = {
+        path.relative_to(ROOT)
+        for package in PACKAGES[:3]
+        for path in (ROOT / package).rglob("*.py")
+    }
+    assert selected == production
 
 
 def test_no_silent_exception_handlers_or_ignore_errors_staging():
@@ -106,3 +125,10 @@ def test_broad_exception_handlers_are_declared_boundary_or_reraised():
                         f"{relative}:{node.lineno}: boundary broad exception needs a recovery/reporting action"
                     )
     assert failures == []
+
+
+def test_removed_station_job_compatibility_api_is_not_reintroduced():
+    source = (ROOT / "pv_topology" / "contracts" / "station_job.py").read_text(encoding="utf-8")
+    exports = (ROOT / "pv_topology" / "contracts" / "__init__.py").read_text(encoding="utf-8")
+    assert "legacy_station_job" not in source
+    assert "legacy_station_job" not in exports

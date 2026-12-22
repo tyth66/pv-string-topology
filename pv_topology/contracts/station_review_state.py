@@ -22,6 +22,12 @@ STATION_PHASES = frozenset({
 BOOKLET_PHASES = frozenset({"pending", "running", "completed", "failed", "cancelled"})
 STATION_REVIEW_PHASES = STATION_PHASES | {"pending", "completed"}
 STATE_FIELDS = frozenset({"schema_version", "revision", "phase", "booklets", "station_review"})
+PUBLISH_PROOF_FIELDS = frozenset({
+    "topology_digest",
+    "confirmation_topology_digest",
+    "confirmation_digest",
+    "version",
+})
 
 
 def _text(value, label):
@@ -90,6 +96,12 @@ def validate_station_review_state(document, *, booklet_ids=None):
         "phase": review_phase,
         "revision": _nonnegative_integer(station_review["revision"], "station review state station_review revision"),
     }
+    if phase in {"ready_to_publish", "published"}:
+        missing = sorted(PUBLISH_PROOF_FIELDS - normalized_review.keys())
+        if missing:
+            raise ValueError(f"station review publish proof is missing: {missing}")
+        for field in PUBLISH_PROOF_FIELDS:
+            _text(normalized_review[field], f"station review publish proof {field}")
     return {
         "schema_version": 1,
         "revision": revision,
@@ -104,6 +116,11 @@ def advance_station_review_state(document, *, phase, booklet_id=None, detail=Non
     phase = _text(phase, "station review phase")
     if phase not in STATION_PHASES and phase not in BOOKLET_PHASES:
         raise ValueError("station review transition has an invalid phase")
+    if state["phase"] == "published":
+        if booklet_id is not None or phase != "published":
+            raise ValueError("published station state cannot be overwritten")
+        if detail is not None and detail.get("version") != state["station_review"]["version"]:
+            raise ValueError("published station state version cannot be replaced")
     result = deepcopy(state)
     result["revision"] += 1
     if booklet_id is None:

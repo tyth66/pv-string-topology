@@ -106,15 +106,6 @@ def booklet_inputs(inputs, booklet, *, expected=None):
     }
 
 
-def legacy_station_job(job_id, project, expected, source, references):
-    return build_station_job(
-        job_id,
-        project,
-        expected,
-        [{"booklet_id": "booklet-1", "source": source, "references": list(references)}],
-    )
-
-
 def joint_booklet(booklets, primary):
     """Keep the wiring aliases stable, then append each supplementary drawing in input order."""
     references = list(primary["references"])

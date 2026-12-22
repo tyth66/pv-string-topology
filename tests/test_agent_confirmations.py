@@ -177,6 +177,18 @@ def test_confirmation_gate_requires_each_topology_relation():
     assert validate_relation_coverage(document, topology)["required_relation_count"] == 7
 
 
+def test_confirmation_gate_rejects_repeated_identical_relation_decisions():
+    decision = {
+        "target_object": "series-1",
+        "field": "membership",
+        "status": "confirmed",
+        "evidence_class": "direct",
+        "reason": "原图直接确认。",
+    }
+    with pytest.raises(confirmations.RelationConfirmationError, match="repeated decisions"):
+        confirmations.unique_decisions({"batches": [{"decisions": [decision]}, {"decisions": [decision]}]})
+
+
 def test_delivery_rejects_conflicting_model_status_and_allows_recheck(tmp_path):
     from pv_agent.gateway import Gateway, client_for
     from pv_agent.settings import AgentSettings
@@ -257,6 +269,10 @@ def test_station_keeps_original_confirmation_documents_and_counts_each_observati
         assert confirmations.validate_document(document)["decision_count"] == 5
         assert document == original
     assert checked.report["evidence_summary"] == {"direct": 6, "inferred": 0, "unresolved": 6}
+    checked.report["direct_evidence_count"] += 1
+    with pytest.raises(ValueError, match="evidence summary"):
+        read_bundle(build_bundle("job-1", checked, "2026-12-22"))
+    checked.report["direct_evidence_count"] -= 1
     checked.evidence["model_confirmation"]["booklets"][0]["batches"][0]["observation"] = "changed"
     with pytest.raises(ValueError, match="digest"):
         read_bundle(build_bundle("job-1", checked, "2026-12-22"))

@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from itertools import combinations
 
-from .confirmations import RELATION_FIELDS, station_evidence_counts
+from .confirmations import RELATION_FIELDS, station_evidence_report
 from .drawing import uid
 from .integrity import validate_references
 from .registration import (
@@ -496,7 +496,6 @@ def merge_station_snapshots(
             "evidence_uids": evidence_uids,
         })
     registration_counts = registration_metrics(topology["cross_file_registrations"])
-    evidence_summary = station_evidence_counts(topology, evidence)
     reverse_check = _station_reverse_check(series_rows, reports, summary["string_count"])
     report = {
         **delivery_quality(issues),
@@ -507,9 +506,7 @@ def merge_station_snapshots(
         "coverage": dict(coverage),
         "booklet_count": len(seen_booklets),
         "page_coverage": dict(coverage),
-        "direct_evidence_count": evidence_summary["direct"],
-        "inferred_evidence_count": evidence_summary["inferred"],
-        "unresolved_relation_count": evidence_summary["unresolved"],
+        **station_evidence_report(topology, evidence),
         "cross_file_registration_coverage": {
             **registration_counts,
             "total": len(topology["cross_file_registrations"]),
@@ -521,7 +518,6 @@ def merge_station_snapshots(
             "revisions_resolved": all(report.get("validation", {}).get("revisions_resolved", False) for report in reports),
             "cross_file_registration_complete": registration_counts["unresolved"] == 0,
         },
-        "evidence_summary": evidence_summary,
     }
     if reverse_check is not None:
         report["reverse_check"] = reverse_check

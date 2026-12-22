@@ -64,3 +64,40 @@ def test_station_review_state_serializes_independent_store_instances(tmp_path, m
         [future.result() for future in futures]
 
     assert first.load()["revision"] == 2
+
+
+def test_station_review_ready_state_requires_publish_proof(tmp_path):
+    store = StationReviewStateStore(tmp_path, ["dc"])
+    store.load()
+
+    with pytest.raises(ValueError, match="publish proof"):
+        store.transition(phase="ready_to_publish")
+
+    ready = store.transition(
+        phase="ready_to_publish",
+        detail={
+            "topology_digest": "topology-1",
+            "confirmation_topology_digest": "topology-0",
+            "confirmation_digest": "confirmation-1",
+            "version": "version-1",
+        },
+    )
+    assert ready["station_review"]["version"] == "version-1"
+
+    published = store.transition(
+        phase="published",
+        detail={
+            "topology_digest": "topology-1",
+            "confirmation_topology_digest": "topology-0",
+            "confirmation_digest": "confirmation-1",
+            "version": "version-1",
+        },
+    )
+    assert published["phase"] == "published"
+    with pytest.raises(ValueError, match="cannot be overwritten"):
+        store.transition(phase="ready_to_publish", detail={
+            "topology_digest": "topology-2",
+            "confirmation_topology_digest": "topology-1",
+            "confirmation_digest": "confirmation-2",
+            "version": "version-2",
+        })

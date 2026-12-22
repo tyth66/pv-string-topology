@@ -314,6 +314,12 @@ def test_station_review_batches_aliases_evidence_revisions_and_reuses_record(
     confirmation_path = review_root / "station_confirmations.json"
     saved = json.loads(confirmation_path.read_text(encoding="utf-8"))
     assert [len(batch["decisions"]) for batch in saved["batches"]] == [4, 4, 2]
+    state = json.loads((tmp_path / "station_review_state.json").read_text(encoding="utf-8"))
+    assert state["phase"] == "ready_to_publish"
+    assert state["station_review"]["topology_digest"]
+    assert state["station_review"]["confirmation_digest"] == saved["digest"]
+    assert state["station_review"]["version"] == first.delivery.version
+    assert saved["topology_digest"] == state["station_review"]["confirmation_topology_digest"]
     assert all(batch["unit_ids"] and batch["source_refs"] for batch in saved["batches"])
     confirmation_progress = [
         event for event in progress_events
@@ -354,6 +360,27 @@ def test_station_review_batches_aliases_evidence_revisions_and_reuses_record(
     assert confirmation_path.read_bytes() == saved_bytes
     assert len(model.prompts) == 3
     assert len(review_configs) == 3
+
+    changed_snapshots = {
+        booklet_id: _snapshot(f"changed-{index}")
+        for index, booklet_id in enumerate(booklet_ids)
+    }
+    changed_model = _BatchingReviewModel()
+    third = asyncio.run(run_station(
+        tmp_path,
+        station_job,
+        settings,
+        None,
+        "job-batches",
+        None,
+        lambda status, data: None,
+        booklet_runtime=_booklet_runtime(changed_snapshots),
+        model=changed_model,
+    ))
+    assert third.problems == []
+    assert third.delivery is not None
+    assert len(changed_model.prompts) == 3
+    assert list((review_root / "station_confirmations.history").glob("*.json"))
 
 
 def test_station_review_resume_limits_prompts_to_pending_candidates(

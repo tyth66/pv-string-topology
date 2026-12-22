@@ -23,7 +23,7 @@ from .issues import (
     validate_unresolved_candidates,
 )
 from .units import EXTRACTION_ROLES, UNIT_DECISIONS, UNIT_ROLES
-from .station_job import build_station_job, legacy_station_job, validate_station_job
+from .station_job import build_station_job, validate_station_job
 from .registration import (
     build_cross_file_registration,
     registration_metrics,
@@ -69,7 +69,6 @@ __all__ = [
     "UNIT_DECISIONS",
     "UNIT_ROLES",
     "build_station_job",
-    "legacy_station_job",
     "validate_station_job",
     "build_cross_file_registration",
     "registration_metrics",
