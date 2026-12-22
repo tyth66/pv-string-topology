@@ -1,4 +1,5 @@
 """Resolve local access-table labels within their observed equipment hierarchy."""
+from collections.abc import Mapping
 from typing import Any
 
 from collections import Counter, defaultdict
@@ -6,6 +7,434 @@ from collections import Counter, defaultdict
 from .drawing import assessment, uid
 
 LEVELS = ("inverter", "mppt", "terminal")
+
+
+def _reference_evidence(drawing, refs, description):
+    evidence = []
+    for ref in refs:
+        if not isinstance(ref, Mapping) or not ref:
+            continue
+        clean = {key: value for key, value in ref.items() if value is not None}
+        if not any(clean.get(key) for key in ("unit_id", "page", "layout")):
+            continue
+        identifier = drawing.observe(clean, description)
+        if identifier not in evidence:
+            evidence.append(identifier)
+    return evidence
+
+
+def _row_inverter_uid(row, groups, by_code, inventory):
+    group_id = row.get("group_id")
+    codes = [
+        row.get("inverter_id"),
+        groups.get(group_id) if group_id is not None else None,
+        groups.get(row.get("inverter_id")),
+        group_id if not row.get("inverter_id") else None,
+    ]
+    for code in codes:
+        if code is None:
+            continue
+        paths = by_code.get(("inverter", str(code)), [])
+        if len(paths) == 1:
+            return inventory[paths[0]]["uid"]
+    return None
+
+
+def _sequence_reference_key(row):
+    row_ref = row.get("row_source_ref")
+    sequence_ref = row.get("sequence_source_ref")
+    if not isinstance(row_ref, Mapping) or not isinstance(sequence_ref, Mapping):
+        return None
+    return (
+        uid("access-row-ref", row_ref),
+        uid("access-sequence-ref", sequence_ref),
+    )
+
+
+def _sequence_block_reliable(rows):
+    if not rows:
+        return False
+    sequences = [row.get("seq") for row in rows]
+    if any(type(value) is not int or value < 1 for value in sequences):
+        return False
+    if len(sequences) != len(set(sequences)) or set(sequences) != set(range(1, len(rows) + 1)):
+        return False
+    reference_keys = [_sequence_reference_key(row) for row in rows]
+    if any(key is None for key in reference_keys):
+        return False
+    return len({key[0] for key in reference_keys}) == len(rows) and len({key[1] for key in reference_keys}) == len(rows)
+
+
+def _pdf_reference_key(row):
+    ref = row.get("source_ref")
+    if not isinstance(ref, Mapping) or ref.get("coordinate_frame") != "pdf_display_pt":
+        return None
+    bbox = ref.get("bbox")
+    if (
+        not isinstance(bbox, (list, tuple))
+        or len(bbox) != 4
+        or any(not isinstance(value, (int, float)) or isinstance(value, bool) for value in bbox)
+        or bbox[0] >= bbox[2]
+        or bbox[1] >= bbox[3]
+    ):
+        return None
+    return tuple(bbox)
+
+
+def _explicit_pdf_block_reliable(rows):
+    if not rows:
+        return False
+    sequences = [row.get("seq") for row in rows]
+    if any(type(value) is not int or value < 1 for value in sequences):
+        return False
+    if len(sequences) != len(set(sequences)) or set(sequences) != set(range(1, len(rows) + 1)):
+        return False
+    geometries = [_pdf_reference_key(row) for row in rows]
+    return all(geometry is not None for geometry in geometries) and len(set(geometries)) == len(rows)
+
+
+def _access_row_strings(manifest, raw_rows):
+    rows_by_id = defaultdict(list)
+    for row in raw_rows:
+        if row.get("row_id"):
+            rows_by_id[row["row_id"]].append(row)
+    owners = defaultdict(set)
+    label_rows = {}
+    for label in manifest.get("labels", []):
+        row_ids = {
+            claim.get("row_id")
+            for claim in (label.get("electrical_assignment") or {}).get("claims", [])
+            if claim.get("row_id")
+        }
+        for row_id in row_ids:
+            owners[row_id].add(label.get("string_id"))
+        if len(row_ids) == 1:
+            label_rows[label.get("string_id")] = next(iter(row_ids))
+    result = {}
+    for string_id, row_id in label_rows.items():
+        if len(rows_by_id[row_id]) == 1 and owners[row_id] == {string_id}:
+            result[row_id] = string_id
+    return result
+
+
+def _sequence_groups(raw_rows, row_inverter):
+    blocks = defaultdict(list)
+    explicit = defaultdict(list)
+    unblocked = defaultdict(list)
+    for row in raw_rows:
+        block_ref = row.get("block_source_ref")
+        if isinstance(block_ref, Mapping) and block_ref:
+            blocks[uid("access-block", block_ref)].append(row)
+            continue
+        inverter_uid = row_inverter.get(id(row))
+        if inverter_uid is None:
+            continue
+        if row.get("seq") is not None:
+            ref = row.get("source_ref") or {}
+            explicit[
+                inverter_uid, ref.get("source_id"), ref.get("region_id"),
+                ref.get("unit_id"), ref.get("page"), ref.get("layout"),
+            ].append(row)
+        else:
+            unblocked[inverter_uid].append(row)
+    return blocks, explicit, unblocked
+
+
+def _ordered_rows(rows, inverter_uid, row_strings, string_uid_by_id, links_by_uid):
+    ordered: list[tuple[str, int, dict[str, Any]]] = []
+    seen = set()
+    position = 0
+    for row in sorted(rows, key=lambda item: item["seq"]):
+        if row.get("blank") is True:
+            break
+        if row.get("reserved") is True:
+            continue
+        string_id = row_strings.get(row.get("row_id"))
+        string_uid = string_uid_by_id.get(string_id)
+        link = links_by_uid.get(string_uid) if string_uid else None
+        if (
+            link is None
+            or link["inverter"]["status"] != "confirmed"
+            or link["inverter"]["target_uid"] != inverter_uid
+        ):
+            break
+        if string_id in seen:
+            ordered = [item for item in ordered if item[0] != string_uid]
+            break
+        seen.add(string_id)
+        position += 1
+        ordered.append((string_uid, position, row))
+    return ordered
+
+
+def _terminal_geometry(row):
+    geometry = _pdf_reference_key(row)
+    if geometry is None:
+        return None
+    x0, y0, x1, y1 = geometry
+    return y0, x0, y1, x1
+
+
+def _terminal_lookup(inventory):
+    result = defaultdict(list)
+    for path, device in inventory.items():
+        if len(path) != 3:
+            continue
+        inverter = inventory.get(path[:1])
+        mppt = inventory.get(path[:-1])
+        if not inverter or not mppt or not mppt.get("original_code") or not device.get("original_code"):
+            continue
+        result[inverter["uid"], mppt["original_code"], device["original_code"]].append(device["uid"])
+    return result
+
+
+def _attach_access_evidence(manifest, source, drawing, inventory, by_code, links, strings):
+    raw_rows = manifest.get("access_rows") or []
+    terminals = source.get("terminal_inventory") or []
+    groups = {
+        row["group_id"]: row["inverter_id"]
+        for row in source.get("inverter_groups", [])
+        if row.get("group_id") and row.get("inverter_id")
+    }
+    row_inverter = {
+        id(row): _row_inverter_uid(row, groups, by_code, inventory)
+        for row in raw_rows
+    }
+    terminal_inverter = {
+        id(row): _row_inverter_uid(row, groups, by_code, inventory)
+        for row in terminals
+    }
+    access_diagrams: dict[str, dict[str, Any]] = {}
+
+    def mark(inverter_uid, basis, evidence):
+        if not inverter_uid or not evidence:
+            return
+        current = access_diagrams.setdefault(inverter_uid, {"basis": [], "evidence_uids": set()})
+        if basis not in current["basis"]:
+            current["basis"].append(basis)
+        current["evidence_uids"].update(evidence)
+
+    sequence_refs = ("row_source_ref", "sequence_source_ref", "block_source_ref")
+    for row in raw_rows:
+        inverter_uid = row_inverter[id(row)]
+        refs = [row.get(name) for name in sequence_refs]
+        refs.append(row.get("source_ref"))
+        mark(inverter_uid, "原图接入表", _reference_evidence(drawing, refs, "原图接入表物理行及表头证据"))
+    for row in terminals:
+        mark(
+            terminal_inverter[id(row)], "原图端子占用表",
+            _reference_evidence(drawing, [row.get("source_ref"), row.get("usage_source_ref")],
+                                "原图接入端子及占用标记证据"),
+        )
+    for table in source.get("access_tables", []):
+        group_id = table.get("group_id")
+        codes = [groups.get(group_id), table.get("inverter_id"), group_id]
+        table_inverter_uids: list[str] = []
+        for code in codes:
+            if code is None:
+                continue
+            paths = by_code.get(("inverter", str(code)), [])
+            if len(paths) == 1:
+                table_inverter_uids.append(inventory[paths[0]]["uid"])
+                break
+        refs = [table.get("source_ref")]
+        if not refs[0] and table.get("region_id"):
+            refs.extend(
+                entry.get("source_ref") or (entry.get("source_refs") or [None])[0]
+                for entry in source.get("inverter_groups", [])
+                if (entry.get("source_ref") or (entry.get("source_refs") or [{}])[0]).get("region_id")
+                == table["region_id"]
+            )
+        if not refs[0] and table.get("layout") and table.get("header_handle"):
+            refs[0] = {
+                "source_id": table.get("source_id"),
+                "layout": table["layout"],
+                "coordinate_frame": "drawing_xy",
+                "layer": table.get("layer"),
+                "entity_handles": [table["header_handle"]],
+                "bbox": table.get("bounds"),
+            }
+        evidence = _reference_evidence(drawing, refs, "原图接入表区域证据")
+        if not table_inverter_uids and table.get("region_id"):
+            for entry in source.get("inverter_groups", []):
+                ref = entry.get("source_ref") or (entry.get("source_refs") or [{}])[0]
+                if ref.get("region_id") != table["region_id"]:
+                    continue
+                paths = by_code.get(("inverter", str(entry.get("inverter_id"))), [])
+                if len(paths) == 1:
+                    table_inverter_uids.append(inventory[paths[0]]["uid"])
+        for inverter_uid in table_inverter_uids:
+            mark(inverter_uid, "原图接入表", evidence)
+
+    for inverter_uid, diagram in access_diagrams.items():
+        device = next(device for device in inventory.values() if device["uid"] == inverter_uid)
+        device["access_diagram"] = {
+            "status": "present",
+            "basis": "；".join(diagram["basis"]),
+            "evidence_uids": sorted(diagram["evidence_uids"]),
+        }
+
+    row_strings = _access_row_strings(manifest, raw_rows)
+    links_by_uid = {link["string_uid"]: link for link in links}
+    string_uid_by_id = {string_id: row["uid"] for string_id, row in strings.items()}
+    ordered_by_string = defaultdict(list)
+    blocks, explicit, unblocked = _sequence_groups(raw_rows, row_inverter)
+    groups_by_inverter = defaultdict(list)
+    for rows in blocks.values():
+        block_inverter_uids = {row_inverter.get(id(row)) for row in rows} - {None}
+        if len(block_inverter_uids) > 1:
+            for inverter_uid in block_inverter_uids:
+                groups_by_inverter[inverter_uid].append((rows, True))
+        elif block_inverter_uids:
+            inverter_uid = next(iter(block_inverter_uids))
+            if all(row_inverter.get(id(row)) == inverter_uid for row in rows):
+                groups_by_inverter[inverter_uid].append((rows, True))
+    for (inverter_uid, _source, _region, _unit, _page, _layout), rows in explicit.items():
+        groups_by_inverter[inverter_uid].append((rows, False))
+    for inverter_uid, candidates in groups_by_inverter.items():
+        inverter_rows = [row for row in raw_rows if row_inverter.get(id(row)) == inverter_uid]
+        if len(candidates) != 1 or unblocked.get(inverter_uid) or len(candidates[0][0]) != len(inverter_rows):
+            continue
+        rows, from_block = candidates[0]
+        reliable = _sequence_block_reliable(rows) if from_block else _explicit_pdf_block_reliable(rows)
+        if not reliable:
+            continue
+        for string_uid, position, row in _ordered_rows(
+            rows, inverter_uid, row_strings, string_uid_by_id, links_by_uid,
+        ):
+            refs = [row.get(name) for name in sequence_refs]
+            refs.append(row.get("source_ref"))
+            evidence = _reference_evidence(drawing, refs, "原图接入表行位置证据")
+            if evidence:
+                ordered_by_string[string_uid].append({
+                    "inverter_uid": inverter_uid,
+                    "value": position,
+                    "basis": f"按原图接入表物理行序号 {row['seq']} 读取，跳过明确预留位后为第 {position} 个接线位置",
+                    "evidence_uids": evidence,
+                })
+
+    terminal_lookup = _terminal_lookup(inventory)
+    devices_by_uid = {device["uid"]: device for device in inventory.values()}
+    terminals_by_inverter = defaultdict(list)
+    for row in terminals:
+        inverter_uid = terminal_inverter[id(row)]
+        if inverter_uid:
+            terminals_by_inverter[inverter_uid].append(row)
+    terminal_to_strings = defaultdict(list)
+    for link in links:
+        terminal = link["terminal"]
+        if (
+            link["inverter"]["status"] == "confirmed"
+            and terminal["status"] == "confirmed"
+            and terminal.get("target_uid")
+        ):
+            terminal_to_strings[terminal["target_uid"]].append(link["string_uid"])
+    for inverter_uid, rows in terminals_by_inverter.items():
+        surfaces = set()
+        for row in rows:
+            ref = row.get("source_ref") or {}
+            surfaces.add(tuple(ref.get(field) for field in ("source_id", "unit_id", "page", "layout", "region_id")))
+        if len(surfaces) != 1:
+            continue
+        geometry = [_terminal_geometry(row) for row in rows]
+        if any(item is None for item in geometry):
+            continue
+        unique_rows: dict[str, tuple[Any, dict[str, Any]]] = {}
+        consistent = True
+        for row, point in zip(rows, geometry, strict=True):
+            if any(existing[0] == point for existing in unique_rows.values()):
+                consistent = False
+                break
+            terminal_uid = terminal_lookup.get((inverter_uid, row.get("mppt"), row.get("terminal")), [])
+            if len(terminal_uid) != 1:
+                consistent = False
+                break
+            device = devices_by_uid[terminal_uid[0]]
+            if row.get("usage_status") in ("used", "unused") and device["usage_status"] != row["usage_status"]:
+                consistent = False
+                break
+            previous = unique_rows.get(terminal_uid[0])
+            if previous is not None and (previous[0] != point or previous[1].get("usage_status") != row.get("usage_status")):
+                consistent = False
+                break
+            unique_rows[terminal_uid[0]] = (point, row)
+        if not consistent:
+            continue
+        position = 0
+        terminal_observations = []
+        for terminal_uid, (_point, row) in sorted(unique_rows.items(), key=lambda item: item[1][0]):
+            usage = row.get("usage_status")
+            if usage == "unknown":
+                break
+            if usage == "unused":
+                if not row.get("usage_source_ref") and not row.get("usage_marker"):
+                    break
+                if terminal_to_strings.get(terminal_uid):
+                    consistent = False
+                    break
+                continue
+            if usage != "used" or len(terminal_to_strings.get(terminal_uid, [])) != 1:
+                break
+            position += 1
+            string_uid = terminal_to_strings[terminal_uid][0]
+            evidence = _reference_evidence(
+                drawing, [row.get("source_ref"), row.get("usage_source_ref")],
+                "原图端子物理位置及占用标记证据",
+            )
+            if evidence:
+                terminal_observations.append((string_uid, {
+                    "inverter_uid": inverter_uid,
+                    "value": position,
+                    "basis": "按 PDF 显示坐标自上而下、自左向右核对端子占用，明确空闲位不计入顺序",
+                    "evidence_uids": evidence,
+                }))
+        if consistent:
+            for string_uid, observation in terminal_observations:
+                ordered_by_string[string_uid].append(observation)
+
+    confirmed = {}
+    unresolved = {}
+    evidence_by_string: defaultdict[str, set[str]] = defaultdict(set)
+    for string_uid, observations in ordered_by_string.items():
+        link = links_by_uid.get(string_uid)
+        if not link or link["inverter"]["status"] != "confirmed":
+            continue
+        inverter_uid = link["inverter"].get("target_uid")
+        matching = [item for item in observations if item["inverter_uid"] == inverter_uid]
+        values = {item["value"] for item in matching}
+        evidence_by_string[string_uid].update(
+            evidence for item in matching for evidence in item["evidence_uids"]
+        )
+        if len(values) == 1:
+            confirmed[string_uid] = (inverter_uid, next(iter(values)), matching)
+        elif len(values) > 1:
+            unresolved[string_uid] = ("原图接入位置证据给出不同顺序", matching)
+    positions = defaultdict(list)
+    for string_uid, (inverter_uid, position, _items) in confirmed.items():
+        positions[inverter_uid, position].append(string_uid)
+    for string_uids in positions.values():
+        if len(string_uids) < 2:
+            continue
+        for string_uid in string_uids:
+            unresolved[string_uid] = ("同一逆变器内有多个组串争用同一接入位置", confirmed.pop(string_uid)[2])
+    for string_uid, (inverter_uid, position, items) in confirmed.items():
+        basis = "；".join(dict.fromkeys(item["basis"] for item in items))
+        links_by_uid[string_uid]["connection_order"] = {
+            "status": "confirmed",
+            "value": position,
+            "basis": basis,
+            "evidence_uids": sorted(
+                evidence for item in items for evidence in item["evidence_uids"]
+            ),
+        }
+    for string_uid, (basis, _items) in unresolved.items():
+        link = links_by_uid.get(string_uid)
+        if link:
+            link["connection_order"] = {
+                "status": "unresolved",
+                "basis": basis,
+                "evidence_uids": sorted(evidence_by_string[string_uid]),
+            }
 
 
 def entity(identifier, code, refs):
@@ -353,4 +782,5 @@ def build_devices(work, manifest, strings, drawing, issue, reviews):
                 candidates=[],
             )
             relations[name].append(dict(uid=uid(name, device["uid"]), source_uid=device["uid"], target=target))
+    _attach_access_evidence(manifest, source, drawing, inventory, by_code, links, strings)
     return devices, relations

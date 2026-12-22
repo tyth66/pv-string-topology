@@ -425,7 +425,60 @@ def _merge_entity_rows(rows):
                 result[key] = sorted(set(result.get(key, [])) | set(value or []))
             elif result.get(key) is None and value is not None:
                 result[key] = deepcopy(value)
+    diagrams = [row["access_diagram"] for row in rows if isinstance(row.get("access_diagram"), Mapping)]
+    if diagrams:
+        bases = []
+        for diagram in diagrams:
+            basis = diagram.get("basis")
+            if isinstance(basis, str) and basis and basis not in bases:
+                bases.append(basis)
+        result["access_diagram"] = {
+            "status": "present" if any(item.get("status") == "present" for item in diagrams)
+            else diagrams[0].get("status"),
+            "basis": "；".join(bases),
+            "evidence_uids": sorted({evidence for item in diagrams for evidence in item.get("evidence_uids", [])}),
+        }
     return result
+
+
+def _merge_connection_order(rows, relation_uid, conflicts):
+    observations = [row["connection_order"] for row in rows if isinstance(row.get("connection_order"), Mapping)]
+    if not observations:
+        return None
+    if len(observations) == 1:
+        return deepcopy(observations[0])
+    evidence_uids = sorted({
+        evidence for observation in observations for evidence in observation.get("evidence_uids", [])
+    })
+    confirmed = [
+        observation for observation in observations
+        if observation.get("status") == "confirmed"
+        and type(observation.get("value")) is int
+        and observation["value"] >= 1
+    ]
+    values = {observation["value"] for observation in confirmed}
+    if len(confirmed) == len(observations) and len(values) == 1:
+        bases = []
+        for observation in confirmed:
+            basis = observation.get("basis")
+            if isinstance(basis, str) and basis and basis not in bases:
+                bases.append(basis)
+        return {
+            "status": "confirmed",
+            "value": next(iter(values)),
+            "basis": "；".join(bases),
+            "evidence_uids": evidence_uids,
+        }
+    reason = "跨册来源对同一组串的接入顺序存在冲突。"
+    if (confirmed and len(confirmed) != len(observations)) or len(values) > 1:
+        conflicts.append({
+            "relation_uid": relation_uid,
+            "field": "connection_order",
+            "evidence_uids": evidence_uids,
+            "candidate_uids": [],
+            "reason": reason,
+        })
+    return {"status": "unresolved", "basis": reason, "evidence_uids": evidence_uids}
 
 
 def _make_codes_unique(rows):
@@ -708,6 +761,11 @@ def _merge_relation_rows(name, rows, conflicts, relation_mapping):
                 merged[field] = _merge_target(group, field, conflicts)
                 for conflict in conflicts[before:]:
                     conflict["relation_uid"] = merged["uid"]
+            connection_order = _merge_connection_order(group, merged["uid"], conflicts)
+            if connection_order is None:
+                merged.pop("connection_order", None)
+            else:
+                merged["connection_order"] = connection_order
         elif name in {"terminal_mppts", "mppt_inverters"}:
             before = len(conflicts)
             merged["target"] = _merge_target(group, "target", conflicts)
