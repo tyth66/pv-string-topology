@@ -254,7 +254,7 @@ def test_cad_wiring_cache_invalidates_old_unstructured_binding_only(tmp_path):
                     if key not in ("physical_id", "transform", "reason")}
     assert region_settings(pdf, pdf_wiring, {"calibration": {}, "glyph_map": {}}, "digest")[0] == fingerprint(
         ["digest", pdf_geometry, {"options": None, "calibration": {}, "glyph_map": {}},
-         "pdf-regional-calibration-v14"])
+         "pdf-regional-calibration-v16"])
     access_page = {**pdf_wiring, "role": "access"}
     access_geometry = {key: value for key, value in access_page.items()
                        if key not in ("physical_id", "transform", "reason")}
@@ -267,7 +267,7 @@ def test_cad_wiring_cache_invalidates_old_unstructured_binding_only(tmp_path):
         ["digest", access_layout_geometry, {"semantic_profile": DEFAULT_PROFILE.as_dict()}, "access-table-source-v6"])
 
 
-@pytest.mark.parametrize("version", [7, 9, 10, 11, 12, 13])
+@pytest.mark.parametrize("version", [7, 9, 10, 11, 12, 13, 14, 15])
 def test_pdf_wiring_cache_ignores_old_versions_without_changing_cad_domain(tmp_path, version):
     pdf = tmp_path / "book.pdf"
     pdf.write_text("", encoding="utf-8")
@@ -291,7 +291,7 @@ def test_pdf_wiring_cache_ignores_old_versions_without_changing_cad_domain(tmp_p
         first = extract_region(tmp_path / "cache", pdf, region, config, "digest",
                                cache_root=tmp_path / "cache", use_cache=True)
         assert first["reused"] is False
-        assert first["key"] == fingerprint(["digest", geometry, settings, "pdf-regional-calibration-v14"])
+        assert first["key"] == fingerprint(["digest", geometry, settings, "pdf-regional-calibration-v16"])
         assert select.call_count == 1
         second = extract_region(tmp_path / "cache", pdf, region, config, "digest",
                                 cache_root=tmp_path / "cache", use_cache=True)

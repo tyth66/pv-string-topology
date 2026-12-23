@@ -79,6 +79,32 @@ def module_outlines(paths, module, bounds):
     return list(outlines.values())
 
 
+def component_legend_outlines(words, outlines):
+    """Identify an isolated component symbol adjacent to its legend caption."""
+    if len(outlines) < 2:
+        return set()
+    polygons = [Polygon(corners) for corners, _, _ in outlines]
+    excluded = set()
+    for word in words:
+        if "光伏组件" not in re.sub(r"\s+", "", word["text"]):
+            continue
+        wx0, wy0, _, wy1 = word["bbox_pt"]
+        height = wy1 - wy0
+        candidates = []
+        for i, (_, _, (x0, y0, x1, y1)) in enumerate(outlines):
+            gap, overlap = wx0 - x1, min(wy1, y1) - max(wy0, y0)
+            if -1 <= gap <= 2 * height and overlap >= .5 * min(height, y1 - y0):
+                candidates.append(i)
+        if len(candidates) != 1:
+            continue
+        i = candidates[0]
+        nearest = min(polygons[i].distance(polygon) for j, polygon in enumerate(polygons) if j != i)
+        _, _, (x0, y0, x1, y1) = outlines[i]
+        if nearest > max(x1 - x0, y1 - y0):
+            excluded.add(tuple(sorted(outlines[i][1])))
+    return excluded
+
+
 def crosshatched_outlines(paths, modules, outlines, short_side):
     """Locate dense crossed diagonal strokes inside otherwise module-sized contours."""
     lines = []
@@ -270,9 +296,10 @@ def prepare_region(page, source, region, x_offset, atlas, glyph_tolerance, multi
         source_keys = Counter(tuple(sorted(seqs)) for _, seqs, _ in found)
         if any(source_keys[key] != 1 for key in excluded):
             raise ValueError(f"{region_id}: each exclude_outlines entry must match one detected outline")
+    legend_excluded = component_legend_outlines(page.get("words", []), found)
     outlines, modules = [], []
     for i, (corners, seqs, bbox) in enumerate(found, 1):
-        if excluded and tuple(sorted(seqs)) in excluded:
+        if tuple(sorted(seqs)) in excluded or tuple(sorted(seqs)) in legend_excluded:
             continue
         prefix = region_id if split and multiple else f"P{number}"
         mid = f"{prefix}-R{i}" if split else f"{prefix}-Q{seqs[0]}"
@@ -652,6 +679,23 @@ def associate_labels(region, glyph_map, issues):
                                            "declared_count": count, "candidates": issue["candidate_paths"]}
                 pending[unclaimed[0][1]].append((label, issue))
                 continue
+            if label_id and count is None and not counted and not rank:
+                box_rank = sorted((lines[idx].distance(bounds), int(idx))
+                                  for idx in index.query(bounds, predicate="dwithin", distance=reach + margin))
+                box_close = [(d, i) for d, i in box_rank
+                             if d == box_rank[0][0] or d - box_rank[0][0] < margin] if box_rank else []
+                if (len(box_close) == 1 and box_close[0][0] <= reach
+                        and box_close[0][1] not in by_route
+                        and not routes[box_close[0][1]].get("ambiguous_crossings")):
+                    distance, nearest = box_close[0]
+                    label["match_evidence"] = {
+                        "method": "unique_bbox",
+                        "candidates": [{"distance_pt": distance,
+                                        "member_count": len(routes[nearest].get("ordered_module_ids", [])),
+                                        **routes[nearest]["source_ref"]}],
+                    }
+                    by_route[nearest].append(label)
+                    continue
             issues.append(issue)
             continue
         selected = by_route[rank[0][1]]
@@ -915,6 +959,8 @@ def build_manifest(prepared, glyph_map):
             if match:
                 if match["method"] == "unique_bbox_declared_count":
                     route_evidence.append("Only one cable was near the label bounds and matched the printed module count.")
+                elif match["method"] == "unique_bbox":
+                    route_evidence.append("Only one cable was uniquely nearest to the printed label bounds.")
                 else:
                     route_evidence.append("One nearby cable matched the printed string count among disjoint candidate paths.")
                 label["match_evidence"] = match

@@ -15,7 +15,7 @@ _DEFAULT_ACCESS_TITLES = (
     "string connection table", "pv electrical connection", "dc string diagram", "dc system diagram",
 )
 _DEFAULT_WIRING_TITLES = (
-    "组串平面布置图", "组串平面图", "组串接线图", "直流组串图", "组件串接示意图",
+    "组串平面布置图", "组串平面图", "组串接线图", "组串连接图", "直流组串图", "组件串接示意图",
     "string layout", "string wiring", "pv string layout", "pv string wiring", "module string diagram",
 )
 _DEFAULT_REFERENCE_TITLES = (
@@ -24,6 +24,8 @@ _DEFAULT_REFERENCE_TITLES = (
     "清洗系统平面布置图", "基础布置图", "总平面布置图", "电缆总平面布置图",
     "电缆敷设路径", "一次主接线图", "接入一次原理图", "系统原理图", "系统配置图",
     "发电系统原理图", "专用配电站", "三视图", "设计说明", "光伏平面图",
+    "主要设备材料清册", "电气接线图(接入前", "电气接线图(接入后", "并网计量柜基础平面图",
+    "电缆路径平面布置图", "运维通道平面布置图",
     "电气总平面图", "光伏系统图", "配电室平面布置图", "配电室平面图",
     "cable tray layout", "lightning protection", "single line diagram", "system diagram",
     "site plan", "electrical layout", "design notes",

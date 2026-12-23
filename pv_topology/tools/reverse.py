@@ -277,13 +277,16 @@ def _paths(rectangles, lines):
     for size, outlines in groups.items():
         if len(outlines) < 2 or not size[0]:
             continue
-        for index, sequence in local_sequences(outlines, tree, size[0]):
+        for index, sequence, terminal in local_sequences(outlines, tree, size[0]):
             if len(sequence) == 2:
                 a, b = (box(*r) for r in sequence)
                 if (a.covers(b) or b.covers(a)) and a.covers(lines[index]) and b.covers(lines[index]):
                     continue
-            paths.append({"bbox": list(lines[index].bounds), "outlines": sequence,
-                          "axis": list(lines[index].coords)})
+            path = {"bbox": list(lines[index].bounds), "outlines": sequence,
+                    "axis": list(lines[index].coords)}
+            if terminal:
+                path["terminal_extensions"] = terminal
+            paths.append(path)
     return paths
 
 
@@ -342,7 +345,7 @@ def _original_observations(plan, cache):
             else:
                 build = lambda: _observe(path, [unit])[uid]
             observed[uid] = cache.compute("validation.original_paths", deps, build,
-                                          version=25 if ref.get("layout") else 37)
+                                          version=26 if ref.get("layout") else 41)
     return observed
 
 
@@ -360,6 +363,36 @@ def _match_paths(routes, objects):
         left, top, right, bottom = zip(*route["outlines"])
         matched.append([sequence, [min(left), min(top), max(right), max(bottom)]])
     return matched
+
+
+def _declared_terminal_overshoot(sequence, route, owners, strings):
+    """Drop unowned endpoint extension only when the declared path is complete."""
+    if len(sequence) < 3 or None in sequence:
+        return sequence
+    terminal = {tuple(bounds) for bounds in route.get("terminal_extensions") or ()}
+    if not terminal:
+        return sequence
+    outlines = route.get("outlines") or []
+    if len(outlines) != len(sequence):
+        return sequence
+    trimmed = {
+        sequence[index] for index in (0, -1)
+        if tuple(outlines[index]) in terminal and owners.get(sequence[index]) is None
+    }
+    if not trimmed:
+        return sequence
+    reduced = [mid for mid in sequence if mid not in trimmed]
+    if not reduced or None in reduced:
+        return sequence
+    owners_after = {owners.get(mid) for mid in reduced}
+    if len(owners_after) != 1 or None in owners_after:
+        return sequence
+    sid = next(iter(owners_after))
+    string = strings.get(sid) or {}
+    if (set(string.get("member_ids") or ()) != set(reduced)
+            or string.get("declared_module_count") != len(reduced)):
+        return sequence
+    return reduced
 
 
 def _rail_pairs(routes):
@@ -578,12 +611,16 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
     paths_at = defaultdict(list)
     label_checks: Any = Counter()
     label_paths: Any = defaultdict(dict)
+    label_paths_bbox: Any = defaultdict(dict)
+    centered_units: set[str] = set()
     labels_by_unit = {key: STRtree([box(*r["bbox"]) for r in data["labels"]]) for key, data in observed.items()}
     labels_by_handle = {(uid, label["handle"]): label for uid, data in observed.items()
                         for label in data["labels"] if "handle" in label}
     owners: dict[Any, Any] = {}
+    strings_by_id: dict[Any, Any] = {}
     ambiguous: set[Any] = set()
     for string in topology["strings"]:
+        strings_by_id[string["string_id"]] = string
         for mid in string["member_ids"]:
             if mid in owners:
                 ambiguous.update((owners[mid], string["string_id"]))
@@ -629,6 +666,7 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
             if tuple(bounds) in excluded:
                 excluded_paths += 1
                 continue
+            sequence = _declared_terminal_overshoot(sequence, route, owners, strings_by_id)
             ref = {**unit["source_ref"], "unit_id": uid, "bbox": bounds,
                    "coordinate_frame": "pdf_display_pt" if unit["kind"] == "page" else "drawing_xy"}
             group = frozenset(sequence)
@@ -637,10 +675,17 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
             centered = "string_legend" in observed[uid] or (
                 unit["kind"] == "layout" and any(
                     min(r[2] - r[0], r[3] - r[1]) > 100 for r in route["outlines"]))
+            if centered:
+                centered_units.add(uid)
             for anchor, distance, short in adjacent_labels(route, labels_by_unit[uid], use_center=centered):
                 nearby = label_paths[uid, anchor]
                 if group not in nearby or distance < nearby[group][0]:
                     nearby[group] = distance, short, ref, route["outlines"]
+            if centered:
+                for anchor, distance, short in adjacent_labels(route, labels_by_unit[uid]):
+                    nearby = label_paths_bbox[uid, anchor]
+                    if group not in nearby or distance < nearby[group][0]:
+                        nearby[group] = distance, short, ref, route["outlines"]
             affected = sorted({owners[m] for m in sequence if m in owners})
             seen.update(m for m in sequence if m)
             if None in sequence:
@@ -751,7 +796,9 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
         binding = "insufficient"
         if label and member_status == "supported":
             anchor = tuple(label["bbox"])
-            nearby = label_paths[unit_id, anchor]
+            match_method = (string.get("label_match_evidence") or {}).get("method")
+            path_evidence = label_paths_bbox if match_method == "unique_bbox" and unit_id in centered_units else label_paths
+            nearby = path_evidence[unit_id, anchor]
             if key in verified_captions and (not nearby or (member_ids in nearby and all(
                     nearby[member_ids][0] < value[0] for group, value in nearby.items() if group != member_ids))):
                 binding = "supported"
@@ -768,7 +815,7 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
             if (sid in access_disputes and binding == "supported" and unit_id in measured_views
                     and len(measured_views) >= 2 and len(edges) == len(member_ids) - 1
                     and all(measured_views <= supported[edge] for edge in edges)):
-                proof = _verified_access_views(sid, label, measured_views, observed, member_ids, label_paths, candidates)
+                proof = _verified_access_views(sid, label, measured_views, observed, member_ids, path_evidence, candidates)
                 if proof:
                     access.setdefault("verified_access_views", {})[sid] = proof
         result: dict[str, Any] = {"membership_reverse_status": member_status, "label_binding_status": binding}

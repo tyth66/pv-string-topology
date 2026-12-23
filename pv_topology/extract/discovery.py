@@ -119,6 +119,7 @@ def pdf_candidates(source, out, semantics=None):
     from pv_topology.extract.pdf.linework import ribbon_axes
     from pv_topology.extract.pdf.raster_calibration import measure_raster_wiring
     from pv_topology.extract.pdf.string_legend import string_legend
+    from pv_topology.extract.pdf.strings import region_labels
     from pv_topology.extract.access.outline_words import outline_access_words
     from pv_topology.extract.sources import pdf_page
     from pv_topology.extract.pdf.vector_titles import array_geometry, match_auxiliary_arrays, title_evidence
@@ -241,6 +242,9 @@ def pdf_candidates(source, out, semantics=None):
                 if legend := string_legend(info):
                     record["string_legend"] = legend
                     record["heading_bounds"] = legend["bbox"]
+                    label = dict(style="native_text", id_pattern=legend["id_pattern"], max_words_per_label=3)
+                    record["string_label_count"] = len(region_labels(
+                        dict(page=number, words=info), dict(region_id=None, label=label), record["bounds_pt"]))
             if not words and raster_coverage < LARGE_RASTER_FRACTION:
                 if any(p["type"] == "f" and len(p["items"]) == 1 and p["items"][0][0] == "re"
                        and min(p["rect"].width, p["rect"].height) < 1 for p in paths):

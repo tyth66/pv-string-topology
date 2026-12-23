@@ -182,3 +182,28 @@ def test_pdf_without_native_titles_keeps_untitled_wiring(tmp_path):
         doc.save(tmp_path / "untitled.pdf")
     _, plan = discover_plan(tmp_path, "untitled.pdf")
     assert [r["page"] for r in plan.regions] == [1, 2]
+
+
+def test_native_legend_and_rotated_split_string_codes_over_raster(tmp_path):
+    from pv_topology.tools.survey import initialize_survey
+
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=520, height=350)
+        pix = pymupdf.Pixmap(pymupdf.csRGB, (0, 0, 520, 350), False)
+        pix.clear_with(255)
+        page.insert_image(page.rect, pixmap=pix)
+        for index, text in enumerate(("光伏组串连接图", "图例", "N01 ZC03", "逆变器编号", "组串编号")):
+            page.insert_text((55 if index == 2 else 20, 20 + 21 * index), text,
+                             fontname="helv" if index == 2 else "china-s")
+        for x in range(20, 420, 20):
+            page.draw_rect((x, 140, x + 18, 152))
+        page.draw_line((20, 146), (417, 146))
+        for n in (2, 3):
+            page.insert_text((80 * n, 180), f"N01 ZC0{n}", rotate=270)
+        doc.save(tmp_path / "mixed.pdf")
+    store = tools.TaskStore(tmp_path)
+    found = tools.discover(store, "mixed.pdf")
+    initialize_survey(store, found["task_id"])
+    plan = tools.prepare_plan(store, found["task_id"])
+    assert plan.ledger["units"][0]["signals"]["label_count"] == 2
+    assert plan.ledger["decisions"]["P1"]["roles"] == ["wiring"]

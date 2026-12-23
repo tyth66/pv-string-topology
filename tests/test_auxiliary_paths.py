@@ -164,3 +164,26 @@ def test_a_real_passage_at_the_same_location_still_requires_review(order):
     routes[order]["auxiliary"] = dict(kind="table_grid", seqnos=[1, 2])
     matched = [([None, None], [20, 10, 100, 30])] * 2
     assert not auxiliary_locations(routes, matched, [], STRtree([]), "reference")
+
+
+@pytest.mark.parametrize("variant", ["grounded", "no_slash", "incomplete", "same_width", "offset"])
+def test_grounded_protection_branch_requires_both_symbol_and_earth(tmp_path, variant):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=160, height=200)
+        for y in (40, 100):
+            page.draw_rect((55, y, 65, y + 20))
+        page.draw_line((60, 20), (60, 140))
+        if variant != "no_slash":
+            page.draw_line((48, 119), (72, 101))
+        for index, radius in enumerate((6, 3, 1.5)):
+            if variant == "incomplete" and index == 2:
+                break
+            if variant == "same_width":
+                radius = 6
+            x = 65 if variant == "offset" else 60
+            y = 140 + index * 3
+            page.draw_line((x - radius, y), (x + radius, y))
+        doc.save(tmp_path / "branch.pdf")
+    unit = dict(unit_id="P1", source_ref=dict(page=1))
+    route, = _observe(tmp_path / "branch.pdf", [unit])["P1"]["paths"]
+    assert (route.get("auxiliary", {}).get("kind") == "grounded_protection") == (variant == "grounded")

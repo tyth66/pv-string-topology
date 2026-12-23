@@ -146,7 +146,7 @@ def test_region_settings_use_current_keys_and_add_drawing_digest_when_distinct(t
                     if key not in ("physical_id", "transform", "reason")}
     settings = {"options": None, "calibration": {}, "glyph_map": {}}
     assert region_settings(pdf, pdf_wiring, {"calibration": {}, "glyph_map": {}}, "digest")[0] == fingerprint(
-        ["digest", pdf_geometry, settings, "pdf-regional-calibration-v14"])
+        ["digest", pdf_geometry, settings, "pdf-regional-calibration-v16"])
 
     access_page = {**pdf_wiring, "role": "access"}
     access_page_geometry = {key: value for key, value in access_page.items()
@@ -167,10 +167,10 @@ def test_region_settings_use_current_keys_and_add_drawing_digest_when_distinct(t
     config = {"calibration": {}, "glyph_map": {}}
     key, _ = region_settings(converted, pdf_wiring, config, original, drawing_digest=actual)
     assert key == fingerprint([
-        original, pdf_geometry, settings, "pdf-regional-calibration-v14", {"drawing_sha256": actual}])
+        original, pdf_geometry, settings, "pdf-regional-calibration-v16", {"drawing_sha256": actual}])
     assert region_settings(converted, pdf_wiring, config, original)[0] == key
     assert region_settings(converted, pdf_wiring, config, actual, drawing_digest=actual)[0] == fingerprint(
-        [actual, pdf_geometry, settings, "pdf-regional-calibration-v14"])
+        [actual, pdf_geometry, settings, "pdf-regional-calibration-v16"])
     converted.write_bytes(b"second")
     changed = _sha256(converted)
     assert region_settings(converted, pdf_wiring, config, original, drawing_digest=changed)[0] != key

@@ -621,6 +621,38 @@ class PdfLineworkTests(unittest.TestCase):
         self.assertEqual([row["parsed_id"] for row in matched[0]], ["A-2"])
         self.assertEqual(issues[-1]["label_text"], "A-1(2)")
 
+    def test_label_uses_unique_bbox_when_the_center_is_outside_match_reach(self):
+        region = {
+            "page": 1,
+            "routes": [
+                {"source_ref": {"page": 1, "seqnos": [1]},
+                 "source_polyline_pt": [[0, 0], [10, 0]], "ordered_module_ids": ["a", "b"]},
+                {"source_ref": {"page": 1, "seqnos": [2]},
+                 "source_polyline_pt": [[0, 2.2], [10, 2.2]], "ordered_module_ids": ["c"]},
+            ],
+            "labels": [{"native": True, "parsed_id": "A-1", "label_text": "A-1",
+                        "source_ref": {"page": 1, "seqnos": [3], "bbox": [3, -6, 5, 1]}}],
+            "calibration": {"label": {"match_distance_pt": 1, "match_margin_pt": 1}},
+        }
+        issues = []
+        matched = associate_labels(region, {}, issues)
+        reading, = matched[0]
+        self.assertEqual(reading["match_evidence"]["method"], "unique_bbox")
+        self.assertEqual(reading["match_evidence"]["candidates"][0]["distance_pt"], 0)
+        self.assertFalse(issues)
+
+        region["routes"][1]["source_polyline_pt"] = [[0, 1.5], [10, 1.5]]
+        issues = []
+        self.assertFalse(associate_labels(region, {}, issues))
+        self.assertEqual(issues[-1]["reason"], "pdf_label_route_match")
+
+        region["routes"][1]["source_polyline_pt"] = [[0, 2.2], [10, 2.2]]
+        region["labels"][0].update(plan_count=2, label_text="A-1(2)")
+        region["routes"][0]["ordered_module_ids"] = ["a"]
+        issues = []
+        self.assertFalse(associate_labels(region, {}, issues))
+        self.assertEqual(issues[-1]["reason"], "pdf_label_route_match")
+
     def test_external_label_requires_one_unclaimed_cable_and_matching_count(self):
         route = {"source_ref": {"page": 1, "seqnos": [10]}, "source_polyline_pt": [[44, 0], [44, 20]],
                  "ordered_module_ids": ["a", "b"]}

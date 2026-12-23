@@ -119,7 +119,9 @@ def _pdf_scope(unit, task):
     if s.get("reference_title_hints") and not s.get("title_hints"):
         role = "system" if s.get("system_tokens", 0) >= 2 else "drawing"
         return dict(decision="reference", roles=[role], reason="参考图标题 " + "、".join(s["reference_title_hints"]))
-    if s["raster_fraction"] >= LARGE_RASTER_FRACTION:
+    native_wiring = (s.get("string_legend") and s.get("wiring_primary") and s["array_like"] >= 8
+                     and s["label_count"] >= 2 and s["linework"])
+    if s["raster_fraction"] >= LARGE_RASTER_FRACTION and not native_wiring:
         if s.get("raster_candidate") and not (s["access_headings"] or s.get("access_title_hints")):
             evidence = s["raster_candidate"]["raster_evidence"]
             return dict(decision="extract", roles=["wiring"],

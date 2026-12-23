@@ -43,6 +43,36 @@ def test_whole_string_exchange_preserves_members_but_blocks_label_binding(pair):
     assert all(len(i["source_refs"]) == 3 for i in issues)
 
 
+def test_unique_bbox_evidence_rechecks_the_same_path_without_relaxing_center_only_labels(pair, monkeypatch):
+    from pv_topology.tools import reverse as reverse_module
+
+    store, task, config = pair
+    tools.extract(store, task, config)
+    plan = tools.prepare_plan(store, task, config)
+    topology = store.read_artifact(task, "topology")
+    observed = reverse_module._original_observations(plan, None)
+    row = topology["strings"][0]
+    unit_id = row["source_ref"]["unit_id"]
+    observed[unit_id]["string_legend"] = {}
+    label = next(item for item in observed[unit_id]["labels"] if item["code"] == "Q1-01")
+    label["bbox"] = [34, -60, 50, 50]
+    row["source_ref"]["bbox"] = list(label["bbox"])
+    for ref in row.get("source_refs", []):
+        if ref.get("unit_id") == unit_id:
+            ref["bbox"] = list(label["bbox"])
+            break
+    row["label_match_evidence"] = {"method": "unique_bbox", "candidates": []}
+    monkeypatch.setattr(reverse_module, "_original_observations", lambda plan, cache: observed)
+
+    _, report = reverse_module.reverse_check(plan, topology)
+    assert report["label_bindings_supported"] == 2
+
+    row.pop("label_match_evidence")
+    _, report = reverse_module.reverse_check(plan, topology)
+    assert report["label_bindings_supported"] == 1
+    assert report["label_bindings_insufficient"] == 1
+
+
 def test_label_between_two_wires_needs_review(tmp_path):
     import pymupdf
     from test_original_acceptance import booklet
@@ -123,3 +153,17 @@ def test_offset_caption_requires_two_unique_original_views(case):
     observed = {"a": dict(labels=[label]), "b": dict(labels=copies)}
     assert repeated_caption(label, group, {"a", "b"}, observed, passages) is (case == "same")
     assert not repeated_caption(label, group, {"a"}, observed, passages)
+
+
+def test_caption_inside_one_complete_u_turn_requires_full_cell_coverage():
+    from pv_topology.tools.path_geometry import label_binding
+
+    members = frozenset(("a", "b", "c", "d"))
+    outlines = [[x, y, x + 21.9, y + 9.9] for x in (0, 22) for y in (0, 10)]
+    near = {members: (11, 10, dict(page=1), outlines)}
+    def check(x):
+        return label_binding(dict(bbox=[x, 2, x + 8, 18]), members, near, {}, "A", [], counted=False)
+    assert check(18) == "supported"
+    assert check(37) == "insufficient"
+    near[frozenset(("e", "f"))] = (12, 10, dict(page=1), outlines)
+    assert check(18) == "insufficient"

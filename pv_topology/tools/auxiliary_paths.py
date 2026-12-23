@@ -109,6 +109,33 @@ def _crosshair(bounds, marks, layers, short):
                 return [mark["seqno"], dot["seqno"]]
 
 
+def _grounded_protection(bounds, row, nearby):
+    """Two inline symbols with a diagonal stroke and a three-bar earth at the wire end."""
+    x, _, u, end = bounds
+    if len(row) != 2 or x != u:
+        return
+    left, top, right, bottom = max(row, key=lambda b: b[3])
+    width = right - left
+    if not (0 < end - bottom <= 2 * width and abs(x - (left + right) / 2) < .05 * width):
+        return
+    bars = []
+    slash = []
+    for mark in nearby((left, top, right, end + width)):
+        if mark["type"] != "s" or len(mark["items"]) != 1 or mark["items"][0][0] != "l":
+            continue
+        a, b, c, d = mark["bbox_pt"]
+        if b == d and b >= end and abs(x - (a + c) / 2) < .05 * width:
+            bars.append((b, c - a, mark["seqno"]))
+        if a < left and c > right and abs((b + d) - (top + bottom)) < width and .5 * width < d - b <= 3 * width:
+            slash.append(mark["seqno"])
+    if len(bars) != 3 or len(slash) != 1:
+        return
+    (y0, w0, p), (y1, w1, q), (y2, w2, r) = sorted(bars)
+    if (y0 == end and y0 < y1 < y2 and abs(y2 + y0 - 2 * y1) < .05 * width
+            and .8 * width < w0 < 1.5 * width and w0 > w1 > w2 > 0):
+        return [*slash, p, q, r]
+
+
 def _line_marks(bounds, marks, layers, short):
     x, y, u, v = bounds
     if evidence := _crosshair(bounds, marks, layers, short):
@@ -278,6 +305,9 @@ def mark_auxiliary(routes, original, drawings, rail_pairs):
         marks_at_line = nearby(bounds, 0.1)
         row = route["outlines"]
         short = min(min(u - x, v - y) for x, y, u, v in row)
+        if points := _grounded_protection(bounds, row, nearby):
+            route["auxiliary"] = dict(kind="grounded_protection", seqnos=points)
+            continue
         if proof := _line_marks(bounds, marks_at_line, layers, short):
             kind, seqnos = proof
             route["auxiliary"] = dict(kind=kind, seqnos=seqnos)

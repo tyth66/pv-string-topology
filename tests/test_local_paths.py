@@ -135,6 +135,14 @@ def test_clipped_terminals_use_tangent_with_a_measured_neighbor(reverse):
     assert path["bbox"] == list(line.bounds)
 
 
+def test_shallow_terminal_extensions_are_preserved_without_flagging_centered_runs():
+    boxes = [module(x, 0) for x in (0, 10, 20)]
+    extended, = _paths(boxes, [LineString([(3.7, 0), (16.3, 0)])])
+    assert extended["terminal_extensions"] == [list(boxes[0]), list(boxes[2])]
+    centered, = _paths(boxes, [LineString([(0, 0), (20, 0)])])
+    assert "terminal_extensions" not in centered
+
+
 @pytest.mark.parametrize("points", [
     [(4.7, 0), (20, 0)],  # grazes the boundary
     [(3.6, 1.6), (10, 0), (20, 0)],  # tangent points away from centre
@@ -299,3 +307,13 @@ def test_leader_needs_marker_and_aligned_glyphs_on_its_own_layer():
     assert not annotation_leader(paths[:8], 4)
     glyphs[1]["layer"] = "wiring"
     assert not annotation_leader(paths, 4)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_consistently_offset_run_requires_two_interior_centres_on_the_same_leg(reverse):
+    boxes = [module(x, 0) for x in (0, 10, 20, 30, 40)]
+    points = [(3.5, 1.1), (36.5, 1.1), (36.5, 1.1)]
+    path, = _paths(boxes, [LineString(points[::-1] if reverse else points)])
+    assert path["outlines"] == [list(r) for r in (boxes[::-1] if reverse else boxes)]
+    path, = _paths(boxes, [LineString([(3.6, 1.1), (10, 1.1), (20, 0), (40, 0)])])
+    assert list(boxes[0]) not in path["outlines"]

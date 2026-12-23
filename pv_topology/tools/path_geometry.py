@@ -21,24 +21,39 @@ class _Hit(NamedTuple):
     bounds: tuple
     offset: float
     shallow: bool = False
+    terminal: bool = False
 
 
-def _terminal_hit(line, hit, short):
+def _terminal_hit(line, hit, short, neighbors):
     # Extend only the projected station along the terminal tangent. The actual
     # endpoint must already be inside the box, pointing at the module centre.
     start = hit.station == 0
     x, y = line.coords[0 if start else -1][:2]
-    a, b = line.coords[1 if start else -2][:2]
-    dx, dy = x - a, y - b
-    length = hypot(dx, dy)
-    if not length:
+    for point in (line.coords[1:] if start else line.coords[-2::-1]):
+        dx, dy = x - point[0], y - point[1]
+        length = hypot(dx, dy)
+        if length:
+            break
+    else:
         return None
     left, top, right, bottom = hit.bounds
     cx, cy = (left + right) / 2 - x, (top + bottom) / 2 - y
     along = (cx * dx + cy * dy) / length
-    lateral = abs(cx * dy - cy * dx) / length / short
-    if lateral <= .1 and along > 0:
-        return _Hit(hit.station + (-along if start else along), hit.bounds, lateral)
+    offset = (cx * dy - cy * dx) / length / short
+    lateral = abs(offset)
+    if along <= 0:
+        return None
+    if lateral <= .1 and neighbors[0].offset <= .1:
+        return _Hit(hit.station + (-along if start else along), hit.bounds, lateral, terminal=True)
+    # A displaced straight leg must show the same signed offset through two interior cells.
+    if lateral <= .15:
+        for neighbor in neighbors:
+            left, top, right, bottom = neighbor.bounds
+            u, v = (left + right) / 2 - x, (top + bottom) / 2 - y
+            if (neighbor.shallow or not 0 < -(u * dx + v * dy) / length <= length + .01 * short
+                    or abs((u * dy - v * dx) / length / short - offset) > .01):
+                return None
+        return _Hit(hit.station + (-along if start else along), hit.bounds, lateral, terminal=True)
 
 
 def _return_bend(line, sequence, short):
@@ -112,10 +127,10 @@ def local_sequences(outlines, tree, short):
         # Two clipped tips alone can be a text stroke. Require a measured interior hit.
         if len(sequence) >= 3:
             line = tree.geometries[index]
-            for end, neighbor in ((0, 1), (-1, -2)):
+            for end, step in ((0, 1), (-1, -1)):
                 hit = sequence[end]
-                if .1 < hit.offset <= .4 and hit.station in (0, line.length) and sequence[neighbor].offset <= .1:
-                    tip = _terminal_hit(line, hit, short)
+                if .1 < hit.offset <= .4 and hit.station in (0, line.length):
+                    tip = _terminal_hit(line, hit, short, (sequence[end + step], sequence[end + 2 * step]))
                     if tip:
                         sequence[end] = tip
         sequence[:] = [h for h in sequence if not h.shallow]
@@ -157,7 +172,8 @@ def local_sequences(outlines, tree, short):
             if all(h.offset <= .1 for h in direct):
                 sequence = direct
         if spaced(sequence) or _return_bend(tree.geometries[index], sequence, short):
-            yield index, [list(h.bounds) for h in sequence]
+            yield (index, [list(h.bounds) for h in sequence],
+                   [list(h.bounds) for h in sequence if h.terminal])
 
 
 def adjacent_labels(route, labels, *, use_center=False):
@@ -214,6 +230,11 @@ def label_binding(label_ref, member_ids, nearby, expected, sid, issues, *, count
         # A rotated caption can span neighbouring runs. Verify its centre against
         # the original cells and require most of the ink to lie on that run.
         within = distance <= short
+        if len(ranked) == 1 and short < distance <= 1.25 * short:
+            # A caption between the two legs can be fully enclosed by a single traced run.
+            cells = union_all([box(*r) for r in outlines])
+            caption = box(*label_ref["bbox"])
+            within = cells.envelope.covers(caption) and cells.intersection(caption).area >= .9 * caption.area
         if "layout" in label_ref and short < distance <= 1.25 * short:
             caption = box(*label_ref["bbox"])
             within = union_all([box(*r) for r in outlines]).intersection(caption).area > caption.area / 2

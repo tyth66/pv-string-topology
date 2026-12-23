@@ -975,6 +975,46 @@ class AutoRepairTests(unittest.TestCase):
         topology = tools.read_artifact(self.store, self.task, "topology")
         self.assertEqual(topology["summary"]["assigned_module_count"], 3)
 
+    def test_shallow_terminal_uses_declared_count_to_separate_overshoot_from_short_route(self):
+        with pymupdf.open() as doc:
+            page = doc.new_page(width=100, height=80)
+            for x in (32, 44, 56):
+                page.draw_rect((x, 40, x + 10, 60), color=(.4, .4, .4), width=.4)
+            page.draw_line((25, 50), (57, 50), color=(0, .5, 0), width=.65)
+            doc.save(self.root / "shallow.pdf")
+        task = tools.discover(self.store, "shallow.pdf")["task_id"]
+        view_and_classify(self.store, task, {"P1": {"roles": ["wiring"], "decision": "extract"}})
+
+        def manifest(declared):
+            item = manual_manifest(["M1", "M2"])
+            item["inventory"]["modules"] = [
+                {"module_id": "M1", "bbox": [32, 40, 42, 60]},
+                {"module_id": "M2", "bbox": [44, 40, 54, 60]},
+                {"module_id": "M3", "bbox": [56, 40, 66, 60]},
+            ]
+            item["labels"][0].update(expected_count=declared, label_text=f"Q1-01({declared})")
+            return item
+
+        complete = tools.extract(self.store, task, {
+            "mode": "manual_pdf", "manifest": manifest(2), "auto_repair": {"disable": True}})
+        self.assertEqual(complete["reverse_check"]["membership_supported"], 1)
+        issues = tools.read_artifact(self.store, task, "issues")["issues"]
+        self.assertFalse(any(item["type"] in {"original_path_boundary", "original_path_membership"}
+                             for item in issues))
+
+        base = tools.extract(self.store, task, {
+            "mode": "manual_pdf", "manifest": manifest(3), "auto_repair": {"disable": True}})
+        self.assertEqual(base["status"], "needs_correction")
+        membership = next(item for item in tools.read_artifact(self.store, task, "issues")["issues"]
+                          if item["type"] == "original_path_membership")
+        self.assertEqual(membership["observed_order"], ["M1", "M2", "M3"])
+        repaired = tools.extract(self.store, task, {"mode": "manual_pdf", "manifest": manifest(3)})
+        self.assertEqual(repaired["automatic_repairs"]["accepted"], 1)
+        self.assertEqual(repaired["automatic_repairs"]["records"][0]["rule"],
+                         "route_compensate_missing_member")
+        route = tools.read_artifact(self.store, task, "manifest")["routes"][0]
+        self.assertEqual(route["ordered_module_ids"], ["M1", "M2", "M3"])
+
     def test_label_route_rematch_uses_original_label(self):
         with pymupdf.open() as doc:
             page = doc.new_page(width=140, height=90)
