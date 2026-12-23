@@ -1,8 +1,10 @@
 # 图纸拓扑与真实设备关联
 
-**架构设计稿 · 待实施**　目标是让调用方提交 `plant_id` 和施工图后，能沿真实逆变器、MPPT、业务组串查到有证据支持的组件成员，也能从任一组件反查最具体的已确认设备和剩余候选。
+调用方提交 `plant_id` 和施工图后，能沿真实逆变器、MPPT、业务组串查到有证据支持的组件成员，也能从任一组件反查最具体的已确认设备和剩余候选。
 
 用户提交一次，后端协调图纸提取、设备拉取、双向核验和结果发布。图纸、设备与电气映射独立保存。电站组件拥有跨任务、跨版本的独立身份，供图纸、正射影像和巡检缺陷共同引用。
+
+本地验收通过服务端设备提供器读取电站 JSON，线上设备接口尚未接入。图纸先独立提取并通过验收，随后固定设备快照。页面坐标可查询，跨页投影需要已确认的坐标变换。
 
 **组串数量一致时按整机接入顺序匹配，数量不一致时优先保留同一 MPPT 下的接线对应关系。** 仅有组件排布接线图时按图纸组串编号匹配有效串排名。设备系统决定实际 MPPT 归属和接入状态，空闲端口完全排除在关联之外。
 
@@ -12,7 +14,7 @@
 flowchart TD
     U["调用方提交电站 ID 和一册或多册图纸"] --> S["pv_service 创建关联任务"]
     S --> T["独立提取、逐册验收、站级合并"]
-    S --> F["按电站授权调用设备接口"]
+    D --> F["按电站读取设备数据"]
     T --> D["已发布的站级图纸快照"]
     F --> E["设备快照"]
     D --> M["确定逆变器对应关系或等价组"]
@@ -37,6 +39,10 @@ flowchart TD
     N -->|固定原图纸版本| M
 ```
 
+### 图纸归属
+
+上传时指定的 `plant_id` 保存在图纸任务中，数字站号按十进制归一化。独立上传可以省略站号。复用图纸、基于原图修订或重匹配时，图纸必须属于当前用户和同一电站。跨站和无归属的图纸关联请求返回 HTTP 409。历史任务仍可读取，不从项目名、文件名或设备数量推断归属。站号约束核对的是提交记录，图纸内容仍由独立提取和原图核验确认。
+
 ### 现有接入点
 
 | 边界 | 仓库现状 | 设计决策 |
@@ -46,19 +52,19 @@ flowchart TD
 | 图纸读取 | [正式包](pv_topology/contracts/bundle.py) 含 manifest、topology、evidence、issues、report 五份 JSON。[站级快照](pv_topology/contracts/snapshot.py) 提供 UID 索引 | 从正式索引读取并经 `read_bundle` 校验。允许带未决的正式包，拒绝预览、混版和缺失引用 |
 | 发布与恢复 | [任务库](pv_service/database.py) 的 `finish` 以 attempt 和终态限制提交。[存储](pv_service/storage.py) 按任务和版本发布图纸 | 关联使用独立的执行记录、对象前缀和结果索引。图纸终态只读，设备更新另建关联执行 |
 
-### 模块职责与建议接口
+### 模块职责与实现入口
 
-沿用 [包依赖方向](tests/test_architecture_boundaries.py)。以下名称均为拟新增接口。
+沿用 [包依赖方向](tests/test_architecture_boundaries.py)。表中列出主要入口，完整签名见实现。
 
 | 归属 | 接口 | 负责的判断 |
 | --- | --- | --- |
-| `pv_service` | `fetch_devices(owner, plant_id) → DeviceSnapshot` | 授权、调用外部接口、校验站号和层级、封存响应 |
+| `pv_service` | `fetch_devices`、`read_device_snapshot` | 提供器返回原始响应，服务按任务固定快照，解析并校验站号和设备层级 |
 | `pv_service` | `run_association(run_id, attempt)` | 固定版本、推进状态、调度调查或图纸修订、提交结果 |
-| `pv_topology` | `resolve(snapshot, devices, evidence) → MappingDraft` | 求解逆变器身份与等价组，在每个可行配对下核对串数、匹配组串并记录差异 |
-| `pv_agent` | `investigate(discrepancies, observations) → Findings` | 查原图、核实语义、提出带来源的发现和修订请求 |
-| `pv_topology` | `validate_mapping(draft, snapshot, devices) → AcceptedMapping` | 复算整机或 MPPT 内排名，校验父级候选、空闲排除、成员唯一性和双向覆盖 |
-| `pv_service` | `resolve_components(plant_id, drawing_ref) → ComponentBindings` | 按电站登记独立组件身份，保存每个图纸版本的对应关系 |
-| `pv_topology` | `project(mapping, snapshot, devices, bindings) → DeviceView` | 按固定版本生成设备树和反向索引，两种查询共用挂接规则 |
+| `pv_topology` | [`associate`](pv_topology/contracts/association.py) | 求解逆变器身份与等价组，在每个可行配对下核对串数、匹配组串并记录差异 |
+| `pv_agent` | [`investigate`](pv_agent/association_review.py) | 查原图、核实语义、提出带来源的发现和修订请求 |
+| `pv_topology` | `validate_mapping(mapping, snapshot, devices)` | 复算整机或 MPPT 内排名，校验父级候选、空闲排除、成员唯一性和双向覆盖 |
+| `pv_service` | [`bind_components`](pv_service/association.py) | 按电站登记独立组件身份，保存每个图纸版本的对应关系 |
+| `pv_topology` | `project`、`lookup_module`、`project_space` | 按固定版本生成设备树和反向索引，两种查询共用挂接规则 |
 
 智能体解释图纸、查找证据。程序决定哪些关联满足发布条件。设备凭据只存在于服务端，提取智能体首次运行只接触图纸输入，设备数量也不传入图纸的 `expected`。
 
@@ -116,11 +122,17 @@ flowchart TD
 
 每条关联保存来源定位、`component_id`、状态与证据。首次登记时为去重后的新组件分配 ID。新图纸或影像只有在证据唯一时才能复用既有 ID。无法判断是新增组件还是同一组件时保留来源与候选，允许独立交付图纸串成员。组件身份不依赖逆变器是否消歧，候选电气归属也不能触发组件合并。
 
+同一来源、同一页的多边形顶点起点和绕行方向可以变化。文件摘要变更后，按完整页面组件布局唯一匹配，单块组件坐标相同不足以跨文件继承身份。配准控制点必须同时落在原图核验区域和实际坐标框内，最后一对点独立验算。
+
 例如图纸 V1 的 M17 和 V2 的 M42 经配准确认为同一组件，均关联电站组件 C8。影像组件 P5 和缺陷 D9 也分别指向 C8。按指定映射反查时，先从 C8 取得该图纸版本的组件 UID，再沿图纸串查询真实设备。历史缺陷保留发生时的关联版本。
 
 ## 3. 关联判定
 
 ### 逆变器和组串的匹配顺序
+
+[自动匹配范围](pv_topology/contracts/association_scopes.py)记录编号、组串路径和原图证据。图纸 `N01` 与设备 `3号楼NB01` 等编号对应时，需要编号范围内两侧台数相等、组串成员有证据且启用串数吻合。重复编号按型号等约束求全局一一对应，仍有多解就保留等价组。没有编号依据时不凭台数或数组位置确认。单个 MPPT 只有在已用端子与图纸串逐一对应、空闲状态明确、启用数量一致时才自动确认集合。
+
+[关联校验](pv_topology/contracts/association.py)从设备树重新枚举已启用输入，独立核对父级、排名、图纸接入位置、证据和组件身份，再按保存的观察重建映射。图纸数量冲突保留在 `count_basis`，`effective_component_count` 留空，原始 `componentCount` 保持不变。
 
 1. **核实逆变器。** 优先核对唯一序列号或共用设备标识，结合图纸和 JSON 中确有的区域、型号、MPPT 占用结构等独立证据。仍有多解时，为每个可行的逆变器配对分别求解下级关系。
 2. **核实串数。** 逐台统计去重后的图纸接入串数和设备 `isMain=true` 的记录数。先排查漏页、重复提取和未确认的接入行。覆盖不完整时保留已核实的关系，待查缺口单独记录。
@@ -197,7 +209,9 @@ flowchart TD
 
 ### 结果契约
 
-逐层记录 `kind`、双方引用、`status`、`method`、`evidence_refs` 和理由。单体状态为 `confirmed`、`candidate`、`unmatched`、`conflict` 或 `idle`。匹配方法取上述三种位置或编号规则，直接标识和排除法分别用 `direct` 和 `inferred`。编号的 `label_status` 单独记录。
+单体关联的 `status` 为 `confirmed`、`candidate` 或 `unmatched`。设备树给空闲串标记 `idle`。图纸、设备、映射三个版本独立保存。图纸侧使用 `drawing_string_uid`、`drawing_string_no`、`connection_order`，设备侧使用 `device_string_id`、`stringNo`、`active_rank`。候选路径与确认路径共用相同设备字段。原始设备 JSON 保留业务字段名。
+
+`count_basis` 区分 `matched`、`drawing`、`drawing_corrected`、`membership_unresolved` 和 `conflict`。成员未决或图纸数量仍冲突时，`effective_component_count` 为 null。已核实成员和原始 `componentCount` 分别保留。
 
 映射保存设备串 ID、`stringNo`、图纸串 UID、图纸编号、双方串数及所用排名。MPPT 核对结果为 `matched`、`different` 或 `unobserved`。等价组记录 `kind`、双方集合、可行边、闭合证据和未决原因。下级条件候选用 `parent_pair` 指明图纸逆变器 UID 与设备逆变器 ID。组内单体保留 `candidate`。
 
@@ -262,7 +276,7 @@ flowchart TD
 
 1. 服务创建关联执行并绑定图纸任务，独立拉取设备。两份快照就绪后，逐个可行的逆变器配对比较串数、选取匹配规则并核查双向覆盖。组件身份登记与电气消歧分别进行。
 2. 智能体回看接入表、线路标注、跨页续接与组件路径。先记录原图观察，再与设备对照。设备配置可辅助推断缺失的标签，推断结果另存于关联证据。新增线路或组件须有原图证据。
-3. 若只是身份线索，新增带原图定位的关联证据并重新求解。若原图证实提取时漏串、误读父级或误判成员，创建引用原图和修订原因的新图纸任务，重新经过单册及适用的跨册验收。成功后以新图纸版本和原设备版本重算全部受影响关系，保留前后版本与差异。修订验收失败记为未完成。
+3. 身份线索进入关联证据。原图能证明单条路径的 `original_code`、`drawing_string_no`、`drawing_mppt_no` 或 `connection_order` 有误时，每次关联最多创建一次独立图纸修订，保留原任务与设备快照。修订图须重新验收并生成新版本。原串 UID 缺失或目标字段仍与原图读数不一致时，关联进入 `incomplete`，不发布映射。
 4. 每轮记录问题、已查范围、证据摘要、结论变化和停止原因。相同问题与相同证据禁止重复调度。相关来源已查尽仍有多解时交付未决。还有必要调查未执行且预算耗尽时记为 `incomplete`。可用 [沙箱](pv_agent/sandbox.py) 在本任务内运行临时 Python，保存输入及脚本摘要、输出与复核依据。脚本只提出线索，结论须经过相同验收。
 
 生产 [cleanup_delivery](pv_service/storage.py) 清理工作、预览和检查点并保留已发布版本，成功路径仍保留输入。回查按输入登记及摘要只读打开原图，使用新工作区。原图缺失且调查依赖该原图时记录输入缺失。重建能力须用清理后的实际存储验证。
@@ -277,17 +291,18 @@ flowchart TD
 
 ## 5. 服务接口与一致性
 
-下表为拟新增的后端接口。调用方使用现有身份认证，服务在创建、读取、重匹配和取消时检查资源归属与电站访问权。
+[后端接口](pv_service/api.py) 按调用方身份隔离任务与映射。
 
 | 请求 | 输入与返回 |
 | --- | --- |
-| `POST /plants/{plant_id}/associations` | multipart 上传 `drawings`，单文件默认一册，多文件通过 `manifest.booklets` 声明主图及参考图。服务生成内部项目标识。返回 202 和 `run_id` |
+| `POST /plants/{plant_id}/associations` | multipart 上传 `drawings`，单文件默认一册，多文件通过 `manifest.booklets` 声明主图及参考图。也可单独提交同站已发布的 `drawing_job_id`。返回 202 和 `run_id` |
 | `GET /associations/{run_id}` | 返回状态、阶段、图纸任务 ID、已固定版本、问题摘要及成功后的 `mapping_id` |
 | `POST /associations/{run_id}/rematch` | 从原执行取得已验收图纸引用，拉取设备并返回新 `run_id`。设备获取曾失败也可复用已就绪的图纸 |
 | `POST /associations/{run_id}/cancel` | 取消当前执行和它独占的未完成子任务 |
 | `GET /mappings/{mapping_id}` | 查映射、证据、未决、差异及版本 |
-| `GET /mappings/{mapping_id}/devices` | 返回关联后的设备树，可按 `inverter_id` 查询。图纸独有对象由映射的未关联清单提供 |
-| `GET /mappings/{mapping_id}/modules/{module_uid}` | 按图纸组件查询电站组件 ID、几何、来源、图纸串、最深确认层级及条件候选路径 |
+| `GET /mappings/{mapping_id}/devices` | 返回关联后的设备树，可按 `inverter_id` 查询。图纸独有对象可按映射的 `unmatched` 状态查询 |
+| `GET /mappings/{mapping_id}/modules/{module_uid}` | 按图纸组件查询电站组件 ID、图纸串、最深确认层级及条件候选路径 |
+| `GET /mappings/{mapping_id}/space` | 按图纸组件 UID 查询多边形、中心、坐标系、组件身份和电气关联。未配准时保留局部坐标，`coordinate_space_uid` 为空。只有所有组件共用一个已确认坐标空间时才返回 `complete` |
 | `GET /plants/{plant_id}/components/{component_id}` | 查询组件的版本化图纸、影像与缺陷引用。指定 `mapping_id` 时按该版本反查电气归属 |
 
 初次任务和重匹配共用下列生命周期。图纸提取和设备获取各自记录进度，成功的单侧结果可独立复用。
@@ -300,9 +315,10 @@ flowchart TD
 | `completed_with_unresolved` | 关联已验收，仍有候选、组内多解、未关联、冲突或成员未决。返回可用部分和问题清单 |
 | `incomplete / failed / cancelled` | 分别表示必要工作未完成、执行故障或取消。保留原因，禁止发布本次映射 |
 
-**存储与并发。** SQL 保存执行、依赖、版本索引和待调度状态。MinIO 保存原始响应和不可变结果，映射使用独立于图纸发布目录的前缀。MongoDB 工作快照和 Redis 租约沿用现有职责。调度器扫描持久化的就绪执行，丢失队列消息后可补发，重复消息只允许一次有效认领。
+**存储与并发。** SQL 保存执行、依赖、版本索引和待调度状态。MinIO 保存图纸文件及正式包，SQL 保存冻结设备快照和映射内容。MongoDB 工作快照和 Redis 租约沿用现有职责。调度器扫描持久化的就绪执行，丢失队列消息后可补发，重复消息只允许一次有效认领。
 
 - 同一主体、电站、操作和 `Idempotency-Key` 绑定请求摘要。相同请求复用执行，键相同但文件或参数不同返回冲突。显式刷新设备使用新键。执行重试复用已固定的快照。
+- 同一关联任务重试时累计模型调用次数。仅在图纸版本、设备版本、模型配置及含原图的完整请求一致时复用通过校验的回答，恢复时重新校验证据。拆批后从未完成的组继续。检查点保存在任务内部，查询接口不返回模型回答。
 - SQL 为每个电站组件分配唯一 ID。按电站和来源版本约束同一来源对象只能有一个生效的已确认身份。同一来源重试复用既有绑定。并发发布校验所依据的关联版本，旧尝试不得覆盖新绑定。
 - 结果去重依据为授权范围、图纸引用、设备版本、组件关联版本、策略版本及采纳的证据摘要。先写不可变对象并校验，再以当前 attempt 和非终态条件在 SQL 事务内提交结果索引与终态。失去租约、取消或晚到的尝试无法覆盖结果。未引用对象在确认无活动尝试后回收。
 - 所有结果按映射 ID 读取，在同一请求中解析其完整版本对。重匹配期间旧版本仍可读，新执行失败时返回失败状态及上次可用映射引用。设备请求发生短暂故障可有界重试，鉴权失败、站号冲突或结构不合法直接报告对应错误。
