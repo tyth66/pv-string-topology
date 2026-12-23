@@ -188,7 +188,7 @@ def _terminal_lookup(inventory):
     return result
 
 
-def _attach_access_evidence(manifest, source, drawing, inventory, by_code, links, strings):
+def _attach_access_evidence(manifest, source, drawing, inventory, by_code, links, strings, systems=()):
     raw_rows = manifest.get("access_rows") or []
     terminals = source.get("terminal_inventory") or []
     groups = {
@@ -266,6 +266,29 @@ def _attach_access_evidence(manifest, source, drawing, inventory, by_code, links
         for inverter_uid in table_inverter_uids:
             mark(inverter_uid, "原图接入表", evidence)
 
+    ordered_by_string = defaultdict(list)
+    labels = {row["uid"]: row.get("original_code") for row in strings.values()}
+    owners = defaultdict(list)
+    for link in links:
+        if link["inverter"]["status"] == "confirmed":
+            owners[link["inverter"]["target_uid"], labels[link["string_uid"]]].append(link)
+    for system in systems:
+        if not system.get("diagram_rows"):
+            continue
+        inverter_uid = inventory[(system["inverter_id"],)]["uid"]
+        for position, row in enumerate(system["diagram_rows"], 1):
+            evidence = _reference_evidence(drawing, [row["source_ref"]], "系统图组串接线行")
+            mark(inverter_uid, "原图系统图接线", evidence)
+            matches = owners[inverter_uid, row["code"]]
+            if len(matches) != 1:
+                continue
+            link = matches[0]
+            if link["mppt"]["status"] != "confirmed" or link["mppt"]["observed_code"] != row["mppt"]:
+                continue
+            ordered_by_string[link["string_uid"]].append(dict(
+                inverter_uid=inverter_uid, value=position, evidence_uids=evidence,
+                basis=f"系统图接线自上而下第 {position} 行，串号 {row['code']} 与接线说明一致",
+            ))
     for inverter_uid, diagram in access_diagrams.items():
         device = next(device for device in inventory.values() if device["uid"] == inverter_uid)
         device["access_diagram"] = {
@@ -277,7 +300,6 @@ def _attach_access_evidence(manifest, source, drawing, inventory, by_code, links
     row_strings = _access_row_strings(manifest, raw_rows)
     links_by_uid = {link["string_uid"]: link for link in links}
     string_uid_by_id = {string_id: row["uid"] for string_id, row in strings.items()}
-    ordered_by_string = defaultdict(list)
     blocks, explicit, unblocked = _sequence_groups(raw_rows, row_inverter)
     groups_by_inverter = defaultdict(list)
     for rows in blocks.values():
@@ -362,7 +384,14 @@ def _attach_access_evidence(manifest, source, drawing, inventory, by_code, links
             continue
         position = 0
         terminal_observations = []
-        for terminal_uid, (_point, row) in sorted(unique_rows.items(), key=lambda item: item[1][0]):
+        unlinked_refs = []
+        ordered_terminals = sorted(unique_rows.items(), key=lambda item: item[1][0])
+        for physical_row, (terminal_uid, (_point, row)) in enumerate(ordered_terminals, 1):
+            # An OCR gap can remove the entire terminal row, including its occupancy.
+            if "raster_xref" in row["source_ref"] and row["terminal"] not in (
+                f"PV{physical_row:02d}", str(physical_row)
+            ):
+                break
             usage = row.get("usage_status")
             if usage == "unknown":
                 break
@@ -373,12 +402,20 @@ def _attach_access_evidence(manifest, source, drawing, inventory, by_code, links
                     consistent = False
                     break
                 continue
-            if usage != "used" or len(terminal_to_strings.get(terminal_uid, [])) != 1:
+            if usage != "used":
+                break
+            linked = terminal_to_strings[terminal_uid]
+            if not linked and row.get("usage_source_ref") and row.get("usage_marker"):
+                # A printed string occupies its position even when its roof route is unresolved.
+                unlinked_refs.extend([row["source_ref"], row["usage_source_ref"]])
+                position += 1
+                continue
+            if len(linked) != 1:
                 break
             position += 1
-            string_uid = terminal_to_strings[terminal_uid][0]
+            string_uid = linked[0]
             evidence = _reference_evidence(
-                drawing, [row.get("source_ref"), row.get("usage_source_ref")],
+                drawing, [*unlinked_refs, row.get("source_ref"), row.get("usage_source_ref")],
                 "原图端子物理位置及占用标记证据",
             )
             if evidence:
@@ -782,5 +819,5 @@ def build_devices(work, manifest, strings, drawing, issue, reviews):
                 candidates=[],
             )
             relations[name].append(dict(uid=uid(name, device["uid"]), source_uid=device["uid"], target=target))
-    _attach_access_evidence(manifest, source, drawing, inventory, by_code, links, strings)
+    _attach_access_evidence(manifest, source, drawing, inventory, by_code, links, strings, work.get("system_inverters", []))
     return devices, relations

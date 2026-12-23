@@ -112,6 +112,19 @@ def _same_original_area(reference, issue_reference):
                 or reference_box[3] < issue_box[1] or reference_box[1] > issue_box[3])
 
 
+def _electrical_references(item):
+    references = []
+    if item.get("source_ref") is not None:
+        references.append(("source_ref", item["source_ref"]))
+    if "source_refs" in item:
+        source_refs = item["source_refs"]
+        if not isinstance(source_refs, list) or not source_refs:
+            raise ValueError("electrical source_refs must be a non-empty list of view references.")
+        references.extend((f"source_refs[{index}]", reference)
+                          for index, reference in enumerate(source_refs))
+    return references
+
+
 def _issue_unit(ledger, reference):
     unit_id = reference.get("unit_id")
     if unit_id is not None and any(unit["unit_id"] == unit_id for unit in ledger["units"]):
@@ -155,11 +168,11 @@ def _validate_evidence(ledger, item, issue=None):
                            and _same_original_area(ref, source) for ref in item["checked_refs"]):
                     raise ValueError("Review each unassigned module on the original drawing.")
     elif item["type"] == "electrical":
-        reference = item.get("source_ref")
-        if reference and not _nonoverlay_view_matches(ledger, reference):
-            raise ValueError(_view_reference_error(
-                ledger, f"electrical source_ref must match a non-overlay view_unit result: {reference}",
-                reference, "electrical source_ref"))
+        for location, reference in _electrical_references(item):
+            if not isinstance(reference, dict) or not _nonoverlay_view_matches(ledger, reference):
+                raise ValueError(_view_reference_error(
+                    ledger, f"electrical {location} must match a non-overlay view_unit result: {reference}",
+                    reference if isinstance(reference, dict) else {}, f"electrical {location}"))
     elif item["type"] == "route":
         reference = item.get("source_ref")
         if reference and not _nonoverlay_view_matches(ledger, reference):

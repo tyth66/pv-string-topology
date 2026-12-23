@@ -235,6 +235,32 @@ def test_pdf_terminal_geometry_orders_used_terminals_and_skips_explicit_unused()
     assert access_inverters(snapshot) == {snapshot.topology["inverters"][0]["uid"]}
 
 
+def test_raster_terminal_missed_by_ocr_does_not_shift_subsequent_positions():
+    strings = [
+        {"string_id": "known", "original_code": "S99", "terminal": "PV01"},
+        {"string_id": "after_gap", "original_code": "S01", "terminal": "PV03"},
+    ]
+    terminals = [_terminal("PV01", 15, "used"), _terminal("PV03", 70, "used")]
+    for row in terminals:
+        row["source_ref"]["raster_xref"] = 10
+    snapshot = _compiled_snapshot("raster-gap", strings, terminals=terminals, preview=True)
+    assert connection_orders(snapshot) == {uid("string", "raster-gap", "known"): 1}
+    spare = _terminal("PV02", 30, "unused")
+    spare["source_ref"]["raster_xref"] = 10
+    snapshot = _compiled_snapshot("raster-gap", strings, terminals=terminals + [spare], preview=True)
+    assert connection_orders(snapshot)[uid("string", "raster-gap", "after_gap")] == 2
+    occupied = _terminal("PV02", 30, "used")
+    occupied["source_ref"]["raster_xref"] = 10
+    snapshot = _compiled_snapshot("raster-gap", strings, terminals=terminals + [occupied], preview=True)
+    assert connection_orders(snapshot) == {uid("string", "raster-gap", "known"): 1}
+    occupied.update(usage_source_ref=_pdf_ref(30, x=40), usage_marker="INV1 ZC08")
+    snapshot = _compiled_snapshot("raster-gap", strings, terminals=terminals + [occupied], preview=True)
+    assert connection_orders(snapshot) == {
+        uid("string", "raster-gap", "known"): 1,
+        uid("string", "raster-gap", "after_gap"): 3,
+    }
+
+
 def test_pdf_unknown_terminal_usage_stops_later_positions():
     strings = [
         {"string_id": "known", "original_code": "S99", "terminal": "2"},

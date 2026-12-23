@@ -61,16 +61,16 @@ def _expand_electrical_batches(changes):
         if "remove" in item:
             raise ValueError(f"{target} cannot use remove.")
         extra = sorted(set(item) - {"type", "rows", "region_id", "basis", "status",
-                                    "source_ref", "inverter_id"})
+                                    "source_ref", "source_refs", "inverter_id"})
         if extra:
             raise ValueError(f"{target} has unsupported fields: {extra}. Allowed: region_id, basis, status, "
-                             "source_ref, inverter_id.")
+                             "source_ref, source_refs, inverter_id.")
         if not isinstance(item.get("region_id"), str) or not item["region_id"]:
             raise ValueError(f"{target} requires one shared region_id.")
         rows = item["rows"]
         if not isinstance(rows, list) or not rows:
             raise ValueError(f"{target} rows must be a non-empty list.")
-        shared = {key: item[key] for key in ("region_id", "basis", "status", "source_ref", "inverter_id")
+        shared = {key: item[key] for key in ("region_id", "basis", "status", "source_ref", "source_refs", "inverter_id")
                   if key in item}
         seen = set()
         for row_index, row in enumerate(rows):
@@ -304,7 +304,8 @@ def update_changes(previous, changes, issues, evidence=None):
                 raise ValueError(f"{target} requires basis and at least one of inverter_id, mppt, terminal.")
             if item.get("status", "confirmed") not in ("confirmed", "inferred", "unresolved"):
                 raise ValueError("Invalid electrical evidence status.")
-            if item.get("status", "confirmed") == "confirmed" and not item.get("source_ref"):
+            if (item.get("status", "confirmed") == "confirmed"
+                    and not item.get("source_ref") and not item.get("source_refs")):
                 raise ValueError(f"{target} confirmed electrical evidence requires source_ref from view_unit.")
             if evidence:
                 evidence(item, None)
@@ -864,8 +865,9 @@ def apply_electrical(manifest, changes):
                 label.pop("inverter_claims", None)
             else:
                 label.setdefault("electrical_assignment", {})[field] = change[field]
-        if change.get("source_ref"):
-            label.setdefault("source_refs", []).append(change["source_ref"])
+        for ref in [change.get("source_ref"), *change.get("source_refs", [])]:
+            if ref and ref not in label.setdefault("source_refs", []):
+                label["source_refs"].append(ref)
 
 
 def review_issues(problems, changes, references):

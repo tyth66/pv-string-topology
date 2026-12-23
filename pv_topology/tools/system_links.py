@@ -10,6 +10,7 @@ from shapely import box, get_parts, union_all
 from pv_topology.extract.glyph.recognition import COUNTED_LABEL, boxed_groups
 from pv_topology.extract.pdf.connection_notes import capacity_rows, connection_notes
 from pv_topology.extract.pdf.system_strings import first_string
+from pv_topology.extract.pdf.system_diagram import diagram_blocks
 from pv_topology.extract.pdf.vector_titles import _read
 
 from pv_topology.workflow.evidence import _nonoverlay_view_matches
@@ -48,7 +49,9 @@ def pdf_devices(page, original):
         rect = pymupdf.Rect(left - pad, top - pad, end + pad, base + pad)
         if _read(page, rect).strip("|") == "光伏逆变器":
             legends.append(dict(prefix=mark["code"][0], fill=mark["fill"], bbox=[x, y, end, bottom]))
+    blocks = list(diagram_blocks(page)) if any(d["tracks"] for d in devices) and page.get_images() else []
     return dict(group_markers=markers, inverter_legends=legends, native_devices=devices, connection_notes=notes,
+                diagram_blocks=blocks,
                 inverter_totals=capacity_rows(original["words"]) if devices else [])
 
 
@@ -109,11 +112,16 @@ def note_devices(plan, observed, views, issues):
     """Separate explicit equipment hierarchy from conflicts in local label multiplicity."""
     units = {u["unit_id"]: u["source_ref"] for u in plan.ledger["units"]}
     totals = defaultdict(list)
+    diagrams = defaultdict(list)
     for uid, data in observed.items():
         decision = plan.ledger["decisions"].get(uid, {})
         roles = set(decision.get("roles", []))
         if uid in plan.pending or decision.get("duplicate_of") or not roles & {"notes", "system"}:
             continue
+        if "system" in roles:
+            for block in data.get("diagram_blocks", []):
+                ref = dict(units[uid], unit_id=uid, coordinate_frame="pdf_display_pt", bbox=block["bbox"])
+                diagrams[ref["source_id"], block["code"]].append((ref, block["rows"]))
         for row in data.get("inverter_totals", []):
             ref = dict(units[uid], unit_id=uid, coordinate_frame="pdf_display_pt", bbox=row["bbox"])
             totals[ref["source_id"], row["code"]].append(dict(module_count=row["module_count"], source_ref=ref))
@@ -148,6 +156,16 @@ def note_devices(plan, observed, views, issues):
             tracks = [dict(code=t["code"], strings=t["strings"], source_ref=dict(base, bbox=t["bbox"]))
                       for t in notes[inv]]
             device = dict(inverter_id=inv, source_refs=refs, tracks=tracks, labels_agree=printed == labels)
+            blocks = diagrams[base["source_id"], inv]
+            if len(blocks) == 1:
+                ref, rows = blocks[0]
+                refs.append(ref)
+                expected = {s: t["code"] for t in tracks for s in t["strings"]}
+                if Counter(r["code"] for r in rows) == Counter(expected.keys()):
+                    device["diagram_rows"] = [
+                        dict(code=r["code"], mppt=expected[r["code"]], source_ref=dict(ref, bbox=r["bbox"]))
+                        for r in rows
+                    ]
             if pair := paired.get((uid, inv)):
                 other = pair["reference"]
                 ref = dict(units[other], unit_id=other, coordinate_frame="pdf_display_pt")
@@ -294,15 +312,21 @@ def _symbol_assignments(topology, devices, verified_labels, issues):
 
 def _route_anchor(plan, row, path, strings):
     ref = row["source_ref"]
-    for change in plan.changes:
+    for change in getattr(plan, "changes", ()):
         if (change["type"] != "electrical" or change.get("inverter_id") != row["inverter_id"]
                 or change["route_id"] != row["route_id"] or change["region_id"] != row["region_id"]
                 or change.get("status", "confirmed") != "confirmed"):
             continue
-        view = change["source_ref"]
-        if (view.get("unit_id") == ref["unit_id"] and view["coordinate_frame"] == ref["coordinate_frame"]
-                and _nonoverlay_view_matches(plan.ledger, view)
-                and pymupdf.Rect(view["bbox"]).contains(pymupdf.Rect(ref["bbox"]))):
+        views = [change.get("source_ref")]
+        if isinstance(change.get("source_refs"), list):
+            views.extend(change["source_refs"])
+        for view in views:
+            if not (isinstance(view, dict)
+                    and view.get("unit_id") == ref["unit_id"]
+                    and view.get("coordinate_frame") == ref["coordinate_frame"]
+                    and _nonoverlay_view_matches(plan.ledger, view)
+                    and pymupdf.Rect(view["bbox"]).contains(pymupdf.Rect(ref["bbox"]))):
+                continue
             # A crop containing both copies of the local number cannot distinguish the arrays.
             code = path.get("original_code", path["string_id"])
             if any(s["string_uid"] != path["string_uid"] and s["source_ref"]["unit_id"] == ref["unit_id"]
@@ -316,6 +340,8 @@ def _route_anchor(plan, row, path, strings):
 
 def _note_assignments(plan, topology, devices, verified_labels, issues):
     conflicts = {i["source_ref"]["unit_id"]: i for i in issues if i.get("reason") == "system_label_counts"}
+    local_edits = {(change.get("region_id"), change.get("route_id")) for change in getattr(plan, "changes", ())
+                   if change.get("type") == "electrical"}
     by_label = defaultdict(list)
     by_unit = defaultdict(list)
     for device in devices:
@@ -350,7 +376,9 @@ def _note_assignments(plan, topology, devices, verified_labels, issues):
             continue
         partitions = {}
         if (max(counts.values()) > 1 and all("capacity" in d for d in by_unit[unit])
-                and all((s["string_uid"] in located or s["string_uid"] in pins)
+                and all((s["string_uid"] in located or s["string_uid"] in pins
+                         or (links[s["string_uid"]].get("region_id"), links[s["string_uid"]].get("route_id"))
+                         in local_edits)
                         and s["evidence_status"]["membership"] == "confirmed"
                         and (conflict is not None or s["membership_reverse_status"] == "supported") for s in strings)):
             partitions = string_partitions(by_unit[unit], strings, topology["modules"], conflict, pins, issues)
@@ -360,7 +388,8 @@ def _note_assignments(plan, topology, devices, verified_labels, issues):
             uid = s["string_uid"]
             code = s.get("original_code", s["string_id"])
             candidates = by_label[unit, code]
-            if uid not in located and "route_anchors" not in partitions.get(uid, {}):
+            if uid not in located and not (
+                    uid in pins and "route_anchors" in partitions.get(uid, {})):
                 continue
             if s["membership_reverse_status"] != "supported":
                 continue

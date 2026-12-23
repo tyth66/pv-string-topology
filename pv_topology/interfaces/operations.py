@@ -312,9 +312,8 @@ def extract(task_id: str, config: dict | None = None) -> dict:
     units, discovery, corrections, settings and region (start with region_id). Revisit invalidations on the original.
     Correct a problem directly in config.corrections. Each electrical entry needs region_id, basis and either
     route_id or rows listing route_id plus device fields, with at least one of inverter_id, mppt, terminal per
-    target. An electrical batch shares region_id, basis, status, source_ref and optional inverter_id across its
-    rows; one region and status per batch, so split mixed batches. Confirmed entries need a source_ref from a
-    viewed original; mark inferences with status="inferred".
+    target. An electrical batch shares region_id, basis, status, source_ref or source_refs and optional inverter_id
+    across its rows. Confirmed entries need original views. Mark inferences with status="inferred".
     Route corrections need region_id, route_id, basis and exactly one of ordered_module_ids or member_ids.
     Ordered corrections default to traced, and explicit status="inferred" stays inferred through publication.
     Omit status on a same-order or reversed direction-only change to keep an existing inferred route.
