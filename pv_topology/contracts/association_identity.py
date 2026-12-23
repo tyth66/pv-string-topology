@@ -114,3 +114,36 @@ def resolve_scopes(kind, choices, fixed, scopes, device_ids, groups, conflicts):
                                       for target in sorted(candidates)},
                 evidence_refs=scope["evidence_uids"], basis=scope["basis"],
             ))
+
+
+def group_string_candidates(choices, evidence_refs, groups):
+    """Group unresolved drawings that share device-string candidates."""
+    pending = {node for node, targets in choices.items() if targets}
+    while pending:
+        members = {min(pending)}
+        while True:
+            candidates = set().union(*(choices[node] for node in members))
+            connected = {node for node in pending if choices[node] & candidates}
+            if connected == members:
+                break
+            members = connected
+        pending -= members
+        candidates = set().union(*(choices[node] for node in members))
+        if len(members) == 1 and len(candidates) == 1:
+            continue
+        feasible = (_perfect_edges({node: choices[node] for node in members})
+                    if len(members) == len(candidates) else None)
+        if feasible is not None:
+            choices.update(feasible)
+        grouped = feasible or {node: choices[node] for node in members}
+        groups.append(dict(
+            id=uid("group", "string_candidates", sorted(members), sorted(candidates)), kind="string",
+            set_status="confirmed" if feasible is not None else "unresolved",
+            member_status="unresolved", drawing_uids=sorted(members),
+            candidates_by_device={
+                target: sorted(node for node in members if target in grouped[node])
+                for target in sorted(candidates)
+            },
+            evidence_refs=sorted(set().union(*(evidence_refs[node] for node in members))),
+            basis="未决图纸串共享设备串候选，保留逆变器、MPPT与空闲输入约束",
+        ))

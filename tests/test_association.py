@@ -159,3 +159,76 @@ def test_matching_against_all_three_by_three_bipartite_graphs():
         solutions = [p for p in itertools.permutations(targets) if all(t in edges[n] for n, t in zip(nodes, p))]
         expected = {n: {p[i] for p in solutions} for i, n in enumerate(nodes)} if solutions else None
         assert _perfect_edges(edges) == expected
+
+
+@pytest.mark.parametrize("configured", [1, 18])
+def test_open_drawing_count_conflict_prevents_effective_count(configured):
+    snapshot, obs = drawing({"INV06": [["S01", "S02"]]})
+    inv = inverter("6号逆变器", [[1, 2]])
+    inv["mppts"][0]["strings"][0]["componentCount"] = configured
+    snapshot.topology["relations"]["series"][0]["membership_reverse_status"] = "supported"
+    snapshot.issues["issues"].append(dict(type="access_table_count_conflict", status="unresolved",
+                                           target_uid="INV06-1"))
+    result = solve((snapshot, obs), inv)
+    row = result["strings"]["INV06-1"]
+    assert row["device_string_id"] == "6号逆变器-s1"
+    assert row["drawing_component_count"] == 1
+    assert row["count_basis"] == "conflict" and row["effective_component_count"] is None
+    assert result["strings"]["INV06-2"]["count_basis"] == "matched"
+    assert result["status"] == "completed_with_unresolved"
+
+
+@pytest.mark.parametrize("kind", ["count_mismatch", "access_table_count_conflict"])
+def test_compiled_count_issue_remains_disputed_in_projected_device(kind):
+    from types import SimpleNamespace
+    from pv_topology.contracts.station import _reviews
+
+    snapshot, observations = drawing({"INV06": [["S01", "S02"]]})
+    snapshot.topology["relations"]["series"][0]["membership_reverse_status"] = "supported"
+    raw = dict(type=kind, string_id="S01", status="unresolved", checked_refs=[{"page": 1}],
+               resolution="接入表与已核实的走线不一致")
+    def emit(issue_type, target, field, reason, refs):
+        snapshot.issues["issues"].append(dict(type=issue_type, field=field, target_uid=target["uid"],
+                                               evidence_uids=refs, status="unresolved"))
+    _reviews({"issues": {"issues": [raw]}}, {"S01": snapshot.topology["strings"][0]}, {},
+             SimpleNamespace(observe=lambda ref, reason: "ev-INV06-1"), emit, False)
+    inv = inverter("INV06", [[1, 2]])
+    inv["mppts"][0]["strings"][0]["componentCount"] = 18
+    devices = read_devices(_payload([inv]), "819")
+    mapping = associate(snapshot, devices, drawing_version="v1", observations=observations)
+    projected = project(mapping, snapshot, devices)["inverters"][0]["mppts"][0]["strings"]
+    assert projected[0]["componentCount"] == 18
+    assert projected[0]["association"]["count_basis"] == "conflict"
+    assert projected[0]["association"]["effective_component_count"] is None
+    assert projected[1]["association"]["count_basis"] == "matched"
+
+
+@pytest.mark.parametrize("fault", ["idle", "parent", "rank", "duplicate", "count", "evidence", "plant", "order", "binding"])
+def test_business_checks_reject_even_when_recomputation_repeats_the_same_fault(monkeypatch, fault):
+    from pv_topology.contracts import association
+    snapshot, observations = drawing({"A": [["S01", "S02"]]})
+    inv = inverter("A", [[1, -2, 3]])
+    devices = read_devices(_payload([inv]), "819")
+    mapping = solve((snapshot, observations), inv)
+    row = mapping["strings"]["A-1"]
+    if fault == "idle":
+        row["device_string_id"] = "A-s2"
+    elif fault == "parent":
+        row["device_mppt_id"] = "foreign"
+    elif fault == "rank":
+        row["active_rank"] = 3
+    elif fault == "duplicate":
+        row["module_uids"] = mapping["strings"]["A-2"]["module_uids"]
+    elif fault == "count":
+        snapshot.issues["issues"].append(dict(type="module_count_mismatch", target_uid="A-1"))
+    elif fault == "evidence":
+        row["evidence_refs"] = []
+    elif fault == "order":
+        mapping["observations"]["orders"][0]["number"] = 2
+    elif fault == "binding":
+        row["component_ids_by_module_uid"] = {"MA-1": "foreign"}
+    else:
+        mapping["plant_id"] = "another"
+    monkeypatch.setattr(association, "associate", lambda *a, **kw: mapping)
+    with pytest.raises(ValueError):
+        validate_mapping(mapping, snapshot, devices)

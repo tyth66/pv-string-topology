@@ -1,13 +1,62 @@
 """Read only drawing-side facts, preserving gaps and the original identifiers."""
 from collections import Counter, defaultdict
 import re
+import unicodedata
 
 from .access_order import access_inverters, connection_orders
+
+
+def drawing_discrepancy(row, revision):
+    """Bind a proposed correction to the drawing value, never to a device field."""
+    field = revision.get("field")
+    observed = revision.get("observed")
+    if field == "original_code":
+        if not isinstance(observed, str) or not observed.strip():
+            return None
+        observed = observed.strip()
+    elif (field not in ("drawing_mppt_no", "connection_order", "drawing_string_no")
+          or type(observed) is not int or observed <= 0):
+        return None
+    if field not in row or observed == row[field]:
+        return None
+    return dict(field=field, extracted=row[field], observed=observed)
 
 
 def _number(code, prefix):
     match = re.fullmatch(rf"(?:{prefix})?[-_ ]*0*([1-9]\d*)", (code or "").strip(), re.I)
     return int(match[1]) if match else None
+
+
+def _key(value):
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", value or "").strip().upper())
+
+
+def _label_status(string, label):
+    if label is None:
+        return "unknown"
+    return "inferred" if string.get("label_status") == "inferred" else "observed"
+
+
+def _string_number(code, inverter=None):
+    """Read a local string number, using inverter context for compound codes."""
+    number = _number(code, "S|PV|组串")
+    if number is not None:
+        return number
+    if not inverter:
+        return None
+    text = _key(code)
+    match = re.fullmatch(r"(.+?)(?:[-_]+|[-_]?(?:ZC|PV|S|组串)[-_]?)(\d+)", text)
+    if not match or not int(match[2]):
+        return None
+    head, tail = match[1], int(match[2])
+    inv_code = _key(inverter.get("original_code"))
+    if head == inv_code:
+        return tail
+    numeric = re.fullmatch(r"N(\d+)", inv_code)
+    prefix = re.fullmatch(r"N?(\d+)", head)
+    if numeric and prefix and int(prefix[1]) == int(numeric[1]):
+        return tail
+    return None
 
 
 def _target(link):
@@ -49,6 +98,7 @@ def drawing_rows(snapshot, observations):
     relations = topology["relations"]
     terminals = _parents(relations, "terminal_mppts")
     parents = _parents(relations, "mppt_inverters")
+    inverters = {row["uid"]: row for row in topology["inverters"]}
     mppts = {row["uid"]: _number(row["original_code"], "MPPT") for row in topology["mppts"]}
     strings = {row["uid"]: row for row in topology["strings"]}
     series = {row["string_uid"]: row for row in relations["series"]}
@@ -60,16 +110,25 @@ def drawing_rows(snapshot, observations):
         inverter = _target(link["inverter"]) or parents.get(track)
         if inverter and parents.get(track) not in (None, inverter):
             track = None
-        label = _number(string["original_code"], "S|PV|组串")
-        label_status = string.get("label_status", "observed" if label else "unknown")
         refs = set(string["evidence_uids"])
         for level in ("inverter", "mppt", "terminal"):
             refs.update(link[level]["evidence_uids"])
-        if inverter and (sid in orders or any(link[level]["basis"] == "access_table"
-                                              for level in ("inverter", "mppt", "terminal"))):
-            access.add(inverter)
         if sid in orders:
             refs.update(link["connection_order"]["evidence_uids"])
+        if inverter:
+            label = _string_number(string["original_code"], inverters.get(inverter))
+            label_status = _label_status(string, label)
+            if (sid in orders or any(link[level]["basis"] == "access_table"
+                                     for level in ("inverter", "mppt", "terminal"))):
+                access.add(inverter)
+        else:
+            inv_candidates = sorted({
+                candidate for candidate in link["inverter"].get("candidates", [])
+                if candidate in inverters
+            }) if link["inverter"]["status"] != "confirmed" else []
+            context = inverters[inv_candidates[0]] if len(inv_candidates) == 1 else None
+            label = _string_number(string["original_code"], context)
+            label_status = _label_status(string, label)
         if sid in findings["orders"]:
             observed = findings["orders"][sid]
             if not inverter or orders.get(sid, observed["number"]) != observed["number"]:
@@ -84,13 +143,51 @@ def drawing_rows(snapshot, observations):
             label = inferred["number"]
             label_status = "inferred"
             refs.update(inferred["evidence_uids"])
-        by_inverter[inverter][sid] = dict(
+        evidence_refs = sorted(refs | set(series[sid]["membership"]["evidence_uids"]))
+        row = dict(
             drawing_string_uid=sid, drawing_inverter_uid=inverter, drawing_mppt_no=mppts.get(track),
             drawing_string_no=label, original_code=string["original_code"], label_status=label_status,
             connection_order=orders.get(sid), mppt_connection_order=None,
-            evidence_refs=sorted(refs | set(series[sid]["membership"]["evidence_uids"])),
+            evidence_refs=evidence_refs,
             membership_status=series[sid]["membership"]["status"],
         )
+        if inverter is None:
+            candidates = []
+            if inv_candidates:
+                mppt_target = track or _target(link["mppt"])
+                if mppt_target is not None:
+                    mppt_options = {mppt_target}
+                    raw_mppts = []
+                else:
+                    raw_mppts = link["mppt"].get("candidates", [])
+                    mppt_options = {
+                        candidate for candidate in raw_mppts if candidate in mppts
+                    }
+                allowed = set(inv_candidates)
+                pairs = set()
+                if mppt_options:
+                    for mppt_uid in mppt_options:
+                        parent = parents.get(mppt_uid)
+                        if parent in allowed:
+                            pairs.add((parent, mppt_uid))
+                        elif parent is None and len(inv_candidates) == 1:
+                            pairs.add((inv_candidates[0], mppt_uid))
+                elif not raw_mppts:
+                    pairs.update((inv_uid, None) for inv_uid in inv_candidates)
+                for inv_uid, mppt_uid in sorted(pairs, key=lambda pair: (pair[0], pair[1] or "")):
+                    candidate_label = _string_number(string["original_code"], inverters.get(inv_uid))
+                    candidates.append(dict(
+                        drawing_string_uid=sid, drawing_inverter_uid=inv_uid,
+                        drawing_mppt_no=mppts.get(mppt_uid) if mppt_uid else None,
+                        drawing_string_no=candidate_label, original_code=string["original_code"],
+                        label_status=_label_status(string, candidate_label),
+                        connection_order=None, mppt_connection_order=None,
+                        evidence_refs=evidence_refs,
+                        membership_status=series[sid]["membership"]["status"],
+                    ))
+            if candidates:
+                row["_candidate_targets"] = candidates
+        by_inverter[inverter][sid] = row
     for rows in by_inverter.values():
         _local_ranks(rows)
     return by_inverter, access, series
@@ -101,11 +198,25 @@ def _local_ranks(rows):
     if any(n > 1 for n in counts.values()):
         raise ValueError("Duplicate connection order on inverter")
     positions = {row["connection_order"]: row for row in rows.values() if row["connection_order"]}
+    unordered = [row for row in rows.values() if not row["connection_order"]]
+    gaps = len(rows) - sum(position in positions for position in range(1, len(rows) + 1))
+    gap_mppts = {row["drawing_mppt_no"] for row in unordered}
+    gap_blocks_all = gaps > len(unordered) or None in gap_mppts
+    blocked_mppts: set[int] = set()
+    unknown_before = False
     ranks: Counter[int] = Counter()
     for position in range(1, len(rows) + 1):
         row = positions.get(position)
-        if not row or row["drawing_mppt_no"] is None:
-            break
+        if not row:
+            if gap_blocks_all:
+                unknown_before = True
+            else:
+                blocked_mppts.update(gap_mppts)
+            continue
         number = row["drawing_mppt_no"]
+        if number is None:
+            unknown_before = True
+            continue
         ranks[number] += 1
-        row["mppt_connection_order"] = ranks[number]
+        if not unknown_before and number not in blocked_mppts:
+            row["mppt_connection_order"] = ranks[number]

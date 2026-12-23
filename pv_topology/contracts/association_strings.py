@@ -32,6 +32,21 @@ def _choices(rows, active, access):
     return method, choices, fixed
 
 
+def device_path(device, *, drawing_inverter_uid, device_inverter_id, drawing_mppt_no,
+                drawing_count, active_count, method, confirmed):
+    """The mapping-v1 device fields are identical on candidates and resolved paths."""
+    return dict(
+        parent_pair=[drawing_inverter_uid, device_inverter_id], device_inverter_id=device_inverter_id,
+        device_mppt_id=device["mppt_id"], device_mppt_no=device["mpptNo"], device_string_id=device["id"],
+        stringNo=device["stringNo"], active_rank=device["active_rank"],
+        mppt_active_rank=device["mppt_active_rank"], configured_component_count=device["componentCount"],
+        drawing_count=drawing_count, active_count=active_count, method=method,
+        status="confirmed" if confirmed else "candidate",
+        mppt_check=("unobserved" if drawing_mppt_no is None
+                    else "matched" if drawing_mppt_no == device["mpptNo"] else "different"),
+    )
+
+
 def pair_strings(rows, active, access, inverter_id, confirmed, scopes, groups, conflicts):
     method, choices, fixed = _choices(rows, active, access)
     direct = set(fixed)
@@ -45,27 +60,23 @@ def pair_strings(rows, active, access, inverter_id, confirmed, scopes, groups, c
         resolve_scopes("string", choices, fixed, scopes, ranked.keys(), groups, conflicts)
     for sid, row in rows.items():
         for target in sorted(choices[sid]):
-            device = ranked[target]
-            observed = row["drawing_mppt_no"]
-            yield sid, dict(
-                parent_pair=[row["drawing_inverter_uid"], inverter_id], device_inverter_id=inverter_id,
-                device_mppt_id=device["mppt_id"], device_mppt_no=device["mpptNo"], device_string_id=target,
-                stringNo=device["stringNo"], active_rank=device["active_rank"],
-                mppt_active_rank=device["mppt_active_rank"], configured_component_count=device["componentCount"],
+            yield sid, device_path(
+                ranked[target], drawing_inverter_uid=row["drawing_inverter_uid"], device_inverter_id=inverter_id,
+                drawing_mppt_no=row["drawing_mppt_no"], confirmed=confirmed and sid in fixed,
                 drawing_count=len(rows), active_count=len(active), method=method if sid in direct else "inferred",
-                status="confirmed" if confirmed and sid in fixed else "candidate",
-                mppt_check="unobserved" if observed is None else "matched" if observed == device["mpptNo"] else "different",
             )
 
 
-def attach_members(result, series, bindings):
+def attach_members(result, series, bindings, *, count_disputed):
     if result["membership_status"] != "confirmed":
         result.update(effective_component_count=None, count_basis="membership_unresolved")
         return
     members = series["module_uids"]
     configured = result["configured_component_count"]
     count = len(members)
-    if configured is None:
+    if count_disputed:
+        basis = "conflict"
+    elif configured is None:
         basis = "drawing"
     elif configured == count:
         basis = "matched"

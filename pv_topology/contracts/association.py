@@ -3,11 +3,14 @@ from collections import defaultdict
 from copy import deepcopy
 from typing import Any
 
+from .access_order import connection_orders
 from .association_drawing import drawing_rows
-from .association_identity import inverter_choices, resolve_scopes
-from .association_strings import attach_members, pair_strings
+from .association_identity import group_string_candidates, inverter_choices, resolve_scopes
+from .association_scopes import inverter_scopes, string_scopes
+from .association_strings import attach_members, device_path, pair_strings
 from .device_snapshot import DeviceSnapshot, ranked_strings
 from .drawing import uid
+from .issues import MODULE_COUNT_CONFLICTS
 from .snapshot import StationSnapshot
 
 
@@ -28,7 +31,7 @@ def _scope_index(observations, drawing, fixed):
     return index
 
 
-def _resolve(snapshot, devices, bindings, observations):
+def _resolve(snapshot, devices, bindings, observations, *, discover):
     drawing, access, series = drawing_rows(snapshot, observations)
     inverters = snapshot.topology["inverters"]
     choices, fixed = inverter_choices(inverters, devices.inverters)
@@ -41,8 +44,13 @@ def _resolve(snapshot, devices, bindings, observations):
             active[device["id"]] = ranked_strings(device)
         except ValueError as error:
             conflicts.append(dict(kind="inverter", device_id=device["id"], reason=str(error)))
+    if discover and (parents_scope := list(inverter_scopes(
+            inverters, devices.inverters, drawing, active, choices, fixed))):
+        observations["inverter_scopes"] = parents_scope
     resolve_scopes("inverter", choices, fixed, observations.get("inverter_scopes", []),
                    {device["id"] for device in devices.inverters}, groups, conflicts)
+    if discover and (tracks := list(string_scopes(snapshot.topology, drawing, active, fixed))):
+        observations["string_scopes"] = tracks
     scopes = _scope_index(observations, drawing, fixed)
     parents = {}
     paths = defaultdict(list)
@@ -62,18 +70,71 @@ def _resolve(snapshot, devices, bindings, observations):
                                  scopes[key], groups, conflicts)
             for sid, path in pairs:
                 paths[sid].append(path)
+    confirmed_devices = {
+        path["device_string_id"] for candidates in paths.values()
+        for path in candidates if path["status"] == "confirmed"
+    }
+    candidate_paths = {}
+    candidate_choices = {}
+    candidate_evidence = {}
+    for sid, row in drawing.get(None, {}).items():
+        candidates = {}
+        specs = sorted(
+            row.get("_candidate_targets", ()),
+            key=lambda item: (item["drawing_inverter_uid"], item["drawing_mppt_no"] or 0,
+                              item["drawing_string_no"] or 0),
+        )
+        for spec in specs:
+            drawing_inverter = spec["drawing_inverter_uid"]
+            targets = ([fixed[drawing_inverter]] if drawing_inverter in fixed
+                       else sorted(choices.get(drawing_inverter, ())))
+            mppt_no = spec["drawing_mppt_no"]
+            local = spec["drawing_string_no"] if drawing_inverter not in access else None
+            method = "drawing_string_no" if local is not None else "inferred"
+            for target in targets:
+                if target not in active:
+                    continue
+                options = active[target]
+                if mppt_no is not None:
+                    options = [device for device in options if device["mpptNo"] == mppt_no]
+                if local is not None:
+                    options = [device for device in options if device["active_rank"] == local]
+                for device in options:
+                    if device["id"] in confirmed_devices:
+                        continue
+                    candidates[device["id"]] = device_path(
+                        device, drawing_inverter_uid=drawing_inverter, device_inverter_id=target,
+                        drawing_count=len(drawing.get(drawing_inverter, ())), active_count=len(active[target]),
+                        method=method, confirmed=False, drawing_mppt_no=mppt_no,
+                    )
+        if candidates:
+            candidate_choices[sid] = set(candidates)
+            candidate_paths[sid] = candidates
+            candidate_evidence[sid] = row["evidence_refs"]
+    group_string_candidates(candidate_choices, candidate_evidence, groups)
+    for sid, candidates in candidate_paths.items():
+        paths[sid] = sorted(
+            (path for target, path in candidates.items() if target in candidate_choices[sid]),
+            key=lambda path: (path["device_inverter_id"], path["device_mppt_no"] or 0,
+                              path["device_string_id"]),
+        )
+    disputed_counts = {
+        issue["target_uid"] for issue in snapshot.issues["issues"]
+        if issue["type"] in MODULE_COUNT_CONFLICTS and issue.get("target_uid")
+    }
     strings = {}
     for rows in drawing.values():
         for sid, row in rows.items():
-            candidates = paths[sid]
-            result = dict(row, device_string_id=None, module_uids=None, candidates=candidates,
-                          status=_status(None, candidates))
-            if len(candidates) == 1 and candidates[0]["status"] == "confirmed":
-                result.update(candidates[0], candidates=[])
-                attach_members(result, series[sid], bindings)
-            elif candidates:
+            options = paths[sid]
+            public = {key: value for key, value in row.items() if key != "_candidate_targets"}
+            result = dict(public, device_string_id=None, module_uids=None, candidates=options,
+                          status=_status(None, options))
+            if len(options) == 1 and options[0]["status"] == "confirmed":
+                result.update(options[0], candidates=[])
+                attach_members(result, series[sid], bindings, count_disputed=sid in disputed_counts)
+            elif options:
                 for field in ("device_inverter_id", "device_mppt_id", "device_mppt_no"):
-                    values = {path[field] for path in candidates}
+                    values = {path[field] for path in options}
                     if len(values) == 1 and row["drawing_inverter_uid"] in fixed:
                         result[field] = values.pop()
             strings[sid] = result
@@ -126,7 +187,7 @@ def associate(snapshot: StationSnapshot, devices: DeviceSnapshot, *, drawing_ver
     if not bindings.keys() <= modules:
         raise ValueError("Invalid component bindings for drawing")
     evidence = deepcopy(observations or {})
-    parents, strings, groups, issues = _resolve(snapshot, devices, bindings, evidence)
+    parents, strings, groups, issues = _resolve(snapshot, devices, bindings, evidence, discover=observations is None)
     summary = _coverage(devices, parents, strings, issues)
     unresolved = (issues or summary["unresolved_device_inverters"] or summary["unmatched_device_strings"]
                   or summary["attached_modules"] < len(modules) or (component_ids is not None and bindings.keys() != modules))
@@ -141,7 +202,80 @@ def associate(snapshot: StationSnapshot, devices: DeviceSnapshot, *, drawing_ver
     return mapping
 
 
+def _validate_paths(mapping, snapshot, devices):
+    """Check device paths against raw enabled ports independently of the matching algorithm."""
+    if mapping["plant_id"] != devices.plant_id or mapping["device_version"] != devices.version:
+        raise ValueError("Mapping does not belong to this device snapshot")
+    active = {}
+    for inv in devices.inverters:
+        enabled = [(s, mppt) for mppt in inv["mppts"] for s in mppt["strings"] if s["isMain"]]
+        per_track: dict[str, int] = {}
+        for rank, (string, mppt) in enumerate(sorted(enabled, key=lambda pair: pair[0]["stringNo"]), 1):
+            local = per_track[mppt["id"]] = per_track.get(mppt["id"], 0) + 1
+            active[string["id"]] = (inv["id"], mppt["id"], mppt["mpptNo"], string["stringNo"], rank, local)
+
+    series = {r["string_uid"]: r for r in snapshot.topology["relations"]["series"]}
+    orders = connection_orders(snapshot)
+    for observation in mapping["observations"].get("orders", []):
+        if orders.setdefault(observation["string_uid"], observation["number"]) != observation["number"]:
+            raise ValueError("Conflicting original connection positions")
+    evidence = {item["uid"] for item in snapshot.evidence["evidence"]}
+    disputed = {i["target_uid"] for i in snapshot.issues["issues"] if i["type"] in MODULE_COUNT_CONFLICTS}
+    used: set[str] = set()
+    attached: set[str] = set()
+    pending: set[str] = set()
+    if mapping["strings"].keys() != series.keys():
+        raise ValueError("Incomplete drawing string inventory")
+    for sid, row in mapping["strings"].items():
+        confirmed = row["status"] == "confirmed"
+        for path in ([row] if confirmed else row["candidates"]):
+            target = path["device_string_id"]
+            actual = (path["device_inverter_id"], path["device_mppt_id"], path["device_mppt_no"],
+                      path["stringNo"], path["active_rank"], path["mppt_active_rank"])
+            if active.get(target) != actual:
+                raise ValueError("Invalid parent, rank or disabled device string")
+            if not confirmed:
+                pending.add(target)
+        if not confirmed:
+            if row["module_uids"] or row["device_string_id"] is not None:
+                raise ValueError("Unconfirmed paths cannot bind components")
+            continue
+        parent = mapping["inverters"].get(row["drawing_inverter_uid"])
+        if (not parent or parent["status"] != "confirmed" or parent["device_inverter_id"] != row["device_inverter_id"]
+                or row["device_string_id"] in used or row["candidates"]):
+            raise ValueError("Duplicate or unconfirmed device path")
+        used.add(row["device_string_id"])
+        if not row["evidence_refs"] or not set(row["evidence_refs"]) <= evidence:
+            raise ValueError("Confirmed path lacks original drawing evidence")
+        if row["connection_order"] != orders.get(sid):
+            raise ValueError("Connection order differs from the drawing evidence")
+        method = row["method"]
+        if method in ("connection_order", "drawing_string_no") and row[method] != row["active_rank"]:
+            raise ValueError("Drawing and active string ranks disagree")
+        if method == "mppt_connection_order" and (
+                row["drawing_mppt_no"] != row["device_mppt_no"]
+                or row[method] != row["mppt_active_rank"]):
+            raise ValueError("Drawing and device MPPT ranks disagree")
+        members = row["module_uids"] or []
+        source = series[sid]
+        expected = source["module_uids"] if source["membership"]["status"] == "confirmed" else []
+        if members != expected or attached.intersection(members) or len(set(members)) != len(members):
+            raise ValueError("Invalid or duplicate component membership")
+        bindings = mapping["component_ids"]
+        if row.get("component_ids_by_module_uid", {}) != {m: bindings[m] for m in members if m in bindings}:
+            raise ValueError("Component identity differs from the registered drawing binding")
+        attached.update(members)
+        if (sid in disputed or row["count_basis"] in {"conflict", "membership_unresolved"}):
+            if row["effective_component_count"] is not None or row["count_basis"] not in {"conflict", "membership_unresolved"}:
+                raise ValueError("Disputed component count cannot be adopted")
+        elif row["effective_component_count"] != len(members):
+            raise ValueError("Effective count differs from the confirmed members")
+    if used & pending:
+        raise ValueError("Confirmed device string remains a candidate")
+
+
 def validate_mapping(mapping, snapshot, devices):
+    _validate_paths(mapping, snapshot, devices)
     expected = associate(snapshot, devices, drawing_version=mapping["drawing_version"],
                          component_ids=mapping["component_ids"] if mapping["binding_version"] else None,
                          observations=mapping["observations"])
