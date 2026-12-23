@@ -400,6 +400,81 @@ def _task_timeout_seconds(settings: Any) -> float:
     return float(value)
 
 
+def _recovery_max_attempts(settings: Any) -> int:
+    value = getattr(settings, "recovery_max_attempts", 0)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
+def _recovery_delay_seconds(settings: Any) -> float:
+    value = getattr(settings, "recovery_delay_seconds", 0.0)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return 0.0
+    return float(value)
+
+
+def _epoch_seconds(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value) if value >= 0 else None
+    if isinstance(value, str) and value.strip():
+        text = value.strip()
+        if text.endswith("Z"):
+            text = f"{text[:-1]}+00:00"
+        try:
+            moment = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return moment.astimezone(timezone.utc).timestamp()
+    return None
+
+
+def _recovery_state(progress: Mapping[str, Any]) -> tuple[int, float | None, dict[str, Any] | None]:
+    recovery = progress.get("recovery")
+    if not isinstance(recovery, Mapping):
+        return 0, None, None
+    attempts = recovery.get("attempts")
+    if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 0:
+        return 0, None, None
+    return attempts, _epoch_seconds(recovery.get("started_at")), dict(recovery)
+
+
+def _acceptance_report(root: Path) -> dict[str, Any] | None:
+    try:
+        from pv_agent.acceptance import acceptance_for_root
+
+        return acceptance_for_root(root)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        logger.warning("Could not compute acceptance for %s: %s", root, type(error).__name__)
+        return None
+
+
+def _recoverable_incomplete(problems: list[Any], acceptance: Mapping[str, Any] | None) -> bool:
+    if isinstance(acceptance, Mapping):
+        if int(acceptance.get("missing_fields") or 0) > 0:
+            return True
+        if int(acceptance.get("open_issues") or 0) > 0:
+            return True
+    return any(
+        isinstance(problem, Mapping) and problem.get("retryable") is True
+        for problem in problems
+    )
+
+
+def _recovery_reason(problems: list[Any], acceptance: Mapping[str, Any] | None) -> str:
+    if isinstance(acceptance, Mapping):
+        if int(acceptance.get("missing_fields") or 0) > 0:
+            return "missing_acceptance_fields"
+        if int(acceptance.get("open_issues") or 0) > 0:
+            return "open_issues"
+    for problem in problems:
+        if isinstance(problem, Mapping) and problem.get("retryable") is True:
+            return str(problem.get("type") or "retryable_failure")
+    return "incomplete"
+
+
 def _compact_progress(progress: Any, preview: Any) -> dict[str, Any]:
     if (
         not isinstance(progress, Mapping)
@@ -445,6 +520,11 @@ class _ProgressPublisher:
             for key in ("revision", "revision_finding")
             if progress and key in progress
         }
+        self._context = {
+            key: deepcopy(progress[key])
+            for key in ("acceptance", "recovery", "problems")
+            if progress and key in progress
+        }
         self.last_status: str | None = None
         self._last_saved_status: str | None = None
         self._last_saved_data: dict[str, Any] | None = None
@@ -486,7 +566,10 @@ class _ProgressPublisher:
                 "station_phase": payload["phase"],
                 "booklet_id": payload.get("booklet_id"),
             }
-        data = {**self._lineage, **self._station, **payload}
+        for key in ("acceptance", "recovery", "problems"):
+            if key in payload:
+                self._context[key] = deepcopy(payload[key])
+        data = {**self._lineage, **self._station, **self._context, **payload}
         state = self._preview if preview is None else preview
         if isinstance(state, Mapping) and state.get("available") is True:
             retained = self._compact_progress if compact is None else compact
@@ -540,6 +623,9 @@ class _ProgressPublisher:
             state["first_version"] = first_version
         self._preview = state
         self._compact_progress = {}
+
+    def clear_context(self) -> None:
+        self._context.clear()
 
     def mark(self, status: str, data: Mapping[str, Any] | None = None, *, save: bool) -> None:
         if status not in WORKING_STATUSES:
@@ -698,12 +784,19 @@ def _finish_failed(
 
 
 def _runtime_settings(
-    settings: Any, job_started_at: float, *, revision_finding: Mapping[str, Any] | None = None
+    settings: Any,
+    job_started_at: float,
+    *,
+    revision_finding: Mapping[str, Any] | None = None,
+    recovery_round: int = 0,
 ) -> Any:
     from .settings import ServiceSettings
 
     if isinstance(settings, ServiceSettings):
-        update: dict[str, Any] = {"job_started_at": job_started_at}
+        update: dict[str, Any] = {
+            "job_started_at": job_started_at,
+            "recovery_round": recovery_round,
+        }
         if revision_finding is not None:
             update["revision_finding"] = dict(revision_finding)
         return settings.model_copy(update=update)
@@ -732,15 +825,27 @@ def _finish_incomplete(
     problems: list[Any],
     *,
     save: bool,
+    acceptance: Mapping[str, Any] | None = None,
+    recovery: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
+    payload: dict[str, Any] = {"problems": problems, "problem_count": len(problems)}
+    if acceptance is not None:
+        payload["acceptance"] = dict(acceptance)
+    if recovery is not None:
+        payload["recovery"] = dict(recovery)
     if save:
-        publisher.persist({"problems": problems, "problem_count": len(problems)})
+        publisher.persist(payload)
     publisher.lease.ensure_owned()
+    data: dict[str, Any] = {"problems": problems, "cleanup_pending": True}
+    if acceptance is not None:
+        data["acceptance"] = dict(acceptance)
+    if recovery is not None:
+        data["recovery"] = dict(recovery)
     accepted = publisher.repository.finish(
         publisher.job_id,
         publisher.attempt,
         "incomplete",
-        publisher.finish_data({"problems": problems, "cleanup_pending": True}),
+        publisher.finish_data(data),
         index=None,
     )
     if not accepted:
@@ -1057,9 +1162,12 @@ def _run_claimed(
         preview=preview,
         progress=progress,
     )
-    started_at = _job_created_epoch(job)
+    recovery_used, recovery_started_at, existing_recovery = _recovery_state(progress)
+    started_at = (recovery_started_at if recovery_started_at is not None else _job_created_epoch(job))
     timeout_seconds = _task_timeout_seconds(settings)
     deadline = started_at + timeout_seconds
+    recovery_max = _recovery_max_attempts(settings)
+    recovery_delay = _recovery_delay_seconds(settings)
 
     def expired() -> bool:
         return time.time() >= deadline
@@ -1091,11 +1199,6 @@ def _run_claimed(
     publisher.mark("running", {}, save=False)
 
     revision_finding = progress.get("revision_finding")
-    runtime_settings = _runtime_settings(
-        settings,
-        started_at,
-        revision_finding=dict(revision_finding) if isinstance(revision_finding, Mapping) else None,
-    )
 
     call_budget: Any = _BatchedCallBudget(repository, job_id, attempt)
 
@@ -1103,88 +1206,133 @@ def _run_claimed(
 
     checkpointer = storage.checkpointer()
     token = CALL_LEDGER.set(call_budget)
+    recovery_state = dict(existing_recovery) if recovery_used and existing_recovery is not None else None
     try:
-        if station_job is not None and len(station_job["booklets"]) > 1:
-            from pv_agent.station_runtime import run_station
+        while True:
+            runtime_settings = _runtime_settings(
+                settings,
+                started_at,
+                revision_finding=dict(revision_finding) if isinstance(revision_finding, Mapping) else None,
+                recovery_round=recovery_used,
+            )
+            timed_out = False
+            try:
+                if station_job is not None and len(station_job["booklets"]) > 1:
+                    from pv_agent.station_runtime import run_station
 
-            review = _run_runtime(
-                run_station,
-                root,
-                station_job,
-                runtime_settings,
-                job.get("expected"),
-                job_id,
-                checkpointer,
+                    review = _run_runtime(
+                        run_station,
+                        root,
+                        station_job,
+                        runtime_settings,
+                        job.get("expected"),
+                        job_id,
+                        checkpointer,
+                        publisher,
+                        booklet_runtime=runtime,
+                        freeze_after_delivery=False,
+                    )
+                else:
+                    review = _run_runtime(
+                        runtime,
+                        root,
+                        source,
+                        references,
+                        runtime_settings,
+                        job.get("expected"),
+                        job_id,
+                        checkpointer,
+                        publisher,
+                    )
+            except TimeoutError:
+                if not expired():
+                    raise
+                timed_out = True
+                review = None
+            finally:
+                call_budget.flush()
+            if timed_out or expired():
+                review_problems = list(getattr(review, "problems", None) or []) if review is not None else []
+                problems = _with_timeout_problem(review_problems, timeout())
+                delivery = None
+            else:
+                if review is None:
+                    raise PermanentJobError("The runtime returned no review")
+                problems = list(getattr(review, "problems", None) or [])
+                delivery = getattr(review, "delivery", None)
+            if delivery is not None:
+                status = getattr(delivery, "status", None)
+                version = getattr(delivery, "version", None)
+                if status not in {"completed", "completed_with_unresolved"} or not version:
+                    raise PermanentJobError("The runtime returned an invalid delivery version")
+                publisher.clear_context()
+                publisher.mark("validating", {"problem_count": len(problems)}, save=True)
+                if expired():
+                    return _finish_incomplete(
+                        publisher, _with_timeout_problem(problems, timeout()), save=False
+                    )
+                lease.ensure_owned()
+                index = storage.publish(job_id, delivery)
+                if (index["schema_version"], index["status"], index["version"]) != ("2.0", status, version):
+                    raise RuntimeError("Publication index differs from the accepted delivery")
+                if expired():
+                    return _finish_incomplete(
+                        publisher, _with_timeout_problem(problems, timeout()), save=False
+                    )
+                lease.ensure_owned()
+                final = publisher.finish_data({})
+                preview_state = final.get("preview", {})
+                progress = {key: final[key] for key in _STATION_PROGRESS_KEYS if key in final}
+                for key in ("revision", "revision_finding"):
+                    if key in final:
+                        progress[key] = final[key]
+                progress.update(version=version, cleanup_pending=True,
+                                preview={"available": False, **{k: preview_state[k] for k in
+                                         ("first_available_at", "first_version") if k in preview_state}})
+                accepted = repository.finish(
+                    job_id,
+                    attempt,
+                    status,
+                    progress,
+                    index=index,
+                )
+                if not accepted:
+                    return _job_summary(repository, job_id)
+                return {"job_id": job_id, "status": status, "version": version}
+            acceptance = _acceptance_report(root)
+            if recovery_used < recovery_max and _recoverable_incomplete(problems, acceptance):
+                recovery_used += 1
+                started_at = time.time()
+                deadline = started_at + timeout_seconds
+                recovery_state = {
+                    "attempts": recovery_used,
+                    "max_attempts": recovery_max,
+                    "state": "retrying",
+                    "reason": _recovery_reason(problems, acceptance),
+                    "started_at": datetime.fromtimestamp(started_at, tz=timezone.utc).isoformat(),
+                    "previous_attempt": attempt,
+                }
+                payload: dict[str, Any] = {"problems": problems, "recovery": recovery_state}
+                if acceptance is not None:
+                    payload["acceptance"] = acceptance
+                publisher.mark("recovering", payload, save=True)
+                if recovery_delay:
+                    time.sleep(recovery_delay)
+                continue
+            if recovery_state is not None:
+                recovery_state = {
+                    **recovery_state,
+                    "state": "exhausted" if recovery_used >= recovery_max else "unavailable",
+                }
+            return _finish_incomplete(
                 publisher,
-                booklet_runtime=runtime,
-                freeze_after_delivery=False,
+                problems,
+                save=True,
+                acceptance=acceptance,
+                recovery=recovery_state,
             )
-        else:
-            review = _run_runtime(
-                runtime,
-                root,
-                source,
-                references,
-                runtime_settings,
-                job.get("expected"),
-                job_id,
-                checkpointer,
-                publisher,
-            )
-    except TimeoutError:
-        if expired():
-            return _finish_incomplete(publisher, [timeout()], save=True)
-        raise
     finally:
-        try:
-            call_budget.flush()
-        finally:
-            CALL_LEDGER.reset(token)
-    if expired():
-        review_problems = list(getattr(review, "problems", None) or []) if review is not None else []
-        return _finish_incomplete(publisher, _with_timeout_problem(review_problems, timeout()), save=True)
-    if review is None:
-        raise PermanentJobError("The runtime returned no review")
-    problems = list(getattr(review, "problems", None) or [])
-    delivery = getattr(review, "delivery", None)
-
-    if delivery is None:
-        return _finish_incomplete(publisher, problems, save=True)
-
-    status = getattr(delivery, "status", None)
-    version = getattr(delivery, "version", None)
-    if status not in {"completed", "completed_with_unresolved"} or not version:
-        raise PermanentJobError("The runtime returned an invalid delivery version")
-
-    publisher.mark("validating", {"problem_count": len(problems)}, save=True)
-    if expired():
-        return _finish_incomplete(publisher, _with_timeout_problem(problems, timeout()), save=False)
-    lease.ensure_owned()
-    index = storage.publish(job_id, delivery)
-    if (index["schema_version"], index["status"], index["version"]) != ("2.0", status, version):
-        raise RuntimeError("Publication index differs from the accepted delivery")
-    if expired():
-        return _finish_incomplete(publisher, _with_timeout_problem(problems, timeout()), save=False)
-    lease.ensure_owned()
-    final = publisher.finish_data({})
-    preview = final.get("preview", {})
-    progress = {key: final[key] for key in _STATION_PROGRESS_KEYS if key in final}
-    for key in ("revision", "revision_finding"):
-        if key in final:
-            progress[key] = final[key]
-    progress.update(version=version, cleanup_pending=True,
-                    preview={"available": False, **{k: preview[k] for k in
-                             ("first_available_at", "first_version") if k in preview}})
-    accepted = repository.finish(
-        job_id,
-        attempt,
-        status,
-        progress,
-        index=index,
-    )
-    if not accepted:
-        return _job_summary(repository, job_id)
-    return {"job_id": job_id, "status": status, "version": version}
+        CALL_LEDGER.reset(token)
 
 
 def _run_claimed_guarded(

@@ -35,6 +35,7 @@ class AgentSettings(BaseSettings):
     revision_finding: dict[str, Any] | None = None
     task_timeout_seconds: float = Field(default=3600.0, ge=0, allow_inf_nan=False)
     job_started_at: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    recovery_round: int = Field(default=0, ge=0)
     experience_dir: Path | None = None
     langfuse_public_key: str | None = None
     langfuse_secret_key: SecretStr | None = None

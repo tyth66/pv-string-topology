@@ -23,3 +23,5 @@ class ServiceSettings(AgentSettings):
     max_references: int = Field(default=16, ge=0)
     max_station_files: int = Field(default=64, ge=1)
     max_page_size: int = Field(default=200, ge=1)
+    recovery_max_attempts: int = Field(default=1, ge=0, le=5)
+    recovery_delay_seconds: float = Field(default=5.0, ge=0, le=300)

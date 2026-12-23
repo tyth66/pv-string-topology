@@ -1331,3 +1331,58 @@ def test_batched_call_budget_reduces_transactions_and_flushes_pending(tmp_path):
         assert stored["lead"]["model_calls"] == 9
     finally:
         CALL_LEDGER.reset(token)
+
+
+def test_task_budget_recovery_round_grants_one_bounded_window(tmp_path):
+    clock = {"now": 1000.0}
+    settings = _settings(
+        task_timeout_seconds=1000.0,
+        job_started_at=1000.0,
+        max_model_calls=30,
+        max_tool_calls=90,
+        recovery_round=0,
+    )
+    budget = TaskBudget(tmp_path, settings, _booklet(1, 0, {}), clock=lambda: clock["now"])
+    initial = budget.snapshot()
+    base = initial["limits"]
+    assert initial["limits"] == base
+    for _ in range(3):
+        budget.begin_model_call("lead")
+    budget.reserve_tool_call("lead")
+    used = budget.snapshot()["used"]
+
+    clock["now"] = 1100.0
+    recovered_settings = settings.model_copy(
+        update={"recovery_round": 1, "job_started_at": clock["now"]}
+    )
+    recovered = TaskBudget(
+        tmp_path, recovered_settings, _booklet(1, 0, {}), clock=lambda: clock["now"]
+    )
+    snapshot = recovered.snapshot()
+    assert snapshot["started_at"] == 1100.0
+    assert snapshot["used"] == used
+    expected = {key: used[key] + base[key] for key in ("model_calls", "tool_calls")}
+    assert snapshot["limits"] == expected
+
+    again = TaskBudget(
+        tmp_path, recovered_settings, _booklet(1, 0, {}), clock=lambda: clock["now"]
+    )
+    assert again.snapshot()["limits"] == expected
+    for _ in range(2):
+        again.begin_model_call("lead")
+    used_second = again.snapshot()["used"]
+
+    clock["now"] = 1200.0
+    round_two = TaskBudget(
+        tmp_path,
+        recovered_settings.model_copy(
+            update={"recovery_round": 2, "job_started_at": clock["now"]}
+        ),
+        _booklet(1, 0, {}),
+        clock=lambda: clock["now"],
+    )
+    second = round_two.snapshot()
+    assert second["started_at"] == 1200.0
+    assert second["limits"] == {
+        key: used_second[key] + base[key] for key in ("model_calls", "tool_calls")
+    }

@@ -581,6 +581,53 @@ def test_delivery_resumes_pending_fields_once_per_selected_drawing(tmp_path, mon
     asyncio.run(run())
 
 
+def test_transient_review_failure_is_retried_after_same_selection(tmp_path, monkeypatch):
+    """A swallowed model timeout must not mark the selection as reviewed."""
+    import httpx
+    from pv_agent import booklet_review
+
+    gateway = Mock(task="job", delivery=None, receipt=tmp_path / "selection.json")
+    gateway.receipt.write_text('{"string_count_digest":"d"}')
+    confirmations_file = tmp_path / "confirmations.json"
+    confirmations_file.write_text("{}")
+    gateway.units = {"W"}
+    gateway.record = Mock()
+    gateway.confirm_booklet = AsyncMock(return_value={})
+    gateway.request_delivery = AsyncMock(return_value={"accepted": "v1"})
+    reviewer = BookletReview(gateway, Mock(), [], Mock())
+    reviewer.partial_access = True
+    top = {"system_inverters": [{"inverter_id": "A"}], "strings": [], "relations": {}, "source": {}, "devices": {}}
+    ledger = {"units": [], "regions": []}
+    result = {"open_issues": 0, "reverse_check": {
+        "strings": 1, "membership_supported": 1, "label_bindings_supported": 1}}
+    artifacts = {"topology": top, "units": ledger, "result": result, "issues": {"issues": []}}
+    gateway.store.read_artifact.side_effect = lambda task, key: artifacts[key]
+    document = {"batches": [{"unit_ids": ["T"], "decisions": [
+        {"target_object": "known", "field": "target", "binding": {}}]}]}
+    monkeypatch.setattr(booklet_review.coverage, "selection_digest", lambda *_: "d")
+    monkeypatch.setattr(booklet_review.confirmations, "record_path", lambda *_: confirmations_file)
+    monkeypatch.setattr(booklet_review.confirmations, "load_document", lambda *_: document)
+    monkeypatch.setattr(booklet_review.confirmations, "validate_document", lambda *a, **k: None)
+    monkeypatch.setattr(booklet_review.confirmations, "prune_stale_relation_decisions",
+                        lambda doc, *a, **k: doc)
+    monkeypatch.setattr(booklet_review.confirmations, "validate_relation_decisions", lambda *a, **k: None)
+    monkeypatch.setattr(booklet_review.confirmations, "unique_decisions",
+                        lambda doc: {("known", "target"): doc["batches"][0]["decisions"][0]})
+    monkeypatch.setattr(booklet_review, "required_relation_decisions", lambda _: {("u", "order")})
+    monkeypatch.setattr(booklet_review, "_pack", lambda _: {
+        "W": [(["S1"], [(
+            {"uid": "u", "order": {"status": "confirmed", "method": "direct"}}, "order")])]})
+    reviewer.review_batch = AsyncMock(side_effect=[
+        httpx.ReadTimeout("provider timeout"),
+        (["W"], "原图核对"),
+    ])
+
+    assert asyncio.run(reviewer.finish_pending()) is None
+    assert reviewer.review_batch.await_count == 1
+    assert asyncio.run(reviewer.finish_pending()) == {"accepted": "v1"}
+    assert reviewer.review_batch.await_count == 2
+
+
 def test_disputed_single_string_reopens_exact_label_and_binds_it_to_the_answer():
     reviewer = BookletReview(Mock(), Mock(), [], Mock())
     reviewer.bounds = {"W": [0, 0, 500, 300]}

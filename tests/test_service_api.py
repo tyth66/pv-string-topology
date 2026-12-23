@@ -75,6 +75,43 @@ def test_job_view_exposes_station_booklet_progress():
     assert view["progress"]["station_phase"] == "running"
 
 
+def test_job_view_exposes_acceptance_recovery_and_problem_summary():
+    acceptance = {
+        "required_fields": 964,
+        "confirmed_fields": 934,
+        "missing_fields": 30,
+        "affected_strings": 5,
+        "recoverable": True,
+        "missing": [{
+            "unit_id": "P10", "label": "N01ZC08", "bbox": [480, 520, 560, 550],
+            "fields": ["membership", "order"], "targets": ["series-1"],
+        }],
+    }
+    recovery = {"attempts": 1, "max_attempts": 1, "state": "exhausted", "reason": "missing_acceptance_fields"}
+    view = _job_view({
+        "id": "incomplete-job",
+        "project": "site",
+        "status": "incomplete",
+        "expected": None,
+        "created_at": "2026-12-20T00:00:00+00:00",
+        "updated_at": "2026-12-20T00:01:00+00:00",
+        "progress": {
+            "open_issues": 0,
+            "acceptance": acceptance,
+            "recovery": recovery,
+            "problems": [
+                {"type": "model_timeout", "retryable": True, "detail": "x" * 600},
+                "ignored",
+            ],
+        },
+    })
+
+    assert view["acceptance"] == acceptance
+    assert view["recovery"] == recovery
+    assert view["problems"] == [{"type": "model_timeout", "retryable": True, "detail": "x" * 500}]
+    assert view["progress"]["open_issues"] == 0
+
+
 class FakeStorage:
     def __init__(self) -> None:
         self.inputs: dict[str, dict[str, bytes]] = {}

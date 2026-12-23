@@ -248,7 +248,7 @@ def _job_view(job: Mapping[str, Any]) -> dict[str, Any]:
         for value in booklet_progress.values()
         if isinstance(value, Mapping)
     )
-    return {
+    view = {
         "job_id": job["id"], "version": published.get("version"),
         **({"plant_id": job["plant_id"]} if "plant_id" in job else {}),
         "execution_status": execution, "phase": phase,
@@ -273,6 +273,26 @@ def _job_view(job: Mapping[str, Any]) -> dict[str, Any]:
             "booklets": booklet_progress,
         },
     }
+    if progress.get("acceptance") is not None:
+        view["acceptance"] = progress["acceptance"]
+    if progress.get("recovery") is not None:
+        view["recovery"] = progress["recovery"]
+    if isinstance(progress.get("problems"), list):
+        view["problems"] = _public_problems(progress["problems"])
+    return view
+
+
+def _public_problems(problems: list[Any], *, limit: int = 20, detail_limit: int = 500) -> list[dict[str, Any]]:
+    result = []
+    for item in problems[:limit]:
+        if not isinstance(item, Mapping):
+            continue
+        entry = {key: item[key] for key in ("type", "reason", "retryable", "status_code") if key in item}
+        detail = item.get("detail")
+        if isinstance(detail, str) and detail:
+            entry["detail"] = detail[:detail_limit]
+        result.append(entry)
+    return result
 
 
 def _preview_index(job: Mapping[str, Any]) -> dict[str, Any]:

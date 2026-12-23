@@ -251,6 +251,7 @@ class TaskBudget:
             roles = self._ledger(self._state["role_calls"])
             self._state["role_calls"] = roles
             self._state["used"] = {k: sum(r[k] for r in roles.values()) for k in self._state["used"]}
+        self._apply_recovery_budget()
         self._save_locked()
 
     def _now(self) -> float:
@@ -270,15 +271,17 @@ class TaskBudget:
                     "tool_calls": self.settings.max_tool_calls,
                 }
                 state["shared_hard_limits"] = True
-                state["initial_limits"] = dict(hard_limits)
-                state["limits"] = dict(hard_limits)
+                if int(state.get("recovery_round", 0)) <= 0:
+                    state["initial_limits"] = dict(hard_limits)
+                    state["limits"] = dict(hard_limits)
             else:
                 for key, hard_limit in (
                     ("model_calls", self.settings.max_model_calls),
                     ("tool_calls", self.settings.max_tool_calls),
                 ):
                     state["initial_limits"][key] = max(1, min(state["initial_limits"][key], hard_limit))
-                    state["limits"][key] = max(1, min(state["limits"][key], hard_limit))
+                    if int(state.get("recovery_round", 0)) <= 0:
+                        state["limits"][key] = max(1, min(state["limits"][key], hard_limit))
             return state
 
         complexity = booklet_complexity(booklet)
@@ -312,6 +315,7 @@ class TaskBudget:
             "string_count_revision": 0,
             "string_count_changes": 0,
             "budget_adjustments": 0,
+            "recovery_round": 0,
         }
         if self._shared_hard_limits:
             state["shared_hard_limits"] = True
@@ -352,7 +356,10 @@ class TaskBudget:
             "string_count_revision",
             "string_count_changes",
             "budget_adjustments",
+            "recovery_round",
         ):
+            if key == "recovery_round" and key not in data:
+                data[key] = 0
             if not _nonnegative_int(data.get(key)):
                 raise ValueError(f"task_budget.json {key} must be a nonnegative integer")
         effective_revision = data.get("effective_revision", data["workspace_revision"])
@@ -385,6 +392,23 @@ class TaskBudget:
 
     def _save_locked(self) -> None:
         write_json_atomic(self.path, self._state)
+
+    def _apply_recovery_budget(self) -> None:
+        """Grant one bounded budget window when a new recovery round starts."""
+        round_no = int(getattr(self.settings, "recovery_round", 0) or 0)
+        previous = int(self._state.get("recovery_round", 0))
+        if round_no <= previous:
+            return
+        with self._lock:
+            self._state["recovery_round"] = round_no
+            started_at = self.settings.job_started_at
+            self._state["started_at"] = float(started_at) if started_at is not None else self._now()
+            self._state["last_progress_at"] = self._state["started_at"]
+            for key in ("model_calls", "tool_calls"):
+                base = max(1, int(self._state["initial_limits"][key]))
+                used = int(self._state["used"][key])
+                self._state["limits"][key] = max(int(self._state["limits"][key]), used + base)
+            self._save_locked()
 
     def configure_booklet(self, booklet: Mapping[str, Any] | None) -> None:
         """Apply the discovery-based initial allocation before any calls are consumed."""

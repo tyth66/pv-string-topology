@@ -443,6 +443,160 @@ def test_incomplete_review_saves_work_without_publishing(tmp_path):
     assert storage.closed == 1
 
 
+def test_recoverable_incomplete_retries_in_workspace_with_fresh_round_budget(tmp_path, monkeypatch):
+    job_id = "job-recoverable"
+    settings = _service_settings(
+        tmp_path,
+        recovery_max_attempts=1,
+        recovery_delay_seconds=0,
+        task_timeout_seconds=120.0,
+    )
+    job = make_job(job_id)
+    job["created_at"] = 1000.0
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(worker.time, "time", lambda: clock["now"])
+    redis_client = FakeRedis()
+    repository = FakeRepository(job)
+    storage = FakeStorage(redis_client, repository)
+    seen = []
+    delivery = SimpleNamespace(version="version-recovered", status="completed", decision="done")
+    acceptance_calls = []
+
+    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+        seen.append({
+            "root": root,
+            "round": agent_settings.recovery_round,
+            "started": agent_settings.job_started_at,
+        })
+        if len(seen) == 1:
+            clock["now"] = 1010.0
+            return SimpleNamespace(
+                problems=[{"type": "incomplete", "reason": "delivery_not_requested"}],
+                delivery=None,
+            )
+        return SimpleNamespace(problems=[], delivery=delivery)
+
+    def acceptance(root):
+        acceptance_calls.append(root)
+        return {
+            "required_fields": 2,
+            "confirmed_fields": 1,
+            "missing_fields": 1,
+            "affected_strings": 1,
+            "recoverable": True,
+        }
+
+    monkeypatch.setattr(worker, "_acceptance_report", acceptance)
+    result = worker.execute_job(
+        job_id,
+        dependencies=make_dependencies(settings, redis_client, repository, storage, runtime),
+    )
+
+    root = (tmp_path / "work" / job_id).resolve()
+    assert result == {"job_id": job_id, "status": "completed", "version": "version-recovered"}
+    assert [item["round"] for item in seen] == [0, 1]
+    assert [item["started"] for item in seen] == [1000.0, 1010.0]
+    assert [item["root"] for item in seen] == [root, root]
+    assert len(acceptance_calls) == 1
+    recovering = [
+        data for _attempt, status, data in repository.progress_calls
+        if status == "recovering" and "recovery" in data
+    ]
+    assert len(recovering) == 1
+    assert recovering[0]["recovery"]["attempts"] == 1
+    assert recovering[0]["acceptance"]["missing_fields"] == 1
+    assert storage.publish_calls == [(job_id, delivery)]
+    assert repository.job["status"] == "completed"
+
+
+def test_recovery_stops_after_bounded_attempts_and_reports_exhaustion(tmp_path, monkeypatch):
+    job_id = "job-recovery-exhausted"
+    settings = _service_settings(
+        tmp_path,
+        recovery_max_attempts=1,
+        recovery_delay_seconds=0,
+        task_timeout_seconds=120.0,
+    )
+    job = make_job(job_id)
+    job["created_at"] = 1000.0
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(worker.time, "time", lambda: clock["now"])
+    redis_client = FakeRedis()
+    repository = FakeRepository(job)
+    storage = FakeStorage(redis_client, repository)
+    seen = []
+
+    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+        seen.append(agent_settings.recovery_round)
+        return SimpleNamespace(
+            problems=[{"type": "incomplete", "reason": "delivery_not_requested"}],
+            delivery=None,
+        )
+
+    report = {
+        "required_fields": 2,
+        "confirmed_fields": 1,
+        "missing_fields": 1,
+        "affected_strings": 1,
+        "recoverable": True,
+    }
+    monkeypatch.setattr(worker, "_acceptance_report", lambda _root: report)
+    result = worker.execute_job(
+        job_id,
+        dependencies=make_dependencies(settings, redis_client, repository, storage, runtime),
+    )
+
+    assert result == {"job_id": job_id, "status": "incomplete", "problem_count": 1}
+    assert seen == [0, 1]
+    assert not storage.publish_calls
+    final = repository.finish_calls[-1][2]
+    assert final["acceptance"] == report
+    assert final["recovery"]["attempts"] == 1
+    assert final["recovery"]["max_attempts"] == 1
+    assert final["recovery"]["state"] == "exhausted"
+
+
+def test_retryable_model_failure_delays_and_recovers_without_acceptance(tmp_path, monkeypatch):
+    job_id = "job-retryable-model"
+    settings = _service_settings(
+        tmp_path,
+        recovery_max_attempts=1,
+        recovery_delay_seconds=7.0,
+        task_timeout_seconds=120.0,
+    )
+    job = make_job(job_id)
+    job["created_at"] = 1000.0
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(worker.time, "time", lambda: clock["now"])
+    sleeps = []
+    monkeypatch.setattr(worker.time, "sleep", lambda seconds: sleeps.append(seconds))
+    redis_client = FakeRedis()
+    repository = FakeRepository(job)
+    storage = FakeStorage(redis_client, repository)
+    seen = []
+    delivery = SimpleNamespace(version="version-recovered", status="completed", decision="done")
+
+    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+        seen.append((agent_settings.recovery_round, agent_settings.job_started_at))
+        if len(seen) == 1:
+            clock["now"] = 1010.0
+            return SimpleNamespace(
+                problems=[{"type": "model_timeout", "retryable": True}],
+                delivery=None,
+            )
+        return SimpleNamespace(problems=[], delivery=delivery)
+
+    monkeypatch.setattr(worker, "_acceptance_report", lambda _root: None)
+    result = worker.execute_job(
+        job_id,
+        dependencies=make_dependencies(settings, redis_client, repository, storage, runtime),
+    )
+
+    assert result == {"job_id": job_id, "status": "completed", "version": "version-recovered"}
+    assert seen == [(0, 1000.0), (1, 1010.0)]
+    assert sleeps == [7.0]
+
+
 @pytest.mark.parametrize("outcome", ["incomplete", "timeout", "completed"])
 def test_terminal_progress_preserves_compact_fields_for_valid_preview(tmp_path, monkeypatch, outcome):
     job_id = f"job-terminal-compact-{outcome}"

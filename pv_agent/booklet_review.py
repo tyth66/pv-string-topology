@@ -202,6 +202,7 @@ class BookletReview:
         self.latest = None
         self.partial_access = False
         self.reviewed_selection = None
+        self.retryable_review_failure = False
         self.review_lock = asyncio.Lock()
         self.retained = None
         self.issue_findings = []
@@ -488,6 +489,7 @@ class BookletReview:
             failure = classify_model_error(exc)
             if not failure or not failure.retryable:
                 raise
+            self.retryable_review_failure = True
             gateway_failure = can_split and failure.status_code in (502, 504)
             if not gateway_failure and len(records) <= 6:
                 raise
@@ -541,18 +543,29 @@ class BookletReview:
                 return None
             if g.store.read_artifact(g.task, "result")["open_issues"]:
                 return None
-            selected = fingerprint([receipt, g.store.read_artifact(g.task, "topology")])
+            confirmation_document = json.loads(
+                confirmations.record_path(g.store, g.task).read_bytes()
+            )
+            selected = fingerprint([
+                receipt,
+                g.store.read_artifact(g.task, "topology"),
+                confirmation_document,
+            ])
             if selected == self.reviewed_selection:
                 return None
-            self.reviewed_selection = selected
+            self.retryable_review_failure = False
             try:
-                return await self.resume(after_investigation=True)
+                result = await self.resume(after_investigation=True)
             except Exception as exc:
                 if not is_retryable_model_error(exc):
                     raise
                 g.record("runtime", "batch_review_interrupted", error=type(exc).__name__)
-                self.reviewed_selection = None
                 return None
+            # A swallowed retryable model failure leaves fields unconfirmed. The same
+            # selection must be allowed to retry once the model is available again.
+            if not self.retryable_review_failure:
+                self.reviewed_selection = selected
+            return result
 
     async def resume(self, *, after_investigation=False):
         """Rebuild the outstanding queue from current evidence bindings."""
@@ -812,6 +825,7 @@ class BookletReview:
             except Exception as exc:
                 if not is_retryable_model_error(exc):
                     raise
+                self.retryable_review_failure = True
                 self.issue_failure(uid, {}, {"error": type(exc).__name__})
                 return None
 
@@ -883,6 +897,7 @@ class BookletReview:
             except Exception as exc:
                 if not is_retryable_model_error(exc):
                     raise
+                self.retryable_review_failure = True
                 g.record("runtime", "batch_review_interrupted", unit_id=uid, error=type(exc).__name__)
                 rejected.append(dict(unit_id=uid, error=type(exc).__name__,
                                      targets=[facts[0] for facts, _ in records]))
