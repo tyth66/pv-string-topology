@@ -441,6 +441,29 @@ class AutoRepairTests(unittest.TestCase):
         allowed, reason, _before, _after = repair_workflow.admissible(order_base, order_changed, spec)
         self.assertFalse(allowed)
         self.assertIn("hard issue", reason)
+        stable_base = deepcopy(base)
+        stable_links = stable_base["topology"]["relations"]["string_connections"]
+        stable_links[0]["connection_order"] = {
+            "status": "confirmed", "value": 1, "evidence_uids": ["ev-1"]}
+        stable_links[1]["connection_order"] = {
+            "status": "confirmed", "value": 2, "evidence_uids": ["ev-1"]}
+        evidence_only = deepcopy(improved)
+        evidence_links = evidence_only["topology"]["relations"]["string_connections"]
+        evidence_links[0]["connection_order"] = {
+            "status": "confirmed", "value": 1, "evidence_uids": ["ev-2"]}
+        evidence_links[1]["connection_order"] = {
+            "status": "confirmed", "value": 2, "evidence_uids": ["ev-1"]}
+        both = {"targets": [{"string_uid": "su1", "string_id": "S1"},
+                             {"string_uid": "su2", "string_id": "S2"}]}
+        allowed, reason, _before, _after = repair_workflow.admissible(stable_base, evidence_only, both)
+        self.assertTrue(allowed, reason)
+        swapped = deepcopy(evidence_only)
+        swapped_links = swapped["topology"]["relations"]["string_connections"]
+        swapped_links[0]["connection_order"]["value"] = 2
+        swapped_links[1]["connection_order"]["value"] = 1
+        allowed, reason, _before, _after = repair_workflow.admissible(stable_base, swapped, both)
+        self.assertFalse(allowed)
+        self.assertIn("connection order", reason)
 
     def test_multi_string_duplicate_repair_restores_other_series(self):
         two_string_pdf(self.root / "two.pdf")

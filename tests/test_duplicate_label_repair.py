@@ -171,7 +171,38 @@ def test_duplicate_label_repair_protects_unrelated_confirmed_connection_order():
                for name in ("inverter", "mppt", "terminal")},
         }]}}
 
-    assert repair._label_connection_problem(topology(1), topology(2), {"s1"}) == "connection order changed"
+    assert "connection order" in repair._label_connection_problem(topology(1), topology(2), {"s1"})
     assert repair._label_connection_problem(
         topology(1), topology(1), {"s1"},
+    ) is None
+
+
+def test_connection_order_evidence_refresh_is_not_a_semantic_change():
+    def topology(uid, value, evidence, status="confirmed"):
+        return {"relations": {"string_connections": [{
+            "string_uid": uid,
+            "connection_order": {
+                "status": status, "value": value, "evidence_uids": list(evidence),
+            },
+            **{name: {"status": "confirmed", "target_uid": name}
+               for name in ("inverter", "mppt", "terminal")},
+        }]}}
+
+    before = topology("other", 3, ["old"])
+    refreshed = topology("other", 3, ["new"])
+    assert repair._label_connection_problem(before, refreshed, {"target"}) is None
+    assert repair._connection_order_problem(before, refreshed, {"target"}) is None
+    assert repair._connection_order_problem(
+        topology("target", 2, ["old"]), topology("target", 3, ["new"]), {"target"},
+    ) == "confirmed connection order changed for target"
+    assert repair._connection_order_problem(
+        topology("other", 3, ["old"]), topology("other", 2, ["new"]), {"target"},
+    ) == "confirmed connection order changed for other"
+    assert repair._connection_order_problem(
+        topology("other", 3, ["old"], status="unresolved"),
+        topology("other", 2, ["new"], status="confirmed"), {"target"},
+    ) == "connection order changed"
+    assert repair._connection_order_problem(
+        topology("target", None, [], status="unresolved"),
+        topology("target", 2, ["new"], status="confirmed"), {"target"},
     ) is None

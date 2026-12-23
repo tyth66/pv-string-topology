@@ -51,8 +51,10 @@ def _entities(work, drawing):
         inferred = row.get("label_status") == "inferred"
         if inferred:
             code = sid.split("@", 1)[0]
+            inferred_code = code
         else:
             code = row.get("original_code", sid if row.get("label_text") else None)
+            inferred_code = None
         description = row["label_evidence"] if inferred else row.get("label_text") or "组串走线"
         refs = [drawing.observe(ref, description) for ref in row["source_refs"]]
         identifier = row["string_uid"]
@@ -60,7 +62,10 @@ def _entities(work, drawing):
         if row.get("original_code") is not None:
             strings[sid]["original_code"] = row["original_code"]
         if inferred:
-            strings[sid].update(label_status="inferred", label_basis=description)
+            strings[sid].update(
+                label_status="inferred", label_basis=description,
+                inferred_code=inferred_code,
+            )
     return modules, strings
 
 

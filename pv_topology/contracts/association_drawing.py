@@ -61,7 +61,8 @@ def _string_number(code, inverter=None):
 
 def _drawing_code(string):
     if string.get("label_status") == "inferred":
-        return string.get("code") or string.get("original_code")
+        return (string.get("inferred_code") or string.get("code")
+                or string.get("original_code"))
     return string.get("original_code")
 
 

@@ -595,14 +595,26 @@ class BookletReview:
         if not source.get("mppt_inventory") or not source.get("terminal_inventory") or not source.get("access_tables"):
             return
         issues = self.gateway.store.read_artifact(self.gateway.task, "issues")["issues"]
+        by_string: dict[str, set[str]] = {}
+        for string in top.get("strings") or []:
+            uid, string_id = string.get("string_uid"), string.get("string_id")
+            if isinstance(uid, str) and isinstance(string_id, str):
+                by_string.setdefault(string_id, set()).add(uid)
         blocked: set[str] = set()
+        blocked_labels: set[str] = set()
         for issue in issues:
             if issue["status"] == "open":
-                blocked.update(issue.get("string_ids") or [])
-                if issue.get("string_id"):
-                    blocked.add(issue["string_id"])
+                labels = [*(issue.get("string_ids") or []), issue.get("string_id")]
+                for label in labels:
+                    if not isinstance(label, str):
+                        continue
+                    blocked_labels.add(label)
+                    blocked.update(by_string.get(label, ()))
         self.partial_access = True
-        await self.confirm_pages(top, ledger, {}, list(observations), references, done, blocked=blocked)
+        await self.confirm_pages(
+            top, ledger, {}, list(observations), references, done,
+            blocked=blocked, blocked_labels=blocked_labels,
+        )
 
     async def read_ports(self, uid, inverter, rows):
         expected = _occupied_ports(rows)
@@ -818,7 +830,10 @@ class BookletReview:
         await self.confirm_pages(current, ledger, originals, observations, references, done)
         return True
 
-    async def confirm_pages(self, current, ledger, originals, observations, references, done=(), *, blocked=None):
+    async def confirm_pages(
+        self, current, ledger, originals, observations, references, done=(), *,
+        blocked=None, blocked_labels=None,
+    ):
         g = self.gateway
         systems = current["system_inverters"]
         pages = _pack(current)
@@ -897,7 +912,9 @@ class BookletReview:
                 return
         if blocked is not None:
             self.finding = dict(partial_access_review=True, rejected=rejected,
-                                blocked_strings=sorted(blocked), last=self.finding)
+                                blocked_strings=sorted(
+                                    blocked_labels if blocked_labels is not None else blocked
+                                ), last=self.finding)
             return
         if rejected:
             self.finding = dict(rejected=rejected, last=self.finding)
@@ -913,5 +930,10 @@ def _ready_access(entry, blocked):
     row, field = fields[0]
     if field == "target":
         return row[field]["status"] == "confirmed" and all(facts)
-    return (facts[0] not in blocked and series_path_proof(row) is not None
+    string_uid = next(
+        (item.get("string_uid") for item, _field in fields
+         if isinstance(item.get("string_uid"), str)),
+        None,
+    )
+    return (string_uid not in blocked and series_path_proof(row) is not None
             and all(facts[2:6]) and all(r[k]["status"] == "confirmed" for r, k in fields))

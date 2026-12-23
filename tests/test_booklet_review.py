@@ -420,6 +420,74 @@ def test_access_inventory_is_reviewed_while_disputed_strings_remain_blocking():
     gateway.request_delivery.assert_not_awaited()
 
 
+def test_open_issue_blocks_inferred_string_by_uid_not_display_label():
+    async def run(issues):
+        gateway = Mock()
+        reviewer = BookletReview(gateway, Mock(), [], Mock())
+        devices = [dict(uid=name, original_code=name) for name in ("I", "M", "T")]
+        row = dict(source_ref=dict(unit_id="table"), inverter_id="I", mppt="M")
+        top = dict(
+            system_inverters=[dict(inverter_id="I", source_refs=[dict(unit_id="roof")])],
+            strings=[dict(
+                string_uid="s", string_id="N05ZC02", original_code="N04ZC02",
+                label_status="inferred", label_text="N0 4ZC02", route_id="r1",
+                source_ref=dict(unit_id="roof", bbox=[1, 2, 3, 4]),
+                ordered_module_ids=["m1", "m2"],
+            )],
+            modules={"m1": {"source_ref": dict(bbox=[0, 0, 1, 1])},
+                     "m2": {"source_ref": dict(bbox=[1, 0, 2, 1])}},
+            devices={"inventory": devices},
+            source=dict(
+                mppt_inventory=[row], terminal_inventory=[dict(row, terminal="T")],
+                access_tables=[{}],
+            ),
+            relations=dict(
+                series=[dict(
+                    uid="s1", string_uid="s", module_uids=["m1", "m2"],
+                    ordered_module_uids=["m1", "m2"],
+                    reverse_status="supported", membership_reverse_status="supported",
+                    label_binding_status="supported", unresolved_edges=[],
+                    confirmed_segments=[],
+                    membership=dict(status="confirmed", method="computed", evidence_uids=["e1"]),
+                    order=dict(status="confirmed", method="computed", evidence_uids=["e1"]),
+                    edge_observations=[dict(module_uids=["m1", "m2"], evidence_uids=["e1"])],
+                )],
+                string_connections=[dict(
+                    uid="c", string_uid="s",
+                    **{name: dict(status="confirmed", target_uid=target, observed_code=target)
+                       for name, target in (("inverter", "I"), ("mppt", "M"), ("terminal", "T"))},
+                    connection_order=dict(status="confirmed", value=2, evidence_uids=["e1"]),
+                )],
+                mppt_inverters=[dict(uid="m", source_uid="M", target=dict(target_uid="I", status="confirmed"))],
+                terminal_mppts=[dict(uid="t", source_uid="T", target=dict(target_uid="M", status="confirmed"))],
+            ),
+        )
+        gateway.store.read_artifact.return_value = dict(issues=issues)
+        gateway.confirm_booklet = AsyncMock(return_value={})
+        gateway.request_delivery = AsyncMock()
+        captured = []
+        async def batch(uid, records, *args, **kwargs):
+            captured.extend(records)
+            return ["table"], "表中列出端子及所属MPPT"
+        reviewer.review_batch = batch
+        reviewer.refs["index"].append({"unit_id": "index"})
+        await reviewer.review_access(
+            top, {"regions": []}, done={("m", "target")},
+            observations=["目录页无接线"], references=["index"],
+        )
+        return captured, reviewer.finding
+
+    blocked_records, blocked_finding = asyncio.run(run([dict(string_id="N05ZC02", status="open")]))
+    assert blocked_finding["blocked_strings"] == ["N05ZC02"]
+    assert all(
+        all(item.get("string_uid") != "s" for item, _field in fields)
+        for _facts, fields in blocked_records
+    )
+    open_records, open_finding = asyncio.run(run([]))
+    assert open_finding["blocked_strings"] == []
+    assert any(facts[0] == "N04ZC02@r1" for facts, _fields in open_records)
+
+
 def test_issue_review_cites_each_original_and_excludes_unrelated_pages():
     reviewer = BookletReview(Mock(), Mock(), [], Mock())
     for name in ("A", "B", "C"):

@@ -347,25 +347,7 @@ def _label_connection_problem(before, after, allowed):
             if (old_field.get("status") == "confirmed"
                     and new_field.get("target_uid") != old_field.get("target_uid")):
                 return f"confirmed connection changed for {key}"
-    old_orders = _connection_orders(before)
-    new_orders = _connection_orders(after)
-    if set(old_orders) != set(new_orders):
-        return "connection order inventory changed"
-    for key, old in old_orders.items():
-        new = new_orders[key]
-        if old == new:
-            continue
-        if key not in allowed:
-            return "connection order changed"
-        old_status = old.get("status") if isinstance(old, dict) else None
-        new_status = new.get("status") if isinstance(new, dict) else None
-        if _status_rank(new_status) < _status_rank(old_status):
-            return f"connection order regressed for {key}"
-        if (old_status == "confirmed"
-                and (new.get("value") if isinstance(new, dict) else None)
-                != (old.get("value") if isinstance(old, dict) else None)):
-            return f"confirmed connection order changed for {key}"
-    return None
+    return _connection_order_problem(before, after, allowed)
 
 
 def _connection_orders(topology):
@@ -376,6 +358,34 @@ def _connection_orders(topology):
         if isinstance(link, dict) and isinstance(link.get("string_uid"), str):
             result[link["string_uid"]] = deepcopy(link.get("connection_order"))
     return result
+
+
+def _order_state(order):
+    if not isinstance(order, dict):
+        return None, None
+    return order.get("status"), order.get("value")
+
+
+def _connection_order_problem(before, after, allowed):
+    original, revised = _connection_orders(before), _connection_orders(after)
+    if set(original) != set(revised):
+        return "connection order inventory changed"
+    for key, old in original.items():
+        new = revised[key]
+        old_status, old_value = _order_state(old)
+        new_status, new_value = _order_state(new)
+        if (old_status, old_value) == (new_status, new_value):
+            continue
+        if _status_rank(new_status) < _status_rank(old_status):
+            return f"connection order regressed for {key}"
+        if old_status == "confirmed":
+            return f"confirmed connection order changed for {key}"
+        if key in allowed:
+            continue
+        if old_status in (None, "unresolved") and old_value is None and new_status == "confirmed":
+            continue
+        return "connection order changed"
+    return None
 
 
 def _grid_connection_problem(base, candidate, before, after, allowed):
@@ -977,6 +987,9 @@ def admissible(base, candidate, candidate_spec, *, base_topology=None):
             connection_problem = _connections_preserved(baseline_topology, candidate_topology, compensated)
         if connection_problem:
             return False, connection_problem, before, after
+    order_problem = _connection_order_problem(baseline_topology, candidate_topology, allowed)
+    if order_problem:
+        return False, order_problem, before, after
     series_allowed = set(allowed) - access_allowed if has_access else set(allowed)
     membership_allowed = splice_allowed & series_allowed
     series_problem = _series_preserved(
