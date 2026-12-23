@@ -11,9 +11,14 @@ from langchain_core.messages import HumanMessage
 
 from pv_topology.contracts.artifacts import fingerprint
 from pv_topology.contracts.confirmations import (
-    CONNECTION_ORDER_FIELD, RELATION_FIELDS, required_relation_decisions, series_path_proof,
+    required_relation_decisions, series_path_proof,
 )
 from pv_topology.contracts.evidence import EVIDENCE_FOR_STATUS
+from pv_topology.workflow.acceptance import (
+    parent_for as _parent,
+    relation_batches as _batches,
+    relation_pages as _pack,
+)
 
 from . import confirmations, coverage
 from .review_json import parse_review
@@ -27,51 +32,6 @@ def _tiles(bounds):
     for i in range(rows):
         for j in range(cols):
             yield [x+j*w, y+i*h, x+(j+1)*w, y+(i+1)*h]
-
-
-def _pack(topology):
-    """Keep model-visible coordinates in the same display frame as the original PDF."""
-    pages = defaultdict(list)
-    devices = {item["uid"]: item["original_code"] for group in topology["devices"].values() for item in group}
-    sheets = {d["inverter_id"]: d["source_refs"][0]["unit_id"] for d in topology["system_inverters"]}
-    links = {r["string_uid"]: r for r in topology["relations"]["string_connections"]}
-    series = {r["string_uid"]: r for r in topology["relations"]["series"]}
-    parents = {r["source_uid"]: devices.get(r["target"]["target_uid"])
-               for r in topology["relations"]["mppt_inverters"]}
-    for string in topology["strings"]:
-        sid = string["string_uid"]
-        link = links[sid]
-        ref = string["source_ref"]
-        points = []
-        proof = series_path_proof(series[sid])
-        for mid in (() if proof else string["ordered_module_ids"] or string.get("member_ids") or []):
-            x, y, r, b = topology["modules"][mid]["source_ref"]["bbox"]
-            points.append([round((x+r)/2), round((y+b)/2)])
-        fields = [(series[sid], key) for key in RELATION_FIELDS["series"]]
-        connections = RELATION_FIELDS["string_connections"]
-        fields.extend((link, k) for k in connections)
-        if link.get(CONNECTION_ORDER_FIELD) is not None:
-            fields.append((link, CONNECTION_ORDER_FIELD))
-        values = [devices.get(link[k]["target_uid"]) for k in connections]
-        facts = [string["string_id"], [round(v) for v in ref["bbox"]], *values,
-                 (link.get(CONNECTION_ORDER_FIELD) or {}).get("value"), len(series[sid]["module_uids"]) if proof else points]
-        if not values[1] and link["mppt"].get("candidates"):
-            facts.append(sorted([[parents.get(k), devices[k]] for k in link["mppt"]["candidates"]],
-                                key=lambda pair: (pair[0] or "", pair[1])))
-        pages[ref["unit_id"]].append((facts, fields))
-    source = topology.get("source") or {}
-    tracks = {(i["inverter_id"], i["mppt"]): i["source_ref"]["unit_id"]
-              for i in source.get("mppt_inventory", [])}
-    for row in topology["relations"]["mppt_inverters"]:
-        parent = parents[row["source_uid"]]
-        code = devices[row["source_uid"]]
-        pages[tracks.get((parent, code), sheets.get(parent))].append(([code, parent], [(row, "target")]))
-    for row in topology["relations"].get("terminal_mppts", []):
-        target = row["target"]["target_uid"]
-        inverter, mppt = parents.get(target), devices.get(target)
-        page = tracks.get((inverter, mppt), sheets.get(inverter))
-        pages[page].append(([devices[row["source_uid"]], mppt, inverter], [(row, "target")]))
-    return pages
 
 
 def _reading(facts):
@@ -951,27 +911,3 @@ def _ready_access(entry, blocked):
     return (facts[0] not in blocked and series_path_proof(row) is not None
             and all(facts[2:6]) and all(r[k]["status"] == "confirmed" for r, k in fields))
 
-
-def _parent(entry):
-    facts, fields = entry
-    if fields[0][1] == "target":
-        return facts[-1]
-    return facts[2] if len(facts) > 2 else None
-
-
-def _batches(pages, done=(), *, by_inverter=False):
-    for uid, records in pages.items():
-        if done:
-            records = [(facts, [(row, field) for row, field in fields if (row["uid"], field) not in done])
-                       for facts, fields in records]
-            records = [entry for entry in records if entry[1]]
-        groups = defaultdict(list)
-        for entry in records:
-            facts, fields = entry
-            inventory = fields[0][1] == "target"
-            parent = _parent(entry) if by_inverter else None
-            groups[inventory, len(facts), parent].append(entry)
-        for (inventory, _, _), group in sorted(groups.items(), key=lambda item: not item[0][0]):
-            limit = 16 if inventory else 8
-            for start in range(0, len(group), limit):
-                yield uid, group[start:start+limit]

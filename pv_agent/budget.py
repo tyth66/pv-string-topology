@@ -21,7 +21,9 @@ from .settings import AgentSettings
 
 CALL_LEDGER = ContextVar("task_call_ledger", default=None)
 STATION_SHARED_BUDGET = ContextVar("station_shared_budget", default=False)
+STATION_BUDGET: ContextVar[dict[str, Any] | None] = ContextVar("station_budget_state", default=None)
 BUDGET_FILE = "task_budget.json"
+STATION_BUDGET_FILE = "station_budget.json"
 WORKSPACE_REVISION_FILE = "workspace_revision.json"
 SOFT_TARGET_SECONDS = 30 * 60.0
 _T = TypeVar("_T")
@@ -39,13 +41,55 @@ def _utc_iso(timestamp: float | None) -> str | None:
 
 
 @contextmanager
-def station_shared_budget():
+def station_shared_budget(root: str | Path | None = None):
     """Use station-wide hard call limits for TaskBudget instances created in this context."""
+    state = _station_budget_state(root)
     token = STATION_SHARED_BUDGET.set(True)
+    state_token = STATION_BUDGET.set(state)
     try:
         yield
     finally:
+        STATION_BUDGET.reset(state_token)
         STATION_SHARED_BUDGET.reset(token)
+
+
+def _station_budget_state(root: str | Path | None) -> dict[str, Any]:
+    base = Path(root).resolve() if root is not None else None
+    state: dict[str, Any] = {"root": base, "recovery_round": 0, "limits": None}
+    if base is None:
+        return state
+    path = base / STATION_BUDGET_FILE
+    if not path.is_file():
+        return state
+    data = read_json(path)
+    if not isinstance(data, Mapping):
+        raise ValueError("station_budget.json must be an object")
+    round_no = data.get("recovery_round")
+    if isinstance(round_no, bool) or not isinstance(round_no, int) or round_no < 0:
+        raise ValueError("station_budget.json recovery_round must be a nonnegative integer")
+    limits = data.get("limits")
+    clean_limits = None
+    if limits is not None:
+        if not isinstance(limits, Mapping):
+            raise ValueError("station_budget.json limits must be an object")
+        clean_limits = {}
+        for key in ("model_calls", "tool_calls"):
+            value = limits.get(key)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"station_budget.json limits.{key} must be a nonnegative integer")
+            clean_limits[key] = value
+    state.update(recovery_round=round_no, limits=clean_limits)
+    return state
+
+
+def _save_station_budget_state(state: Mapping[str, Any]) -> None:
+    base = state.get("root")
+    if base is None:
+        return
+    write_json_atomic(Path(base) / STATION_BUDGET_FILE, {
+        "recovery_round": int(state["recovery_round"]),
+        "limits": dict(state["limits"]),
+    })
 
 
 class TaskBudgetExceeded(RuntimeError):
@@ -242,7 +286,7 @@ class TaskBudget:
         self._clock = clock or time
         self._lock = threading.RLock()
         self._shared_hard_limits = (
-            STATION_SHARED_BUDGET.get() if shared_hard_limits is None else bool(shared_hard_limits)
+            bool(STATION_SHARED_BUDGET.get()) if shared_hard_limits is None else bool(shared_hard_limits)
         )
         self._fresh = not self.path.is_file()
         self._state = self._load_or_create(booklet)
@@ -396,6 +440,11 @@ class TaskBudget:
     def _apply_recovery_budget(self) -> None:
         """Grant one bounded budget window when a new recovery round starts."""
         round_no = int(getattr(self.settings, "recovery_round", 0) or 0)
+        if round_no <= 0:
+            return
+        if self._shared_hard_limits:
+            self._apply_shared_recovery_budget(round_no)
+            return
         previous = int(self._state.get("recovery_round", 0))
         if round_no <= previous:
             return
@@ -408,6 +457,40 @@ class TaskBudget:
                 base = max(1, int(self._state["initial_limits"][key]))
                 used = int(self._state["used"][key])
                 self._state["limits"][key] = max(int(self._state["limits"][key]), used + base)
+            self._save_locked()
+
+    def _apply_shared_recovery_budget(self, round_no: int) -> None:
+        state: dict[str, Any] = STATION_BUDGET.get() or {
+            "root": None, "recovery_round": 0, "limits": None,
+        }
+        shared_round = int(state.get("recovery_round") or 0)
+        raw_limits = state.get("limits")
+        shared_limits: dict[str, int] | None = (
+            {key: int(raw_limits[key]) for key in ("model_calls", "tool_calls")}
+            if isinstance(raw_limits, Mapping) else None
+        )
+        if round_no < shared_round:
+            return
+        if round_no > shared_round or shared_limits is None:
+            with self._lock:
+                used = self._state["used"]
+                base = self._state["initial_limits"]
+                shared_limits = {
+                    key: int(used[key]) + max(1, int(base[key]))
+                    for key in ("model_calls", "tool_calls")
+                }
+            state["recovery_round"] = round_no
+            state["limits"] = dict(shared_limits)
+            _save_station_budget_state(state)
+        with self._lock:
+            self._state["recovery_round"] = max(int(self._state.get("recovery_round", 0)), round_no)
+            started_at = self.settings.job_started_at
+            self._state["started_at"] = float(started_at) if started_at is not None else self._now()
+            self._state["last_progress_at"] = self._state["started_at"]
+            for key in ("model_calls", "tool_calls"):
+                self._state["limits"][key] = max(
+                    int(self._state["limits"][key]), int(shared_limits[key])
+                )
             self._save_locked()
 
     def configure_booklet(self, booklet: Mapping[str, Any] | None) -> None:
@@ -540,11 +623,11 @@ class TaskBudget:
         initial = self._state["initial_limits"]
         old_limits = self._state["limits"]
         new_model = min(
-            self.settings.max_model_calls,
+            max(self.settings.max_model_calls, old_limits["model_calls"]),
             old_limits["model_calls"] + max(4, math.ceil(initial["model_calls"] * 0.25)),
         )
         new_tool = min(
-            self.settings.max_tool_calls,
+            max(self.settings.max_tool_calls, old_limits["tool_calls"]),
             old_limits["tool_calls"] + max(12, math.ceil(initial["tool_calls"] * 0.25)),
         )
         if new_model == old_limits["model_calls"] and new_tool == old_limits["tool_calls"]:

@@ -236,7 +236,10 @@ def _job_view(job: Mapping[str, Any]) -> dict[str, Any]:
     snapshot = published or index or {}
     phase = job["status"] if job["status"] in {"recovering", "validating", "correcting"} else progress.get("phase")
     execution = "running" if job["status"] in {"recovering", "validating", "correcting"} else job["status"]
-    coverage = snapshot.get("coverage", {})
+    live_raw = progress.get("coverage")
+    snapshot_raw = snapshot.get("coverage")
+    live_coverage: Mapping[str, Any] = live_raw if isinstance(live_raw, Mapping) else {}
+    snapshot_coverage: Mapping[str, Any] = snapshot_raw if isinstance(snapshot_raw, Mapping) else {}
     booklet_progress = progress.get("booklets") if isinstance(progress.get("booklets"), Mapping) else {}
     completed_booklets = sum(
         value.get("status") == "completed"
@@ -261,9 +264,13 @@ def _job_view(job: Mapping[str, Any]) -> dict[str, Any]:
         "preview_version": index["version"] if index else None,
         "preview_booklet_id": index.get("booklet_id") if index else None,
         "progress": {
-            "total_units": coverage.get("total_units", progress.get("total_units", 0)),
-            "classified_units": coverage.get("classified_units", progress.get("classified_units", 0)),
-            "open_issues": snapshot.get("open_issues", progress.get("open_issues", 0)),
+            "total_units": live_coverage.get(
+                "total", snapshot_coverage.get("total_units", progress.get("total_units", 0)),
+            ),
+            "classified_units": live_coverage.get(
+                "classified", snapshot_coverage.get("classified_units", progress.get("classified_units", 0)),
+            ),
+            "open_issues": progress.get("open_issues", snapshot.get("open_issues", 0)),
             "detail": progress.get("error") if execution == "failed" else progress.get("detail"),
             "total_booklets": len(booklet_progress),
             "completed_booklets": completed_booklets,

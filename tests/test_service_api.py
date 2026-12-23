@@ -78,10 +78,13 @@ def test_job_view_exposes_station_booklet_progress():
 def test_job_view_exposes_acceptance_recovery_and_problem_summary():
     acceptance = {
         "required_fields": 964,
-        "confirmed_fields": 934,
+        "reviewed_fields": 934,
+        "confirmed_fields": 928,
+        "inferred_fields": 0,
+        "unresolved_fields": 6,
         "missing_fields": 30,
+        "review_complete": False,
         "affected_strings": 5,
-        "recoverable": True,
         "missing": [{
             "unit_id": "P10", "label": "N01ZC08", "bbox": [480, 520, 560, 550],
             "fields": ["membership", "order"], "targets": ["series-1"],
@@ -110,6 +113,40 @@ def test_job_view_exposes_acceptance_recovery_and_problem_summary():
     assert view["recovery"] == recovery
     assert view["problems"] == [{"type": "model_timeout", "retryable": True, "detail": "x" * 500}]
     assert view["progress"]["open_issues"] == 0
+
+
+def test_job_view_prefers_live_work_progress_over_preview_snapshot():
+    view = _job_view({
+        "id": "running-job",
+        "project": "site",
+        "status": "running",
+        "expected": None,
+        "created_at": "2026-12-20T00:00:00+00:00",
+        "updated_at": "2026-12-20T00:01:00+00:00",
+        "progress": {
+            "coverage": {"total": 81, "classified": 80},
+            "open_issues": 3,
+            "preview": {
+                "available": True,
+                "first_available_at": "2026-12-20T00:00:30+00:00",
+                "first_version": "preview-1",
+                "version": "preview-2",
+                "index": {
+                    "schema_version": "2.0",
+                    "version": "preview-2",
+                    "preview": True,
+                    "coverage": {"total_units": 81, "classified_units": 81},
+                    "open_issues": 25,
+                },
+            },
+        },
+    })
+
+    assert view["progress"]["total_units"] == 81
+    assert view["progress"]["classified_units"] == 80
+    assert view["progress"]["open_issues"] == 3
+    assert view["preview_version"] == "preview-2"
+    assert view["preview_available"] is True
 
 
 class FakeStorage:

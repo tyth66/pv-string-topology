@@ -1386,3 +1386,102 @@ def test_task_budget_recovery_round_grants_one_bounded_window(tmp_path):
     assert second["limits"] == {
         key: used_second[key] + base[key] for key in ("model_calls", "tool_calls")
     }
+
+
+def test_recovery_progress_does_not_shrink_available_budget(tmp_path):
+    clock = {"now": 1000.0}
+    settings = _settings(
+        task_timeout_seconds=1000.0,
+        job_started_at=1000.0,
+        max_model_calls=3,
+        max_tool_calls=3,
+        recovery_round=0,
+    )
+    root = tmp_path / "task"
+    root.mkdir()
+    budget = TaskBudget(root, settings, _booklet(1, 0, {}), clock=lambda: clock["now"])
+    for _ in range(3):
+        budget.begin_model_call("lead")
+    for _ in range(3):
+        budget.reserve_tool_call("lead")
+    assert budget.snapshot()["limits"] == {"model_calls": 3, "tool_calls": 3}
+
+    clock["now"] = 1100.0
+    recovered_settings = settings.model_copy(
+        update={"recovery_round": 1, "job_started_at": clock["now"]}
+    )
+    recovered = TaskBudget(
+        root, recovered_settings, _booklet(1, 0, {}), clock=lambda: clock["now"]
+    )
+    assert recovered.snapshot()["limits"] == {"model_calls": 6, "tool_calls": 6}
+    for revision in (1, 2, 3):
+        _write_revision(root, revision)
+        recovered.after_tool_call("lead", "view_unit", None)
+    assert recovered.snapshot()["progress_events"] == 3
+    assert recovered.snapshot()["limits"] == {"model_calls": 6, "tool_calls": 6}
+    recovered.begin_model_call("lead")
+    assert recovered.snapshot()["used"]["model_calls"] == 4
+
+
+def test_station_recovery_grants_one_shared_budget_across_booklets(tmp_path):
+    from types import SimpleNamespace
+
+    from pv_agent.budget import CALL_LEDGER, station_shared_budget
+    from pv_service.database import Repository
+
+    repository = Repository(SimpleNamespace(database_url="sqlite://"))
+    repository.create("user", "project", "station-recover", {}, None)
+    repository.claim("station-recover", "attempt-1")
+    station_root = tmp_path / "station"
+    station_root.mkdir()
+    roots = [station_root / "booklets" / f"booklet-{index}" for index in range(3)]
+    for root in roots:
+        root.mkdir(parents=True)
+    settings = _settings(
+        max_model_calls=3,
+        max_tool_calls=3,
+        task_timeout_seconds=1000.0,
+        job_started_at=1000.0,
+        model_retries=0,
+        recovery_round=0,
+    )
+    token = CALL_LEDGER.set(
+        lambda previous, **kwargs: repository.call_budget(
+            "station-recover", "attempt-1", previous, **kwargs
+        )
+    )
+    try:
+        with station_shared_budget(station_root):
+            budgets = [
+                TaskBudget(root, settings, _booklet(1, 0, {}), clock=lambda: 1000.0)
+                for root in roots
+            ]
+            for _ in range(3):
+                budgets[0].begin_model_call("lead")
+            for _ in range(3):
+                budgets[0].reserve_tool_call("lead")
+        recovered_settings = settings.model_copy(
+            update={"recovery_round": 1, "job_started_at": 1100.0}
+        )
+        with station_shared_budget(station_root):
+            first = TaskBudget(
+                roots[0], recovered_settings, _booklet(1, 0, {}), clock=lambda: 1100.0
+            )
+            assert first.snapshot()["limits"] == {"model_calls": 6, "tool_calls": 6}
+            first.begin_model_call("lead")
+        with station_shared_budget(station_root):
+            second = TaskBudget(
+                roots[1], recovered_settings, _booklet(1, 0, {}), clock=lambda: 1100.0
+            )
+            assert second.snapshot()["limits"] == {"model_calls": 6, "tool_calls": 6}
+            second.begin_model_call("lead")
+        with station_shared_budget(station_root):
+            third = TaskBudget(
+                roots[2], recovered_settings, _booklet(1, 0, {}), clock=lambda: 1100.0
+            )
+            assert third.snapshot()["limits"] == {"model_calls": 6, "tool_calls": 6}
+            third.begin_model_call("lead")
+            with pytest.raises(TaskBudgetExceeded):
+                third.begin_model_call("lead")
+    finally:
+        CALL_LEDGER.reset(token)

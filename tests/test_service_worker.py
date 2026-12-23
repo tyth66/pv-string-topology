@@ -461,6 +461,17 @@ def test_recoverable_incomplete_retries_in_workspace_with_fresh_round_budget(tmp
     seen = []
     delivery = SimpleNamespace(version="version-recovered", status="completed", decision="done")
     acceptance_calls = []
+    report = {
+        "required_fields": 2,
+        "reviewed_fields": 1,
+        "confirmed_fields": 1,
+        "inferred_fields": 0,
+        "unresolved_fields": 0,
+        "missing_fields": 1,
+        "review_complete": False,
+        "affected_strings": 1,
+        "open_issues": 0,
+    }
 
     async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
         seen.append({
@@ -478,13 +489,7 @@ def test_recoverable_incomplete_retries_in_workspace_with_fresh_round_budget(tmp
 
     def acceptance(root):
         acceptance_calls.append(root)
-        return {
-            "required_fields": 2,
-            "confirmed_fields": 1,
-            "missing_fields": 1,
-            "affected_strings": 1,
-            "recoverable": True,
-        }
+        return report
 
     monkeypatch.setattr(worker, "_acceptance_report", acceptance)
     result = worker.execute_job(
@@ -497,7 +502,7 @@ def test_recoverable_incomplete_retries_in_workspace_with_fresh_round_budget(tmp
     assert [item["round"] for item in seen] == [0, 1]
     assert [item["started"] for item in seen] == [1000.0, 1010.0]
     assert [item["root"] for item in seen] == [root, root]
-    assert len(acceptance_calls) == 1
+    assert len(acceptance_calls) == 2
     recovering = [
         data for _attempt, status, data in repository.progress_calls
         if status == "recovering" and "recovery" in data
@@ -507,6 +512,10 @@ def test_recoverable_incomplete_retries_in_workspace_with_fresh_round_budget(tmp
     assert recovering[0]["acceptance"]["missing_fields"] == 1
     assert storage.publish_calls == [(job_id, delivery)]
     assert repository.job["status"] == "completed"
+    final = repository.finish_calls[-1][2]
+    assert final["acceptance"] == report
+    assert final["recovery"]["state"] == "recovered"
+    assert final["recovery"]["attempts"] == 1
 
 
 def test_recovery_stops_after_bounded_attempts_and_reports_exhaustion(tmp_path, monkeypatch):
@@ -595,6 +604,110 @@ def test_retryable_model_failure_delays_and_recovers_without_acceptance(tmp_path
     assert result == {"job_id": job_id, "status": "completed", "version": "version-recovered"}
     assert seen == [(0, 1000.0), (1, 1010.0)]
     assert sleeps == [7.0]
+
+
+@pytest.mark.parametrize("problem", [
+    {"type": "model_authentication_failed", "retryable": False, "reason": "non_retryable", "status_code": 401},
+    {"type": "model_access_denied", "retryable": False, "reason": "non_retryable", "status_code": 403},
+])
+def test_non_retryable_model_failure_does_not_trigger_recovery(problem):
+    assert not worker._recoverable_incomplete(
+        [problem], {"missing_fields": 30, "open_issues": 0},
+    )
+
+
+def test_rate_limit_and_gateway_failures_remain_recoverable():
+    assert worker._recoverable_incomplete(
+        [{"type": "model_rate_limited", "retryable": True, "status_code": 429}], None,
+    )
+    assert worker._recoverable_incomplete(
+        [{"type": "model_service_unavailable", "retryable": True, "status_code": 502}], None,
+    )
+
+
+def test_authentication_failure_ends_without_consuming_recovery(tmp_path, monkeypatch):
+    job_id = "job-auth-failure"
+    settings = _service_settings(
+        tmp_path,
+        recovery_max_attempts=1,
+        recovery_delay_seconds=0,
+        task_timeout_seconds=120.0,
+    )
+    job = make_job(job_id)
+    job["created_at"] = 1000.0
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(worker.time, "time", lambda: clock["now"])
+    redis_client = FakeRedis()
+    repository = FakeRepository(job)
+    storage = FakeStorage(redis_client, repository)
+    calls = []
+
+    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+        calls.append(agent_settings.recovery_round)
+        return SimpleNamespace(
+            problems=[{
+                "type": "model_authentication_failed", "retryable": False,
+                "reason": "non_retryable", "status_code": 401,
+            }],
+            delivery=None,
+        )
+
+    report = {
+        "required_fields": 2, "reviewed_fields": 1, "confirmed_fields": 1,
+        "inferred_fields": 0, "unresolved_fields": 0, "missing_fields": 1,
+        "review_complete": False,
+    }
+    monkeypatch.setattr(worker, "_acceptance_report", lambda _root: report)
+    result = worker.execute_job(
+        job_id,
+        dependencies=make_dependencies(settings, redis_client, repository, storage, runtime),
+    )
+
+    assert result["status"] == "incomplete"
+    assert calls == [0]
+    assert repository.finish_calls[-1][2]["acceptance"] == report
+    assert "recovery" not in repository.finish_calls[-1][2]
+
+
+def test_progress_exposes_live_acceptance_and_final_success_summary(tmp_path, monkeypatch):
+    job_id = "job-live-acceptance"
+    settings = _service_settings(tmp_path, task_timeout_seconds=120.0)
+    job = make_job(job_id)
+    job["created_at"] = 1000.0
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(worker.time, "time", lambda: clock["now"])
+    redis_client = FakeRedis()
+    repository = FakeRepository(job)
+    storage = FakeStorage(redis_client, repository)
+    report = {
+        "required_fields": 5, "reviewed_fields": 4, "confirmed_fields": 2,
+        "inferred_fields": 1, "unresolved_fields": 1, "missing_fields": 1,
+        "review_complete": False, "affected_strings": 1, "open_issues": 2,
+    }
+    delivery = SimpleNamespace(version="version-live", status="completed", decision="done")
+    task_id = "a" * 32
+    monkeypatch.setattr(worker, "ACCEPTANCE_REFRESH_SECONDS", 0.0)
+    monkeypatch.setattr(worker, "_acceptance_report", lambda _root: report)
+
+    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+        progress("running", {
+            "workspace_revision": 1, "preview_task_id": task_id,
+            "coverage": {"total": 5, "classified": 5}, "open_issues": 2,
+        })
+        return SimpleNamespace(problems=[], delivery=delivery)
+
+    result = worker.execute_job(
+        job_id,
+        dependencies=make_dependencies(settings, redis_client, repository, storage, runtime),
+    )
+
+    assert result == {"job_id": job_id, "status": "completed", "version": "version-live"}
+    live = [
+        data for _attempt, status, data in repository.progress_calls
+        if status == "running" and "acceptance" in data
+    ]
+    assert live and live[0]["acceptance"] == report
+    assert repository.finish_calls[-1][2]["acceptance"] == report
 
 
 @pytest.mark.parametrize("outcome", ["incomplete", "timeout", "completed"])

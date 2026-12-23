@@ -48,6 +48,7 @@ _MAIN_SOURCE = re.compile(r"main\.[A-Za-z0-9][A-Za-z0-9._-]*")
 _REFERENCE_SOURCE = re.compile(r"ref([1-9][0-9]*)\.[A-Za-z0-9][A-Za-z0-9._-]*")
 _COMPACT_PROGRESS_KEYS = ("coverage", "open_issues", "topology_summary")
 _STATION_PROGRESS_KEYS = ("booklets", "station_phase", "booklet_id")
+ACCEPTANCE_REFRESH_SECONDS = 5.0
 _URL_CREDENTIALS = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s@]+@")
 _NAMED_SECRET = re.compile(r"(?i)((?:password|passwd|secret|token|api[_-]?key)\s*[=:]\s*)[^\s,;]+")
 _TASK_ID = re.compile(r"[0-9a-f]{32}")
@@ -451,7 +452,25 @@ def _acceptance_report(root: Path) -> dict[str, Any] | None:
         return None
 
 
+_PERMANENT_RECOVERY_PROBLEMS = frozenset({
+    "source_changed", "missing_task", "invalid_task", "invalid_input",
+})
+
+
+def _recovery_blocked(problems: list[Any]) -> bool:
+    for problem in problems:
+        if not isinstance(problem, Mapping):
+            continue
+        if problem.get("retryable") is False:
+            return True
+        if problem.get("type") in _PERMANENT_RECOVERY_PROBLEMS:
+            return True
+    return False
+
+
 def _recoverable_incomplete(problems: list[Any], acceptance: Mapping[str, Any] | None) -> bool:
+    if _recovery_blocked(problems):
+        return False
     if isinstance(acceptance, Mapping):
         if int(acceptance.get("missing_fields") or 0) > 0:
             return True
@@ -526,6 +545,7 @@ class _ProgressPublisher:
             if progress and key in progress
         }
         self.last_status: str | None = None
+        self._last_acceptance_at = float("-inf")
         self._last_saved_status: str | None = None
         self._last_saved_data: dict[str, Any] | None = None
         self._last_saved_at = time.monotonic()
@@ -560,6 +580,7 @@ class _ProgressPublisher:
         preview: Mapping[str, Any] | None = None,
         compact: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
+        self._maybe_refresh_acceptance(payload)
         if "booklets" in payload:
             self._station = {
                 "booklets": deepcopy(payload["booklets"]),
@@ -584,6 +605,17 @@ class _ProgressPublisher:
         self.last_status = status
         _cache_progress(self.redis_client, self.job_id, self.attempt, status, data)
         return data
+
+    def _maybe_refresh_acceptance(self, payload: Mapping[str, Any]) -> None:
+        if "workspace_revision" not in payload:
+            return
+        now = time.monotonic()
+        if now - self._last_acceptance_at < ACCEPTANCE_REFRESH_SECONDS:
+            return
+        self._last_acceptance_at = now
+        report = _acceptance_report(self.root)
+        if report is not None:
+            self._context["acceptance"] = report
 
     def _remember_compact(self, payload: Mapping[str, Any]) -> None:
         if not isinstance(self._preview, Mapping) or self._preview.get("available") is not True:
@@ -1289,6 +1321,11 @@ def _run_claimed(
                 progress.update(version=version, cleanup_pending=True,
                                 preview={"available": False, **{k: preview_state[k] for k in
                                          ("first_available_at", "first_version") if k in preview_state}})
+                final_acceptance = _acceptance_report(root)
+                if final_acceptance is not None:
+                    progress["acceptance"] = final_acceptance
+                if recovery_state is not None:
+                    progress["recovery"] = {**recovery_state, "state": "recovered"}
                 accepted = repository.finish(
                     job_id,
                     attempt,
@@ -1304,11 +1341,14 @@ def _run_claimed(
                 recovery_used += 1
                 started_at = time.time()
                 deadline = started_at + timeout_seconds
+                reason = _recovery_reason(problems, acceptance)
+                reasons = list(recovery_state.get("reasons", ())) if isinstance(recovery_state, Mapping) else []
                 recovery_state = {
                     "attempts": recovery_used,
                     "max_attempts": recovery_max,
                     "state": "retrying",
-                    "reason": _recovery_reason(problems, acceptance),
+                    "reason": reason,
+                    "reasons": [*reasons, reason],
                     "started_at": datetime.fromtimestamp(started_at, tz=timezone.utc).isoformat(),
                     "previous_attempt": attempt,
                 }

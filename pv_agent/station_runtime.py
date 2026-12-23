@@ -604,7 +604,7 @@ async def run_station(
     model: Any | None = None,
 ) -> Review:
     """Run every booklet, then compile one station snapshot from accepted booklet snapshots."""
-    with station_shared_budget():
+    with station_shared_budget(root):
         try:
             return await _run_station(
                 root,
