@@ -433,8 +433,7 @@ def _merge_entity_rows(rows):
             if isinstance(basis, str) and basis and basis not in bases:
                 bases.append(basis)
         result["access_diagram"] = {
-            "status": "present" if any(item.get("status") == "present" for item in diagrams)
-            else diagrams[0].get("status"),
+            "status": max((item["status"] for item in diagrams), key=("absent", "pending", "present").index),
             "basis": "；".join(bases),
             "evidence_uids": sorted({evidence for item in diagrams for evidence in item.get("evidence_uids", [])}),
         }

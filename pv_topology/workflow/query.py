@@ -25,6 +25,25 @@ def _device_uids(targets):
     return {key for target in targets for key in [target["target_uid"], *target["candidates"]] if key}
 
 
+def _selected_inverter_codes(selected, topology):
+    codes: set[str] = set()
+    if "relations" in topology:
+        for row in selected["devices"].get("inverters", []):
+            codes.update(code for code in (row.get("original_code"), row.get("code")) if code)
+    for row in selected["strings"]:
+        if row.get("group_id"):
+            codes.add(row["group_id"])
+    for row in selected["connection_observations"]:
+        if row.get("inverter_id"):
+            codes.add(row["inverter_id"])
+    if "relations" in topology:
+        for link in selected["relations"]["string_connections"]:
+            code = (link.get("inverter") or {}).get("observed_code")
+            if code:
+                codes.add(code)
+    return codes
+
+
 def filter_topology(topology, string_id):
     strings = [item for item in topology["strings"] if item["string_id"] == string_id]
     if not strings:
@@ -70,6 +89,19 @@ def filter_topology(topology, string_id):
         selected["relations"] = subset
         selected["devices"] = {name: [row for row in rows if row["uid"] in device_ids]
                                for name, rows in topology["devices"].items()}
+    if "system_inverters" in topology:
+        codes = _selected_inverter_codes(selected, topology)
+        selected["system_inverters"] = [
+            row for row in topology["system_inverters"] if row.get("inverter_id") in codes
+        ]
+    if "cad_grids" in topology:
+        string_uids = {row.get("string_uid") for row in strings if row.get("string_uid")}
+        group_ids = {row.get("group_id") for row in strings if row.get("group_id")}
+        selected["cad_grids"] = [
+            grid for grid in topology["cad_grids"]
+            if string_uids.intersection(grid.get("bound_strings") or [])
+            or grid.get("group") in group_ids
+        ]
     selected["unresolved"] = [item for item in topology["unresolved"]
                               if item.get("target_uid") in related
                               or issue_matches(item, string_id, module_ids, route_ids)]
@@ -191,12 +223,50 @@ def manifest_summary(manifest):
 STRINGS_PAGE_BUDGET = 16_000
 
 
+def _target_uids(value):
+    if not isinstance(value, dict):
+        return set()
+    return {uid for uid in [value.get("target_uid"), *(value.get("candidates") or [])] if uid}
+
+
+def _parent_relation_uids(link, relations):
+    terminal_relations = [
+        row for row in relations.get("terminal_mppts", [])
+        if row.get("source_uid") in _target_uids(link.get("terminal"))
+    ]
+    mppt_uids = _target_uids(link.get("mppt"))
+    for row in terminal_relations:
+        mppt_uids.update(_target_uids(row.get("target")))
+    mppt_relations = [
+        row for row in relations.get("mppt_inverters", [])
+        if row.get("source_uid") in mppt_uids
+    ]
+    return (
+        sorted({row["uid"] for row in terminal_relations if row.get("uid")}),
+        sorted({row["uid"] for row in mppt_relations if row.get("uid")}),
+    )
+
+
+def _connection_order_fields(link):
+    order = link.get("connection_order")
+    if isinstance(order, dict):
+        fields = {}
+        if order.get("value") is not None:
+            fields["connection_order"] = order["value"]
+        if order.get("status"):
+            fields["connection_order_status"] = order["status"]
+        return fields
+    return {"connection_order": order} if order is not None else {}
+
+
 def string_records(topology):
     """One compact row per string: identity, span, wiring head, polarity and member edge count."""
     series = {}
+    links = {}
     if "relations" in topology:
         series = {r["string_uid"]: r for r in topology["relations"]["series"]}
         connections = connection_fields(topology["relations"], topology["devices"])
+        links = {row["string_uid"]: row for row in topology["relations"].get("string_connections", [])}
     else:
         connections = {}
         for connection in topology["connection_observations"]:
@@ -208,12 +278,29 @@ def string_records(topology):
         uid = string.get("string_uid")
         path = series.get(uid)
         connection = connections.get(uid if path else string["string_id"], {})
+        link = links.get(uid) if path else None
         evidence = dict(string.get("evidence_status", {}))
         if path:
             if path.get("unresolved_edges"):
                 evidence.update(order="unresolved", edges="unresolved")
             for level in ("inverter", "mppt", "terminal"):
                 evidence["inverter_id" if level == "inverter" else level] = connection[level + "_status"]
+        confirmation = {}
+        if path and path.get("uid"):
+            confirmation["series_uid"] = path["uid"]
+        if link:
+            if link.get("uid"):
+                confirmation["connection_uid"] = link["uid"]
+            terminal_uids, mppt_uids = _parent_relation_uids(link, topology["relations"])
+            if len(terminal_uids) == 1:
+                confirmation["terminal_mppt_uid"] = terminal_uids[0]
+            elif terminal_uids:
+                confirmation["terminal_mppt_uids"] = terminal_uids
+            if len(mppt_uids) == 1:
+                confirmation["mppt_inverter_uid"] = mppt_uids[0]
+            elif mppt_uids:
+                confirmation["mppt_inverter_uids"] = mppt_uids
+            confirmation.update(_connection_order_fields(link))
         records.append({
             "string_id": string["string_id"],
             "region_id": string.get("region_id"),
@@ -238,6 +325,7 @@ def string_records(topology):
             "mppt_status": connection.get("mppt_status"),
             "terminal_status": connection.get("terminal_status"),
             "open_issues": open_issues.get(string["string_id"], 0),
+            **confirmation,
         })
     return records
 
@@ -412,6 +500,23 @@ def paged_string_detail(detail, role, string_id, page, source_scope):
     return page_reply(pages[selected_page - 1], selected_page, len(pages))
 
 
+def _module_page_fits(detail, role, string_id, source_scope):
+    modules = detail_modules(detail, role)
+    largest = max(modules, key=json_size, default=None)
+    probe = detail_page(
+        detail, role, string_id, [largest] if largest else [], 9999, 9999, len(modules), source_scope)
+    return json_size(probe) <= STRING_DETAIL_BUDGET
+
+
+def _compact_evidence_refs(record):
+    if isinstance(record, dict):
+        return {key: _compact_evidence_refs(value) for key, value in record.items()
+                if key != "evidence_uids"}
+    if isinstance(record, list):
+        return [_compact_evidence_refs(value) for value in record]
+    return record
+
+
 def string_detail(artifact, role, string_id, page):
     selected = filter_topology(artifact, string_id) if role == "topology" \
         else filter_manifest(artifact, string_id)
@@ -419,32 +524,31 @@ def string_detail(artifact, role, string_id, page):
         if page is None:
             return selected
         return paged_string_detail(selected, role, string_id, page, source_scope=False)
+    source_scope = selected.get("source_scope") == "string_refs"
     if "source" in selected and selected.get("source_scope") != "string_refs":
         selected = {**selected, "source": compact_string_source(selected), "source_scope": "string_refs"}
+        source_scope = True
     if page is None and json_size(selected) <= STRING_DETAIL_BUDGET:
         return selected
+    if _module_page_fits(selected, role, string_id, source_scope):
+        return paged_string_detail(selected, role, string_id, page, source_scope=source_scope)
     if role == "topology" and "relations" in selected and json_size(selected) > STRING_DETAIL_BUDGET:
         selected["unresolved"] = [
             {key: item[key] for key in ("issue_id", "type", "status", "reason", "source_ref") if key in item}
             if item.get("issue_id") else item for item in selected["unresolved"]
         ]
         selected["unresolved_scope"] = "issue_refs"
-        largest = max(selected["modules"].items(), key=json_size, default=None)
-        probe = detail_page(selected, role, string_id, [largest] if largest else [], 9999, 9999,
-                            len(selected["modules"]), True)
-        if json_size(probe) > STRING_DETAIL_BUDGET:
+        if not _module_page_fits(selected, role, string_id, source_scope):
             # The station UID resolves the full evidence behind this relation projection.
             selected["detail_scope"] = "station_relations"
             for key in ("labels", "original_paths", "connection_observations"):
                 selected.pop(key, None)
-            selected["source"].pop("mppt_inventory", None)
-
-            def compact(record):
-                return {key: value for key, value in record.items() if key != "evidence_uids"}
-
-            selected["devices"] = {name: [compact(row) for row in rows]
+            if isinstance(selected.get("source"), dict):
+                selected["source"].pop("mppt_inventory", None)
+            selected["devices"] = {name: [_compact_evidence_refs(row) for row in rows]
                                    for name, rows in selected["devices"].items()}
             for name in ("terminal_mppts", "mppt_inverters"):
-                selected["relations"][name] = [{**row, "target": compact(row["target"])}
+                selected["relations"][name] = [{**row, "target": _compact_evidence_refs(row["target"])}
                                                for row in selected["relations"][name]]
-    return paged_string_detail(selected, role, string_id, page, source_scope=True)
+            source_scope = True
+    return paged_string_detail(selected, role, string_id, page, source_scope=source_scope)

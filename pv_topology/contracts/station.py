@@ -4,9 +4,11 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
+from .access_order import survey_access
 from .devices import build_devices, entity, number
 from .drawing import Drawing, assessment, uid
 from .integrity import validate_references
+from .issues import MODULE_COUNT_FIELD, MODULE_COUNT_MISMATCH
 from .snapshot import StationSnapshot, delivery_quality, series_edges, topology_summary
 from .station_job import booklet_inputs
 
@@ -132,8 +134,9 @@ def _reviews(data, strings, station, drawing, issue, preview):
                     review[key] = sorted(set(previous[key] + row.get(key, [])))
             reviews[sid, field] = review
         elif "count" in kind or kind == "declared_total_mismatch":
-            field = row.get("field", "module_count")
-            issue(field + "_mismatch", target, field, reason, refs)
+            field = row.get("field", MODULE_COUNT_FIELD)
+            issue(MODULE_COUNT_MISMATCH if field == MODULE_COUNT_FIELD else field + "_mismatch",
+                  target, field, reason, refs)
         else:
             issue(kind, target, "order" if "order" in kind else kind, reason, refs)
 
@@ -381,6 +384,7 @@ def compile_station(job_id, data, inputs, *, preview) -> StationSnapshot:
     modules, strings = _entities(work, drawing)
     reviews, contract_reviews, unassigned, reviewed_refs = _reviews(data, strings, station, drawing, issue, preview)
     devices, relations = build_devices(work, data["manifest"], strings, drawing, issue, reviews)
+    survey_access(data["scope"], drawing, devices["inverters"])
     _number_strings(strings, relations["string_connections"], data["issues"]["issues"], issue)
     series, claims = _series(work, modules, strings, drawing, issue, reviews, unassigned, preview)
     frames = {m["geometry"]["coordinate_frame_uid"] for m in modules.values()}

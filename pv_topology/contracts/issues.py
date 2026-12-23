@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+MODULE_COUNT_FIELD = "module_count"
+MODULE_COUNT_MISMATCH = MODULE_COUNT_FIELD + "_mismatch"
+MODULE_COUNT_CONFLICTS = frozenset({
+    MODULE_COUNT_MISMATCH, "access_table_count_conflict", "count_mismatch", "pdf_plan_count",
+})
+
+
 NON_DEFERRABLE_ISSUE_TYPES = frozenset({
     "unit_failed", "unclassified", "stale_correction", "empty_scope", "missing_result",
     "source_changed", "no_calibration", "invalid_continuation", "membership_inconsistency",
