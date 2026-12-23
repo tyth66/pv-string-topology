@@ -430,7 +430,8 @@ class Gateway:
                     model=self.settings.vlm_model,
                 )
             except (OSError, TypeError, ValueError, KeyError) as exc:
-                self.record("lead", "confirm_booklet", error=type(exc).__name__)
+                self.record("lead", "confirm_booklet", error=type(exc).__name__,
+                            detail=str(exc)[:500] if isinstance(exc, ValueError) else None)
                 return {"error": str(exc)[:1500]}
             await self._commit_workspace(status="running", detail={
                 "confirmation_id": batch["confirmation_id"],

@@ -1,7 +1,7 @@
 from pathlib import Path
 from typing import Any
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing_extensions import Self
 
@@ -40,6 +40,28 @@ class AgentSettings(BaseSettings):
     langfuse_secret_key: SecretStr | None = None
     langfuse_host: str | None = None
     otel_enabled: bool = True
+
+    @field_validator("revision_finding")
+    @classmethod
+    def _validate_revision_finding(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        if not value:
+            raise ValueError("revision_finding must not be empty")
+        source_version = value.get("source_version")
+        if not isinstance(source_version, str) or not source_version.strip():
+            raise ValueError("revision_finding requires source_version")
+        reason = value.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("revision_finding requires reason")
+        units = value.get("unit_uids")
+        if (
+            not isinstance(units, list)
+            or not units
+            or not all(isinstance(unit, str) and unit.strip() for unit in units)
+        ):
+            raise ValueError("revision_finding requires reviewed unit_uids")
+        return value
 
     @model_validator(mode="after")
     def _resolve_legacy_model_retries(self) -> Self:

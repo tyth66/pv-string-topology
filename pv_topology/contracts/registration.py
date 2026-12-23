@@ -5,14 +5,17 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping
 from copy import deepcopy
+from typing import Literal, get_args
 
 from .drawing import uid
 from .evidence import EVIDENCE_CLASSES, EVIDENCE_FOR_STATUS, RESOLUTION_STATUSES, validate_status_evidence
 
 
 REGISTRATION_STATUSES = RESOLUTION_STATUSES
-JUDGMENTS = frozenset({"matched", "not_matched", "uncertain"})
-BASIS_FIELDS = ("title", "number", "geometry")
+RegistrationJudgment = Literal["matched", "not_matched", "uncertain"]
+RegistrationBasis = Literal["title", "number", "geometry"]
+JUDGMENTS = frozenset(get_args(RegistrationJudgment))
+BASIS_FIELDS = get_args(RegistrationBasis)
 REGISTRATION_FIELDS = frozenset({
     "uid", "left", "right", "judgment", "status", "evidence_class", "basis", "evidence_uids", "reason",
 })

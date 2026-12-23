@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from pv_topology.contracts.confirmations import confirmation_digest as _digest
 from pv_topology.contracts.evidence import EVIDENCE_CLASSES, EVIDENCE_FOR_STATUS, RESOLUTION_STATUSES
+from pv_topology.contracts.registration import BASIS_FIELDS, JUDGMENTS
 from pv_topology.workflow.evidence import _nonoverlay_view_matches
 from pv_topology.workspace.io import read_json, write_json_atomic
 
@@ -16,7 +17,6 @@ from pv_topology.workspace.io import read_json, write_json_atomic
 SCHEMA_VERSION = 1
 RECORD_NAME = "station_confirmations.json"
 STATUSES = RESOLUTION_STATUSES
-BASIS_FIELDS = frozenset({"title", "number", "geometry"})
 REQUIRED_DOCUMENT_FIELDS = frozenset({"schema_version", "batches", "digest"})
 OPTIONAL_DOCUMENT_FIELDS = frozenset({"topology_digest"})
 
@@ -54,7 +54,7 @@ def _validate_decision(decision, expected_ids):
     registration_id = _text(decision["registration_id"], "registration_id")
     if registration_id not in expected_ids:
         raise ValueError(f"unknown station registration: {registration_id}")
-    if decision["judgment"] not in {"matched", "not_matched", "uncertain"}:
+    if decision["judgment"] not in JUDGMENTS:
         raise ValueError("station registration judgment is invalid")
     status = decision["status"]
     evidence_class = decision["evidence_class"]

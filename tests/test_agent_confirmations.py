@@ -214,7 +214,8 @@ def test_delivery_rejects_conflicting_model_status_and_allows_recheck(tmp_path):
                      evidence_class="unresolved", reason="原图存疑")
                 for uid, field in confirmations.required_relation_decisions(topology)
             ]
-            assert len(decisions) == 14
+            assert len(decisions) == 16
+            assert sum(row["field"] == "connection_order" for row in decisions) == 2
             batch = dict(unit_ids=sorted(gateway.units), region_ids=[], source_refs=refs,
                          observation="复查接线和接入表", decisions=decisions)
             await gateway.confirm_booklet(**batch)

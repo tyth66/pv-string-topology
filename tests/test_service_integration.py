@@ -331,6 +331,8 @@ def _confirmation_tool_call(messages: list[Any], index: int) -> AIMessage:
     for row in relations.get("string_connections") or []:
         for field in ("inverter", "mppt", "terminal"):
             add_decision(row, field)
+        if "connection_order" in row:
+            add_decision(row, "connection_order")
     for name in ("terminal_mppts", "mppt_inverters"):
         for row in relations.get(name) or []:
             add_decision(row, "target")

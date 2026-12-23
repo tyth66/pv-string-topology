@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 
-RESOLUTION_STATUSES = frozenset({"confirmed", "inferred", "unresolved"})
-EVIDENCE_CLASSES = frozenset({"direct", "inferred", "unresolved"})
-EVIDENCE_FOR_STATUS = {
+from typing import Literal, get_args
+
+ResolutionStatus = Literal["confirmed", "inferred", "unresolved"]
+EvidenceClass = Literal["direct", "inferred", "unresolved"]
+RESOLUTION_STATUSES = frozenset(get_args(ResolutionStatus))
+EVIDENCE_CLASSES = frozenset(get_args(EvidenceClass))
+EVIDENCE_FOR_STATUS: dict[ResolutionStatus, EvidenceClass] = {
     "confirmed": "direct",
     "inferred": "inferred",
     "unresolved": "unresolved",

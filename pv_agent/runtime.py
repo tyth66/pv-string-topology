@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 from pv_topology.contracts.boundary import DELIVERY_BOUNDARY_ERRORS, boundary_adapter
+from pv_topology.contracts.confirmations import RelationField
+from pv_topology.contracts.evidence import EvidenceClass, ResolutionStatus
 
 import asyncio
 from collections.abc import Mapping
@@ -34,14 +36,16 @@ from langchain_core.tools import StructuredTool
 from langgraph.errors import GraphRecursionError
 from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from typing_extensions import NotRequired
 
 from pv_topology import tools
+from pv_topology.contracts.drawing import uid as drawing_unit_uid
 from pv_topology.tools.candidate_versions import freeze_candidate_selection
 
-from . import confirmations, delivery as delivery_module
+from . import confirmations, delivery as delivery_module, review_context
 from .budget import TaskBudget, TaskBudgetExceeded, format_budget_note
+from .booklet_review import BookletReview
 from .delivery import DeliveryReceipt, Review
 from .gateway import Gateway, WRITE_TOOLS, client_for
 from .history import _HistoryImageFilesystemMiddleware, _compact_image_message
@@ -144,9 +148,11 @@ class RequestDeliveryInput(_StrictModel):
 
 class ConfirmationDecisionInput(_StrictModel):
     target_object: str = Field(min_length=1, description="被确认的拓扑对象或关系")
-    field: str = Field(min_length=1, description="被确认的字段，例如 membership 或 order")
-    status: Literal["confirmed", "inferred", "unresolved"]
-    evidence_class: Literal["direct", "inferred", "unresolved"]
+    value: str | StrictInt | list[str] | None = Field(default=None, description="设备 UID、接入序号、组件 UID 列表或未决 null")
+    source_refs: list[dict[str, Any]] = Field(default_factory=list, min_length=1, description="本项实际引用的批次原图视图")
+    field: RelationField
+    status: ResolutionStatus
+    evidence_class: EvidenceClass
     reason: str = Field(min_length=1, description="基于原图观察的简短原因")
 
 
@@ -896,9 +902,116 @@ def load_skill_files(
     return files, warnings
 
 
-def _request_delivery_tool(gateway: Gateway) -> StructuredTool:
+_REVISION_ACCEPTANCE_WRITES = frozenset({
+    "extract",
+    "commit_candidate",
+    "select_candidate",
+    "confirm_booklet",
+})
+
+
+def _action_unit_ids(args: Any) -> set[str]:
+    if not isinstance(args, Mapping):
+        return set()
+    values: list[Any] = []
+    for key in ("unit_id", "unit_ids"):
+        value = args.get(key)
+        if isinstance(value, str):
+            values.append(value)
+        elif isinstance(value, list):
+            values.extend(value)
+    return {value for value in values if isinstance(value, str) and value}
+
+
+def _revision_workspace_unit_mapping(
+    finding: Mapping[str, Any], workspace_units: set[str]
+) -> tuple[set[str], list[str]]:
+    raw_units = finding.get("unit_uids")
+    if (
+        not isinstance(raw_units, list)
+        or not raw_units
+        or any(not isinstance(unit, str) or not unit.strip() for unit in raw_units)
+    ):
+        return set(), ["<invalid>"]
+    evidence_units = set(raw_units)
+    by_evidence_uid: dict[str, list[str]] = {}
+    for unit_id in sorted(workspace_units):
+        by_evidence_uid.setdefault(drawing_unit_uid("unit", unit_id), []).append(unit_id)
+    mapped: set[str] = set()
+    unmapped: list[str] = []
+    for evidence_uid in sorted(evidence_units):
+        matches = by_evidence_uid.get(evidence_uid, [])
+        if len(matches) == 1:
+            mapped.add(matches[0])
+        else:
+            unmapped.append(evidence_uid)
+    return mapped, unmapped
+
+
+def _revision_difference_reviewed(
+    root: Path,
+    finding: Mapping[str, Any],
+    workspace_units: set[str],
+) -> bool:
+    targets, unmapped = _revision_workspace_unit_mapping(finding, workspace_units)
+    if not targets or unmapped:
+        return False
+    path = Path(root) / "actions.jsonl"
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    events: list[dict[str, Any]] = []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            return False
+        if not isinstance(event, dict):
+            return False
+        if event.get("tool") == "run_start":
+            events.clear()
+        events.append(event)
+    viewed = False
+    for event in events:
+        if event.get("role") == "runtime" or event.get("error"):
+            continue
+        tool = event.get("tool")
+        args = event.get("args")
+        if (
+            tool == "view_unit"
+            and not (isinstance(args, Mapping) and args.get("overlay") is True)
+            and _action_unit_ids(args) & targets
+        ):
+            viewed = True
+            continue
+        if viewed and tool in _REVISION_ACCEPTANCE_WRITES:
+            return True
+    return False
+
+
+def _request_delivery_tool(
+    gateway: Gateway, *, revision_finding: Mapping[str, Any] | None = None,
+    batch_review: BookletReview | None = None,
+) -> StructuredTool:
     async def request_delivery(decision: str):
-        result = await gateway.request_delivery(decision)
+        if revision_finding is not None and not _revision_difference_reviewed(
+            gateway.root, revision_finding, gateway.units
+        ):
+            return json.dumps({
+                "count": 1,
+                "problems": [{
+                    "type": "revision_review_required",
+                    "detail": (
+                        "修订任务必须先查看修订线索指向的原图单元，并重新提取或确认差异后才能申请交付。"
+                    ),
+                }],
+            }, ensure_ascii=False)
+        result = await batch_review.finish_pending() if batch_review is not None else None
+        if result is None:
+            result = await gateway.request_delivery(decision)
         if any(isinstance(item, dict) and item.get("invalidations") for item in result.get("problems", [])):
             return await gateway.reanalysis_reply(result, gateway.units)
         return json.dumps(result, ensure_ascii=False)
@@ -927,7 +1040,7 @@ def _confirm_booklet_tool(gateway: Gateway) -> StructuredTool:
             region_ids=region_ids,
             source_refs=source_refs,
             observation=observation,
-            decisions=[item.model_dump(mode="json") for item in decisions],
+            decisions=[item.model_dump(mode="json", exclude_unset=True) for item in decisions],
         )
         return json.dumps(result, ensure_ascii=False)
 
@@ -935,7 +1048,7 @@ def _confirm_booklet_tool(gateway: Gateway) -> StructuredTool:
         coroutine=confirm_booklet,
         name="confirm_booklet",
         description=(
-            "记录模型对明确单元范围的原图确认。每个 unit_id 必须出现在 source_refs 中，"
+            "记录模型对明确单元范围的原图确认。存在 connection_order 时也必须确认其值。每个 unit_id 必须出现在 source_refs 中，"
             "source_refs 必须来自已查看的非叠加原图。每个 decision 必须区分直接证据、推断和未决关系。"
             "判断与当前拓扑的已解析或未决状态冲突时，先复查原图并修订提取结果或判断。"
         ),
@@ -1543,6 +1656,7 @@ def build_booklet_agent(
     skill_files: dict[str, dict[str, Any]] | None = None,
     budget: TaskBudget | None = None,
     audit: AgentAudit | None = None,
+    batch_review: BookletReview | None = None,
 ) -> Any:
     """Build the real Deep Agents lead graph with an explicit model injection point."""
     root = Path(root).resolve()
@@ -1557,7 +1671,7 @@ def build_booklet_agent(
     tools.extend([
         _run_python_tool(gateway),
         _confirm_booklet_tool(gateway),
-        _request_delivery_tool(gateway),
+        _request_delivery_tool(gateway, revision_finding=settings.revision_finding, batch_review=batch_review),
         _independent_review_tool(
             gateway,
             settings,
@@ -1718,12 +1832,28 @@ def _start_prompt(source: str, references: dict[str, str], expected: int | None)
     )
 
 
-def _revision_prompt(finding: Mapping[str, Any]) -> str:
+def _revision_prompt(
+    finding: Mapping[str, Any], *, workspace_units: set[str] | None = None
+) -> str:
     clue = json.dumps(dict(finding), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    mapping = ""
+    if workspace_units is not None:
+        targets, unmapped = _revision_workspace_unit_mapping(finding, workspace_units)
+        if not targets or unmapped:
+            mapping = (
+                "修订线索的 unit_uids 无法唯一映射到当前任务原图单位；"
+                "映射不清时不得申请交付。"
+            )
+        else:
+            mapping = (
+                "修订线索的 evidence unit_uids 对应当前任务原图单位："
+                + json.dumps(sorted(targets), ensure_ascii=False)
+                + "。必须先查看映射后的原图单位，再重新提取、复核并申请交付。"
+            )
     return (
         "本任务为引用来源图纸创建的修订版。先按修订线索回到本次提供的原图重新核验，"
         "再按统一验收流程重新提取、复核并申请交付；旧版结论不能替代本次原图证据。"
-        f"修订线索：{clue}。"
+        f"{mapping}修订线索：{clue}。"
     )
 
 
@@ -1855,6 +1985,7 @@ async def run_booklet(
 
     audit = AgentAudit(root)
     started = monotonic()
+    revision_gate = settings.revision_finding is not None
     audit.record(
         "runtime",
         "run_start",
@@ -1926,6 +2057,22 @@ async def run_booklet(
                             expected,
                             settings,
                         )
+                        if revision_gate and accepted is not None:
+                            audit.record(
+                                "runtime",
+                                "revision_accepted_rejected",
+                                version=accepted.version,
+                            )
+                            accepted = None
+                            accepted_issues = [
+                                *accepted_issues,
+                                {
+                                    "type": "revision_review_required",
+                                    "detail": (
+                                        "修订任务不能沿用既有验收；请先对照当前原图定位差异并重新验收。"
+                                    ),
+                                },
+                            ]
                         if accepted is not None and getattr(gateway, "require_model_confirmation", False):
                             try:
                                 confirmations.validate_complete(
@@ -1941,6 +2088,12 @@ async def run_booklet(
 
                         automatic_result = None
                         scope = bound_booklet.get("investigation")
+                        reviewable = scope and not scope["pending"] and expected is None and isinstance(gateway, Gateway)
+                        resume_review = (
+                            reviewable and accepted is None and not accepted_issues
+                            and not revision_gate
+                            and gateway.receipt.exists() and confirmations.record_path(gateway.store, bound_task).is_file()
+                        )
                         if (scope and scope["automatic"] + len(scope["pending"]) == scope["total"]
                                 and (not scope["pending"] or scope["extractable"])
                                 and not accepted_issues
@@ -1950,11 +2103,11 @@ async def run_booklet(
                                 progress("running", {"phase": "automatic_extraction"})
                                 automatic_result = await gateway.extract_automatically()
                                 budget.ensure_open()
-                                accepted = gateway.delivery
+                                accepted = None if revision_gate else gateway.delivery
                                 audit.record("runtime", "automatic_extraction", delivered=accepted is not None,
                                              pending=len(scope["pending"]),
                                              status="error" if "error" in automatic_result else automatic_result["status"])
-                            if accepted is not None:
+                            if accepted is not None and not revision_gate:
                                 return await finish_accepted(accepted)
 
                         skill_files, skill_warnings = load_skill_files(settings)
@@ -1965,11 +2118,40 @@ async def run_booklet(
                             if isinstance(callback, _ModelAuditCallback)
                         )
                         active_model = model or build_model(settings)
+                        batch_review = None
+                        if (
+                            not revision_gate
+                            and reviewable
+                            and (resume_review or automatic_result and automatic_result.get("strings"))
+                        ):
+                            batch_review = BookletReview(gateway, active_model, callbacks, budget)
+                            try:
+                                if resume_review:
+                                    await batch_review.resume()
+                                elif automatic_result is not None:
+                                    await batch_review.review(reverse_complete=(
+                                        automatic_result["membership_supported"]
+                                        == automatic_result["label_bindings_supported"] == automatic_result["strings"]
+                                    ))
+                            except Exception as exc:
+                                if not is_retryable_model_error(exc):
+                                    raise
+                                audit.record("runtime", "batch_review_interrupted", error=type(exc).__name__)
+                            if gateway.delivery is not None:
+                                return await finish_accepted(gateway.delivery)
+                            if batch_review.latest is not None and automatic_result is not None:
+                                if "error" in batch_review.latest:
+                                    automatic_result = batch_review.latest
+                                else:
+                                    automatic_result.update(
+                                        status=batch_review.latest["status"],
+                                        review=review_context.review_summary(batch_review.latest["review"]))
                         agent = build_booklet_agent(
                             root,
                             gateway,
                             settings,
                             checkpointer,
+                            batch_review=batch_review,
                             model=active_model,
                             callbacks=callbacks,
                             skill_files=skill_files,
@@ -1985,7 +2167,8 @@ async def run_booklet(
                         state_issues = _recovery_issues(snapshot, root, bound_task)
                         recovery_issues = [*state_issues, *accepted_issues]
                         if (
-                            accepted is not None
+                            not revision_gate
+                            and accepted is not None
                             and pending
                             and not accepted_issues
                             and all(
@@ -2012,7 +2195,7 @@ async def run_booklet(
                         else:
                             progress("running", {"phase": "plan"})
 
-                        if accepted is not None and not recovery_issues and not pending:
+                        if not revision_gate and accepted is not None and not recovery_issues and not pending:
                             return await finish_accepted(accepted)
 
                         model_failure: dict[str, Any] | None = None
@@ -2033,8 +2216,13 @@ async def run_booklet(
                                 return resumed
 
                         start_prompt = _start_prompt(source, references, expected)
+                        if batch_review and batch_review.finding:
+                            start_prompt += "批量复核尚未完成，检查当前工作稿和以下原图观察。" + json.dumps(
+                                batch_review.finding, ensure_ascii=False)
                         if settings.revision_finding:
-                            start_prompt += _revision_prompt(settings.revision_finding)
+                            start_prompt += _revision_prompt(
+                                settings.revision_finding, workspace_units=gateway.units
+                            )
                         if scope and scope["pending"]:
                             if automatic_result is not None and "error" in automatic_result:
                                 start_prompt += "局部提取失败，完成分类后核对错误并重新提取。" + automatic_result["error"]
@@ -2185,6 +2373,8 @@ async def run_booklet(
                                 }
 
                         budget.ensure_open()
+                        if batch_review is not None and model_failure is None:
+                            await batch_review.finish_pending()
                         delivery = gateway.delivery
                         budget.ensure_open()
                         if delivery is not None:

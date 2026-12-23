@@ -12,9 +12,10 @@ from typing import Any
 from langchain_core.messages import HumanMessage
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, ConfigDict, Field
-from typing import Literal
 
 from pv_topology.contracts import merge_station_snapshots, validate_station_job
+from pv_topology.contracts.evidence import EvidenceClass, ResolutionStatus
+from pv_topology.contracts.registration import RegistrationBasis, RegistrationJudgment
 from pv_topology.contracts.station_job import booklet_inputs, joint_booklet
 from pv_topology.contracts.artifacts import fingerprint
 from pv_topology.workspace.io import link_drawing, read_json, write_json_atomic
@@ -38,10 +39,10 @@ class StationRegistrationDecisionInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     registration_id: str = Field(min_length=1)
-    judgment: Literal["matched", "not_matched", "uncertain"]
-    status: Literal["confirmed", "inferred", "unresolved"]
-    evidence_class: Literal["direct", "inferred", "unresolved"]
-    basis: list[Literal["title", "number", "geometry"]] = Field(min_length=1)
+    judgment: RegistrationJudgment
+    status: ResolutionStatus
+    evidence_class: EvidenceClass
+    basis: list[RegistrationBasis] = Field(min_length=1)
     reason: str = Field(min_length=1)
 
 

@@ -2,20 +2,26 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 from collections import Counter
+from copy import deepcopy
+from typing import Any
 from uuid import uuid4
 
 from pv_topology.contracts.artifacts import fingerprint
 from pv_topology.contracts.confirmations import (
     RelationConfirmationError,
+    bind_relation_decisions,
+    confirmation_digest,
+    prune_stale_relation_decisions,
+    relation_confirmation_binding as relation_confirmation_binding,
+    relation_confirmation_requirements as relation_confirmation_requirements,
+    relation_value as relation_value,
+    required_relation_decisions as required_relation_decisions,
     unique_decisions,
     validate_evidence_class,
-    confirmation_digest,
-    required_relation_decisions as required_relation_decisions,
     validate_relation_coverage as validate_relation_coverage,
-    validate_relation_statuses,
+    validate_relation_decisions as validate_relation_decisions,
+    validate_relation_statuses as validate_relation_statuses,
 )
 from pv_topology.workflow.evidence import _nonoverlay_view_matches
 from pv_topology.workspace.io import read_json, write_json_atomic
@@ -27,7 +33,9 @@ DOCUMENT_FIELDS = frozenset({"schema_version", "batches", "digest"})
 BATCH_FIELDS = frozenset({
     "confirmation_id", "unit_ids", "region_ids", "source_refs", "observation", "decisions", "model",
 })
-DECISION_FIELDS = frozenset({"target_object", "field", "status", "evidence_class", "reason"})
+DECISION_CORE_FIELDS = frozenset({"target_object", "field", "status", "evidence_class", "reason"})
+DECISION_OPTIONAL_FIELDS = frozenset({"value", "source_refs", "binding"})
+DECISION_FIELDS = DECISION_CORE_FIELDS | DECISION_OPTIONAL_FIELDS
 
 
 def record_path(store, task_id):
@@ -68,9 +76,27 @@ def _validate_source_ref(ledger, unit_ids, source_ref):
         )
 
 
-def _validate_decision(decision):
-    if not isinstance(decision, dict) or set(decision) != DECISION_FIELDS:
-        raise ValueError("confirmation decisions must contain target_object, field, status, evidence_class and reason")
+def _view_identity(reference):
+    bbox = reference.get("bbox")
+    bbox = tuple(float(item) for item in bbox) if isinstance(bbox, (list, tuple)) and len(bbox) == 4 else None
+    return (
+        reference.get("source_id") or "main",
+        reference.get("unit_id"),
+        reference.get("page"),
+        reference.get("layout"),
+        reference.get("coordinate_frame"),
+        bbox,
+    )
+
+
+def _validate_decision(decision, *, allow_binding=False):
+    if not isinstance(decision, dict) or not DECISION_CORE_FIELDS <= set(decision) <= DECISION_FIELDS:
+        raise ValueError(
+            "confirmation decisions must contain target_object, field, status, evidence_class and reason, "
+            "with optional value, source_refs and server binding"
+        )
+    if not allow_binding and "binding" in decision:
+        raise ValueError("confirmation binding is derived by the server and cannot be supplied by the model")
     if not _nonempty_text(decision.get("target_object")):
         raise ValueError("confirmation target_object must be non-empty")
     if not _nonempty_text(decision.get("field")):
@@ -78,9 +104,15 @@ def _validate_decision(decision):
     validate_evidence_class(decision)
     if not _nonempty_text(decision.get("reason")):
         raise ValueError("confirmation reason must be non-empty")
+    if "source_refs" in decision:
+        refs = decision["source_refs"]
+        if not isinstance(refs, list) or not refs or any(not isinstance(ref, dict) for ref in refs):
+            raise ValueError("confirmation decision source_refs must be a non-empty list of objects")
+    if "binding" in decision and not isinstance(decision["binding"], dict):
+        raise ValueError("confirmation binding must be an object")
 
 
-def _validate_batch(ledger, batch, *, require_id=True):
+def _validate_batch(ledger, batch, *, require_id=True, allow_binding=False):
     if not isinstance(batch, dict) or set(batch) - {"relations_digest"} != BATCH_FIELDS:
         raise ValueError("confirmation batch has an invalid shape")
     if require_id and not _nonempty_text(batch.get("confirmation_id")):
@@ -101,9 +133,11 @@ def _validate_batch(ledger, batch, *, require_id=True):
     if not isinstance(source_refs, list) or not source_refs:
         raise ValueError("confirmation batch needs original source_refs")
     covered = set()
+    batch_views = set()
     for source_ref in source_refs:
         _validate_source_ref(ledger, set(unit_ids), source_ref)
         covered.add(source_ref["unit_id"])
+        batch_views.add(_view_identity(source_ref))
     if covered != set(unit_ids):
         missing = sorted(set(unit_ids) - covered)
         raise ValueError(f"confirmation batch is missing original evidence for units: {missing}")
@@ -113,7 +147,15 @@ def _validate_batch(ledger, batch, *, require_id=True):
     if not isinstance(decisions, list) or not decisions:
         raise ValueError("confirmation batch needs at least one field decision")
     for decision in decisions:
-        _validate_decision(decision)
+        _validate_decision(decision, allow_binding=allow_binding)
+        if "source_refs" in decision:
+            for source_ref in decision["source_refs"]:
+                _validate_source_ref(ledger, set(unit_ids), source_ref)
+                if _view_identity(source_ref) not in batch_views:
+                    raise ValueError(
+                        f"decision source_refs for {decision['target_object']}.{decision['field']} "
+                        "must be listed in batch source_refs"
+                    )
     if not _nonempty_text(batch.get("model")):
         raise ValueError("confirmation batch needs a model identifier")
 
@@ -128,7 +170,7 @@ def validate_document(document, ledger=None, expected_units=None):
         raise ValueError("confirmation document digest mismatch")
     if ledger is not None:
         for batch in batches:
-            _validate_batch(ledger, batch)
+            _validate_batch(ledger, batch, allow_binding=True)
     if expected_units is not None:
         covered = {unit_id for batch in batches for unit_id in batch.get("unit_ids", [])}
         missing = sorted(set(expected_units) - covered)
@@ -156,6 +198,14 @@ def validate_complete(store, task_id, expected_units):
     return validate_document(document, ledger, expected_units)
 
 
+def _legacy_relations_changed(document, digest):
+    return any(
+        "binding" not in decision and batch.get("relations_digest", digest) != digest
+        for batch in document.get("batches") or []
+        for decision in batch.get("decisions") or []
+    )
+
+
 def delivery_evidence(store, task_id):
     ledger = store.read_artifact(task_id, "units")
     document = load_document(store, task_id)
@@ -163,14 +213,11 @@ def delivery_evidence(store, task_id):
     evidence = {"model_confirmation": summary, "model_confirmation_record": document}
     if store.artifact_path(task_id, "topology").is_file():
         topology = store.read_artifact(task_id, "topology")
-        if _relations_changed(document, fingerprint(topology["relations"])):
+        digest = fingerprint(topology["relations"])
+        if _legacy_relations_changed(document, digest):
             raise RelationConfirmationError("Topology changed after confirmation. Review the selected relations again.")
-        evidence["model_relation_confirmation"] = validate_relation_coverage(document, topology)
+        evidence["model_relation_confirmation"] = validate_relation_coverage(document, topology, ledger=ledger)
     return evidence
-
-
-def _relations_changed(document, digest):
-    return any(batch.get("relations_digest", digest) != digest for batch in document["batches"])
 
 
 def record_batch(store, task_id, *, unit_ids, region_ids, source_refs, observation, decisions, model):
@@ -181,19 +228,19 @@ def record_batch(store, task_id, *, unit_ids, region_ids, source_refs, observati
             "confirmation_id": f"confirmation-{uuid4().hex}",
             "unit_ids": list(unit_ids),
             "region_ids": list(region_ids),
-            "source_refs": list(source_refs),
+            "source_refs": deepcopy(list(source_refs)),
             "observation": observation,
-            "decisions": list(decisions),
+            "decisions": deepcopy(list(decisions)),
             "model": model,
         }
         _validate_batch(ledger, batch)
         if store.artifact_path(task_id, "topology").is_file():
             topology = store.read_artifact(task_id, "topology")
-            validate_relation_statuses(decisions, topology)
-            digest = fingerprint(topology["relations"])
-            if _relations_changed(document, digest):
-                document = empty_document()
-            batch["relations_digest"] = digest
+            batch["decisions"] = bind_relation_decisions(
+                batch["decisions"], topology, ledger=ledger, batch=batch,
+            )
+            batch["relations_digest"] = fingerprint(topology["relations"])
+            document = prune_stale_relation_decisions(document, topology, ledger=ledger)
         updated = {**document, "batches": [*document["batches"], batch]}
         updated["digest"] = confirmation_digest(updated["batches"])
         unique_decisions(updated)
