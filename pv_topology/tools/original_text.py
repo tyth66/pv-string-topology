@@ -151,9 +151,58 @@ def _string_bands(data, semantics=None):
             yield cells
 
 
-def check_access(plan, topology, observed, access_rows, issues):
+def _read_rendered_cells(path, number, boxes):
+    """Re-read display coordinates independently of the embedded image extraction."""
+    import cv2
+    import numpy as np
+    import pymupdf
+    from pv_topology.extract.access.raster_table import _ocr_frames
+
+    with pymupdf.open(path) as doc:
+        page = doc[number - 1]
+        scale = min(6, (40_000_000 / page.rect.get_area()) ** .5)
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csGRAY)
+        gray: np.ndarray = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
+    frames = []
+    for index, (bbox, numeric) in enumerate(boxes):
+        left, top, right, bottom = [round(v * scale) for v in bbox]
+        crop = gray[max(0, top):bottom, max(0, left):right]
+        if crop.size:
+            if numeric and min(crop.shape) > 1:
+                crop = cv2.resize(crop, None, fx=.8, fy=.8, interpolation=cv2.INTER_AREA)
+            frame = cv2.copyMakeBorder(crop, 15, 15, 20, 20, cv2.BORDER_CONSTANT, value=255)
+            frames.append((index, frame))
+    words, error = _ocr_frames(frames, language="eng", psm="7", whitelist="MPV0123456789T")
+    if error:
+        raise ValueError(f"Raster cell verification failed on page {number}: {error}")
+    return [words.get(index) for index in range(len(boxes))]
+
+
+def _raster_cells(plan, rows, cache):
+    groups = defaultdict(set)
+    for row in rows:
+        for field in ("mppt_source_ref", "terminal_source_ref", "count_source_ref"):
+            ref = row.get(field)
+            if ref and ref.get("raster_xref"):
+                groups[ref["source_id"], ref["page"], ref["unit_id"]].add(
+                    (tuple(ref["bbox"]), field == "count_source_ref"))
+    for (source_id, page, unit), locations in groups.items():
+        source = plan.task["sources"][source_id]
+        boxes = sorted(locations)
+        if cache and cache.enabled:
+            deps = dict(source=source["sha256"], page=page, boxes=boxes)
+            words = cache.compute("validation.raster_cells", deps,
+                                  lambda: _read_rendered_cells(source["drawing"], page, boxes), version=1)
+        else:
+            words = _read_rendered_cells(source["drawing"], page, boxes)
+        for (bounds, _), text in zip(boxes, words, strict=True):
+            if text:
+                yield (unit, bounds), text
+
+
+def check_access(plan, topology, observed, access_rows, issues, *, cache=None):
     semantics = resolve_profile(getattr(plan, "config", {}).get("semantic_profile"))
-    cells = {}
+    cells = dict(_raster_cells(plan, access_rows, cache))
     handles = {}
     for uid, data in observed.items():
         for value in data["values"]:

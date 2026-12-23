@@ -6,6 +6,7 @@ from pathlib import Path
 from statistics import median
 
 from pv_topology.extract.discovery import LARGE_RASTER_FRACTION
+from pv_topology.extract.access.pdf_tables import RASTER_ACCESS_FRACTION
 from pv_topology.workflow.units import _pending_cause, _plan_region, _write_ledger, wiring_entries
 from .inspection import _pdf_access_calibration
 from .planning import ExtractionPlan
@@ -93,9 +94,6 @@ def _cad_scope(unit):
 def _pdf_scope(unit, task):
     s = unit["signals"]
     access_titles = set(s.get("access_title_hints") or ())
-    if access_titles and access_titles <= {"光伏发电侧电气连接图", "直流侧系统图"} \
-            and not (s["access_headings"] or s["mppt_tokens"]):
-        return dict(decision="reference", roles=["system"], reason="系统连接图标题")
     if (s["access_headings"] or s.get("access_title_hints") or s["mppt_tokens"]):
         wiring = "wiring" in unit["suggested"]["roles"]
         if not wiring and "access" in unit["suggested"]["roles"]:
@@ -105,8 +103,12 @@ def _pdf_scope(unit, task):
             except (ValueError, OSError):
                 found = None
             if found and found["summary"]["status"] in {"parsed", "parsed_with_gaps"}:
+                kind = "图片" if found["access"].get("raster_table") else ("原生文字" if s["word_count"] else "矢量轮廓")
                 return dict(decision="extract", roles=["access"], access=found["access"],
-                            reason=("原生文字" if s["word_count"] else "矢量轮廓") + f'接入表解析到 {found["summary"]["rows"]} 行')
+                            reason=kind + f'接入表解析到 {found["summary"]["rows"]} 行')
+    if access_titles and access_titles <= {"光伏发电侧电气连接图", "直流侧系统图"} \
+            and not (s["access_headings"] or s["mppt_tokens"]):
+        return dict(decision="reference", roles=["system"], reason="系统连接图标题")
     reference = s.get("reference_title_hints")
     if (reference and not s.get("title_hints") and not access_titles
             and all(title.casefold() in {"设计说明", "design notes"} for title in reference)):
@@ -241,7 +243,8 @@ def trial_plan(task_id, task, units, *, inputs):
     registry: set[Any] = set()
     for unit in units:
         signals = unit["signals"]
-        if unit["kind"] == "page" and (signals.get("access_headings") or signals.get("mppt_tokens")):
+        image_table = signals.get("access_title_hints") and signals.get("raster_fraction", 0) >= RASTER_ACCESS_FRACTION
+        if unit["kind"] == "page" and (signals.get("access_headings") or signals.get("mppt_tokens") or image_table):
             regions.append(_plan_region(unit, {"decision": "extract"}, {"role": "access"}, counters, registry))
         if unit["kind"] == "layout" and (spec := _cad_access(signals)):
             regions.append(_plan_region(unit, {"decision": "extract"}, {"role": "access", "access": spec},

@@ -93,7 +93,8 @@ def _read_page_region(drawing, region, semantics=None):
         table = explicit_access_rows(region)
     else:
         spec = region_spec(region)
-        table = read_page_access(drawing, spec, source_id, region_id, region.get("bounds"), semantics=semantics)
+        table = read_page_access(drawing, spec, source_id, region_id, region.get("bounds"), semantics=semantics,
+                                 unit_id=region.get("unit_id"))
     rows = pdf_access_rows(table, source_id, region_id)
     inverters = [{"group_id": entry.get("group_id") or entry["inverter_id"],
                   "inverter_id": entry["inverter_id"],

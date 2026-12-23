@@ -9,7 +9,7 @@ from pathlib import Path
 from pv_topology.contracts.geometry import as_bbox, bbox_iou
 from pv_topology.extract.calibration import candidates
 from pv_topology.extract.access.pdf_tables import (
-    RASTER_ACCESS_FRACTION, native_access_search, raster_region_fraction,
+    RASTER_ACCESS_FRACTION, native_access_search, raster_page_access, raster_region_fraction,
 )
 from pv_topology.extract.region_extraction import source_ref
 from pv_topology.extract.sources import (
@@ -196,6 +196,17 @@ def _pdf_access_calibration(unit, drawing, unit_id, bounds, offset, limit, fragm
     source_id = unit["source_ref"].get("source_id", "main")
     reference = source_ref({"source_id": source_id, "unit_id": unit_id, "page": number, "bounds": effective})
     found = native_access_search(page, effective, include_mppt_gap_candidates=True)
+    raster = 0.0
+    if not found["rows"]:
+        import pymupdf
+
+        with pymupdf.open(drawing) as document:
+            raster = raster_region_fraction(document[number - 1], effective)
+        if (raster >= RASTER_ACCESS_FRACTION and effective == list(page["display_bbox_pt"])
+                and not unit["signals"].get("mppt_tokens")):
+            table = raster_page_access(drawing, number, source_id, unit_id=unit_id)
+            if table and table["rows"]:
+                found.update(parsed=table, rows=table["rows"], access={"raster_table": True})
     parsed = found["parsed"]
     rows = found["rows"]
     issues = list((parsed or {}).get("unresolved") or [])
@@ -215,12 +226,6 @@ def _pdf_access_calibration(unit, drawing, unit_id, bounds, offset, limit, fragm
     missing_mppt_cells = issue_types.count("missing_mppt_cell")
     groups = _access_group_summaries(parsed, rows, ambiguous_ids) if parsed is not None else []
 
-    raster = 0.0
-    if not rows:
-        import pymupdf
-
-        with pymupdf.open(drawing) as document:
-            raster = raster_region_fraction(document[number - 1], effective)
     if found["access"] is None:
         if raster >= RASTER_ACCESS_FRACTION:
             status = "raster_region"

@@ -54,6 +54,8 @@ def region_spec(region):
     if "page" in spec and spec["page"] != region["page"]:
         raise ValueError("The table must be on the classified page.")
     spec["page"] = region["page"]
+    if spec.get("raster_table") is True:
+        return spec
     if "data_x_bounds_pt" not in spec:
         bounds = region.get("bounds")
         if bounds is None:
@@ -271,7 +273,32 @@ def clip_to_bounds(page, bounds):
             "paths": [path for path in page["paths"] if overlaps(path["bbox_pt"])]}
 
 
-def read_page_access(drawing, spec, source_id=None, region_id=None, bounds=None, *, semantics=None):
+def raster_page_access(drawing, page, source_id, region_id=None, unit_id=None):
+    from .raster_table import raster_access
+
+    table = raster_access(drawing, page)
+    if not table:
+        return None
+    scope = {k: v for k, v in dict(source_id=source_id, region_id=region_id, unit_id=unit_id).items()
+             if v is not None}
+
+    def attach_scope(item):
+        if isinstance(item, dict):
+            if "bbox" in item and item.get("page") == page:
+                item.update(scope)
+            else:
+                for value in item.values():
+                    attach_scope(value)
+        elif isinstance(item, list):
+            for entry in item:
+                attach_scope(entry)
+
+    attach_scope(table)
+    table.update(scope)
+    return table
+
+
+def read_page_access(drawing, spec, source_id=None, region_id=None, bounds=None, *, semantics=None, unit_id=None):
     import pymupdf
 
     from pv_topology.extract.sources import _load_pdf_page_readonly
@@ -282,6 +309,13 @@ def read_page_access(drawing, spec, source_id=None, region_id=None, bounds=None,
         if not 1 <= number <= len(document):
             raise ValueError(f"Access-table page must be in 1..{len(document)}: {number}")
         target = document[number - 1]
+        if spec.get("raster_table") is True:
+            if bounds is not None and not pymupdf.Rect(bounds).contains(target.rect):
+                raise ValueError("Raster access tables require the whole original page")
+            table = raster_page_access(drawing, number, source_id, region_id, unit_id)
+            if not table:
+                raise ValueError(f"No readable raster access table on page {number}")
+            return table
         page = access_page(_load_pdf_page_readonly(drawing, number, detailed=True))
         region = list(bounds) if bounds is not None else page["display_bbox_pt"]
         raster = raster_region_fraction(target, region)

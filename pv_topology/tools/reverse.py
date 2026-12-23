@@ -534,7 +534,7 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
     seen: set[Any] = set()
     members = _module_boxes(plan, topology, issues)
     observed = _original_observations(plan, cache)
-    access = check_access(plan, topology, observed, access_rows, issues)
+    access = check_access(plan, topology, observed, access_rows, issues, cache=cache)
     if grids := verified_grids(observed, access_rows, issues):
         access["cad_grids"] = grids
     bands = {uid: data["bands"] for uid, data in observed.items() if data.get("bands")}

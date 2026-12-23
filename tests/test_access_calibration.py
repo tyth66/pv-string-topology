@@ -79,6 +79,61 @@ def _raster_pdf(path):
         document.save(path)
 
 
+def test_raster_table_roundtrip_keeps_page_and_booklet_on_every_cell(tmp_path, monkeypatch):
+    from pv_topology.extract.access import raster_table
+    from pv_topology.extract.access.region import read_region_access
+
+    def read_fixture(path, page):
+        ref = dict(page=page, coordinate_frame="pdf_display_pt", bbox=[4, 8, 12, 16])
+        row = dict(string_id="S1", group_id="I1", mppt="MPPT1", terminal="PV01", count=12,
+                   source_ref=ref.copy(), terminal_source_ref=ref.copy())
+        return dict(rows=[row], inverters=[dict(inverter_id="I1", source_refs=[ref.copy()])],
+                    terminal_inventory=[dict(usage_source_ref=ref.copy())])
+
+    monkeypatch.setattr(raster_table, "raster_access", read_fixture)
+    path = tmp_path / "table.pdf"
+    _raster_pdf(path)
+    store = tools.TaskStore(tmp_path / "workspace")
+    task = tools.discover(store, path)["task_id"]
+    report = tools.calibrate_region(store, task, "P1", mode="pdf_access")
+    assert report["summary"]["rows"] == 1
+    assert report["access"] == {"raster_table": True}
+    scope = dict(source_id="other", region_id="R2", unit_id="other-P1")
+    region = dict(scope, page=1, bounds=report["source_ref"]["bbox"], access=report["access"])
+    result = read_region_access(path, region)
+    for ref in [result["rows"][0]["terminal_source_ref"], result["inverters"][0]["source_ref"],
+                result["terminal_inventory"][0]["usage_source_ref"]]:
+        assert scope.items() <= ref.items()
+    with pytest.raises(ValueError, match="whole original page"):
+        read_region_access(path, dict(region, bounds=[20, 20, 80, 80]))
+
+
+def test_first_measurement_and_reverse_check_use_original_raster_cells(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from pv_topology.extract.access import raster_table
+    from pv_topology.tools.original_text import _raster_cells
+    from pv_topology.tools.survey import trial_plan
+
+    path = tmp_path / "image.pdf"
+    _raster_pdf(path)
+    task = dict(drawing=str(path), sources={"main": dict(drawing=str(path))})
+    unit = dict(kind="page", unit_id="P1", source_ref=dict(source_id="main", page=1),
+                signals=dict(access_title_hints=["直流侧系统图"], raster_fraction=.8, bounds=[0, 0, 200, 200]),
+                suggested=dict(roles=["access"]))
+    plan = trial_plan("t", task, [unit], inputs={})
+    assert [r["role"] for r in plan.regions] == ["access"]
+    bbox = (20, 30, 50, 45)
+    ref = dict(unit_id="P1", source_id="main", page=1, bbox=bbox, raster_xref=3)
+    rows = [dict(terminal="PV02", terminal_source_ref=ref)]
+
+    def observe(frames, **kwargs):
+        assert len(frames) == 1 and frames[0][1].min() == 255
+        return {0: "PV04"}, None
+
+    monkeypatch.setattr(raster_table, "_ocr_frames", observe)
+    assert dict(_raster_cells(SimpleNamespace(task=task), rows, None)) == {("P1", bbox): "PV04"}
+
+
 def _cad_dxf(path):
     import ezdxf
 
