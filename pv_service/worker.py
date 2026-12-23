@@ -442,10 +442,12 @@ def _recovery_state(progress: Mapping[str, Any]) -> tuple[int, float | None, dic
     return attempts, _epoch_seconds(recovery.get("started_at")), dict(recovery)
 
 
-def _acceptance_report(root: Path) -> dict[str, Any] | None:
+def _acceptance_report(root: Path, booklet_ids: tuple[str, ...] = ()) -> dict[str, Any] | None:
     try:
         from pv_agent.acceptance import acceptance_for_root
 
+        if booklet_ids:
+            return acceptance_for_root(root, booklet_ids=booklet_ids)
         return acceptance_for_root(root)
     except (OSError, ValueError, KeyError, TypeError) as error:
         logger.warning("Could not compute acceptance for %s: %s", root, type(error).__name__)
@@ -546,6 +548,7 @@ class _ProgressPublisher:
         }
         self.last_status: str | None = None
         self._last_acceptance_at = float("-inf")
+        self.booklet_ids: tuple[str, ...] = ()
         self._last_saved_status: str | None = None
         self._last_saved_data: dict[str, Any] | None = None
         self._last_saved_at = time.monotonic()
@@ -613,7 +616,8 @@ class _ProgressPublisher:
         if now - self._last_acceptance_at < ACCEPTANCE_REFRESH_SECONDS:
             return
         self._last_acceptance_at = now
-        report = _acceptance_report(self.root)
+        report = (_acceptance_report(self.root, self.booklet_ids)
+                  if self.booklet_ids else _acceptance_report(self.root))
         if report is not None:
             self._context["acceptance"] = report
 
@@ -1226,6 +1230,11 @@ def _run_claimed(
         source, references = _booklet_sources(inputs, station_job=station_job, expected_job_id=job_id)
     else:
         source, references = None, {}
+    booklet_ids = (
+        tuple(item["booklet_id"] for item in station_job["booklets"])
+        if station_job is not None and len(station_job["booklets"]) > 1 else ()
+    )
+    publisher.booklet_ids = booklet_ids
     if expired():
         return _finish_incomplete(publisher, [timeout()], save=True)
     publisher.mark("running", {}, save=False)
@@ -1321,7 +1330,9 @@ def _run_claimed(
                 progress.update(version=version, cleanup_pending=True,
                                 preview={"available": False, **{k: preview_state[k] for k in
                                          ("first_available_at", "first_version") if k in preview_state}})
-                final_acceptance = _acceptance_report(root)
+                final_acceptance = (
+                    _acceptance_report(root, booklet_ids) if booklet_ids else _acceptance_report(root)
+                )
                 if final_acceptance is not None:
                     progress["acceptance"] = final_acceptance
                 if recovery_state is not None:
@@ -1336,7 +1347,7 @@ def _run_claimed(
                 if not accepted:
                     return _job_summary(repository, job_id)
                 return {"job_id": job_id, "status": status, "version": version}
-            acceptance = _acceptance_report(root)
+            acceptance = _acceptance_report(root, booklet_ids) if booklet_ids else _acceptance_report(root)
             if recovery_used < recovery_max and _recoverable_incomplete(problems, acceptance):
                 recovery_used += 1
                 started_at = time.time()

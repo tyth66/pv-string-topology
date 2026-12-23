@@ -635,6 +635,7 @@ def _label(manifest, route, change):
     if label is None:
         label = {"route_id": route["route_id"], "region_id": change["region_id"]}
         manifest["labels"].append(label)
+    printed_before = label.get("original_string_id") or original.split("@", 1)[0]
     string_id = change["string_id"]
     group = change.get("group_id") or string_id.rsplit("-", 1)[0]
     reference = {key: value for key, value in route["source_ref"].items()
@@ -664,6 +665,8 @@ def _label(manifest, route, change):
     label.update(string_id=string_id, group_id=group,
                  label_text=change.get("label_text", label.get("label_text") or string_id),
                  source_ref=reference, evidence=evidence)
+    if change.get("printed_string_id"):
+        label["printed_string_id"] = change["printed_string_id"]
     if not change.get("cad_access") and not label.get("inverter_claims") and "-" in string_id:
         label["inverter_claims"] = [{"inverter_id": group, "source": "manual_label"}]
     if "count" in change and not change.get("cad_access"):
@@ -678,6 +681,10 @@ def _label(manifest, route, change):
                 and (renamed or "count" in change)):
             continue
         if reason == "pdf_label_route_match" and issue["source_ref"].get("bbox") == change["bbox"]:
+            continue
+        if (change.get("resolves_duplicate") and reason == "duplicate_label"
+                and (issue.get("route_id") == route["route_id"]
+                     or issue.get("original_string_id") == printed_before)):
             continue
         remaining.append(rename_issue_ids(issue, {original: string_id}))
     manifest["unresolved"] = remaining

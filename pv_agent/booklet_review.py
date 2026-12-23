@@ -910,4 +910,3 @@ def _ready_access(entry, blocked):
         return row[field]["status"] == "confirmed" and all(facts)
     return (facts[0] not in blocked and series_path_proof(row) is not None
             and all(facts[2:6]) and all(r[k]["status"] == "confirmed" for r, k in fields))
-

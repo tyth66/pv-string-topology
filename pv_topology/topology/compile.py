@@ -414,8 +414,9 @@ def _string_record(sid, label, route, ordered, members, absent, conflict_ids, ed
         "string_uid": string_uid,
         "evidence_status": {"label": _label_evidence(label), **path_evidence},
     }
-    if label.get("original_string_id"):
-        record["original_code"] = label["original_string_id"]
+    printed_code = label.get("printed_string_id") or label.get("original_string_id")
+    if printed_code:
+        record["original_code"] = printed_code
     if route.get("confirmed_segments"):
         record["confirmed_segments"] = route["confirmed_segments"]
     if route.get("trace_evidence") and route.get("status") != "traced":

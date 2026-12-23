@@ -11,6 +11,7 @@ import re
 from typing import Any
 
 from pv_topology.contracts.issues import NON_DEFERRABLE_ISSUE_TYPES
+from pv_topology.contracts.strings import base_string_id
 from pv_topology.topology.compile import _SOURCE_LOCATOR_FIELDS, _locator
 from pv_topology.workspace.io import read_json, write_json_atomic
 
@@ -24,6 +25,7 @@ ROUTE_SPLICE_RULE = "route_splice_from_original_path"
 MODULE_COMPENSATION_RULE = "route_compensate_missing_member"
 LABEL_REMATCH_RULE = "label_route_rematch"
 CAD_LABEL_RULE = "label_from_access_grid"
+DUPLICATE_LABEL_RULE = "label_from_duplicate_access_row"
 ACCESS_COLUMN_RULE = "access_table_column_recalibrate"
 MPPT_VALUE = re.compile(r"^(?:MPPT|MPP|M)[-_]?\d+[A-Za-z]?$", re.IGNORECASE)
 TERMINAL_VALUE = re.compile(r"^(?:\d+|PV[-_]?\d+|T[-_]?\d+|TERM[-_]?\d+|端子[-_]?\d+)$", re.IGNORECASE)
@@ -325,6 +327,26 @@ def _connections_preserved(before, after, compensated):
                    and peer.get("inverter_source_ref") == proof and original[peer["string_uid"]]["inverter"] == parent
                    for peer in before["connection_observations"]):
             return error
+    return None
+
+
+def _label_connection_problem(before, after, allowed):
+    original, revised = _connection_signature(before), _connection_signature(after)
+    if set(original) != set(revised):
+        return "connection set changed"
+    for key, old in original.items():
+        new = revised[key]
+        if old == new:
+            continue
+        if key not in allowed:
+            return "string electrical connection changed"
+        for level in ("inverter", "mppt", "terminal"):
+            old_field, new_field = old[level], new[level]
+            if _status_rank(new_field.get("status")) < _status_rank(old_field.get("status")):
+                return f"connection status regressed for {key}"
+            if (old_field.get("status") == "confirmed"
+                    and new_field.get("target_uid") != old_field.get("target_uid")):
+                return f"confirmed connection changed for {key}"
     return None
 
 
@@ -834,7 +856,9 @@ def admissible(base, candidate, candidate_spec, *, base_topology=None):
         {"rule": rule, "targets": candidate_spec.get("targets") or []}]
     component_rules = {component.get("rule") for component in components if isinstance(component, dict)}
     has_splice = bool(component_rules & {ROUTE_SPLICE_RULE, MODULE_COMPENSATION_RULE})
-    has_label = bool(component_rules & {LABEL_REMATCH_RULE, CAD_LABEL_RULE})
+    label_rules = {LABEL_REMATCH_RULE, CAD_LABEL_RULE, DUPLICATE_LABEL_RULE}
+    has_label = bool(component_rules & label_rules)
+    has_duplicate_label = DUPLICATE_LABEL_RULE in component_rules
     has_access = ACCESS_COLUMN_RULE in component_rules
     before, after = repair_quality(base), repair_quality(candidate)
     for metric in EQUAL_METRICS:
@@ -875,7 +899,7 @@ def admissible(base, candidate, candidate_spec, *, base_topology=None):
             splice_allowed |= component_allowed
             if component.get("rule") == MODULE_COMPENSATION_RULE:
                 compensated |= component_allowed
-        elif component.get("rule") in (LABEL_REMATCH_RULE, CAD_LABEL_RULE):
+        elif component.get("rule") in label_rules:
             label_allowed |= component_allowed
         elif component.get("rule") == ACCESS_COLUMN_RULE:
             access_allowed |= component_allowed
@@ -919,6 +943,8 @@ def admissible(base, candidate, candidate_spec, *, base_topology=None):
             return False, "device parent relation changed", before, after
         if rule == CAD_LABEL_RULE:
             connection_problem = _grid_connection_problem(base, candidate, baseline_topology, candidate_topology, allowed)
+        elif has_duplicate_label:
+            connection_problem = _label_connection_problem(baseline_topology, candidate_topology, allowed)
         else:
             connection_problem = _connections_preserved(baseline_topology, candidate_topology, compensated)
         if connection_problem:
@@ -943,6 +969,10 @@ def admissible(base, candidate, candidate_spec, *, base_topology=None):
         candidate_status = candidate_strings[uid].get("evidence_status") or {}
         for field in set(base_status) | set(candidate_status):
             if _status_rank(candidate_status.get(field)) < _status_rank(base_status.get(field)):
+                if (has_duplicate_label and field == "label"
+                        and base_status.get(field) == "confirmed"
+                        and candidate_status.get(field) == "inferred"):
+                    continue
                 return False, f"evidence status {field} regressed for {uid}", before, after
     if _hard_issue_signatures(candidate) - _hard_issue_signatures(base):
         return False, "hard issue moved or introduced", before, after
@@ -1336,6 +1366,263 @@ def _label_rematch_candidates(plan, artifacts):
 
 
 
+
+
+NEIGHBOR_LABEL_MAX_GAP = 80.0
+
+
+def _normalized_label_code(value):
+    if not isinstance(value, str):
+        return ""
+    base, _count_value = base_string_id(value)
+    return "".join(base.split())
+
+
+def _label_box_gap(left, right):
+    try:
+        lx1, ly1, lx2, ly2 = (float(item) for item in left)
+        rx1, ry1, rx2, ry2 = (float(item) for item in right)
+    except (TypeError, ValueError):
+        return None
+    dx = max(0.0, rx1 - lx2, lx1 - rx2)
+    dy = max(0.0, ry1 - ly2, ly1 - ry2)
+    return (dx * dx + dy * dy) ** 0.5
+
+
+def _nearest_label_group(labels, page, bbox, excluded):
+    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+        return None
+    candidates = []
+    for label in labels:
+        if not isinstance(label, dict):
+            continue
+        string_id = label.get("string_id")
+        if not isinstance(string_id, str) or string_id in excluded:
+            continue
+        reference = label.get("source_ref")
+        if not isinstance(reference, dict) or reference.get("page") != page:
+            continue
+        group = label.get("group_id")
+        if not isinstance(group, str) or not group:
+            continue
+        gap = _label_box_gap(bbox, reference.get("bbox"))
+        if gap is None or gap > NEIGHBOR_LABEL_MAX_GAP:
+            continue
+        candidates.append((gap, string_id, group, label))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    nearest_gap = candidates[0][0]
+    groups = {item[2] for item in candidates if item[0] <= nearest_gap + 1.0}
+    if len(groups) != 1:
+        return None
+    group = next(iter(groups))
+    label = next(item[3] for item in candidates if item[2] == group)
+    return {"group": group, "label": label, "gap": nearest_gap}
+
+
+def _diagnose_duplicate_labels(plan, artifacts):
+    """Resolve an obvious printed duplicate when access counts and neighbors identify one path."""
+    manifest = artifacts.get("manifest") or {}
+    topology = artifacts.get("topology") or {}
+    issues_doc = artifacts.get("issues") or {}
+    issues = issues_doc.get("issues") if isinstance(issues_doc, dict) else []
+    issues = [item for item in (issues if isinstance(issues, list) else []) if isinstance(item, dict)]
+    labels = [item for item in (manifest.get("labels") if isinstance(manifest, dict) else []) or []
+              if isinstance(item, dict)]
+    routes = [item for item in (manifest.get("routes") if isinstance(manifest, dict) else []) or []
+              if isinstance(item, dict)]
+    rows = [item for item in (manifest.get("access_rows") if isinstance(manifest, dict) else []) or []
+            if isinstance(item, dict)]
+    strings = topology.get("strings") if isinstance(topology, dict) else []
+    strings = [item for item in (strings or []) if isinstance(item, dict)]
+    unresolved_duplicates = {
+        item.get("string_id"): item
+        for item in (manifest.get("unresolved") if isinstance(manifest, dict) else []) or []
+        if isinstance(item, dict) and (item.get("reason") or item.get("type")) == "duplicate_label"
+    }
+    duplicate_entries = []
+    seen: set[str] = set()
+    for issue in issues:
+        kind = issue.get("type") or issue.get("reason")
+        if kind != "duplicate_label":
+            continue
+        string_id = issue.get("string_id")
+        if not isinstance(string_id, str) or not string_id or string_id in seen:
+            continue
+        seen.add(string_id)
+        fallback = unresolved_duplicates.get(string_id, {})
+        raw_code = issue.get("original_string_id") or fallback.get("original_string_id")
+        code = _normalized_label_code(raw_code or string_id)
+        groups = issue.get("candidate_group_ids") or fallback.get("candidate_group_ids") or []
+        duplicate_entries.append({
+            "string_id": string_id, "code": code, "raw_code": raw_code,
+            "issue_id": issue.get("issue_id"), "groups": {item for item in groups if isinstance(item, str)},
+        })
+    for string_id, item in unresolved_duplicates.items():
+        if not isinstance(string_id, str) or string_id in seen:
+            continue
+        seen.add(string_id)
+        raw_code = item.get("original_string_id")
+        duplicate_entries.append({
+            "string_id": string_id, "code": _normalized_label_code(raw_code or string_id),
+            "raw_code": raw_code, "issue_id": None,
+            "groups": {value for value in item.get("candidate_group_ids") or [] if isinstance(value, str)},
+        })
+    by_code: dict[str, list[dict[str, Any]]] = {}
+    for entry in duplicate_entries:
+        if entry["code"]:
+            by_code.setdefault(entry["code"], []).append(entry)
+    labels_by_id = {item.get("string_id"): item for item in labels if isinstance(item.get("string_id"), str)}
+    routes_by_id = {item.get("route_id"): item for item in routes if isinstance(item.get("route_id"), str)}
+    strings_by_id = {item.get("string_id"): item for item in strings if isinstance(item.get("string_id"), str)}
+    protected = protected_targets(plan.changes)
+    unmatched = []
+    for issue in issues:
+        kind = issue.get("type") or issue.get("reason")
+        if kind != "access_row_unmatched":
+            continue
+        code = _normalized_label_code(issue.get("string_id"))
+        matches = [row for row in rows if _normalized_label_code(row.get("string_id")) == code]
+        if code and len(matches) == 1:
+            unmatched.append((issue, matches[0], code))
+    existing_codes = {_normalized_label_code(item.get("string_id")) for item in labels}
+    existing_codes.update(_normalized_label_code(item.get("original_string_id")) for item in labels)
+    existing_codes.discard("")
+    candidates = []
+    used_targets: set[tuple[str, str]] = set()
+    for code, entries in sorted(by_code.items()):
+        if len(entries) != 2:
+            continue
+        records = []
+        usable = True
+        for entry in entries:
+            label = labels_by_id.get(entry["string_id"])
+            if label is None:
+                usable = False
+                break
+            route_id = label.get("route_id")
+            route = routes_by_id.get(route_id) if isinstance(route_id, str) else None
+            reference = label.get("source_ref")
+            if route is None or not isinstance(reference, dict):
+                usable = False
+                break
+            region_id = reference.get("region_id") or route.get("source_ref", {}).get("region_id")
+            page = reference.get("page")
+            bbox = reference.get("bbox")
+            count = _route_member_count(route)
+            string = strings_by_id.get(entry["string_id"])
+            if (not isinstance(region_id, str) or not isinstance(page, int) or count <= 0
+                    or ("route", region_id, route_id) in protected or string is None
+                    or not isinstance(string.get("string_uid"), str)):
+                usable = False
+                break
+            if entry.get("issue_id") and ("issue", entry["issue_id"]) in protected:
+                usable = False
+                break
+            records.append({**entry, "label": label, "route": route, "region_id": region_id,
+                            "page": page, "bbox": bbox, "count": count, "string": string})
+        if not usable or len(records) != 2:
+            continue
+        original_rows = [row for row in rows if _normalized_label_code(row.get("string_id")) == code]
+        if len(original_rows) != 1:
+            continue
+        original_row = original_rows[0]
+        original_count = original_row.get("count")
+        original_group = original_row.get("group_id")
+        if isinstance(original_count, bool) or not isinstance(original_count, int):
+            continue
+        if not isinstance(original_group, str) or not original_group:
+            continue
+        exclude = {item["string_id"] for item in records}
+        for record in records:
+            record["nearest"] = _nearest_label_group(labels, record["page"], record["bbox"], exclude)
+        candidate_groups = set().union(*(item["groups"] for item in records))
+        for issue, row, target_code in unmatched:
+            if target_code == code or target_code in existing_codes:
+                continue
+            target_count = row.get("count")
+            target_group = row.get("group_id")
+            if isinstance(target_count, bool) or not isinstance(target_count, int):
+                continue
+            if not isinstance(target_group, str) or not target_group or target_group == original_group:
+                continue
+            if candidate_groups and target_group not in candidate_groups:
+                continue
+            assignments = []
+            for index, chosen in enumerate(records):
+                other = records[1 - index]
+                if chosen["count"] != target_count or other["count"] != original_count:
+                    continue
+                near = chosen.get("nearest")
+                other_near = other.get("nearest")
+                if not near or not other_near:
+                    continue
+                if near["group"] != target_group or other_near["group"] != original_group:
+                    continue
+                assignments.append((chosen, other, near, other_near))
+            if len(assignments) != 1:
+                continue
+            chosen, other, near, other_near = assignments[0]
+            if (chosen["route"]["route_id"], target_code) in used_targets:
+                continue
+            used_targets.add((chosen["route"]["route_id"], target_code))
+            raw_text = chosen["label"].get("label_text") or chosen["raw_code"] or code
+            issue_ids = sorted({
+                item["issue_id"] for item in records if isinstance(item.get("issue_id"), str)
+            } | ({issue["issue_id"]} if isinstance(issue.get("issue_id"), str) else set()))
+            for shared in issues:
+                if (shared.get("type") or shared.get("reason")) == "shared_access_row":
+                    candidates_ids = shared.get("candidate_string_ids") or []
+                    if (any(item in exclude for item in candidates_ids)
+                            and _normalized_label_code(shared.get("string_id")) == code
+                            and isinstance(shared.get("issue_id"), str)):
+                        issue_ids.append(shared["issue_id"])
+            issue_ids = sorted(set(issue_ids))
+            evidence_refs = []
+            seen_refs = set()
+            for reference in (chosen["label"].get("source_ref"), other["label"].get("source_ref"),
+                              original_row.get("source_ref"), row.get("source_ref"),
+                              near["label"].get("source_ref"), other_near["label"].get("source_ref")):
+                if isinstance(reference, dict):
+                    key = canonical_json(reference)
+                    if key not in seen_refs:
+                        seen_refs.add(key)
+                        evidence_refs.append(deepcopy(reference))
+            chosen_neighbor = near["label"].get("string_id")
+            other_neighbor = other_near["label"].get("string_id")
+            basis = (
+                f"自动修复：图面标注 {raw_text}（{code}）在图纸重复出现；接入表原标注计数 {original_count}、"
+                f"未匹配行 {target_code} 计数 {target_count}。两条线路成员数分别为 "
+                f"{chosen['count']} 与 {other['count']}；{chosen['string_id']} 与 {target_code} 数量一致，且最近相邻标注为 "
+                f"{chosen_neighbor}（{near['group']} 组），另一条最近相邻标注为 {other_neighbor}（{other_near['group']} 组）。"
+                f"据此推断该处应为 {target_code}，并保留原图标注 {raw_text}。"
+            )
+            correction = {
+                "type": "label", "region_id": chosen["region_id"],
+                "route_id": chosen["route"]["route_id"], "string_id": target_code,
+                "label_text": raw_text, "bbox": list(chosen["bbox"]), "status": "inferred",
+                "basis": basis, "count": target_count, "group_id": target_group,
+                "printed_string_id": chosen["label"].get("original_string_id") or code,
+                "resolves_duplicate": True,
+            }
+            target = {
+                "kind": "label", "region_id": chosen["region_id"],
+                "route_id": chosen["route"]["route_id"], "string_id": target_code,
+                "original_string_id": chosen["string_id"], "string_uid": chosen["string"]["string_uid"],
+            }
+            related_target = {
+                "kind": "label", "region_id": other["region_id"],
+                "route_id": other["route"]["route_id"], "string_id": other["string_id"],
+                "original_string_id": other["string_id"], "string_uid": other["string"]["string_uid"],
+            }
+            candidates.append({
+                "rule": DUPLICATE_LABEL_RULE, "rule_version": 1,
+                "targets": [target, related_target], "issue_ids": issue_ids,
+                "corrections": [correction], "basis": basis, "evidence_refs": evidence_refs,
+            })
+    return candidates
+
 def _looks_mppt(value):
     return isinstance(value, str) and bool(MPPT_VALUE.fullmatch(value.strip()))
 
@@ -1428,7 +1715,8 @@ def repair_candidates(plan, artifacts):
         return []
     return (_route_candidates(plan, artifacts) + _duplicate_member_candidates(plan, artifacts)
             + _route_splice_candidates(plan, artifacts) + _access_column_candidates(plan, artifacts)
-            + _label_rematch_candidates(plan, artifacts) + _grid_label_candidates(plan, artifacts)
+            + _label_rematch_candidates(plan, artifacts) + _diagnose_duplicate_labels(plan, artifacts)
+            + _grid_label_candidates(plan, artifacts)
             + list(membership_candidates(artifacts, protected_targets(plan.changes))))
 
 
@@ -1504,6 +1792,7 @@ def add_auto_metadata(corrections, candidate):
 __all__ = [
     "REPAIR_SCHEMA_VERSION", "REPAIR_STATE_PATH", "ROUTE_ORDER_RULE", "DUPLICATE_MEMBER_RULE",
     "ROUTE_SPLICE_RULE", "MODULE_COMPENSATION_RULE", "LABEL_REMATCH_RULE", "ACCESS_COLUMN_RULE",
+    "DUPLICATE_LABEL_RULE",
     "LOCAL_MEMBERSHIP_RULE",
     "LOWER_IS_BETTER", "HARD_ISSUE_TYPES",
     "HIGHER_IS_BETTER", "EQUAL_METRICS", "canonical_json", "digest", "artifact_digest", "repair_diff",
