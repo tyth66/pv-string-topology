@@ -119,7 +119,7 @@ def _published_drawing(
     owner: str = "alice",
     plant_id: str = "plant-1",
 ) -> dict[str, Any]:
-    repo.create(owner, "site-a", drawing_id, {"main.pdf": "a" * 64}, None)
+    repo.create(owner, "site-a", drawing_id, {"main.pdf": "a" * 64}, None, plant_id=plant_id)
     assert repo.claim(drawing_id, "drawing-attempt") is not None
     index = {
         "schema_version": "2.0",
@@ -515,6 +515,7 @@ def test_association_idempotency_scopes_owner_plant_and_operation(
     _install_contract_fakes(monkeypatch)
     _published_drawing(repo, storage, drawing_id="drawing-1")
     _published_drawing(repo, storage, drawing_id="drawing-2")
+    _published_drawing(repo, storage, drawing_id="drawing-3", plant_id="plant-2")
     _published_drawing(
         repo, storage, drawing_id="bob-drawing", owner="bob", plant_id="plant-1"
     )
@@ -533,7 +534,7 @@ def test_association_idempotency_scopes_owner_plant_and_operation(
             "/plants/plant-1/associations", headers=headers, data={"drawing_job_id": "drawing-2"}
         )
         other_plant = client.post(
-            "/plants/plant-2/associations", headers=headers, data={"drawing_job_id": "drawing-1"}
+            "/plants/plant-2/associations", headers=headers, data={"drawing_job_id": "drawing-3"}
         )
         bob = client.post(
             "/plants/plant-1/associations",
@@ -636,3 +637,90 @@ def test_association_cancel_cancels_owned_unfinished_drawing(
 
 def queue_count(queued: list[str], item: str) -> int:
     return sum(value == item for value in queued)
+
+
+def test_drawing_dispute_is_returned_to_owner_without_publishing_a_mapping(tmp_path, monkeypatch):
+    from pv_agent.association_review import DrawingRevision
+
+    settings = _settings(tmp_path)
+    repo = Repository(settings)
+    storage = FakeStorage()
+    _install_contract_fakes(monkeypatch)
+    _published_drawing(repo, storage)
+
+    def investigate(context):
+        raise DrawingRevision("I", ["roof"], "接入表与屋面串号不一致", drawing_uids=["s1"],
+                              evidence_uids=["e1"], source_version=context.drawing_version)
+
+    app = create_app(settings, repository=repo, storage=storage, enqueue=[].append)
+    with TestClient(app) as client:
+        run_id = client.post("/plants/plant-1/associations", headers=ALICE_HEADERS,
+                             data={"drawing_job_id": "drawing-1"}).json()["run_id"]
+        result = worker.execute_job(run_id, dependencies=_worker_dependencies(
+            settings, repo, storage, fetcher=lambda owner, plant: {"plant_id": plant}, investigator=investigate))
+        assert result["status"] == "incomplete"
+        body = client.get(f"/associations/{run_id}", headers=ALICE_HEADERS).json()
+        assert body["status"] == "incomplete" and body["mapping_id"] is None
+        assert body["drawing_revision"] == {
+            "inverter_uid": "I", "unit_uids": ["roof"], "drawing_uids": ["s1"],
+            "evidence_uids": ["e1"], "source_version": "drawing-v1", "reason": "接入表与屋面串号不一致",
+        }
+
+
+def test_reuse_requires_original_plant_even_with_same_project_and_idempotency_key(tmp_path):
+    settings = _settings(tmp_path)
+    repo = Repository(settings)
+    storage = FakeStorage()
+    queued = []
+    app = create_app(settings, repository=repo, storage=storage, enqueue=queued.append)
+    with TestClient(app) as client:
+        for station in ("00819", None):
+            form = {"project": "819"}
+            if station:
+                form["plant_id"] = station
+            upload = client.post("/jobs", headers=ALICE_HEADERS, data=form,
+                                 files={"source": ("source.pdf", b"%PDF-1.7 drawing")})
+            assert upload.status_code == 202
+            drawing = upload.json()["job_id"]
+            assert repo.claim(drawing, "attempt")
+            index = dict(schema_version="2.0", job_id=drawing, version="drawing-v1", preview=False)
+            assert repo.finish(drawing, "attempt", "completed", {}, index=index)
+            before = list(queued)
+            for other in ("788", "789") if station else ("819",):
+                response = client.post(f"/plants/{other}/associations",
+                                       headers={**ALICE_HEADERS, "Idempotency-Key": "same"},
+                                       data={"drawing_job_id": drawing, "project": "819"})
+                assert response.status_code == 409
+                assert queued == before
+            if station:
+                response = client.post("/plants/819/associations", headers=ALICE_HEADERS,
+                                       data={"drawing_job_id": drawing})
+                assert response.status_code == 202
+                assert repo.get(drawing)["plant_id"] == "819"
+
+
+def test_legacy_unbound_drawing_stops_queued_worker_and_publication(tmp_path):
+    from sqlalchemy.orm import Session
+    from pv_service.association import DrawingPlantMismatch
+    from pv_service.database import Job
+
+    settings = _settings(tmp_path)
+    repo = Repository(settings)
+    storage = FakeStorage()
+    _published_drawing(repo, storage)
+    app = create_app(settings, repository=repo, storage=storage, enqueue=lambda *_: None)
+    with TestClient(app) as client:
+        runs = [client.post("/plants/plant-1/associations", headers=ALICE_HEADERS,
+                            data={"drawing_job_id": "drawing-1"}).json()["run_id"] for _ in range(2)]
+        assert repo.claim(runs[1], "claimed")
+        with Session(repo.engine) as session, session.begin():
+            session.get(Job, "drawing-1").inputs = {"main.pdf": "a" * 64}
+        deps = _worker_dependencies(settings, repo, storage,
+                                    fetcher=lambda *_: pytest.fail("unexpected device read"))
+        worker.execute_job(runs[0], dependencies=deps)
+        assert repo.get(runs[0])["status"] == "failed"
+        with pytest.raises(DrawingPlantMismatch):
+            repo.finish_association(runs[1], "claimed", "completed", {}, index={},
+                                    mapping=dict(owner="alice", plant_id="plant-1", drawing_job_id="drawing-1",
+                                                 payload={"plant_id": "plant-1"}))
+        assert repo.get(runs[1])["status"] == "running"

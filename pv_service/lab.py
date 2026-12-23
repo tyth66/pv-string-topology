@@ -199,7 +199,7 @@ def _upload(services: api._Services, directory: Path, *, owner: str = "lab"):
     files = {"main.pdf": source}
     booklets = [{"booklet_id": "booklet-1", "source": "main.pdf", "references": []}]
     return asyncio.run(api._persist_uploaded_job(
-        _request(services), project="lab", expected=None, files=files,
+        _request(services), project="lab", plant_id=None, expected=None, files=files,
         filenames={"main.pdf": "main.pdf"}, booklets=booklets, owner=owner,
     ))
 

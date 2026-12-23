@@ -24,7 +24,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from .boundary import API_BOUNDARY_ERRORS
-from .association import AssociationIdempotencyConflict, canonical_plant_id
+from .association import AssociationIdempotencyConflict, DrawingPlantMismatch, canonical_plant_id
 from .protocols import CleanupRepository
 
 
@@ -250,6 +250,7 @@ def _job_view(job: Mapping[str, Any]) -> dict[str, Any]:
     )
     return {
         "job_id": job["id"], "version": published.get("version"),
+        **({"plant_id": job["plant_id"]} if "plant_id" in job else {}),
         "execution_status": execution, "phase": phase,
         "manifest_sha256": published.get("sha256"),
         "preview_manifest_sha256": index.get("sha256") if index else None,
@@ -345,6 +346,7 @@ def _association_view(job: Mapping[str, Any]) -> dict[str, Any]:
         "drawing_version": progress.get("drawing_version") or index.get("drawing_version"),
         "device_version": progress.get("device_version") or index.get("device_version"),
         "mapping_id": index.get("mapping_id") or progress.get("mapping_id"),
+        **({"drawing_revision": progress["drawing_revision"]} if "drawing_revision" in progress else {}),
         "issues": progress.get("issues"),
         "error": progress.get("error"),
         "previous_mapping_id": progress.get("previous_mapping_id") or inputs.get("previous_mapping_id"),
@@ -534,6 +536,7 @@ async def _store_uploaded_inputs(
 async def _persist_uploaded_job(
     request: Request,
     *,
+    plant_id: str | None,
     project: str,
     expected: int | None,
     files: Mapping[str, Path],
@@ -543,6 +546,8 @@ async def _persist_uploaded_job(
 ) -> JSONResponse:
     services = _services(request)
     repo = await run_in_threadpool(services.repository_instance)
+    if plant_id is not None and not plant_id.strip():
+        raise HTTPException(status_code=422, detail="Plant ID is invalid")
     file_store = await run_in_threadpool(services.storage_instance)
     job_id = uuid.uuid4().hex
     hashes = await _store_uploaded_inputs(
@@ -556,7 +561,7 @@ async def _persist_uploaded_job(
     )
 
     try:
-        await run_in_threadpool(repo.create, owner, project, job_id, hashes, expected)
+        await run_in_threadpool(repo.create, owner, project, job_id, hashes, expected, plant_id=plant_id)
     except API_BOUNDARY_ERRORS:
         await _discard_inputs(file_store, job_id)
         raise
@@ -640,6 +645,8 @@ async def _persist_association_job(
             operation=operation,
             request_digest=request_digest,
         )
+    except DrawingPlantMismatch as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except AssociationIdempotencyConflict as exc:
         if drawing_job is not None:
             await _discard_inputs(services.storage_instance(), drawing_job_id)
@@ -772,6 +779,7 @@ def create_app(
         source: UploadFile = File(...),
         references: list[UploadFile] | None = File(default=None),
         expected: int | None = Form(default=None, ge=0),
+        plant_id: str | None = Form(default=None, max_length=128),
         owner: str = Depends(_current_user),
     ) -> JSONResponse:
         services = _services(request)
@@ -801,6 +809,7 @@ def create_app(
                 )
             return await _persist_uploaded_job(
                 request,
+                plant_id=plant_id,
                 project=project_name,
                 expected=expected,
                 files=files,
@@ -822,6 +831,7 @@ def create_app(
         manifest: UploadFile = File(...),
         drawings: list[UploadFile] | None = File(default=None),
         expected: int | None = Form(default=None, ge=0),
+        plant_id: str | None = Form(default=None, max_length=128),
         owner: str = Depends(_current_user),
     ) -> JSONResponse:
         services = _services(request)
@@ -845,6 +855,7 @@ def create_app(
             )
             return await _persist_uploaded_job(
                 request,
+                plant_id=plant_id,
                 project=project_name,
                 expected=expected,
                 files=files,

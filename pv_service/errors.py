@@ -11,6 +11,18 @@ MODEL = "model"
 INTERNAL = "internal"
 
 
+class JobControlError(Exception):
+    """The worker no longer has authority to continue the current attempt."""
+
+
+class LeaseLost(JobControlError):
+    """The Redis job lock expired, moved, or could not be verified."""
+
+
+class AttemptLost(JobControlError):
+    """MySQL rejected a write from the current attempt, for example after cancellation."""
+
+
 def error_category(error: BaseException) -> str:
     """Classify a boundary error without depending on optional SDK imports."""
     names = {cls.__name__ for cls in type(error).__mro__}

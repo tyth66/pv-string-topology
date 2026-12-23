@@ -29,7 +29,7 @@ from redis import Redis
 from .boundary import (
     API_BOUNDARY_ERRORS, CLOSE_BOUNDARY_ERRORS, REDIS_BOUNDARY_ERRORS, SERVICE_BOUNDARY_ERRORS,
 )
-from .errors import error_category
+from .errors import AttemptLost, JobControlError, LeaseLost, error_category
 from .protocols import CleanupRepository, CleanupStorage
 
 
@@ -66,18 +66,6 @@ if redis.call('get', KEYS[1]) == ARGV[1] then
 end
 return 0
 """
-
-
-class JobControlError(Exception):
-    """The worker no longer has authority to continue the current attempt."""
-
-
-class LeaseLost(JobControlError):
-    """The Redis job lock expired, moved, or could not be verified."""
-
-
-class AttemptLost(JobControlError):
-    """MySQL rejected a write from the current attempt, for example after cancellation."""
 
 
 class PermanentJobError(Exception):
@@ -452,6 +440,11 @@ class _ProgressPublisher:
         self._preview = deepcopy(dict(preview)) if isinstance(preview, Mapping) else None
         self._compact_progress = _compact_progress(progress, self._preview)
         self._station = {key: deepcopy(progress[key]) for key in _STATION_PROGRESS_KEYS if progress and key in progress}
+        self._lineage = {
+            key: deepcopy(progress[key])
+            for key in ("revision", "revision_finding")
+            if progress and key in progress
+        }
         self.last_status: str | None = None
         self._last_saved_status: str | None = None
         self._last_saved_data: dict[str, Any] | None = None
@@ -493,7 +486,7 @@ class _ProgressPublisher:
                 "station_phase": payload["phase"],
                 "booklet_id": payload.get("booklet_id"),
             }
-        data = {**self._station, **payload}
+        data = {**self._lineage, **self._station, **payload}
         state = self._preview if preview is None else preview
         if isinstance(state, Mapping) and state.get("available") is True:
             retained = self._compact_progress if compact is None else compact
@@ -626,7 +619,7 @@ class _ProgressPublisher:
         self.mark(self.last_status or "running", data, save=True)
 
     def finish_data(self, data: Mapping[str, Any]) -> dict[str, Any]:
-        payload = {**self._station, **data}
+        payload = {**self._lineage, **self._station, **data}
         if self._preview is not None:
             payload["preview"] = deepcopy(self._preview)
             for key, value in _compact_progress(self._compact_progress, self._preview).items():
@@ -704,11 +697,16 @@ def _finish_failed(
     return {"job_id": job_id, "status": "failed", "error": safe_error}
 
 
-def _runtime_settings(settings: Any, job_started_at: float) -> Any:
+def _runtime_settings(
+    settings: Any, job_started_at: float, *, revision_finding: Mapping[str, Any] | None = None
+) -> Any:
     from .settings import ServiceSettings
 
     if isinstance(settings, ServiceSettings):
-        return settings.model_copy(update={"job_started_at": job_started_at})
+        update: dict[str, Any] = {"job_started_at": job_started_at}
+        if revision_finding is not None:
+            update["revision_finding"] = dict(revision_finding)
+        return settings.model_copy(update=update)
     return settings
 
 
@@ -1014,6 +1012,7 @@ def _run_claimed(
     can_retry: bool,
     association_fetcher: Callable[[str, str], dict[str, Any]] | None = None,
     association_investigator: Callable[[Any], Mapping[str, Any] | None] | None = None,
+    job_enqueue: Callable[[str], Any] | None = None,
 ) -> dict[str, Any]:
     inputs = job.get("inputs")
     if not isinstance(inputs, Mapping):
@@ -1030,6 +1029,7 @@ def _run_claimed(
             lease=lease,
             fetch_provider=association_fetcher,
             investigator=association_investigator,
+            revision_enqueue=job_enqueue,
         )
     root = _job_root(settings, job_id)
     raw_progress = job.get("progress")
@@ -1090,7 +1090,12 @@ def _run_claimed(
         return _finish_incomplete(publisher, [timeout()], save=True)
     publisher.mark("running", {}, save=False)
 
-    runtime_settings = _runtime_settings(settings, started_at)
+    revision_finding = progress.get("revision_finding")
+    runtime_settings = _runtime_settings(
+        settings,
+        started_at,
+        revision_finding=dict(revision_finding) if isinstance(revision_finding, Mapping) else None,
+    )
 
     call_budget: Any = _BatchedCallBudget(repository, job_id, attempt)
 
@@ -1164,6 +1169,9 @@ def _run_claimed(
     final = publisher.finish_data({})
     preview = final.get("preview", {})
     progress = {key: final[key] for key in _STATION_PROGRESS_KEYS if key in final}
+    for key in ("revision", "revision_finding"):
+        if key in final:
+            progress[key] = final[key]
     progress.update(version=version, cleanup_pending=True,
                     preview={"available": False, **{k: preview[k] for k in
                              ("first_available_at", "first_version") if k in preview}})
@@ -1193,6 +1201,7 @@ def _run_claimed_guarded(
     can_retry: bool,
     association_fetcher: Callable[[str, str], dict[str, Any]] | None = None,
     association_investigator: Callable[[Any], Mapping[str, Any] | None] | None = None,
+    job_enqueue: Callable[[str], Any] | None = None,
 ) -> dict[str, Any]:
     try:
         return _run_claimed(
@@ -1208,6 +1217,7 @@ def _run_claimed_guarded(
             can_retry=can_retry,
             association_fetcher=association_fetcher,
             association_investigator=association_investigator,
+            job_enqueue=job_enqueue,
         )
     except RetryableJobError:
         raise
@@ -1263,6 +1273,7 @@ class WorkerDependencies:
     redis_factory: Callable[[str], Any]
     association_fetcher: Callable[[str, str], dict[str, Any]] | None = None
     association_investigator: Callable[[Any], Mapping[str, Any] | None] | None = None
+    job_enqueue: Callable[[str], Any] | None = None
 
 
 def _load_settings() -> Any:
@@ -1329,12 +1340,22 @@ def _redis_client(url: str) -> Any:
     )
 
 
+def _enqueue_job(job_id: str) -> Any:
+    return extract_booklet.delay(job_id)
+
+
 def _investigate_association(context):
     from pv_agent.association_review import investigate
     from pv_agent.model import build_model
 
     settings = _load_settings()
-    return investigate(context, build_model(settings), max_calls=settings.max_model_calls)
+    return investigate(
+        context, build_model(settings), max_calls=settings.max_model_calls,
+        model_identity=(
+            settings.vlm_provider, settings.vlm_base_url, settings.vlm_model,
+            settings.vlm_temperature, settings.vlm_max_tokens,
+        ),
+    )
 
 
 DEFAULT_DEPENDENCIES = WorkerDependencies(
@@ -1344,6 +1365,7 @@ DEFAULT_DEPENDENCIES = WorkerDependencies(
     runtime=_load_runtime,
     redis_factory=_redis_client,
     association_investigator=_investigate_association,
+    job_enqueue=_enqueue_job,
 )
 
 
@@ -1434,6 +1456,7 @@ def execute_job(
             can_retry=can_retry,
             association_fetcher=deps.association_fetcher,
             association_investigator=deps.association_investigator,
+            job_enqueue=deps.job_enqueue,
         )
         if result["status"] in TERMINAL_STATUSES:
             try:

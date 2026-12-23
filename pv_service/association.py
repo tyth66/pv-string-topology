@@ -4,10 +4,16 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+import hashlib
+import json
 from typing import Any
+
+from .errors import AttemptLost
 
 
 DeviceFetcher = Callable[[str, str], dict[str, Any]]
+RevisionEnqueuer = Callable[[str], Any]
+MAX_AUTOMATIC_DRAWING_REVISIONS = 1
 
 
 class DeviceProviderUnavailable(RuntimeError):
@@ -22,6 +28,10 @@ class AssociationIdempotencyConflict(RuntimeError):
     """An idempotency key was reused with a different request digest."""
 
 
+class DrawingPlantMismatch(ValueError):
+    """A drawing may be reused only for its original plant."""
+
+
 class AssociationInputError(ValueError):
     """The drawing or association contract is not usable for publication."""
 
@@ -31,6 +41,55 @@ def canonical_plant_id(value: str) -> str:
     if text.isascii() and text.isdigit():
         return str(int(text))
     return text
+
+
+def _string_list(value: Any) -> bool:
+    return (
+        isinstance(value, list)
+        and bool(value)
+        and all(isinstance(item, str) and bool(item.strip()) for item in value)
+        and len(value) == len(set(value))
+    )
+
+
+def _exact_revision_finding(finding: Mapping[str, Any], drawing_version: str, mapping: Mapping[str, Any]) -> bool:
+    from pv_topology.contracts.association_drawing import drawing_discrepancy
+
+    if finding.get("source_version") != drawing_version:
+        return False
+    if not all(_string_list(finding.get(key)) for key in (
+        "drawing_uids", "target_uids", "evidence_uids",
+    )):
+        return False
+    discrepancy = finding.get("discrepancy")
+    if len(finding["drawing_uids"]) != 1 or not isinstance(discrepancy, Mapping):
+        return False
+    row = mapping["strings"].get(finding["drawing_uids"][0])
+    return (row is not None and drawing_discrepancy(row, discrepancy) == discrepancy
+            and bool(set(finding["evidence_uids"]).intersection(row["evidence_refs"])))
+
+
+def _revision_job_id(
+    run_id: str,
+    drawing_job_id: str,
+    drawing_version: str,
+    depth: int,
+    finding: Mapping[str, Any],
+) -> str:
+    payload = json.dumps(
+        {
+            "run_id": run_id,
+            "drawing_job_id": drawing_job_id,
+            "drawing_version": drawing_version,
+            "depth": depth,
+            "finding": dict(finding),
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:32]
 
 
 def fetch_devices(owner: str, plant_id: str) -> dict[str, Any]:
@@ -52,6 +111,8 @@ class AssociationInvestigationContext:
     component_ids: Mapping[str, str]
     mapping: Mapping[str, Any]
     original_files: Mapping[str, bytes]
+    review_checkpoint: Mapping[str, Any]
+    save_review: Callable[[dict[str, Any]], None]
 
 
 AssociationInvestigator = Callable[
@@ -161,7 +222,10 @@ def _fail(
         **(dict(extra) if extra else {}),
     }
     repository.finish_association(run_id, attempt, status, progress)
-    return {"job_id": run_id, "status": status, "error": error}
+    result = {"job_id": run_id, "status": status, "error": error}
+    if extra:
+        result.update(extra)
+    return result
 
 
 def run_association(
@@ -174,6 +238,7 @@ def run_association(
     lease: Any = None,
     fetch_provider: DeviceFetcher | None = None,
     investigator: AssociationInvestigator | None = None,
+    revision_enqueue: RevisionEnqueuer | None = None,
 ) -> dict[str, Any]:
     """Advance one association run using an already-published drawing snapshot."""
     current = dict(job) if job is not None else repository.get(run_id)
@@ -196,6 +261,11 @@ def run_association(
             error="Drawing job was not found for this owner",
             drawing_job_id=drawing_job_id,
         )
+    if drawing_job.get("plant_id") != plant_id:
+        return _fail(
+            repository, run_id, attempt, lease,
+            error="Drawing is not bound to this plant", drawing_job_id=drawing_job_id,
+        )
     drawing_status = drawing_job.get("status")
     if drawing_status not in {"completed", "completed_with_unresolved"}:
         if drawing_status in {"incomplete", "failed", "cancelled"}:
@@ -206,13 +276,34 @@ def run_association(
                 error=f"Drawing job ended with status {drawing_status}",
                 drawing_job_id=drawing_job_id,
             )
+        current_progress = current.get("progress")
+        progress = dict(current_progress) if isinstance(current_progress, Mapping) else {}
+        if (
+            drawing_status == "queued"
+            and isinstance(progress.get("revision"), Mapping)
+            and progress.get("revision_enqueued") is False
+            and revision_enqueue is not None
+        ):
+            revision_enqueue(drawing_job_id)
+            repository.mark_association_revision_enqueued(run_id, attempt, drawing_job_id)
+            progress["revision_enqueued"] = True
         _check_owner(lease)
-        repository.progress(run_id, attempt, "waiting_inputs", {
+        waiting_progress = {
+            **progress,
             "phase": "waiting_inputs",
             "drawing_job_id": drawing_job_id,
             "drawing_status": drawing_status,
-        })
-        return {"job_id": run_id, "status": "waiting_inputs"}
+        }
+        repository.progress(run_id, attempt, "waiting_inputs", waiting_progress)
+        result = {
+            "job_id": run_id,
+            "status": "waiting_inputs",
+            "drawing_job_id": drawing_job_id,
+        }
+        for key in ("drawing_revision", "revision"):
+            if key in waiting_progress:
+                result[key] = waiting_progress[key]
+        return result
 
     try:
         drawing_index = _published_index(drawing_job, drawing_job_id)
@@ -223,12 +314,33 @@ def run_association(
             error=str(error), drawing_job_id=drawing_job_id,
         )
 
+    revisions = inputs.get("drawing_revisions")
+    if isinstance(revisions, list) and revisions and isinstance(revisions[-1], Mapping):
+        revision = revisions[-1]
+        if (
+            revision.get("drawing_job_id") == drawing_job_id
+            and revision.get("source_version") == drawing_version
+        ):
+            extra: dict[str, Any] = {"drawing_version": drawing_version}
+            if "finding" in revision:
+                extra["drawing_revision"] = revision["finding"]
+            return _fail(
+                repository, run_id, attempt, lease,
+                status="incomplete",
+                error="Drawing revision did not produce a new drawing version",
+                drawing_job_id=drawing_job_id,
+                extra=extra,
+            )
+
     _check_owner(lease)
-    repository.progress(run_id, attempt, "running", {
+    checkpoint = (current.get("progress") or {}).get("review_checkpoint", {})
+    loading = {
         "phase": "loading_inputs",
         "drawing_job_id": drawing_job_id,
         "drawing_version": drawing_version,
-    })
+        "review_checkpoint": checkpoint,
+    }
+    repository.progress(run_id, attempt, "running", loading)
 
     snapshot = storage.published_snapshot(drawing_job_id, drawing_index)
     device_payload = repository.get_association_devices(run_id, owner=owner)
@@ -272,9 +384,26 @@ def run_association(
         return candidate
 
     mapping = solve()
+    if revisions:
+        finding = revisions[-1]["finding"]
+        difference = finding["discrepancy"]
+        row = mapping["strings"].get(finding["drawing_uids"][0])
+        if row is None or row[difference["field"]] != difference["observed"]:
+            return _fail(
+                repository, run_id, attempt, lease, status="incomplete",
+                error="Drawing revision did not establish the observed value on the original path",
+                drawing_job_id=drawing_job_id,
+                extra={"drawing_version": drawing_version, "drawing_revision": finding},
+            )
 
     if investigator is not None:
-        from pv_agent.association_review import ReviewIncomplete
+        from pv_agent.association_review import DrawingRevision, ReviewIncomplete
+
+        def save_review(state: dict[str, Any]) -> None:
+            _check_owner(lease)
+            data = {**loading, "phase": "investigating", "review_checkpoint": state}
+            if not repository.progress(run_id, attempt, "running", data):
+                raise AttemptLost("Association review no longer owns this attempt")
 
         original_files = storage.original_inputs(drawing_job_id)
         context = AssociationInvestigationContext(
@@ -288,16 +417,103 @@ def run_association(
             component_ids=dict(component_ids),
             mapping=dict(mapping),
             original_files=original_files,
+            review_checkpoint=checkpoint,
+            save_review=save_review,
         )
         try:
             observations = investigator(context)
+        except DrawingRevision as error:
+            finding = dict(error.finding)
+            source_version = finding.get("source_version")
+            if source_version is not None and source_version != drawing_version:
+                return _fail(
+                    repository, run_id, attempt, lease,
+                    status="incomplete",
+                    error="Drawing revision finding belongs to another drawing version",
+                    drawing_job_id=drawing_job_id,
+                    extra={"drawing_version": drawing_version, "drawing_revision": finding},
+                )
+            finding["source_version"] = drawing_version
+            depth = inputs.get("revision_depth", 0)
+            if isinstance(depth, bool) or not isinstance(depth, int) or depth < 0:
+                raise AssociationInputError("Association run has an invalid revision depth")
+            next_depth = depth + 1
+            if not _exact_revision_finding(finding, drawing_version, mapping):
+                return _fail(
+                    repository, run_id, attempt, lease,
+                    status="incomplete",
+                    error="Drawing revision requires exact discrepancy evidence",
+                    drawing_job_id=drawing_job_id,
+                    extra={"drawing_version": drawing_version, "drawing_revision": finding},
+                )
+            if next_depth > MAX_AUTOMATIC_DRAWING_REVISIONS:
+                return _fail(
+                    repository, run_id, attempt, lease,
+                    status="incomplete",
+                    error="Automatic drawing revision budget is exhausted",
+                    drawing_job_id=drawing_job_id,
+                    extra={"drawing_version": drawing_version, "drawing_revision": finding},
+                )
+            try:
+                revision_job_id = _revision_job_id(
+                    run_id, drawing_job_id, drawing_version, next_depth, finding,
+                )
+            except (TypeError, ValueError):
+                return _fail(
+                    repository, run_id, attempt, lease,
+                    status="incomplete",
+                    error="Drawing revision finding is not serializable",
+                    drawing_job_id=drawing_job_id,
+                    extra={"drawing_version": drawing_version, "drawing_revision": finding},
+                )
+            from .drawing_revision import clone_inputs
+
+            cloned_inputs = clone_inputs(storage, drawing_job_id, revision_job_id)
+            binding = repository.begin_association_revision(
+                run_id,
+                attempt,
+                owner=owner,
+                plant_id=plant_id,
+                source_drawing_job_id=drawing_job_id,
+                source_version=drawing_version,
+                revision_job_id=revision_job_id,
+                cloned_inputs=cloned_inputs,
+                finding=finding,
+                depth=next_depth,
+                max_revisions=MAX_AUTOMATIC_DRAWING_REVISIONS,
+            )
+            if binding is None:
+                latest = repository.get(run_id)
+                return {"job_id": run_id, "status": latest["status"] if latest else "cancelled"}
+            if binding.get("budget_exhausted"):
+                return _fail(
+                    repository, run_id, attempt, lease,
+                    status="incomplete",
+                    error="Automatic drawing revision budget is exhausted",
+                    drawing_job_id=drawing_job_id,
+                    extra={"drawing_version": drawing_version, "drawing_revision": finding},
+                )
+            active_drawing = str(binding["drawing_job_id"])
+            if binding.get("created") and revision_enqueue is not None:
+                revision_enqueue(active_drawing)
+                repository.mark_association_revision_enqueued(
+                    run_id, attempt, active_drawing,
+                )
+            return {
+                "job_id": run_id,
+                "status": "waiting_inputs",
+                "drawing_job_id": active_drawing,
+                "drawing_version": drawing_version,
+                "drawing_revision": finding,
+                "revision": binding["revision"],
+            }
         except ReviewIncomplete as error:
             return _fail(repository, run_id, attempt, lease, status="incomplete", error=str(error),
                          drawing_job_id=drawing_job_id, extra={"drawing_version": drawing_version})
         if observations is not None:
             if not isinstance(observations, Mapping):
                 raise AssociationInputError("Association investigator must return a mapping or None")
-            mapping = solve(observations)
+            mapping = solve({**mapping.get("observations", {}), **observations})
 
     if not isinstance(mapping, Mapping):
         raise AssociationInputError("Association contract did not return a mapping object")
@@ -366,6 +582,8 @@ __all__ = [
     "DeviceAuthorizationError",
     "DeviceFetcher",
     "DeviceProviderUnavailable",
+    "MAX_AUTOMATIC_DRAWING_REVISIONS",
+    "RevisionEnqueuer",
     "associate_mapping",
     "bind_components",
     "canonical_plant_id",

@@ -17,7 +17,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 from sqlalchemy.pool import StaticPool
 
-from .association import AssociationIdempotencyConflict
+from .association import AssociationIdempotencyConflict, DrawingPlantMismatch, canonical_plant_id
 
 
 def _rowcount(result: Any) -> int:
@@ -46,6 +46,15 @@ def _iso(value: datetime | None) -> str | None:
 
 def _json_dict(value: Any) -> dict:
     return dict(value) if isinstance(value, Mapping) else {}
+
+
+def _drawing_inputs(files: Mapping[str, Any], plant_id: str | None) -> dict:
+    if plant_id is None:
+        return dict(files)
+    plant = canonical_plant_id(plant_id)
+    if not plant or len(plant) > 128:
+        raise ValueError("Invalid drawing plant ID")
+    return {"kind": "drawing", "plant_id": plant, "files": dict(files)}
 
 
 class Base(DeclarativeBase):
@@ -105,6 +114,12 @@ class Job(Base):
     attempt: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
+def _require_drawing_plant(drawing: Job | None, owner: str, plant_id: str) -> None:
+    if (drawing is None or drawing.owner != owner or drawing.inputs.get("kind") != "drawing"
+            or drawing.inputs["plant_id"] != plant_id):
+        raise DrawingPlantMismatch("Drawing is not bound to this plant")
 
 
 class AssociationMapping(Base):
@@ -211,12 +226,15 @@ class Repository:
 
     @staticmethod
     def _job_dict(job: Job) -> dict[str, Any]:
+        inputs = _json_dict(job.inputs)
+        bound = inputs.get("kind") == "drawing"
         return {
             "id": job.id,
             "owner": job.owner,
             "project": job.project,
             "status": job.status,
-            "inputs": _json_dict(job.inputs),
+            "inputs": inputs["files"] if bound else inputs,
+            **({"plant_id": inputs["plant_id"]} if bound else {}),
             "expected": job.expected,
             "progress": _json_dict(job.progress),
             "index": dict(job.result_index) if isinstance(job.result_index, Mapping) else None,
@@ -257,7 +275,8 @@ class Repository:
             except IntegrityError as error:
                 logger.debug("Concurrent permission insert for %s/%s: %s", owner, project, type(error).__name__)
 
-    def create(self, owner: str, project: str, job_id: str, inputs: dict, expected: int | None) -> None:
+    def create(self, owner: str, project: str, job_id: str, inputs: dict, expected: int | None,
+               *, plant_id: str | None = None) -> None:
         if not owner or not project or not job_id:
             raise ValueError("owner, project, and job_id are required")
         if not isinstance(inputs, Mapping):
@@ -271,7 +290,7 @@ class Repository:
                     owner=owner,
                     project=project,
                     status="queued",
-                    inputs=dict(inputs),
+                    inputs=_drawing_inputs(inputs, plant_id),
                     expected=expected,
                     progress={},
                     result_index=None,
@@ -565,6 +584,11 @@ class Repository:
                 if mapping is not None:
                     if mapping["owner"] != job.owner:
                         raise ValueError("Mapping owner differs from the association run owner")
+                    if (mapping["plant_id"] != job.inputs["plant_id"]
+                            or mapping["drawing_job_id"] != job.inputs["drawing_job_id"]
+                            or mapping["payload"]["plant_id"] != mapping["plant_id"]):
+                        raise DrawingPlantMismatch("Mapping differs from the association inputs")
+                    _require_drawing_plant(session.get(Job, mapping["drawing_job_id"]), job.owner, mapping["plant_id"])
                     mapping_id = mapping["mapping_id"]
                     if not isinstance(mapping_id, str) or not mapping_id:
                         raise ValueError("mapping_id is required")
@@ -642,10 +666,17 @@ class Repository:
             not plant_id or not operation or not request_digest
         ):
             raise ValueError("plant_id, operation, and request_digest are required for idempotency")
+        plant = inputs["plant_id"]
+        if plant_id is not None and plant_id != plant:
+            raise DrawingPlantMismatch("Association plant ID differs from its inputs")
         for _attempt in range(2):
             try:
                 with self._guard(), Session(self.engine) as session:
                     with session.begin():
+                        if drawing_job is None:
+                            _require_drawing_plant(session.get(Job, inputs["drawing_job_id"]), owner, plant)
+                        elif drawing_job["id"] != inputs["drawing_job_id"]:
+                            raise ValueError("Drawing ID differs from the association inputs")
                         if idempotency_key is not None:
                             stored = session.get(
                                 AssociationIdempotency,
@@ -669,7 +700,7 @@ class Repository:
                                 owner=owner,
                                 project=project,
                                 status="queued",
-                                inputs=dict(drawing_job["inputs"]),
+                                inputs=_drawing_inputs(drawing_job["inputs"], plant),
                                 expected=drawing_job.get("expected"),
                                 progress={},
                                 result_index=None,
@@ -743,3 +774,162 @@ class Repository:
                     created_at=_utcnow(),
                 ))
                 return value
+
+    def begin_association_revision(
+        self,
+        run_id: str,
+        attempt: str,
+        *,
+        owner: str,
+        plant_id: str,
+        source_drawing_job_id: str,
+        source_version: str,
+        revision_job_id: str,
+        cloned_inputs: Mapping[str, Any],
+        finding: Mapping[str, Any],
+        depth: int,
+        max_revisions: int,
+    ) -> dict[str, Any] | None:
+        """Create one cloned drawing job and move the same run onto its revision."""
+        if depth < 1 or max_revisions < 1:
+            raise ValueError("Revision depth and budget must be positive")
+        with self._guard(), Session(self.engine) as session:
+            with session.begin():
+                run = session.get(Job, run_id, with_for_update=True)
+                if (
+                    run is None
+                    or run.owner != owner
+                    or run.attempt != attempt
+                    or run.status in TERMINAL_STATUSES
+                ):
+                    return None
+                stored_inputs = _json_dict(run.inputs)
+                if stored_inputs.get("kind") != "association":
+                    raise ValueError("Drawing revisions belong only to association runs")
+                if str(stored_inputs.get("plant_id")) != plant_id:
+                    raise ValueError("Association revision belongs to a different plant")
+                current_drawing = stored_inputs.get("drawing_job_id")
+                if current_drawing != source_drawing_job_id:
+                    active = session.get(Job, current_drawing, with_for_update=True)
+                    active_progress = _json_dict(active.progress) if active is not None else {}
+                    lineage = active_progress.get("revision")
+                    if (
+                        active is not None
+                        and active.owner == owner
+                        and active.project == run.project
+                        and isinstance(lineage, Mapping)
+                        and lineage.get("source_run_id") == run_id
+                    ):
+                        return {
+                            "drawing_job_id": current_drawing,
+                            "created": False,
+                            "revision": dict(lineage),
+                        }
+                    raise ValueError("Association run already points to another drawing")
+                if depth > max_revisions:
+                    return {"budget_exhausted": True}
+
+                source = session.get(Job, source_drawing_job_id, with_for_update=True)
+                if (
+                    source is None
+                    or source.owner != owner
+                    or source.project != run.project
+                    or source.status not in SUCCESS_STATUSES
+                ):
+                    raise ValueError("Revision source drawing is unavailable for this owner and project")
+                _require_drawing_plant(source, owner, plant_id)
+                existing = session.get(Job, revision_job_id, with_for_update=True)
+                lineage = {
+                    "source_run_id": run_id,
+                    "source_drawing_job_id": source_drawing_job_id,
+                    "source_version": source_version,
+                    "depth": depth,
+                    "finding": dict(finding),
+                }
+                if existing is not None:
+                    stored_lineage = _json_dict(existing.progress).get("revision")
+                    if (
+                        existing.owner != owner
+                        or existing.project != run.project
+                        or stored_lineage != lineage
+                    ):
+                        raise ValueError("Revision job id already refers to another revision")
+                    return {
+                        "drawing_job_id": revision_job_id,
+                        "created": False,
+                        "revision": dict(stored_lineage),
+                    }
+
+                now = _utcnow()
+                progress = {
+                    "phase": "revision_queued",
+                    "plant_id": plant_id,
+                    "revision_finding": dict(finding),
+                    "revision": lineage,
+                }
+                session.add(Job(
+                    id=revision_job_id,
+                    owner=owner,
+                    project=run.project,
+                    status="queued",
+                    inputs=_drawing_inputs(cloned_inputs, plant_id),
+                    expected=source.expected,
+                    progress=progress,
+                    result_index=None,
+                    attempt=None,
+                    created_at=now,
+                    updated_at=now,
+                ))
+                history = stored_inputs.get("drawing_revisions")
+                revisions = list(history) if isinstance(history, list) else []
+                original = stored_inputs.get("original_drawing_job_id") or source_drawing_job_id
+                revisions.append({
+                    "drawing_job_id": revision_job_id,
+                    "source_drawing_job_id": source_drawing_job_id,
+                    "source_version": source_version,
+                    "finding": dict(finding),
+                })
+                stored_inputs.update(
+                    drawing_job_id=revision_job_id,
+                    original_drawing_job_id=original,
+                    revision_depth=depth,
+                    drawing_revisions=revisions,
+                )
+                run.inputs = stored_inputs
+                run.status = "queued"
+                run.progress = {
+                    **_json_dict(run.progress),
+                    "phase": "waiting_inputs",
+                    "drawing_job_id": revision_job_id,
+                    "drawing_version": source_version,
+                    "drawing_revision": dict(finding),
+                    "revision": lineage,
+                    "revision_enqueued": False,
+                }
+                run.result_index = None
+                run.updated_at = now
+                return {
+                    "drawing_job_id": revision_job_id,
+                    "created": True,
+                    "revision": lineage,
+                }
+
+    def mark_association_revision_enqueued(
+        self, run_id: str, attempt: str, revision_job_id: str
+    ) -> bool:
+        """Record that the run's current revision drawing job has been queued."""
+        with self._guard(), Session(self.engine) as session:
+            with session.begin():
+                job = session.get(Job, run_id, with_for_update=True)
+                if job is None or job.attempt != attempt or job.status in TERMINAL_STATUSES:
+                    return False
+                inputs = _json_dict(job.inputs)
+                if inputs.get("kind") != "association" or inputs.get("drawing_job_id") != revision_job_id:
+                    return False
+                progress = _json_dict(job.progress)
+                if not isinstance(progress.get("revision"), Mapping):
+                    return False
+                progress["revision_enqueued"] = True
+                job.progress = progress
+                job.updated_at = _utcnow()
+                return True

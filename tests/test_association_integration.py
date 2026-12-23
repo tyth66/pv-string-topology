@@ -214,7 +214,7 @@ def _publish_drawing(repo: Repository, storage: _BundleStorage) -> tuple[str, st
         [10.0, 10.0], [20.0, 10.0], [20.0, 16.0], [10.0, 16.0],
     ]
 
-    repo.create("alice", "site-a", "drawing-1", {"main.pdf": "a" * 64}, None)
+    repo.create("alice", "site-a", "drawing-1", {"main.pdf": "a" * 64}, None, plant_id="819")
     assert repo.claim("drawing-1", "drawing-attempt") is not None
     index = {
         "schema_version": "2.0",
