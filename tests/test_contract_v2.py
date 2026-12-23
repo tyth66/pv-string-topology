@@ -554,3 +554,20 @@ def test_station_contract_cannot_be_selected_by_request_or_saved_settings(tmp_pa
     store.write_json(store.task_directory(task) / "settings.json", {"delivery_schema": "1.0"})
     with pytest.raises(ValueError, match="delivery_schema"):
         tools.prepare_plan(store, task)
+
+
+@pytest.mark.parametrize("side", ["source", "target"])
+def test_registration_control_cannot_extend_review_beyond_source_frame(side):
+    from pv_topology.contracts.drawing import Drawing
+
+    units = [dict(unit_id=f"P{n}", source_ref={"page": n}, signals={"bounds": [0, 0, 100, 100]})
+             for n in (1, 2)]
+    control = dict(source_ref={"unit_id": "P2", "bbox": [0, 0, 200, 200]},
+                   target_ref={"unit_id": "P1", "bbox": [0, 0, 200, 200]},
+                   source_points=[[0, 0], [50, 0], [0, 50], [50, 50]],
+                   target_points=[[0, 0], [50, 0], [0, 50], [50, 50]],
+                   basis="corners", tolerance=.01)
+    control[side + "_points"] = [[x + 100, y] for x, y in control[side + "_points"]]
+    with pytest.raises(ValueError, match="outside"):
+        Drawing("job", None, dict(units=units, decisions={}, regions=[]),
+                {"source": {"registration_controls": [control]}})

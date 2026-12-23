@@ -326,6 +326,30 @@ def project(mapping, snapshot, devices):
     return tree
 
 
+def project_space(mapping, snapshot):
+    """Illustrate only the electrical connections supported by confirmed membership."""
+    from .station_space import build_station_space
+
+    _check_version(mapping, snapshot)
+    view = build_station_space(snapshot)
+    view.update(mapping_id=mapping["mapping_id"], plant_id=mapping["plant_id"],
+                drawing_version=mapping["drawing_version"], device_version=mapping["device_version"])
+    by_module = {
+        mid: mapping["strings"][row["string_uid"]]
+        for row in snapshot.topology["relations"]["series"] if row["membership"]["status"] == "confirmed"
+        for mid in row["module_uids"]
+    }
+    for mid, module in view["modules"].items():
+        row = by_module.get(mid)
+        module.update(
+            component_id=mapping["component_ids"].get(mid),
+            drawing_string_uid=row["drawing_string_uid"] if row else None,
+            association_status=row["status"] if row else "unmatched",
+            device_string_id=row["device_string_id"] if row else None,
+        )
+    return view
+
+
 def lookup_module(mapping, snapshot, module_uid):
     _check_version(mapping, snapshot)
     if module_uid not in {module["uid"] for module in snapshot.topology["modules"]}:

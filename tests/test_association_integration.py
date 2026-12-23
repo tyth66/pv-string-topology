@@ -291,6 +291,17 @@ def test_component_tree_lookup_and_rematch_use_real_contracts(tmp_path: Path) ->
         component_id = mapping.json()["component_ids"]["module-1"]
         assert mapping.json()["strings"]["string-1"]["device_string_id"] == "device-string-a"
 
+        space = client.get(f"/mappings/{first_mapping_id}/space", headers=ALICE_HEADERS)
+        assert space.status_code == 200
+        assert space.json()["mapping_id"] == first_mapping_id
+        assert space.json()["drawing_version"] == drawing_version
+        point = space.json()["modules"]["module-1"]
+        assert point["component_id"] == component_id
+        assert point["centroid"] == [15, 13]
+        assert point["drawing_string_uid"] == "string-1"
+        assert point["device_string_id"] == "device-string-a"
+        assert point["association_status"] == "confirmed"
+
         tree = client.get(f"/mappings/{first_mapping_id}/devices", headers=ALICE_HEADERS)
         assert tree.status_code == 200
         assert tree.json()["inverters"][0]["id"] == "inv-device-1"
@@ -334,6 +345,7 @@ def test_component_tree_lookup_and_rematch_use_real_contracts(tmp_path: Path) ->
             f"/associations/{first_run}",
             f"/mappings/{first_mapping_id}",
             f"/mappings/{first_mapping_id}/devices",
+            f"/mappings/{first_mapping_id}/space",
             f"/mappings/{first_mapping_id}/modules/module-1",
             f"/plants/819/components/{component_id}",
         ):
@@ -364,6 +376,9 @@ def test_component_tree_lookup_and_rematch_use_real_contracts(tmp_path: Path) ->
             f"/mappings/{second_mapping_id}/modules/module-1", headers=ALICE_HEADERS,
         ).json()
         assert second_module["component_id"] == component_id
+        second_space = client.get(f"/mappings/{second_mapping_id}/space", headers=ALICE_HEADERS).json()
+        assert second_space["modules"]["module-1"]["component_id"] == component_id
+        assert second_space["modules"]["module-1"]["device_string_id"] == "device-string-b"
         assert second_module["device_inverter_id"] == "inv-device-1"
         assert second_module["device_string_id"] == "device-string-b"
 

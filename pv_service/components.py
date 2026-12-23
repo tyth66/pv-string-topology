@@ -16,7 +16,7 @@ from uuid import uuid4
 from sqlalchemy import JSON, DateTime, ForeignKeyConstraint, Index, Integer, String, UniqueConstraint, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, load_only, mapped_column
 
 from pv_topology.contracts.snapshot import StationSnapshot
 
@@ -125,6 +125,7 @@ class _ModuleRecord:
     source_digest: str | None
     unit_uid: str | None
     unit_key: str | None
+    page_key: str | None
     identity_keys: tuple[str, ...]
     evidence_uids: tuple[str, ...]
 
@@ -174,12 +175,59 @@ def _unit_key(unit: Mapping[str, Any]) -> str | None:
     return uid if isinstance(uid, str) and uid else None
 
 
+def _complete_unit_key(unit: Mapping[str, Any]) -> str | None:
+    kind = unit.get("kind")
+    if kind == "pdf_page":
+        page = unit.get("page")
+        if type(page) is not int or page < 1:
+            return None
+    elif kind in {"cad_model", "cad_layout", "layout"}:
+        layout = unit.get("layout")
+        if not isinstance(layout, str) or not layout.strip():
+            return None
+    else:
+        return None
+    return _unit_key(unit)
+
+
+def _complete_stored_unit_key(unit_key: str) -> bool:
+    try:
+        value = json.loads(unit_key)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(value, list) or len(value) != 3:
+        return False
+    kind, page, layout = value
+    return _complete_unit_key(dict(kind=kind, page=page, layout=layout)) is not None
+
+
 def _identity_key(source_digest: str, unit_key: str, geometry_digest: str) -> str:
     return hashlib.sha256(_encode(["source-geometry", source_digest, unit_key, geometry_digest])).hexdigest()
 
 
 def _locator_key(kind: str, version: str, reference_id: str) -> str:
     return hashlib.sha256(_encode([kind, version, reference_id])).hexdigest()
+
+
+def _canonical_polygon(geometry: list[list[float]]) -> tuple[tuple[float, float], ...]:
+    points = tuple(
+        (0.0 if float(point[0]) == 0 else float(point[0]), 0.0 if float(point[1]) == 0 else float(point[1]))
+        for point in geometry
+    )
+    variants: list[tuple[tuple[float, float], ...]] = []
+    for ordered in (points, tuple(reversed(points))):
+        variants.extend(ordered[index:] + ordered[:index] for index in range(len(ordered)))
+    return min(variants)
+
+
+def _canonical_geometry_digest(geometry: list[list[float]]) -> str:
+    return hashlib.sha256(_encode(_canonical_polygon(geometry))).hexdigest()
+
+
+def _page_signature(source_digest: str, unit_key: str, geometries: list[list[list[float]]]) -> str:
+    canonical = sorted(_canonical_polygon(geometry) for geometry in geometries)
+    # One polygon alone is only identifiable in the exact same source.
+    return hashlib.sha256(_encode([source_digest if len(canonical) == 1 else None, unit_key, canonical])).hexdigest()
 
 
 def _module_records(snapshot: StationSnapshot) -> list[_ModuleRecord]:
@@ -240,6 +288,11 @@ def _module_records(snapshot: StationSnapshot) -> list[_ModuleRecord]:
         unit_uid = min(locators[ordered_locators[0]]) if ordered_locators else None
         unit_key = ordered_locators[0][1] if ordered_locators else None
         source_digest = ordered_locators[0][0] if ordered_locators else None
+        page_key = None
+        if len(ordered_locators) == 1 and unit_uid is not None:
+            unit = units.get(unit_uid)
+            if unit is not None and _complete_unit_key(unit) == unit_key:
+                page_key = unit_key
         identity_keys = tuple(
             _identity_key(digest, locator_unit, geometry_digest)
             for digest, locator_unit in ordered_locators
@@ -252,6 +305,7 @@ def _module_records(snapshot: StationSnapshot) -> list[_ModuleRecord]:
             source_digest=source_digest,
             unit_uid=unit_uid,
             unit_key=unit_key,
+            page_key=page_key,
             identity_keys=identity_keys,
             evidence_uids=evidence_uids,
         ))
@@ -377,6 +431,118 @@ def _groups(records: list[_ModuleRecord], cross_links: _CrossLinks) -> list[list
     return [sorted(grouped[key], key=lambda row: row.uid) for key in sorted(grouped)]
 
 
+def _historical_source_pages(
+    session: Session,
+    owner: str,
+    plant_id: str,
+) -> dict[str, list[dict[str, str]]]:
+    rows = session.scalars(
+        select(ComponentBinding).options(load_only(
+            ComponentBinding.version, ComponentBinding.source_digest, ComponentBinding.unit_key,
+            ComponentBinding.geometry, ComponentBinding.component_id,
+        )).where(
+            ComponentBinding.owner == owner,
+            ComponentBinding.plant_id == plant_id,
+            ComponentBinding.kind == "drawing",
+        )
+    )
+    incomplete_versions: set[str] = set()
+    incomplete_sources: set[tuple[str, str]] = set()
+    grouped: dict[tuple[str, str, str], list[ComponentBinding]] = defaultdict(list)
+    for row in rows:
+        if (
+            row.source_digest is None
+            or row.unit_key is None
+            or row.geometry is None
+            or not _complete_stored_unit_key(row.unit_key)
+        ):
+            if row.source_digest is None:
+                incomplete_versions.add(row.version)
+            else:
+                incomplete_sources.add((row.version, row.source_digest))
+            continue
+        grouped[(row.version, row.source_digest, row.unit_key)].append(row)
+
+    pages: dict[str, list[dict[str, str]]] = defaultdict(list)
+    for (version, source_digest, unit_key), page_rows in grouped.items():
+        if version in incomplete_versions or (version, source_digest) in incomplete_sources:
+            continue
+        if any(row.component_id is None for row in page_rows):
+            continue
+        by_geometry: dict[str, str] = {}
+        component_ids: set[str] = set()
+        for row in page_rows:
+            geometry_digest = _canonical_geometry_digest(row.geometry)
+            if geometry_digest in by_geometry or row.component_id in component_ids:
+                break
+            by_geometry[geometry_digest] = row.component_id
+            component_ids.add(row.component_id)
+        else:
+            signature = _page_signature(source_digest, unit_key, [row.geometry for row in page_rows])
+            pages[signature].append(by_geometry)
+    return pages
+
+
+def _reexport_matches(
+    records: list[_ModuleRecord],
+    historical_pages: dict[str, list[dict[str, str]]],
+) -> tuple[dict[str, str], dict[str, set[str]]]:
+    matched: dict[str, str] = {}
+    ambiguous: dict[str, set[str]] = {}
+    if any(record.source_digest is None for record in records):
+        return matched, ambiguous
+
+    current_pages: dict[tuple[str, str], list[_ModuleRecord]] = defaultdict(list)
+    incomplete = {r.source_digest for r in records if r.page_key is None}
+    for record in records:
+        if record.source_digest not in incomplete:
+            current_pages[record.source_digest or "", record.page_key or ""].append(record)
+
+    by_signature: dict[str, list[tuple[list[_ModuleRecord], list[str]]]] = defaultdict(list)
+    for (source_digest, unit_key), page_records in current_pages.items():
+        geometry_digests = [_canonical_geometry_digest(record.geometry) for record in page_records]
+        if len(set(geometry_digests)) != len(geometry_digests):
+            continue
+        signature = _page_signature(source_digest, unit_key, [record.geometry for record in page_records])
+        by_signature[signature].append((page_records, geometry_digests))
+
+    for signature, current_entries in by_signature.items():
+        historical = historical_pages.get(signature, [])
+        if not historical:
+            continue
+        unique_mappings = {
+            tuple(sorted(mapping.items())): mapping
+            for mapping in historical
+        }
+        if len(current_entries) > 1 or len(unique_mappings) > 1:
+            for page_records, geometry_digests in current_entries:
+                for record, geometry_digest in zip(page_records, geometry_digests, strict=True):
+                    candidates = {
+                        mapping[geometry_digest]
+                        for mapping in unique_mappings.values()
+                        if geometry_digest in mapping
+                    }
+                    if candidates:
+                        ambiguous[record.uid] = candidates
+            continue
+        mapping = next(iter(unique_mappings.values()))
+        for record, geometry_digest in zip(current_entries[0][0], current_entries[0][1], strict=True):
+            component_id = mapping.get(geometry_digest)
+            if component_id is not None:
+                matched[record.uid] = component_id
+
+    by_component: dict[str, list[str]] = defaultdict(list)
+    for uid, component_id in matched.items():
+        by_component[component_id].append(uid)
+    for component_id, uids in by_component.items():
+        if len(uids) < 2:
+            continue
+        for uid in uids:
+            del matched[uid]
+            ambiguous[uid] = {component_id}
+    return matched, ambiguous
+
+
 def _binding_dict(row: ComponentBinding) -> dict[str, Any]:
     return {
         "kind": row.kind,
@@ -500,6 +666,10 @@ class ComponentRegistry:
                         )
                     )
                 } if identity_keys else {}
+                reexport_matches, reexport_ambiguous = _reexport_matches(
+                    records,
+                    _historical_source_pages(session, owner, plant_id),
+                )
 
                 alias_refs = sorted({
                     alias for values in cross_links.aliases.values() for alias in values
@@ -534,9 +704,25 @@ class ComponentRegistry:
                         for alias in cross_links.aliases.get(record.uid, set())
                         for component_id in alias_components.get(alias, set())
                     }
-                    candidate_ids = sorted(direct_ids | linked_ids)
+                    reexport_ids = {
+                        reexport_matches[record.uid]
+                        for record in group
+                        if record.uid in reexport_matches
+                    }
+                    reexport_ambiguous_ids = {
+                        component_id
+                        for record in group
+                        for component_id in reexport_ambiguous.get(record.uid, set())
+                    }
+                    reexport_is_ambiguous = any(record.uid in reexport_ambiguous for record in group)
+                    candidate_ids = sorted(
+                        direct_ids | linked_ids | reexport_ids | reexport_ambiguous_ids
+                    )
                     ambiguous_source = any(len(record.identity_keys) != 1 for record in group if record.source_digest)
-                    if len(candidate_ids) > 1:
+                    if (
+                        len(candidate_ids) > 1
+                        or (reexport_is_ambiguous and not direct_ids and not linked_ids)
+                    ):
                         reason = "Multiple existing component identities match the verified source geometry or cross links"
                         component_id = None
                         basis = "unresolved_ambiguous"
@@ -547,7 +733,12 @@ class ComponentRegistry:
                     else:
                         if candidate_ids:
                             component_id = candidate_ids[0]
-                            basis = "source_geometry" if direct_ids else "verified_cross_link"
+                            if direct_ids:
+                                basis = "source_geometry"
+                            elif linked_ids:
+                                basis = "verified_cross_link"
+                            else:
+                                basis = "reexported_source_page"
                         else:
                             component_id = "cmp_" + uuid4().hex
                             basis = "initial_registration"

@@ -1153,6 +1153,24 @@ def create_app(
             tree = {**tree, "inverters": selected}
         return tree
 
+    @app.get("/mappings/{mapping_id}/space")
+    def get_mapping_space(
+        mapping_id: str, request: Request, owner: str = Depends(_current_user),
+    ) -> dict[str, Any]:
+        from pv_topology.contracts.association import project_space
+
+        services = _services(request)
+        record = services.repository_instance().get_mapping(mapping_id, owner=owner)
+        if record is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Mapping not found")
+        try:
+            snapshot = services.storage_instance().published_snapshot(
+                record["drawing_job_id"], record["drawing_index"]
+            )
+            return project_space(record["payload"], snapshot)
+        except API_BOUNDARY_ERRORS as exc:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Mapping space unavailable") from exc
+
     @app.get("/mappings/{mapping_id}/modules/{module_uid}")
     def get_mapping_module(
         mapping_id: str,

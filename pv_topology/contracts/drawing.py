@@ -215,9 +215,11 @@ class Drawing:
             key = self.locate(control["source_ref"])
             if key == base_key or key in pairs or self.locate(control["target_ref"]) != base_key:
                 raise ValueError("Registration needs one common target and a single mapping per source")
-            for side in ("source", "target"):
+            for side, frame in (("source", self.frames[key]), ("target", base)):
                 xmin, ymin, xmax, ymax = control[side + "_ref"]["bbox"]
-                if not all(xmin <= x <= xmax and ymin <= y <= ymax for x, y in control[side + "_points"]):
+                left, top, right, bottom = frame["bounds"]
+                if not all(max(xmin, left) <= x <= min(xmax, right) and max(ymin, top) <= y <= min(ymax, bottom)
+                           for x, y in control[side + "_points"]):
                     raise ValueError("Control point outside reviewed area")
             result = fit_controls(control, self.frames[key]["bounds"])
             if result is None:
