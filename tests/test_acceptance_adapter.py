@@ -52,3 +52,49 @@ def test_single_booklet_acceptance_is_returned_directly(tmp_path, monkeypatch):
     monkeypatch.setattr(acceptance, "_booklet_acceptance", lambda path, **kwargs: _complete_report())
 
     assert acceptance.acceptance_for_root(root)["review_complete"] is True
+
+
+def test_jointly_extracted_booklets_are_covered_by_one_workspace(tmp_path, monkeypatch):
+    root = tmp_path / "station"
+    (root / "booklets" / "dc").mkdir(parents=True)
+    version = "v-joint"
+    (root / "station_progress.json").write_text(
+        f'{{"phase": "merged", "booklets": {{'
+        f'"table": {{"status": "completed", "version": "{version}"}}, '
+        f'"dc": {{"status": "completed", "version": "{version}"}}}}}}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        acceptance, "_booklet_acceptance",
+        lambda path, **kwargs: _complete_report() if path.name == "dc" else None,
+    )
+
+    result = acceptance.acceptance_for_root(root, booklet_ids=["table", "dc"])
+
+    assert result["review_complete"] is True
+    assert result["missing_booklets"] == []
+    assert result["booklets_total"] == 2
+    assert result["booklets_reported"] == 2
+    assert result["booklets"]["table"] == {
+        "state": "covered", "version": version, "covered_by": ["dc"], "review_complete": True,
+    }
+
+
+def test_joint_coverage_requires_a_matching_completed_version(tmp_path, monkeypatch):
+    root = tmp_path / "station"
+    (root / "booklets" / "dc").mkdir(parents=True)
+    (root / "station_progress.json").write_text(
+        '{"phase": "merged", "booklets": {'
+        '"table": {"status": "completed", "version": "old"}, '
+        '"dc": {"status": "completed", "version": "new"}}}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        acceptance, "_booklet_acceptance",
+        lambda path, **kwargs: _complete_report() if path.name == "dc" else None,
+    )
+
+    result = acceptance.acceptance_for_root(root, booklet_ids=["table", "dc"])
+
+    assert result["review_complete"] is False
+    assert result["missing_booklets"] == ["table"]

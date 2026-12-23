@@ -59,6 +59,12 @@ def _string_number(code, inverter=None):
     return None
 
 
+def _drawing_code(string):
+    if string.get("label_status") == "inferred":
+        return string.get("code") or string.get("original_code")
+    return string.get("original_code")
+
+
 def _target(link):
     return link["target_uid"] if link["status"] == "confirmed" else None
 
@@ -116,7 +122,7 @@ def drawing_rows(snapshot, observations):
         if sid in orders:
             refs.update(link["connection_order"]["evidence_uids"])
         if inverter:
-            label = _string_number(string["original_code"], inverters.get(inverter))
+            label = _string_number(_drawing_code(string), inverters.get(inverter))
             label_status = _label_status(string, label)
             if (sid in orders or any(link[level]["basis"] == "access_table"
                                      for level in ("inverter", "mppt", "terminal"))):
@@ -127,7 +133,7 @@ def drawing_rows(snapshot, observations):
                 if candidate in inverters
             }) if link["inverter"]["status"] != "confirmed" else []
             context = inverters[inv_candidates[0]] if len(inv_candidates) == 1 else None
-            label = _string_number(string["original_code"], context)
+            label = _string_number(_drawing_code(string), context)
             label_status = _label_status(string, label)
         if sid in findings["orders"]:
             observed = findings["orders"][sid]
@@ -175,7 +181,7 @@ def drawing_rows(snapshot, observations):
                 elif not raw_mppts:
                     pairs.update((inv_uid, None) for inv_uid in inv_candidates)
                 for inv_uid, mppt_uid in sorted(pairs, key=lambda pair: (pair[0], pair[1] or "")):
-                    candidate_label = _string_number(string["original_code"], inverters.get(inv_uid))
+                    candidate_label = _string_number(_drawing_code(string), inverters.get(inv_uid))
                     candidates.append(dict(
                         drawing_string_uid=sid, drawing_inverter_uid=inv_uid,
                         drawing_mppt_no=mppts.get(mppt_uid) if mppt_uid else None,

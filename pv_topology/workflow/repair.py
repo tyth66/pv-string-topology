@@ -347,7 +347,35 @@ def _label_connection_problem(before, after, allowed):
             if (old_field.get("status") == "confirmed"
                     and new_field.get("target_uid") != old_field.get("target_uid")):
                 return f"confirmed connection changed for {key}"
+    old_orders = _connection_orders(before)
+    new_orders = _connection_orders(after)
+    if set(old_orders) != set(new_orders):
+        return "connection order inventory changed"
+    for key, old in old_orders.items():
+        new = new_orders[key]
+        if old == new:
+            continue
+        if key not in allowed:
+            return "connection order changed"
+        old_status = old.get("status") if isinstance(old, dict) else None
+        new_status = new.get("status") if isinstance(new, dict) else None
+        if _status_rank(new_status) < _status_rank(old_status):
+            return f"connection order regressed for {key}"
+        if (old_status == "confirmed"
+                and (new.get("value") if isinstance(new, dict) else None)
+                != (old.get("value") if isinstance(old, dict) else None)):
+            return f"confirmed connection order changed for {key}"
     return None
+
+
+def _connection_orders(topology):
+    relations = topology.get("relations") if isinstance(topology, dict) else None
+    links = relations.get("string_connections") if isinstance(relations, dict) else None
+    result = {}
+    for link in links or []:
+        if isinstance(link, dict) and isinstance(link.get("string_uid"), str):
+            result[link["string_uid"]] = deepcopy(link.get("connection_order"))
+    return result
 
 
 def _grid_connection_problem(base, candidate, before, after, allowed):
@@ -1389,8 +1417,25 @@ def _label_box_gap(left, right):
     return (dx * dx + dy * dy) ** 0.5
 
 
-def _nearest_label_group(labels, page, bbox, excluded):
-    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+def _has_source_evidence(reference):
+    return (
+        isinstance(reference, dict)
+        and isinstance(reference.get("bbox"), (list, tuple))
+        and len(reference["bbox"]) == 4
+        and any(reference.get(key) is not None for key in ("page", "layout", "unit_id", "region_id"))
+    )
+
+
+def _same_label_surface(left, right):
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return False
+    return all(left.get(key) == right.get(key) for key in (
+        "source_id", "unit_id", "page", "layout", "coordinate_frame",
+    ))
+
+
+def _nearest_label_group(labels, source_reference, bbox, excluded):
+    if not _has_source_evidence(source_reference) or not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
         return None
     candidates = []
     for label in labels:
@@ -1400,7 +1445,7 @@ def _nearest_label_group(labels, page, bbox, excluded):
         if not isinstance(string_id, str) or string_id in excluded:
             continue
         reference = label.get("source_ref")
-        if not isinstance(reference, dict) or reference.get("page") != page:
+        if not isinstance(reference, dict) or not _same_label_surface(source_reference, reference):
             continue
         group = label.get("group_id")
         if not isinstance(group, str) or not group:
@@ -1534,20 +1579,23 @@ def _diagnose_duplicate_labels(plan, artifacts):
             continue
         if not isinstance(original_group, str) or not original_group:
             continue
+        if not _has_source_evidence(original_row.get("source_ref")):
+            continue
         exclude = {item["string_id"] for item in records}
         for record in records:
-            record["nearest"] = _nearest_label_group(labels, record["page"], record["bbox"], exclude)
-        candidate_groups = set().union(*(item["groups"] for item in records))
+            record["nearest"] = _nearest_label_group(
+                labels, record["label"].get("source_ref"), record["bbox"], exclude,
+            )
         for issue, row, target_code in unmatched:
             if target_code == code or target_code in existing_codes:
+                continue
+            if not _has_source_evidence(row.get("source_ref")):
                 continue
             target_count = row.get("count")
             target_group = row.get("group_id")
             if isinstance(target_count, bool) or not isinstance(target_count, int):
                 continue
             if not isinstance(target_group, str) or not target_group or target_group == original_group:
-                continue
-            if candidate_groups and target_group not in candidate_groups:
                 continue
             assignments = []
             for index, chosen in enumerate(records):
@@ -1564,6 +1612,8 @@ def _diagnose_duplicate_labels(plan, artifacts):
             if len(assignments) != 1:
                 continue
             chosen, other, near, other_near = assignments[0]
+            if target_group not in chosen["groups"] or original_group not in other["groups"]:
+                continue
             if (chosen["route"]["route_id"], target_code) in used_targets:
                 continue
             used_targets.add((chosen["route"]["route_id"], target_code))

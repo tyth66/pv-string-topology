@@ -81,6 +81,39 @@ def acceptance_for_root(
             "missing_booklets": missing_booklets, "missing": [],
             "missing_group_count": 0, "booklets": reports,
         }
+    progress_path = base / "station_progress.json"
+    progress_rows: dict[str, Any] = {}
+    if missing_booklets and progress_path.is_file():
+        try:
+            raw_progress = json.loads(progress_path.read_bytes())
+        except (OSError, ValueError, TypeError):
+            raw_progress = None
+        if isinstance(raw_progress, dict) and isinstance(raw_progress.get("booklets"), dict):
+            progress_rows = raw_progress["booklets"]
+    if missing_booklets and progress_rows:
+        versions: dict[str, list[str]] = {}
+        for booklet_id in expected:
+            report = reports.get(booklet_id)
+            if not report or report.get("state") == "missing":
+                continue
+            row = progress_rows.get(booklet_id)
+            version = row.get("version") if isinstance(row, dict) else None
+            if isinstance(version, str) and version:
+                versions.setdefault(version, []).append(booklet_id)
+        remaining = []
+        for booklet_id in missing_booklets:
+            row = progress_rows.get(booklet_id)
+            version = row.get("version") if isinstance(row, dict) and row.get("status") == "completed" else None
+            covering = versions.get(version) if isinstance(version, str) else None
+            if covering:
+                reports[booklet_id] = {
+                    "state": "covered", "version": version, "covered_by": sorted(covering),
+                    "review_complete": all(reports[item].get("review_complete") for item in covering),
+                }
+            else:
+                remaining.append(booklet_id)
+        missing_booklets = remaining
+        present = [report for report in reports.values() if report.get("state") != "missing"]
     numeric = (
         "required_fields", "reviewed_fields", "confirmed_fields", "inferred_fields",
         "unresolved_fields", "missing_fields", "affected_strings", "open_issues",

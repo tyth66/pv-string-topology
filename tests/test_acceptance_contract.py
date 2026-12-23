@@ -96,3 +96,49 @@ def test_acceptance_report_complete_and_partial_truncation_counts(monkeypatch):
     assert partial["missing_truncated"] is True
     assert partial["open_issues"] == 2
     assert partial["review_complete"] is False
+
+
+def test_display_label_shows_printed_code_for_inferred_string():
+    inferred = {
+        "string_id": "N05ZC02", "original_code": "N04ZC02",
+        "label_status": "inferred", "route_id": "P13-R1-B",
+    }
+    observed = {"string_id": "N04ZC02", "original_code": "N04ZC02", "label_status": None}
+    duplicate = {"string_id": "N04ZC02@P13-wire5304", "original_code": "N04ZC02", "label_status": None}
+
+    assert acceptance.display_label(inferred) == "N04ZC02@P13-R1-B"
+    assert acceptance.display_label(observed) == "N04ZC02"
+    assert acceptance.display_label(duplicate) == "N04ZC02@P13-wire5304"
+
+
+def test_relation_pages_observes_printed_code_not_inferred_code():
+    topology = {
+        "devices": {
+            "inverters": [{"uid": "inv", "original_code": "N05"}],
+            "mppts": [{"uid": "mp", "original_code": "MPPT1"}],
+            "terminals": [{"uid": "term", "original_code": "PV02"}],
+        },
+        "system_inverters": [],
+        "strings": [{
+            "string_id": "N05ZC02", "string_uid": "s1", "original_code": "N04ZC02",
+            "label_status": "inferred", "route_id": "P13-R1-B",
+            "source_ref": {"unit_id": "P13", "bbox": [0, 0, 10, 10]},
+            "ordered_module_ids": [],
+        }],
+        "modules": {},
+        "relations": {
+            "series": [{"uid": "ser", "string_uid": "s1", "module_uids": ["m"],
+                        "ordered_module_uids": ["m"], "membership": {"status": "confirmed"}}],
+            "string_connections": [{
+                "uid": "conn", "string_uid": "s1",
+                "inverter": {"status": "confirmed", "target_uid": "inv"},
+                "mppt": {"status": "confirmed", "target_uid": "mp"},
+                "terminal": {"status": "confirmed", "target_uid": "term"},
+            }],
+            "mppt_inverters": [], "terminal_mppts": [],
+        },
+        "source": {},
+    }
+    facts = next(facts for records in acceptance.relation_pages(topology).values()
+                  for facts, _fields in records)
+    assert facts[0] == "N04ZC02@P13-R1-B"

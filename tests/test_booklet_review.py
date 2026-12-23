@@ -628,6 +628,18 @@ def test_transient_review_failure_is_retried_after_same_selection(tmp_path, monk
     assert reviewer.review_batch.await_count == 2
 
 
+def test_visual_observation_checks_printed_label_for_inferred_string():
+    from pv_agent.booklet_review import _reading, _verified_readings
+
+    facts = ["N04ZC02@P13-R1-B", [0, 0, 10, 10], "N05", "MPPT1", "PV02", 2, 17]
+    assert _reading(facts)[0] == "N04ZC02"
+    for code, accepted in (("N04ZC02", True), ("N05ZC02", False)):
+        observed = _reading(facts)
+        observed[0] = code
+        answer = {"batch_id": "b", "decisions": [{"row": 1, "decision": "verified", "observed": observed}]}
+        assert _verified_readings(answer, "b", [facts]) is accepted
+
+
 def test_disputed_single_string_reopens_exact_label_and_binds_it_to_the_answer():
     reviewer = BookletReview(Mock(), Mock(), [], Mock())
     reviewer.bounds = {"W": [0, 0, 500, 300]}

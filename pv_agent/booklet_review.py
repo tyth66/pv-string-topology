@@ -15,6 +15,7 @@ from pv_topology.contracts.confirmations import (
 )
 from pv_topology.contracts.evidence import EVIDENCE_FOR_STATUS
 from pv_topology.workflow.acceptance import (
+    display_label as _display_label,
     parent_for as _parent,
     relation_batches as _batches,
     relation_pages as _pack,
@@ -829,8 +830,12 @@ class BookletReview:
             pages = {uid: [entry for entry in records if _ready_access(entry, blocked)]
                      for uid, records in pages.items()}
         batches = list(_batches(pages, done, by_inverter=True))
-        self.labels = {(s["source_ref"]["unit_id"], s["string_id"]): s["label_text"]
-                       for s in current["strings"] if s.get("label_text")}
+        self.labels = {
+            key: s["label_text"]
+            for s in current["strings"] if s.get("label_text")
+            for key in ((s["source_ref"]["unit_id"], s["string_id"]),
+                        (s["source_ref"]["unit_id"], _display_label(s)))
+        }
         if current["strings"]:
             for issue in g.store.read_artifact(g.task, "issues")["issues"]:
                 if issue.get("string_id") and issue.get("resolution"):

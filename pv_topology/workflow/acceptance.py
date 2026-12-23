@@ -17,6 +17,21 @@ from pv_topology.contracts.confirmations import (
 MAX_MISSING_GROUPS = 50
 
 
+def display_label(string: Mapping[str, Any]) -> str | None:
+    """Show the printed label to image reviewers while retaining the corrected identifier."""
+    string_id = string.get("string_id")
+    if not isinstance(string_id, str):
+        return string_id
+    printed = string.get("original_code")
+    if (string.get("label_status") != "inferred" or not isinstance(printed, str)
+            or not printed.strip()):
+        return string_id
+    if "".join(printed.split()) == "".join(string_id.split("@", 1)[0].split()):
+        return string_id
+    path = string.get("route_id") or string.get("string_uid") or string_id
+    return f"{printed}@{path}"
+
+
 def relation_pages(topology: Mapping[str, Any]) -> dict[Any, list[tuple[list[Any], list[tuple[dict[str, Any], str]]]]]:
     """Keep model-visible coordinates in the same display frame as the original PDF."""
     pages = defaultdict(list)
@@ -41,7 +56,7 @@ def relation_pages(topology: Mapping[str, Any]) -> dict[Any, list[tuple[list[Any
         if link.get(CONNECTION_ORDER_FIELD) is not None:
             fields.append((link, CONNECTION_ORDER_FIELD))
         values = [devices.get(link[k]["target_uid"]) for k in connections]
-        facts = [string["string_id"], [round(v) for v in ref["bbox"]], *values,
+        facts = [display_label(string), [round(v) for v in ref["bbox"]], *values,
                  (link.get(CONNECTION_ORDER_FIELD) or {}).get("value"), len(series[sid]["module_uids"]) if proof else points]
         if not values[1] and link["mppt"].get("candidates"):
             facts.append(sorted([[parents.get(k), devices[k]] for k in link["mppt"]["candidates"]],

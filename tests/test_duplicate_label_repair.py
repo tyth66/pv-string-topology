@@ -133,3 +133,45 @@ def test_duplicate_label_connection_updates_only_improve_allowed_strings():
     assert repair._label_connection_problem(topology(unresolved, None), topology(confirmed, None), {"s1"}) is None
     assert repair._label_connection_problem(topology(confirmed, None), topology(unresolved, None), {"s1"})
     assert repair._label_connection_problem(topology(unresolved, None), topology(confirmed, None), set())
+
+
+def test_duplicate_label_repair_requires_same_pdf_neighbors_and_table_sources():
+    baseline = _fixture()
+    plan = SimpleNamespace(revisions=[], changes=[])
+
+    def candidates(manifest, topology, issues):
+        return repair._diagnose_duplicate_labels(
+            plan, {"manifest": manifest, "topology": topology, "issues": {"issues": issues}},
+        )
+
+    assert candidates(*baseline)
+
+    other_source = deepcopy(baseline)
+    for item in other_source[0]["labels"][4:]:
+        item["source_ref"].update(source_id="ref1", unit_id="ref1-P13")
+    assert candidates(*other_source) == []
+
+    no_table_source = deepcopy(baseline)
+    for row in no_table_source[0]["access_rows"]:
+        row.pop("source_ref", None)
+    assert candidates(*no_table_source) == []
+
+    other_group = deepcopy(baseline)
+    other_group[2][1]["candidate_group_ids"] = ["N04", "N06"]
+    other_group[0]["unresolved"][1]["candidate_group_ids"] = ["N04", "N06"]
+    assert candidates(*other_group) == []
+
+
+def test_duplicate_label_repair_protects_unrelated_confirmed_connection_order():
+    def topology(order):
+        return {"relations": {"string_connections": [{
+            "string_uid": "unrelated",
+            "connection_order": {"status": "confirmed", "value": order},
+            **{name: {"status": "confirmed", "target_uid": name}
+               for name in ("inverter", "mppt", "terminal")},
+        }]}}
+
+    assert repair._label_connection_problem(topology(1), topology(2), {"s1"}) == "connection order changed"
+    assert repair._label_connection_problem(
+        topology(1), topology(1), {"s1"},
+    ) is None

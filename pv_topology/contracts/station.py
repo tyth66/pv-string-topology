@@ -48,12 +48,17 @@ def _entities(work, drawing):
     strings = {}
     for row in work["strings"]:
         sid = row["string_id"]
-        code = row.get("original_code", sid if row.get("label_text") else None)
         inferred = row.get("label_status") == "inferred"
+        if inferred:
+            code = sid.split("@", 1)[0]
+        else:
+            code = row.get("original_code", sid if row.get("label_text") else None)
         description = row["label_evidence"] if inferred else row.get("label_text") or "组串走线"
         refs = [drawing.observe(ref, description) for ref in row["source_refs"]]
         identifier = row["string_uid"]
         strings[sid] = dict(entity(identifier, code, refs), declared_module_count=row.get("declared_module_count"))
+        if row.get("original_code") is not None:
+            strings[sid]["original_code"] = row["original_code"]
         if inferred:
             strings[sid].update(label_status="inferred", label_basis=description)
     return modules, strings
@@ -62,7 +67,7 @@ def _entities(work, drawing):
 def _number_strings(strings, connections, checks, issue):
     # Display codes are unique station-wide. Printed numbers are local to an inverter UID.
     owners = {c["string_uid"]: c["inverter"]["target_uid"] for c in connections}
-    counts = Counter((owners[s["uid"]], s["original_code"]) for s in strings.values())
+    counts = Counter((owners[s["uid"]], s["code"]) for s in strings.values())
     duplicates = {i["string_id"] for i in checks if i["type"] == "duplicate_label"}
     conflicts = set()
     for sid, string in strings.items():
@@ -72,7 +77,7 @@ def _number_strings(strings, connections, checks, issue):
             # Unresolved paths retain their original duplicate-label investigation.
             if sid not in duplicates:
                 conflicts.add(key)
-        elif counts[owner, string["original_code"]] > 1:
+        elif counts[owner, string["code"]] > 1:
             conflicts.add(key)
     number(strings.values(), "STR", issue, conflicts=conflicts)
 
