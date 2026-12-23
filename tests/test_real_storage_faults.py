@@ -43,6 +43,7 @@ def _wait(probe, label: str, timeout: float = 40.0) -> None:
 
 @pytest.fixture(scope="module")
 def real_services():
+    pytest.importorskip("pymongo")
     if shutil.which("docker") is None:
         pytest.skip("docker is unavailable")
     images = _docker("images", "--format", "{{.Repository}}:{{.Tag}}")
