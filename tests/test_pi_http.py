@@ -21,93 +21,31 @@ from test_agent_automatic_delivery import booklet
 
 isolated_services = service.isolated_services
 
-SCRIPT = """import json, pymupdf
-doc = pymupdf.open('/inputs/drawing.pdf')
-doc[0].get_pixmap().save('evidence.png')
-json.dump({'pages': doc.page_count}, open('candidate.json', 'w'))
-"""
-
-
-WIRING = """import json, pymupdf
-doc = pymupdf.open('/inputs/drawing.pdf')
-page = doc[0]
-paths = page.get_drawings()
-cables = [p for p in paths if p['items'][0][0] == 'l']
-rows = []
-for i, (label, cable) in enumerate(zip(page.get_text('words'), cables)):
-    panels = [p['seqno'] for p in paths if p['items'][0][0] == 're'
-              and p['rect'].y0 < cable['rect'].y0 < p['rect'].y1]
-    rows.append(dict(string_id=label[4].split('(')[0], group_id='INV1', label=i,
-                     modules=panels, path=[cable['seqno']]))
-region = dict(source_ref=VIEW, basis='cable crosses closed panels', strings=rows)
-json.dump({'wiring_observations': {'P1-R1': region}}, open('candidate.json', 'w'))
-"""
-
-
 def _reply(request, calls):
-    names = sorted(tool["function"]["name"] for tool in request["tools"])
-    child = "drawing_facts" not in names
-    note = request["messages"][-1]
-    assert note["role"] == "user"
-    assert ("与主任务共享预算" if child else "【任务预算与进展】") in note["content"]
     replies = [item["content"] for item in request["messages"] if item["role"] == "tool"]
+    names = sorted(tool["function"]["name"] for tool in request["tools"])
     index = len(replies)
-    if child:
-        assert names == ["bash", "edit", "read", "write"]
-        # One child relies on a scratch file missing from a clean replay.
-        first = any(m["role"] == "user" and "Inspect the first page" in str(m["content"])
-                    for m in request["messages"])
-        feedback = any(m["role"] == "user" and "Replay failed" in str(m["content"])
-                       for m in request["messages"])
-        actions = [("write", dict(path="analysis.py", content=SCRIPT)),
-                   ("bash", dict(command="python analysis.py")), ("read", dict(path="evidence.png"))]
-        if first:
-            initial = [("write", dict(path="analysis.py", content="open('scratch').read()\n" + SCRIPT)),
-                       ("bash", dict(command="touch scratch && python analysis.py")), actions[2]]
-            repair = [("bash", dict(command="test -f scratch && sed -i '1d' analysis.py && python analysis.py")),
-                      actions[2]]
-            actions = initial + repair if feedback else initial
+    name = "drawing_facts"
+    if index == 0:
+        name, args = "run_engine", {}
+    elif index == 1:
+        assert "drawing_facts" in names and "extract" in names
+        assert "request_delivery" not in names and "confirm_booklet" not in names
+        args = {"action": "from_engine"}
+    elif index == 2:
+        name, args = "bash", {"command": "cp " + json.loads(replies[1])["file"] + " facts.json"}
+    elif index == 3:
+        args = {"action": "validate"}
+    elif index in (4, 5):
+        args = {"action": "view", "unit_id": "U" + str(index - 3)}
+    elif index == 6:
+        args = {"action": "review", "view_ids": [json.loads(replies[k])["view_id"] for k in (4, 5)],
+                "facts_digest": json.loads(replies[3])["facts_digest"], "basis": "复核两页接入和走线"}
+    elif index == 7:
+        args = {"action": "submit", "review_id": json.loads(replies[6])["review_id"]}
     else:
-        actions = [("delegate_investigation", {"prompt": ["Inspect the first page", "Independently check page count"]}),
-                   ("run_engine", {}), ("view_unit", dict(unit_id="P1")), ("view_unit", dict(unit_id="P2")),
-                   ("write", {}), ("bash", dict(command="python analysis.py")),
-                   ("propose_candidate", {}), ("commit_candidate", {}),
-                   ("confirmation_requirements", {"pending_only": True}), ("write", {}), ("confirm_from_file", {}),
-                   ("request_delivery", {"decision": "synthetic fixture"})]
-        if index == 1:
-            assert "extract" not in names
-            assert replies[0].count('"pages": 2') == 2
-        if index == 2:
-            assert {"extract", "confirmation_requirements", "request_delivery"} <= set(names)
-            assert json.loads(replies[1])["strings"] == 2
-        if index == 4:
-            ref = json.loads(replies[2])["source_ref"]
-            actions[index] = ("write", dict(path="analysis.py", content=WIRING.replace("VIEW", repr(ref))))
-        if index == 6 and not any(call["action"] == "length" for call in calls):
-            # Interrupt after analysis.py ran. The next Pi must restore both the transcript and its files.
-            calls.append(dict(child=False, action="length"))
-            return {"role": "assistant", "content": "interrupted"}, "length"
-        if index == 7:
-            proposal = json.loads(replies[-1])
-            assert proposal["status"] == "completed"
-            actions[index] = ("commit_candidate", dict(candidate_id=proposal["candidate_id"]))
-        if index == 9:
-            refs = [json.loads(reply)["source_ref"] for reply in replies[2:4]]
-            requirements = json.loads(replies[-1])
-            assert not requirements["missing_views"]
-            rows = requirements["relations"]
-            assert all(row["needs_confirmation"] for row in rows)
-            assert len(rows) == 16
-            decisions = [dict(target_object=row["target_object"], field=row["field"], status="confirmed",
-                              evidence_class="direct", reason="synthetic fixture") for row in rows]
-            batch = dict(unit_ids=["P1", "P2"], region_ids=[], source_refs=refs,
-                         observation="synthetic fixture", decisions=decisions)
-            actions[index] = ("write", dict(path="confirmation.json", content=json.dumps(batch)))
-    if index == len(actions):
-        assert child
-        return {"role": "assistant", "content": "Synthetic inspection."}, "stop"
-    name, args = actions[index]
-    calls.append(dict(child=child, action=name, budget=note["content"]))
+        return {"role": "assistant", "content": "stop"}, "stop"
+    calls.append(args.get("action", name))
     tool = {"index": 0, "id": f"call_{index}", "type": "function",
             "function": {"name": name, "arguments": json.dumps(args)}}
     return {"role": "assistant", "tool_calls": [tool]}, "tool_calls"
@@ -151,7 +89,15 @@ def _pi_settings(isolated_services, token, url):
 
 
 def test_pi_http_delivery_and_mapping(isolated_services, monkeypatch, tmp_path, provider):
+    from pv_agent.delivery import Review
     from pv_topology.contracts.bundle import read_bundle
+
+    async def drop_memory(*args, **kwargs):
+        result = await service.worker._load_runtime(*args, **kwargs)
+        if result.delivery:
+            (tmp_path / "accepted-version").write_text(result.delivery.version)
+            return Review([])
+        return result
 
     def save(name, data):
         (tmp_path / (name + ".json")).write_text(json.dumps(data, ensure_ascii=False, indent=2))
@@ -167,7 +113,7 @@ def test_pi_http_delivery_and_mapping(isolated_services, monkeypatch, tmp_path, 
     url, calls = provider
     token = "test-only"
     settings = _pi_settings(isolated_services, token, url)
-    service._install_worker(monkeypatch, settings, service.worker._load_runtime)
+    service._install_worker(monkeypatch, settings, drop_memory)
     repo = service.Repository(settings)
     storage = service.Storage(settings)
     app = service.create_app(settings, repository=repo, storage=storage)
@@ -177,19 +123,19 @@ def test_pi_http_delivery_and_mapping(isolated_services, monkeypatch, tmp_path, 
                                    files={"source": ("drawing.pdf", (tmp_path / "book.pdf").read_bytes(), "application/pdf")})
             assert response.status_code == 202, response.text
             save("calls", calls)
-            assert sum(call["child"] and call["action"] == "read" for call in calls) == 3
+            assert calls == ["run_engine", "from_engine", "bash", "validate", "view", "view", "review", "submit"]
             job = save("job", response.json())
             assert job["status"] == "completed", job
-            assert job["recovery"]["state"] == "recovered"
-            assert job["recovery"]["attempts"] == 1
-            lead = [call["action"] for call in calls if not call["child"]]
-            assert lead.count("bash") == lead.count("run_engine") == 1
-            assert job["acceptance"]["required_fields"] == job["acceptance"]["confirmed_fields"] == 16
+            assert job["version"] == (tmp_path / "accepted-version").read_text()
             job_id = job["job_id"]
             result = save("result", client.get(f"/jobs/{job_id}/results").json())
             bundle = save("bundle", client.get(f"/jobs/{job_id}/download").json())
             assert result["version"] == job["version"] == bundle["manifest.json"]["version"]
             assert read_bundle(bundle).strings(1, 2)["items"] == result["items"]
+            proof, = read_bundle(bundle).evidence["source_reviews"]
+            base = storage.fact_baseline(job_id, repo.get(job_id)["index"], proof)
+            proof_id = base["facts"]["computations"][0]["proof_id"]
+            assert f"engine-{proof_id}.json" in proof["archive"]
             assert not (settings.work_root / job_id).exists()
             response = client.post("/plants/1/associations", data={"drawing_job_id": job_id})
             assert response.status_code == 202, response.text
@@ -315,8 +261,8 @@ def test_pi_redelivery_resumes_after_process_loss(isolated_services, tmp_path, p
         assert accepted["recovery"] == publishing["recovery"]
         assert accepted["publication"] == publishing["publication"]
         assert accepted["publication"]["version"] == job["version"]
-        assert sum(call["action"] == "request_delivery" for call in calls) == 1
-        assert sum(not call["child"] and call["action"] == "bash" for call in calls) == 1
+        assert sum(call == "submit" for call in calls) == 1
+        assert sum(call == "bash" for call in calls) == 1
     finally:
         worker.terminate()
         worker.join(12)
@@ -395,7 +341,7 @@ def test_two_pi_workers_consume_one_queue_without_sharing_drawings(isolated_serv
         assert {r["pid"] for r in runs} == {w.pid for w in workers}
         assert any(a["pid"] != b["pid"] and max(a["started"], b["started"]) < min(a["ended"], b["ended"])
                    for a in runs for b in runs)
-        assert sum(call["action"] == "request_delivery" for call in calls) == 2
+        assert sum(call == "submit" for call in calls) == 2
     finally:
         for worker in workers:
             worker.terminate()
