@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -9,6 +9,7 @@ from typing_extensions import Self
 class AgentSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="PV_", env_file=".env", extra="ignore")
 
+    booklet_runtime: Literal["deepagents", "pi"] = "deepagents"
     vlm_base_url: str = "https://api.deepseek.com"
     vlm_model: str = "deepseek-flash"
     vlm_api_key: SecretStr | None = None
@@ -30,11 +31,13 @@ class AgentSettings(BaseSettings):
     sandbox_key: SecretStr | None = None
     sandbox_image: str = "python:3.12-slim"
     sandbox_protocol: str = "http"
+    sandbox_idle_seconds: float = Field(default=120, gt=0, allow_inf_nan=False)
     sandbox_timeout: int = Field(default=60, ge=1, le=600)
     label_pattern: str | None = None
     revision_finding: dict[str, Any] | None = None
     task_timeout_seconds: float = Field(default=3600.0, ge=0, allow_inf_nan=False)
     job_started_at: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    recovery_max_attempts: int = Field(default=1, ge=0, le=5)
     recovery_round: int = Field(default=0, ge=0)
     experience_dir: Path | None = None
     langfuse_public_key: str | None = None

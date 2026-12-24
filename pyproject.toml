@@ -68,7 +68,7 @@ dev = ["hypothesis>=6.155,<7", "mypy>=1.19,<2", "pytest>=9,<10", "ruff>=0.17.7,<
 include = ["pv_topology*", "pv_agent*", "pv_service*"]
 
 [tool.setuptools.package-data]
-pv_agent = ["skills/*/SKILL.md"]
+pv_agent = ["skills/*/SKILL.md", "pi_tools.ts"]
 
 [tool.setuptools.data-files]
 # 安装后由 MCP 的 read_artifact(role="skill") 从 sys.prefix/share 读取原技能正文。

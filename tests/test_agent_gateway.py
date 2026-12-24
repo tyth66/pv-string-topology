@@ -963,7 +963,7 @@ def test_sandbox_has_no_host_fallback_and_cleans_up_isolated_run(tmp_path, monke
 
     monkeypatch.setattr(sandbox_module, "Sandbox", NoCreate)
     unavailable = asyncio.run(sandbox_module.analyze(
-        tmp_path, _settings(), "print('no')", {"data": {"x": 1}}))
+        tmp_path, _settings(sandbox_domain=None), "print('no')", {"data": {"x": 1}}))
     assert "OpenSandbox is unavailable" in unavailable["error"]
     assert not (tmp_path / "experiments").exists()
 
