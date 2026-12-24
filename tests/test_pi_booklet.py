@@ -818,7 +818,9 @@ def test_engine_workflow_tools_stay_deferred_until_run_engine(tmp_path):
     for name in ("view_unit", "drawing_facts", "delegate_investigation", "run_engine"):
         assert name in deferred.default_active_tools, name
         assert schemas[name].get("defaultActive", True) is not False
-    for name in ("extract", "request_delivery", "confirmation_requirements", "confirm_from_file", "propose_candidate"):
+    for name in ("request_delivery", "confirm_booklet", "confirmation_requirements", "confirm_from_file", "review_batches"):
+        assert name not in schemas and name not in deferred.default_active_tools and name not in deferred.deferred_tools
+    for name in ("extract", "propose_candidate"):
         assert name in deferred.deferred_tools, name
         assert schemas[name]["defaultActive"] is False
 

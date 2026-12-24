@@ -256,7 +256,7 @@ def test_read_only_pi_exposes_only_scoped_tools_and_charges_the_shared_budget(tm
     assert budget.snapshot()["used"]["tool_calls"] == 1
 
 
-def test_pi_main_http_reviews_two_pages_and_recovers_without_another_request(tmp_path, _local_model_stub):
+def test_pi_main_exposes_unified_engine_tools_and_saves_checkpoint(tmp_path, _local_model_stub):
     from pv_agent import runtime
     from test_agent_automatic_delivery import booklet
 
@@ -276,16 +276,9 @@ def test_pi_main_http_reviews_two_pages_and_recovers_without_another_request(tmp
             name, args = "run_engine", {}
         elif len(replies) == 3:
             assert json.loads(replies[2])["strings"] == 2
-            name, args = "confirmation_requirements", {"pending_only": True}
-        elif len(replies) == 4:
-            rows = json.loads(replies[3])["relations"]
-            name = "confirm_booklet"
-            args = dict(unit_ids=["P1", "P2"], region_ids=[], observation="fixture",
-                        source_refs=[json.loads(r)["source_ref"] for r in replies[:2]],
-                        decisions=[dict(target_object=r["target_object"], field=r["field"], status="confirmed",
-                                        evidence_class="direct", reason="fixture") for r in rows])
+            return None
         else:
-            name, args = "request_delivery", {"decision": "fixture"}
+            return None
         return {"name": name, "arguments": json.dumps(args)}
 
     stub.tool_call = respond
@@ -294,15 +287,16 @@ def test_pi_main_http_reviews_two_pages_and_recovers_without_another_request(tmp
         return asyncio.run(runtime.run_station_agent(tmp_path, "book.pdf", {}, settings, None, "book", lambda *_: None))
 
     first = run()
-    assert first.delivery is not None, first.problems
-    assert "model_confirmation_record" in first.delivery.provenance
-    assert {"review_batches", "independent_review", "delegate_investigation", "bash"} <= {
-        tool["function"]["name"] for tool in stub.body["tools"]
-    }
+    assert first.delivery is None
+    assert first.problems[0]["type"] == "incomplete"
+    exposed = {tool["function"]["name"] for tool in stub.body["tools"]}
+    assert {"drawing_facts", "extract", "propose_candidate", "independent_review",
+            "delegate_investigation", "bash"} <= exposed
+    assert not ({"request_delivery", "confirm_booklet", "confirmation_requirements",
+                 "confirm_from_file", "review_batches"} & exposed)
     events = [json.loads(line) for line in (tmp_path / "actions.jsonl").read_text().splitlines()]
     calls = [event for event in events if event["tool"] == "model_call"]
-    assert len(calls) == 6
-    assert all(call["tool_calls"] == 1 and call["seconds"] >= 0 for call in calls)
+    assert len(calls) == stub.requests >= 4
+    assert all(call["seconds"] >= 0 for call in calls)
+    assert sum(call["tool_calls"] for call in calls) >= 3
     assert (tmp_path / "pi/attempt-000001/checkpoint.zip").is_file()
-    assert run().delivery.version == first.delivery.version
-    assert stub.requests == 6

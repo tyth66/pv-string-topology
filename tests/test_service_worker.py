@@ -412,6 +412,38 @@ def test_successful_delivery_publishes_validated_version_under_lock(tmp_path):
     assert events.index("publish") < events.index("finish") < events.index("close")
 
 
+def test_facts_delivery_supplies_acceptance_without_legacy_artifacts(tmp_path):
+    job_id = "job-facts"
+    settings = Settings(work_root=tmp_path / "work")
+    redis_client = FakeRedis()
+    events: list[str] = []
+    repository = FakeRepository(make_job(job_id), events)
+    storage = FakeStorage(redis_client, repository, events)
+    reported = {
+        "required_fields": 3, "reviewed_fields": 3, "confirmed_fields": 2,
+        "inferred_fields": 0, "unresolved_fields": 1, "missing_fields": 0,
+        "review_complete": True, "affected_strings": 0, "open_issues": 1,
+        "missing": [], "missing_group_count": 0,
+    }
+    delivery = SimpleNamespace(
+        version="version-facts", status="completed_with_unresolved", facts_delivery=True,
+        provenance={"review_id": "r", "baseline": "b"}, acceptance=lambda: dict(reported),
+    )
+
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
+        progress("running", {"stage": "investigate"})
+        return SimpleNamespace(problems=[], delivery=delivery)
+
+    result = worker.execute_job(
+        job_id,
+        dependencies=make_dependencies(settings, redis_client, repository, storage, runtime),
+    )
+
+    assert result == {"job_id": job_id, "status": "completed_with_unresolved", "version": "version-facts"}
+    assert repository.finish_calls[-1][2]["acceptance"] == reported
+    assert len(storage.publish_calls) == 1
+
+
 def test_incomplete_review_saves_work_without_publishing(tmp_path):
     job_id = "job-incomplete"
     settings = Settings(work_root=tmp_path / "work")

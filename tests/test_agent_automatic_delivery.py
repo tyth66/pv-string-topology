@@ -50,7 +50,8 @@ def test_ordinary_booklet_requires_model_confirmation(tmp_path, monkeypatch):
     assert "request_delivery" not in actions
     assert {"drawing_facts", "delegate_investigation", "run_engine"} <= set(model.calls[0]["tool_names"])
     assert "confirm_booklet" not in model.calls[0]["tool_names"]
-    assert {"confirm_booklet", "extract"} <= set(model.calls[1]["tool_names"])
+    assert "extract" in model.calls[1]["tool_names"]
+    assert "confirm_booklet" not in model.calls[1]["tool_names"]
     assert json.loads((tmp_path / "task_budget.json").read_text())["used"]["model_calls"] == 3
 
 

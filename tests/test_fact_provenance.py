@@ -129,9 +129,20 @@ def test_engine_proof_state_detects_changed_artifacts(tmp_path):
     assert verify_engine_proof_state(store, task, proof) == "Engine artifacts changed"
 
 
+def test_revision_copy_cannot_reuse_parent_engine_proof(tmp_path):
+    _, task, _, doc, context, proofs = _engine_export(tmp_path)
+    copied = deepcopy(doc)
+    rejected = validate(json.dumps(copied), context=context, task_id="revision-task", engine_proofs=proofs)
+    assert rejected.blocking == ["ENGINE_PROOF_BINDING"]
+    copied["computations"] = []
+    clean = validate(json.dumps(copied), context=context, task_id="revision-task", engine_proofs={})
+    assert not clean.blocking
+
+
 def test_exported_engine_facts_review_and_submit_through_gateway(tmp_path):
     pytest.importorskip("opensandbox")
     from test_agent_gateway import _settings
+    from pv_agent.delivery import recover_delivery
     from pv_agent.gateway import Gateway, client_for
     from pv_agent.pi_booklet import BookletTools
     from pv_topology.tools.booklet import discover_registered
@@ -163,7 +174,7 @@ def test_exported_engine_facts_review_and_submit_through_gateway(tmp_path):
             manifest = await call("inventory")
             sandbox.read.return_value = json.dumps(doc).encode()
             validation = await call("validate")
-            assert not validation.get("blocking")
+            assert not [issue for issue in validation["issues"] if issue["severity"] == "blocking"]
             views = [(await call("view", unit_id=row["unit_id"]))["view_id"] for row in manifest["units"]]
             review = await call("review", view_ids=views, basis="已核对整页", facts_digest=validation["facts_digest"])
             assert "review_id" in review, review
@@ -176,5 +187,9 @@ def test_exported_engine_facts_review_and_submit_through_gateway(tmp_path):
             assert proof_name in gateway.delivery.snapshot.evidence["source_reviews"][0]["archive"]
             assert f"{review['review_id']}/{proof_name}" in gateway.delivery.archive
             assert any(status == "validating" for status, _ in events)
+            restored, errors = recover_delivery(root, task, None, gateway.settings,
+                                                require_model_confirmation=True)
+            assert not errors and restored.version == gateway.delivery.version
+            assert restored.snapshot == gateway.delivery.snapshot
 
     asyncio.run(run())

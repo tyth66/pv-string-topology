@@ -411,15 +411,17 @@ def _locate_issues(report, evidence, units):
         issue.update(view_requests(units, crops))
 
 
-def diagnose(raw, *, context, scope=None, previous=None):
+def diagnose(raw, *, context, scope=None, previous=None, task_id=None, engine_proofs=None,
+             previous_engine_proofs=None):
     """Compare two independently validated candidates, never a caller-supplied issue list."""
-    current = validate(raw, context=context, scope=scope)
+    current = validate(raw, context=context, scope=scope, task_id=task_id, engine_proofs=engine_proofs)
     result = asdict(current)
     result["summary"] = dict(blocking=len(current.blocking),
                              unresolved=sum(i["severity"] == "unresolved" for i in current.issues))
     if previous is None:
         return result
-    before = validate(previous, context=context, scope=scope)
+    before = validate(previous, context=context, scope=scope, task_id=task_id,
+                      engine_proofs=previous_engine_proofs)
     if "electrical" not in before.checked or "electrical" not in current.checked or before.focus != current.focus:
         result["delta"] = dict(unavailable="Both candidates must reach electrical checks for the same string or station",
                                previous_blocking=before.blocking)

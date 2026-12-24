@@ -50,6 +50,13 @@ class DeliveryReceipt(BaseModel):
 class AcceptedStation(DeliveryReceipt):
     snapshot: StationSnapshot = Field(exclude=True)
 
+    @property
+    def facts_delivery(self) -> bool:
+        return False
+
+    def acceptance(self):
+        return None
+
     def bundle(self, job_id, inputs):
         if fingerprint(station_inputs(job_id, inputs)) != self.inputs_digest:
             raise ValueError("Delivery inputs differ from the accepted job")
@@ -61,6 +68,10 @@ class AcceptedStation(DeliveryReceipt):
 
 class AcceptedFacts(AcceptedStation):
     archive: dict[str, bytes] = Field(exclude=True)
+
+    @property
+    def facts_delivery(self) -> bool:
+        return True
 
     def acceptance(self):
         from pv_topology.contracts.fact_snapshot import relation_statuses

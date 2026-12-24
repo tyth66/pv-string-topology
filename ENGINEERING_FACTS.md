@@ -14,13 +14,13 @@ CLI 诊断单份 PDF。Pi 支持主图与参考图组合、PDF 页面、DXF 布�
 
 **电站工作区。** 单册和多册共用一个 [Pi 主 Agent](pv_agent/runtime.py)。它可以直接读原图、编程、委派子任务或调用现有引擎。唯一必须对齐的数据是提交时的整站图纸事实。服务端依据原图和可信记录验算，决定是否冻结、是否开放设备、哪些关系能发布。启动时只登记原件、转换 DWG 并列出文件、页和布局。Pi 可直接用 `drawing_facts` 全程调查，也可用 `run_engine` 生成工作稿。
 
-**设备差异修订。** 关联任务冻结设备快照，独立回查原图并定位单条组串的差异。修订任务只读挂载同站已发布的 `/inputs/parent.json`，由 Pi 在新工作区核验原图、复跑采纳的计算并提交完整事实。`parent` 填父版本，`review` 的 `difference_basis` 说明改判依据。[修订校验](pv_topology/contracts/fact_revision.py)核对原串身份、组件成员、目标字段和原图证据。公开包的 `evidence.source_reviews[].revision` 记录父版本与本次差异，旧包保留。原引擎交付继续使用原修订通道。
+**设备差异修订。** 关联任务冻结设备快照，独立回查原图并定位单条组串的差异。修订任务只读挂载同站已发布的 `/inputs/parent.json`，由 Pi 在新工作区核验原图、复跑采纳的计算并提交完整事实。`parent` 填父版本，`review` 的 `difference_basis` 说明改判依据。[修订校验](pv_topology/contracts/fact_revision.py)核对原串身份、组件成员、目标字段和原图证据。公开包的 `evidence.source_reviews[].revision` 记录父版本与本次差异，旧包保留。新任务统一由事实基线产生修订；父版中的引擎证明绑定原任务，修订稿须移除旧 `computations` 或由当前任务重新导出。旧引擎验收仅保留历史任务兼容。
 
 清单中的 `main` 和 `ref1` 等别名按上传清单分配，保留各册 `booklet_id` 与文件在册内的 `source_role`。接线图可以在任意册。使用 `station.inventory.files` 查沙箱路径，使用 `station.units` 查原图编号 `unit_id` 和引擎编号 `engine_unit_id`。例如第二份 PDF 的第一页分别为 `ref1-U1` 和 `ref1-P1`。
 
 ## 1. 输入和交付分开
 
-原引擎的 [Pi 候选入口](pv_agent/pi_booklet.py#L57) 接受修订和接线图元。[单册验收](pv_agent/delivery.py#L1034) 读取提取计划和六份工作产物，再按区域复测、合并接入并比较结果。自主事实走[独立验算与冻结](pv_agent/fact_baseline.py)和[事实投影](pv_topology/contracts/fact_snapshot.py)，不需要区域配置或 `selection.json`。
+模型工具面不再暴露 `request_delivery`、`confirm_booklet`、`confirm_from_file`、`confirmation_requirements`、`review_batches` 等旧交付工具；引擎工作稿通过 `drawing_facts` 的 `from_engine` 导出为事实草稿，和自主调查一样经 `validate / view / review / submit` 交付，正式快照统一由 [fact_snapshot.compile_facts](pv_topology/contracts/fact_snapshot.py) 编译。原引擎的 [Pi 候选入口](pv_agent/pi_booklet.py#L57) 仍生成可导出的工作稿；模型工具面不再暴露 [旧单册验收](pv_agent/delivery.py#L1048) 的确认与交付状态机，仅在历史任务读取与清理阶段兼容保留。
 
 | 备选边界 | 收益 | 代价与决定 |
 | --- | --- | --- |

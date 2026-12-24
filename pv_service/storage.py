@@ -37,7 +37,7 @@ from pymongo.errors import (
 )
 from urllib3.exceptions import HTTPError as Urllib3HTTPError
 
-from pv_agent.delivery import AcceptedFacts, AcceptedStation, public_delivery_data
+from pv_agent.delivery import AcceptedStation, public_delivery_data
 from pv_topology.contracts.station_job import booklet_inputs, joint_booklet
 
 from .errors import error_category
@@ -989,8 +989,9 @@ class Storage:
         version = manifest["version"]
         namespace = "previews" if preview else "published"
         prefix = f"jobs/{job_id}/{namespace}/{version}/"
-        if isinstance(data, AcceptedFacts):
-            for name, contents in data.archive.items():
+        archive = getattr(data, "archive", None)
+        if archive:
+            for name, contents in archive.items():
                 media = "application/json" if name.endswith(".json") else "application/gzip"
                 self._put_bytes(prefix + "private/" + name, contents, _sha256_bytes(contents), content_type=media)
         for name, body in bundle.items():

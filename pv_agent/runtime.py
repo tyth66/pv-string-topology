@@ -43,8 +43,8 @@ LEAD_PROMPT = """你是电站主 Agent，自主组织全部图册、子任务和
 完成整站调查后，用 drawing_facts 的 validate 检查 facts.json、复跑采纳的程序计算并核对全部原图，再用 review 和 submit 申请验收。无法唯一确认的关系保留未决并说明依据。"""
 
 ENGINE_GUIDANCE = """以下操作仅用于引擎工作稿。全册预期组串数由你依据设计说明、设备表和图面路径自主提出并修订，冲突以实际绘线为准；无外部或先前预期时，首个自主值用 record_string_count(count, unit_id, source_ref, basis) 直接记录，改动外部 expected 或先前记录值须填写 difference_basis 并附 independent_review 返回且数量一致的 independent_review_id；source_ref 必须来自已查看的非叠加 view_unit。
-调用 `record_string_count` 后必须立即重新调用 `extract`，再进行候选选择或交付。
-专业工具绑定服务任务，使用 engine_unit_id，可用 review_evidence 核查冲突；view_unit 只有 can_cite=true 的原图可引用。概览可按 next_views 参数逐项重读。先看 view_unit 原图，核对当前工作稿可调用 confirmation_requirements。其 relations 列出关系，needs_confirmation 标记待核实字段，full_views 和 crop_views 分别是已记录的整页和局部原图引用，不能用关系定位框代替原图引用。大型工具结果保存为工作区文件。关系较多时用 Python 读取该文件，核实各项依据后按 confirm_booklet 参数格式生成 confirmation.json，调用 confirm_from_file。处理待分类单元与冲突，按原图调用 confirm_booklet 确认每个单元和关系，再用 request_delivery 申请验收。根据校验反馈自行纠正，无法判定的关系按证据保留未决。"""
+引擎工作稿通过 drawing_facts 的 from_engine 导出为可编辑事实草稿（可按 candidate_id 选择已校验候选）；将采用的成果合并到 facts.json 后，用 drawing_facts 的 view、coverage 核对全部原图，validate 验算，review 和 submit 完成正式交付。
+专业工具绑定服务任务，使用 engine_unit_id，可用 review_evidence 核查冲突；view_unit 只有 can_cite=true 的原图可引用。概览可按 next_views 参数逐项重读。大型工具结果保存为工作区文件；关系较多时用 Python 读取该文件并核对原图。根据校验反馈自行纠正，无法判定的关系按证据保留未决。"""
 
 REVIEWER_PROMPT = """你是独立复核子智能体。只根据本册原图和本次结构化单元范围独立取证。
 你没有主智能体的历史、候选、叠加图或预测；不要询问或推测主智能体结论。
@@ -438,7 +438,8 @@ def _booklet_instructions(gateway):
     if parent := gateway.settings._fact_parent:
         guidance = (f"请核查 /inputs/parent.json 中的原组串 {parent.local_id}，保留组串和组件 ID，"
                     f"facts.json 的 parent 填 {parent.version}。回查原图后用 drawing_facts 的 review "
-                    "说明 difference_basis，再用 submit 提交修订。")
+                    "说明 difference_basis，再用 submit 提交修订。父版的引擎证明绑定原任务；"
+                    "修订稿须移除旧 computations 或由当前引擎重新导出，改判字段提供新的原图或计算证据。")
     elif finding:
         guidance = _revision_prompt(finding, workspace_units=gateway.units)
     elif gateway.receipt.exists():
@@ -755,7 +756,7 @@ async def run_station_agent(
                             settings,
                             require_model_confirmation=True,
                         )
-                        if revision_gate and accepted is not None and not isinstance(accepted, delivery_module.AcceptedFacts):
+                        if revision_gate and accepted is not None and not getattr(accepted, "facts_delivery", False):
                             audit.record(
                                 "runtime",
                                 "revision_accepted_rejected",

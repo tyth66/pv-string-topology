@@ -36,6 +36,12 @@ CORE_LEAD_TOOLS = frozenset({
     "drawing_facts", "run_engine", "independent_review", "delegate_investigation",
 })
 
+# The legacy engine delivery state machine stays callable for historical tasks in this
+# transition, but new model sessions can only submit engineering facts.
+LEGACY_DELIVERY_TOOLS = frozenset({
+    "request_delivery", "confirm_booklet", "confirm_from_file", "confirmation_requirements", "review_batches",
+})
+
 
 def _wiring_config(proposal):
     """Split electrical claims from geometry until the trial assigns route IDs."""
@@ -221,6 +227,7 @@ class BookletTools:
             for schema in self.schemas:
                 if schema["name"] not in CORE_LEAD_TOOLS:
                     schema["defaultActive"] = False
+        self.schemas = [schema for schema in self.schemas if schema["name"] not in LEGACY_DELIVERY_TOOLS]
         self.default_active_tools = tuple(
             schema["name"] for schema in self.schemas if schema.get("defaultActive", True)
         )
@@ -245,7 +252,13 @@ class BookletTools:
         if action == "inventory":
             return inventory.manifest()
         if action == "validate":
-            return diagnose(raw, context=inventory, scope=scope, previous=previous)
+            from pv_topology.workspace.engine_proofs import load_engine_proofs
+
+            task_id = self.gateway._bound_task()
+            proofs = load_engine_proofs(self.fact_root, raw)
+            previous_proofs = load_engine_proofs(self.fact_root, previous) if previous is not None else None
+            return diagnose(raw, context=inventory, scope=scope, previous=previous, task_id=task_id,
+                            engine_proofs=proofs, previous_engine_proofs=previous_proofs)
         raise ValueError("Unknown drawing_facts action")
 
     def _source_review(self, args, raw):

@@ -50,9 +50,9 @@ flowchart TD
 | 边界 | 仓库现状 | 设计决策 |
 | --- | --- | --- |
 | 上传与任务 | [API](pv_service/api.py) 的 `/jobs` 和 `/station-jobs` 接收项目和图纸。[Worker](pv_service/worker.py) 统一调用 [run_station_agent](pv_agent/runtime.py) | 新入口复用上传校验、图册清单和图纸任务。设备请求在服务端执行 |
-| 图纸验收 | 所有图册共用一个工作区和一次整站验收，通过 [AcceptedStation 或 AcceptedFacts](pv_agent/delivery.py) 交付 | 关联只消费验收完成的整站版本。跨册同名对象需由主 Pi 核查身份 |
+| 图纸验收 | 所有图册共用一个工作区和一次整站验收；新任务统一通过[工程事实验收](pv_agent/fact_baseline.py)签发 `AcceptedFacts`。旧 `AcceptedStation` 仅保留历史任务兼容 | 关联只消费验收完成的整站版本。跨册同名对象需由主 Pi 核查身份。模型只能通过 `drawing_facts` 的 `validate / review / submit` 申请正式交付 |
 | 图纸读取 | [正式包](pv_topology/contracts/bundle.py) 含 manifest、topology、evidence、issues、report 五份 JSON。[站级快照](pv_topology/contracts/snapshot.py) 提供 UID 索引 | 从正式索引读取并经 `read_bundle` 校验。允许带未决的正式包，拒绝预览、混版和缺失引用 |
-| 发布与恢复 | [任务库](pv_service/database.py) 的 `finish` 以 attempt 和终态限制提交。[存储](pv_service/storage.py) 按任务和版本发布图纸 | 关联使用独立的执行记录、对象前缀和结果索引。图纸终态只读，设备更新另建关联执行 |
+| 发布与恢复 | [任务库](pv_service/database.py) 的 `finish` 以 attempt 和终态限制提交。[存储](pv_service/storage.py) 按任务和版本发布图纸，并保存工程事实基线、引擎证明及复跑归档 | 关联使用独立的执行记录、对象前缀和结果索引。图纸终态只读，设备更新另建关联执行。新任务统一按 `AcceptedFacts` 恢复与发布 |
 
 电站任务在本轮调查截止前写出验收收据后，[Worker](pv_service/worker.py) 将任务 ID、版本和验收时间与工作区恢复点一并提交。发布从验收时刻起另计一个 `PV_TASK_TIMEOUT_SECONDS`，接管不重置时限。接管者在自己的工作根目录下按任务 ID 恢复文件，按提交类型复核原图和独立事实，或复核引擎选稿与模型确认。交付版本一致即可继续发布，无需重启 Pi。
 
@@ -64,7 +64,7 @@ flowchart TD
 
 沙箱提供只读源码 `/opt/pv/pv_topology`、Python 库和 `python -m pv_topology --help`。独立复跑只带入只读输入和工作区的 Python 脚本。`experiment_reproduced` 表示 `candidate.json` 和 `evidence.png` 可逐字节复现。
 
-后端 Worker 和本地 `pv-topology-runner` 均通过 [Pi RPC](pv_agent/pi_runtime.py) 执行整站调查。启动时只提供原图和客观清单。主 Pi 可并行委派两个子任务，共享只读图纸。沙箱空闲 `PV_SANDBOX_IDLE_SECONDS` 秒后释放，默认 120 秒。独立程序通过 [drawing_facts](ENGINEERING_FACTS.md) 直接提交整站事实。主 Agent 默认只获得环境与事实契约工具；需要工程引擎时调用 `run_engine`，引擎工作稿工具及使用说明随调用激活。引擎成果可由 `drawing_facts` 的 `from_engine` 导出为可编辑事实草稿，再走统一事实验收。在引擎工作稿路径上，自编脚本通过 `propose_candidate` 复跑并提交 `corrections` 或按区域提交接线图元 `wiring_observations`，须通过整册确认和验收。首次提交图元须列出所有接线区，自编算法区提供原图引用和图元，其余区填 `"automatic"`。
+后端 Worker 和本地 `pv-topology-runner` 均通过 [Pi RPC](pv_agent/pi_runtime.py) 执行整站调查。启动时只提供原图和客观清单。主 Pi 可并行委派两个子任务，共享只读图纸。沙箱空闲 `PV_SANDBOX_IDLE_SECONDS` 秒后释放，默认 120 秒。独立程序通过 [drawing_facts](ENGINEERING_FACTS.md) 直接提交整站事实。主 Agent 默认只获得环境与事实契约工具；需要工程引擎时调用 `run_engine`，引擎工作稿工具及使用说明随调用激活。引擎成果由 `drawing_facts` 的 `from_engine` 导出为可编辑事实草稿，再走统一事实验收。在引擎工作稿路径上，自编脚本可通过 `propose_candidate` 复跑并提交 `corrections` 或按区域提交接线图元 `wiring_observations`，最终统一转为工程事实提交。首次提交图元须列出所有接线区，自编算法区提供原图引用和图元，其余区填 `"automatic"`。模型工具面不再暴露 `request_delivery`、`confirm_booklet`、`confirm_from_file`、`confirmation_requirements`、`review_batches` 等旧交付工具；正式提交入口只有 `drawing_facts` 的 `submit`。
 
 独立计数、整册分批复核、跨册配准与关联裁图判读使用[独立 Pi 会话](pv_agent/pi_review.py)，不继承主会话、文件工具或终端。服务端限定原图及工具范围，将调用次数记入任务预算或关联复核记录。配准会话只能提交本批判断，正式验收与发布仍由服务执行。
 

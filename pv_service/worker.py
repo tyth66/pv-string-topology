@@ -1267,7 +1267,6 @@ def _run_claimed(
             raise PermanentJobError(str(exc)) from exc
 
     from pv_agent.budget import CALL_LEDGER
-    from pv_agent.delivery import AcceptedFacts
 
     token = CALL_LEDGER.set(call_budget)
     recovery_state = dict(existing_recovery) if recovery_used and existing_recovery is not None else None
@@ -1316,7 +1315,8 @@ def _run_claimed(
                     if delivery is None:
                         return _finish_incomplete(publisher, problems or [{"type": "missing_accepted"}], save=False)
                 if delivery.version != publication["version"] or (
-                    not isinstance(delivery, AcceptedFacts) and "model_confirmation_record" not in delivery.provenance
+                    not getattr(delivery, "facts_delivery", False)
+                    and "model_confirmation_record" not in getattr(delivery, "provenance", {})
                 ):
                     return _finish_incomplete(publisher, [{"type": "stale_accepted"}], save=False)
             elif expired():
@@ -1357,7 +1357,10 @@ def _run_claimed(
                 progress.update(version=version, cleanup_pending=True,
                                 preview={"available": False, **{k: preview_state[k] for k in
                                          ("first_available_at", "first_version") if k in preview_state}})
-                final_acceptance = delivery.acceptance() if isinstance(delivery, AcceptedFacts) else _acceptance_report(root)
+                acceptance_method = getattr(delivery, "acceptance", None)
+                final_acceptance = acceptance_method() if callable(acceptance_method) else None
+                if final_acceptance is None:
+                    final_acceptance = _acceptance_report(root)
                 if final_acceptance is not None:
                     progress["acceptance"] = final_acceptance
                 if recovery_state is not None:
