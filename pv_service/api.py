@@ -374,6 +374,7 @@ def _association_view(job: Mapping[str, Any]) -> dict[str, Any]:
         "device_version": progress.get("device_version") or index.get("device_version"),
         "mapping_id": index.get("mapping_id") or progress.get("mapping_id"),
         **({"drawing_revision": progress["drawing_revision"]} if "drawing_revision" in progress else {}),
+        **({"experiment": progress["experiment"]} if "experiment" in progress else {}),
         "issues": progress.get("issues"),
         "error": progress.get("error"),
         "previous_mapping_id": progress.get("previous_mapping_id") or inputs.get("previous_mapping_id"),

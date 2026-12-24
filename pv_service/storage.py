@@ -1192,6 +1192,35 @@ class Storage:
         for name in ("checkpoints", "checkpoint_writes"):
             self._db[name].delete_many({"thread_id": {"$regex": thread_pattern}})
 
+    @staticmethod
+    def _association_workspace_key(run_id: str, digest: str) -> str:
+        return f"jobs/{_validate_identifier(run_id, 'run_id')}/work/pi/{_normalize_sha(digest, 'checkpoint')}.zip"
+
+    def store_association_workspace(self, run_id: str, path: Path) -> str:
+        self._prepare()
+        digest, size = _sha256_file(path)
+        self._put_file(self._association_workspace_key(run_id, digest), path, digest, size,
+                       content_type="application/zip")
+        return digest
+
+    def restore_association_workspace(self, run_id: str, digest: str, path: Path) -> None:
+        path.write_bytes(self._get_bytes(self._association_workspace_key(run_id, digest), digest))
+
+    def discard_association_workspace(self, run_id: str, digest: str) -> None:
+        self._delete_object(self._association_workspace_key(run_id, digest))
+
+    def store_association_experiment(self, run_id: str, folder: Path) -> dict:
+        """Retain only the clean replay artifacts, never a sandbox session or credentials."""
+        prefix = f"jobs/{_validate_identifier(run_id, 'run_id')}/experiments"
+        files = {}
+        for name in ("report.json", "scripts.tar.gz", "candidate.json", "evidence.png"):
+            path = folder / name
+            digest, size = _sha256_file(path)
+            key = f"{prefix}/{digest}/{name}"
+            self._put_file(key, path, digest, size, content_type=mimetypes.guess_type(name)[0] or "application/octet-stream")
+            files[name] = dict(sha256=digest, size=size, object_key=key)
+        return files
+
     def publish(self, job_id: str, delivery: AcceptedStation) -> dict:
         self._prepare()
         job_id = _validate_identifier(job_id, "job_id")

@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import hashlib
 import json
+from pathlib import Path
 from typing import Any
 
 from .errors import AttemptLost
@@ -110,9 +111,13 @@ class AssociationInvestigationContext:
     devices: Any
     component_ids: Mapping[str, str]
     mapping: Mapping[str, Any]
+    preview: Callable[[Mapping[str, Any]], dict[str, Any]]
     original_files: Mapping[str, bytes]
     review_checkpoint: Mapping[str, Any]
     save_review: Callable[[dict[str, Any]], None]
+    save_experiment: Callable[[Path], dict[str, Any]]
+    save_workspace: Callable[[Path], str]
+    restore_workspace: Callable[[str, Path], None]
 
 
 AssociationInvestigator = Callable[
@@ -396,14 +401,30 @@ def run_association(
                 extra={"drawing_version": drawing_version, "drawing_revision": finding},
             )
 
+    experiment = None
     if investigator is not None:
         from pv_agent.association_review import DrawingRevision, ReviewIncomplete
 
+        def save_workspace(path: Path) -> str:
+            _check_owner(lease)
+            return storage.store_association_workspace(run_id, path)
+
         def save_review(state: dict[str, Any]) -> None:
+            nonlocal experiment, checkpoint
+            experiment = state.get("experiment")
             _check_owner(lease)
             data = {**loading, "phase": "investigating", "review_checkpoint": state}
             if not repository.progress(run_id, attempt, "running", data):
                 raise AttemptLost("Association review no longer owns this attempt")
+            old = checkpoint.get("workspace")
+            checkpoint = state
+            if old and old != state.get("workspace"):
+                storage.discard_association_workspace(run_id, old)
+
+        baseline = mapping.get("observations", {})
+
+        def preview(facts: Mapping[str, Any]) -> dict[str, Any]:
+            return solve({**baseline, **facts})
 
         original_files = storage.original_inputs(drawing_job_id)
         context = AssociationInvestigationContext(
@@ -416,9 +437,13 @@ def run_association(
             devices=devices,
             component_ids=dict(component_ids),
             mapping=dict(mapping),
+            preview=preview,
             original_files=original_files,
             review_checkpoint=checkpoint,
             save_review=save_review,
+            save_experiment=lambda folder: storage.store_association_experiment(run_id, folder),
+            save_workspace=save_workspace,
+            restore_workspace=lambda digest, path: storage.restore_association_workspace(run_id, digest, path),
         )
         try:
             observations = investigator(context)
@@ -513,7 +538,7 @@ def run_association(
         if observations is not None:
             if not isinstance(observations, Mapping):
                 raise AssociationInputError("Association investigator must return a mapping or None")
-            mapping = solve({**mapping.get("observations", {}), **observations})
+            mapping = preview(observations)
 
     if not isinstance(mapping, Mapping):
         raise AssociationInputError("Association contract did not return a mapping object")
@@ -541,6 +566,8 @@ def run_association(
         "mapping_id": mapping_id,
         "issues": issues,
     }
+    if experiment is not None:
+        progress["experiment"] = experiment
     record = {
         "mapping_id": mapping_id,
         "owner": owner,

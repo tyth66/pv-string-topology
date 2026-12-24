@@ -382,3 +382,37 @@ def test_official_mongodb_checkpointer_persists_and_resumes(services: dict[str, 
     finally:
         storage.close()
         reopened.close()
+
+
+def test_association_workspace_is_run_scoped_verified_and_temporary(services, tmp_path):
+    from pv_service.storage import StorageIntegrityError
+
+    run = _job_id()
+    path = tmp_path / "checkpoint.zip"
+    path.write_bytes(b"private Pi session and workspace")
+    storage = Storage(services["settings"])
+    try:
+        digest = storage.store_association_workspace(run, path)
+    finally:
+        storage.close()
+
+    other = Storage(services["settings"])
+    restored = tmp_path / "restored.zip"
+    try:
+        with pytest.raises(FileNotFoundError):
+            other.restore_association_workspace(_job_id(), digest, restored)
+        other.restore_association_workspace(run, digest, restored)
+        assert restored.read_bytes() == path.read_bytes()
+        path.write_bytes(b"updated")
+        latest = other.store_association_workspace(run, path)
+        other.discard_association_workspace(run, digest)
+        with pytest.raises(FileNotFoundError):
+            other.restore_association_workspace(run, digest, restored)
+        services["minio"].fput_object(services["bucket"], f"jobs/{run}/work/pi/{latest}.zip", str(restored))
+        with pytest.raises(StorageIntegrityError, match="digest"):
+            other.restore_association_workspace(run, latest, restored)
+        other.cleanup_unpublished(run, None)
+        with pytest.raises(FileNotFoundError):
+            other.restore_association_workspace(run, latest, restored)
+    finally:
+        other.close()

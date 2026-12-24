@@ -615,8 +615,11 @@ class Repository:
                         or stored.payload != values["payload"]
                     ):
                         raise ValueError("mapping_id already refers to a different mapping")
+                checkpoint = (job.progress or {}).get("review_checkpoint", {})
                 job.status = status
                 job.progress = dict(data)
+                if "pi_pending" in checkpoint or "pi_scope" in checkpoint:
+                    job.progress["cleanup_pending"] = True
                 job.result_index = dict(index) if index is not None else None
                 job.updated_at = _utcnow()
                 return True

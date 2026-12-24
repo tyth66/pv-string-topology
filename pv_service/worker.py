@@ -908,6 +908,8 @@ def _finish_incomplete(
 def _cleanup_terminal(storage: CleanupStorage, repository: CleanupRepository, lease, settings, job):
     job_id = job["id"]
     index = job.get("index")
+    if index and index.get("schema_version") == "association-1":
+        index = None  # The published mapping lives in SQL, outside the drawing workspace.
     root = _job_root(settings, job_id, create=False)
     lease.ensure_owned()
     if index is not None:
@@ -1587,10 +1589,16 @@ def _enqueue_job(job_id: str) -> Any:
 
 
 def _investigate_association(context):
+    settings = _load_settings()
+    if settings.booklet_runtime == "pi":
+        from pv_agent import pi_association
+
+        if pi_association.has_work(context):
+            return _run_runtime(pi_association.investigate, context, settings)
+
     from pv_agent.association_review import investigate
     from pv_agent.model import build_model
 
-    settings = _load_settings()
     return investigate(
         context, build_model(settings), max_calls=settings.max_model_calls,
         model_identity=(
