@@ -12,6 +12,7 @@ service = pytest.importorskip("test_service_integration")
 from pv_agent.pi_runtime import pi_executable
 from pv_agent.settings import AgentSettings
 from pv_service import evaluation
+from pv_service.api import create_app
 from pv_topology.contracts.association import project
 from pv_topology.contracts.bundle import read_bundle
 from pv_topology.contracts.device_snapshot import read_devices
@@ -183,7 +184,7 @@ def test_cold_start(isolated_services, monkeypatch):
     storage = service.Storage(settings)
     started = monotonic()
     try:
-        app = service.create_app(settings, repository=repo, storage=storage)
+        app = create_app(settings, repository=repo, storage=storage)
         with service.TestClient(app, headers={"Authorization": "Bearer cold"}) as client:
             _run(client, output, drawings, devices, truth, report)
             report["status"] = "evaluated"

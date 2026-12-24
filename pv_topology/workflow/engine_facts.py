@@ -117,9 +117,9 @@ def _copy_task_inputs(store, task_id: str, target: Path):
     for info in task["sources"].values():
         for field in ("source", "drawing"):
             info[field] = local(info[field])
-    for field in ("source", "drawing"):
-        if isinstance(task.get(field), str):
-            task[field] = local(task[field])
+    main = task["sources"]["main"]
+    task["source"] = main["source"]
+    task["drawing"] = main["drawing"]
     temp_store.write_artifact(task_id, "task", task)
     for name in ("units.json", "settings.json", "discovery.json"):
         path = source / name

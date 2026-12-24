@@ -292,6 +292,28 @@ def test_reexported_tampered_engine_artifacts_fail_independent_replay(tmp_path):
         fact_delivery(store, task, None, raw, review["review_id"], None, settings=_settings())
 
 
+def test_engine_proof_state_replays_relocated_workspace(tmp_path):
+    import shutil
+    from pv_topology.workspace.io import write_json_atomic
+    from pv_topology.workspace.store import SOURCE_ROOT, TaskStore
+
+    old = tmp_path / "old"
+    old.mkdir()
+    store, task, _, _, _, proofs = _engine_export(old)
+    proof = next(iter(proofs.values()))
+    new = tmp_path / "new"
+    shutil.copytree(old, new)
+    write_json_atomic(new / "runs" / task / SOURCE_ROOT, {"root": str(old)})
+    persisted = json.loads((new / "runs" / task / "task.json").read_text())
+    assert persisted["source"] == str(old / "book.pdf")
+    shutil.rmtree(old)
+    moved = TaskStore(new)
+    relocated = moved.read_task(task)
+    assert relocated["source"] == str(old / "book.pdf")
+    assert relocated["sources"]["main"]["source"] == str(new / "book.pdf")
+    assert verify_engine_proof_state(moved, task, proof) is None
+
+
 def test_revision_copy_cannot_reuse_parent_engine_proof(tmp_path):
     _, task, _, doc, context, proofs = _engine_export(tmp_path)
     copied = deepcopy(doc)

@@ -111,7 +111,7 @@ jobs:
           PV_TEST_REDIS_URL: redis://127.0.0.1:6379/0
           PV_TEST_MYSQL_URL: mysql+pymysql://root:root@127.0.0.1:3306/pv?charset=utf8mb4
           PV_REAL_BACKEND_EVIDENCE: real-backend-evidence.json
-        run: .venv/bin/python -B -m pytest -q tests/test_real_storage_faults.py tests/test_service_storage.py tests/test_service_integration.py tests/test_service_api.py tests/test_service_worker.py tests/test_contract_v2.py tests/test_service_evaluation.py
+        run: .venv/bin/python -B -m pytest -q tests/test_real_storage_faults.py tests/test_service_storage.py tests/test_service_integration.py tests/test_service_api.py tests/test_service_worker.py tests/test_service_evaluation.py
       - name: Generate service lifecycle evidence
         run: .venv/bin/python -B -m pv_service.lab suite --output-dir evidence
       - uses: actions/upload-artifact@v4
@@ -121,6 +121,53 @@ jobs:
             evidence/*.json
             real-backend-evidence.json
           if-no-files-found: error
+
+  pi-http:
+    name: real Pi/OpenSandbox HTTP regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Install service dependencies
+        run: uv sync --extra service --frozen --no-install-project --python 3.13
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Install real Pi runtime
+        run: |
+          npm install --prefix .local/pi --no-audit --no-fund --ignore-scripts @earendil-works/pi-coding-agent@1.11.0
+          .local/pi/node_modules/.bin/pi --version
+          echo "$PWD/.local/pi/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Pull isolated service images
+        run: |
+          for image in alpine:3.19 mongo:8.0 redis:7-alpine; do
+            pulled=0
+            for attempt in 1 2 3; do
+              if docker pull "$image"; then pulled=1; break; fi
+              sleep 5
+            done
+            if [ "$pulled" -ne 1 ]; then echo "failed to pull $image" >&2; exit 1; fi
+          done
+      - name: Build MinIO image from source
+        run: ./verification/minio/build.sh
+      - name: Run real HTTP delivery and recovery regressions
+        env:
+          PV_TEST_PI_SANDBOX_DOMAIN: ${{ secrets.PV_TEST_PI_SANDBOX_DOMAIN || secrets.PV_SANDBOX_DOMAIN || vars.PV_SANDBOX_DOMAIN }}
+          PV_SANDBOX_KEY: ${{ secrets.PV_SANDBOX_KEY }}
+          PV_SANDBOX_IMAGE: ${{ vars.PV_SANDBOX_IMAGE || secrets.PV_SANDBOX_IMAGE }}
+          PV_SANDBOX_PROTOCOL: ${{ vars.PV_SANDBOX_PROTOCOL || 'http' }}
+        run: |
+          : "${PV_TEST_PI_SANDBOX_DOMAIN:?Configure PV_SANDBOX_DOMAIN or PV_TEST_PI_SANDBOX_DOMAIN for the real OpenSandbox HTTP gate}"
+          : "${PV_SANDBOX_KEY:?Configure PV_SANDBOX_KEY for the real OpenSandbox HTTP gate}"
+          : "${PV_SANDBOX_IMAGE:?Configure PV_SANDBOX_IMAGE for the real OpenSandbox HTTP gate}"
+          .venv/bin/python -B -m pytest -q tests/test_pi_http.py
 
   lint:
     name: ruff

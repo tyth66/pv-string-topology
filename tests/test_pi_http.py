@@ -17,6 +17,7 @@ if not os.environ.get("PV_TEST_PI_SANDBOX_DOMAIN"):
 
 service = pytest.importorskip("test_service_integration")
 from pv_service import association
+from pv_service.api import create_app
 from test_agent_automatic_delivery import booklet
 
 isolated_services = service.isolated_services
@@ -116,7 +117,7 @@ def test_pi_http_delivery_and_mapping(isolated_services, monkeypatch, tmp_path, 
     service._install_worker(monkeypatch, settings, drop_memory)
     repo = service.Repository(settings)
     storage = service.Storage(settings)
-    app = service.create_app(settings, repository=repo, storage=storage)
+    app = create_app(settings, repository=repo, storage=storage)
     try:
         with service.TestClient(app, headers={"Authorization": "Bearer " + token}) as client:
             response = client.post("/jobs", data={"project": "pi-test", "plant_id": "1"},
@@ -227,7 +228,7 @@ def test_pi_redelivery_resumes_after_process_loss(isolated_services, tmp_path, p
                 return producer.send_task(service.worker.TASK_NAME, args=[job_id],
                                           queue=service.worker.celery_app.conf.task_default_queue)
 
-            app = service.create_app(settings, repository=repo, storage=storage, enqueue=enqueue)
+            app = create_app(settings, repository=repo, storage=storage, enqueue=enqueue)
             with service.TestClient(app, headers={"Authorization": "Bearer test"}) as client:
                 response = client.post("/jobs", data={"project": "failover", "plant_id": "1"},
                                        files={"source": ("drawing.pdf", (tmp_path / "book.pdf").read_bytes(),
@@ -311,7 +312,7 @@ def test_two_pi_workers_consume_one_queue_without_sharing_drawings(isolated_serv
                 return producer.send_task(service.worker.TASK_NAME, args=[job_id],
                                           queue=service.worker.celery_app.conf.task_default_queue)
 
-            app = service.create_app(settings, repository=repo, storage=storage, enqueue=enqueue)
+            app = create_app(settings, repository=repo, storage=storage, enqueue=enqueue)
             with service.TestClient(app, headers={"Authorization": "Bearer test"}) as client:
                 jobs = {}
                 for i in range(2):
@@ -488,7 +489,7 @@ json.dump({'/relations/R1/order': [f'M{i+1}' for i in order]}, open('computed.js
             job_enqueue=worker._enqueue_job))
     repo = service.Repository(settings)
     storage = service.Storage(settings)
-    app = service.create_app(settings, repository=repo, storage=storage)
+    app = create_app(settings, repository=repo, storage=storage)
 
     def save(name, data):
         (tmp_path / (name + ".json")).write_text(json.dumps(data, ensure_ascii=False, indent=2))
@@ -646,7 +647,7 @@ def test_large_sheet_coverage_from_pi_to_published_review(isolated_services, mon
     repo = service.Repository(settings)
     storage = service.Storage(settings)
     try:
-        app = service.create_app(settings, repository=repo, storage=storage)
+        app = create_app(settings, repository=repo, storage=storage)
         with service.TestClient(app, headers={"Authorization": "Bearer test"}) as client:
             response = client.post("/jobs", data={"project": "large-sheet"},
                                    files={"source": ("large.pdf", path.read_bytes(), "application/pdf")})
@@ -750,7 +751,7 @@ json.dump({'/relations/R1/membership': order, '/relations/R1/order': order}, ope
     repo = service.Repository(settings)
     storage = service.Storage(settings)
     try:
-        app = service.create_app(settings, repository=repo, storage=storage)
+        app = create_app(settings, repository=repo, storage=storage)
         with service.TestClient(app, headers={"Authorization": "Bearer test"}) as client:
             response = client.post("/jobs", data={"project": "experiments"},
                                    files={"source": ("drawing.pdf", path.read_bytes(), "application/pdf")})
@@ -845,7 +846,7 @@ PYTHON""")
     repo = service.Repository(settings)
     storage = service.Storage(settings)
     try:
-        app = service.create_app(settings, repository=repo, storage=storage)
+        app = create_app(settings, repository=repo, storage=storage)
         with service.TestClient(app, headers={"Authorization": "Bearer test"}) as client:
             job = client.post("/jobs", data={"project": "feedback"},
                               files={"source": ("drawing.pdf", path.read_bytes(), "application/pdf")}).raise_for_status().json()
