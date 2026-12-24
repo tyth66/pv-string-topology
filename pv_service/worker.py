@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 import inspect
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -1648,7 +1649,14 @@ def execute_job(
             )
             attempt = uuid4().hex
             if not lease.acquire():
-                raise RetryableJobError(JobExecutionError("job lock is busy"))
+                remaining_ms = redis_client.pttl(lease.key)
+                if remaining_ms == -1:
+                    raise JobExecutionError("job lock has no expiry")
+                # A redelivery after worker loss can precede expiry of the old lease.
+                return {
+                    "job_id": job_id, "status": "waiting_lease",
+                    "retry_after": max(1, math.ceil(remaining_ms / 1000)),
+                }
             job = repository.claim(job_id, attempt)
             if job is None:
                 current = repository.get(job_id)
@@ -1734,6 +1742,24 @@ def _retry_delay(retries: int) -> int:
     return max(1, int(round(min(base * (2 ** retries), 60.0))))
 
 
+def _execute_task(task: Any, job_id: str) -> dict[str, Any]:
+    retries = int(getattr(task.request, "retries", 0) or 0)
+    max_retries = _max_retries()
+    try:
+        result = execute_job(job_id, can_retry=retries < max_retries)
+    except RetryableJobError as exc:
+        if retries < max_retries:
+            return task.retry(
+                exc=exc.error,
+                countdown=_retry_delay(retries),
+                max_retries=max_retries,
+            )
+        raise exc.error from None
+    if result["status"] == "waiting_lease" and not task.request.is_eager:
+        task.apply_async(args=[job_id], countdown=result["retry_after"], retries=retries)
+    return result
+
+
 @celery_app.task(
     bind=True,
     name=TASK_NAME,
@@ -1742,18 +1768,7 @@ def _retry_delay(retries: int) -> int:
 )
 def extract_booklet(self: Any, job_id: str) -> dict[str, Any]:
     """Run or resume one booklet job. API routes enqueue this task with ``delay(job_id)``."""
-    retries = int(getattr(self.request, "retries", 0) or 0)
-    max_retries = _max_retries()
-    try:
-        return execute_job(job_id, can_retry=retries < max_retries)
-    except RetryableJobError as exc:
-        if retries < max_retries:
-            return self.retry(
-                exc=exc.error,
-                countdown=_retry_delay(retries),
-                max_retries=max_retries,
-            )
-        raise exc.error from None
+    return _execute_task(self, job_id)
 
 
 @celery_app.task(
@@ -1764,18 +1779,7 @@ def extract_booklet(self: Any, job_id: str) -> dict[str, Any]:
 )
 def associate_plant(self: Any, run_id: str) -> dict[str, Any]:
     """Run or resume one association job, polling only while inputs are pending."""
-    retries = int(getattr(self.request, "retries", 0) or 0)
-    max_retries = _max_retries()
-    try:
-        result = execute_job(run_id, can_retry=retries < max_retries)
-    except RetryableJobError as exc:
-        if retries < max_retries:
-            return self.retry(
-                exc=exc.error,
-                countdown=_retry_delay(retries),
-                max_retries=max_retries,
-            )
-        raise exc.error from None
+    result = _execute_task(self, run_id)
     if result.get("status") == "waiting_inputs" and not getattr(self.request, "is_eager", False):
         self.apply_async(args=[run_id], countdown=_env_float("PV_ASSOCIATION_POLL_SECONDS", 1.0))
     return result

@@ -50,6 +50,9 @@ class FakeRedis:
             self.ttls[name] = int(ex) * 1000
         return True
 
+    def pttl(self, name):
+        return self.ttls.get(name, -2)
+
     def eval(self, script, numkeys, key, *args):
         assert numkeys == 1
         if "pexpire" in script:
@@ -2125,6 +2128,33 @@ def test_failing_cleanup_candidates_rotate_without_starving_later_jobs(tmp_path)
     assert second["cleaned"] == [job_ids[5]]
     assert not repository.get(job_ids[5])["progress"].get("cleanup_pending")
     assert all(repository.get(job_id)["progress"].get("cleanup_pending") for job_id in failing)
+
+
+@pytest.mark.parametrize("task", [worker.extract_booklet, worker.associate_plant])
+@pytest.mark.parametrize(("remaining_ms", "delay"), [(298001, 299), (-2, 1)])
+def test_busy_lease_defers_without_exhausting_execution_retries(
+    tmp_path, monkeypatch, task, remaining_ms, delay,
+):
+    job = make_job()
+    repository = FakeRepository(job)
+    client = FakeRedis()
+    key = worker.lock_key(job["id"])
+    client.set(key, "owner", px=remaining_ms)
+    deps = make_dependencies(Settings(work_root=tmp_path), client, repository, None, None)
+    monkeypatch.setattr(worker, "DEFAULT_DEPENDENCIES", deps)
+    monkeypatch.setenv("PV_JOB_MAX_RETRIES", "3")
+    scheduled = []
+    monkeypatch.setattr(task, "apply_async", lambda **kwargs: scheduled.append(kwargs))
+    task.push_request(retries=3)
+    try:
+        result = task.run(job["id"])
+    finally:
+        task.pop_request()
+    assert repository.job == job
+    assert not repository.claim_attempts
+    assert client.get(key) == "owner"
+    assert result["status"] == "waiting_lease"
+    assert scheduled == [dict(args=[job["id"]], countdown=delay, retries=3)]
 
 
 def test_celery_task_retries_with_sanitized_error(monkeypatch):
