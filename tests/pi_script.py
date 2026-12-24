@@ -15,11 +15,15 @@ def run_engine():
 
 
 def _active_tools(tools, *, engine_active=False):
-    names = getattr(tools, "default_active_tools", None)
-    if names is None:
+    schemas = list(getattr(tools, "schemas", ()))
+    if not schemas:
         return list(tools.tools.values())
-    active = {*names, *(getattr(tools, "deferred_tools", ()) if engine_active else ())}
-    return [tool for tool in tools.tools.values() if tool.name in active]
+    available = getattr(tools, "tools", {})
+    return [
+        available.get(schema["name"], SimpleNamespace(name=schema["name"]))
+        for schema in schemas
+        if engine_active or schema.get("defaultActive", True)
+    ]
 
 
 def script(model):

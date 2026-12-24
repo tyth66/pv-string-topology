@@ -184,6 +184,35 @@ def test_large_replies_go_to_sandbox_and_file_confirmations_use_same_gate():
     gateway.confirm_booklet.assert_awaited_once_with(**args)
 
 
+def test_large_run_engine_result_keeps_instructions_and_summary():
+    from pv_agent.pi_booklet import BookletTools
+
+    gateway = Mock()
+    gateway.available.return_value = []
+    tools = BookletTools(gateway, Mock(), [], None, None, None)
+    sandbox = AsyncMock()
+    sandbox.export.return_value = "/workspace/engine.json"
+    instructions = "调用 record_string_count 后必须立即重新调用 extract。"
+    result = dict(
+        instructions=instructions, guidance="核对疑点", status="completed", strings=2,
+        membership_supported=True, label_bindings_supported=True,
+        investigation=dict(total=2, automatic=2, pending={}, extractable=True),
+        measured={"region_results": ["details"] * 2000},
+    )
+    tools.tools["run_engine"] = AsyncMock()
+    tools.tools["run_engine"].ainvoke.return_value = result
+    response = asyncio.run(tools.invoke("run_engine", {}, sandbox))
+    report = json.loads(response["content"][0]["text"])
+    assert report["file"] == sandbox.export.return_value
+    assert report["instructions"] == instructions
+    assert report["guidance"] == "核对疑点"
+    assert report["status"] == "completed" and report["strings"] == 2
+    assert report["investigation"] == dict(total=2, automatic=2, extractable=True, pending=0)
+    assert "measured" not in report
+    assert len(json.loads(sandbox.export.await_args.args[0])["measured"]["region_results"]) == 2000
+    assert len(json.dumps(response)) < 2000
+
+
 @pytest.mark.parametrize("large", [False, True])
 def test_pi_can_continue_investigation_after_proposing_candidate(large):
     from pv_agent.pi_booklet import BookletTools

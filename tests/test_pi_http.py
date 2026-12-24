@@ -46,7 +46,7 @@ json.dump({'wiring_observations': {'P1-R1': region}}, open('candidate.json', 'w'
 
 def _reply(request, calls):
     names = sorted(tool["function"]["name"] for tool in request["tools"])
-    child = "request_delivery" not in names
+    child = "drawing_facts" not in names
     note = request["messages"][-1]
     assert note["role"] == "user"
     assert ("与主任务共享预算" if child else "【任务预算与进展】") in note["content"]
@@ -75,8 +75,10 @@ def _reply(request, calls):
                    ("confirmation_requirements", {"pending_only": True}), ("write", {}), ("confirm_from_file", {}),
                    ("request_delivery", {"decision": "synthetic fixture"})]
         if index == 1:
+            assert "extract" not in names
             assert replies[0].count('"pages": 2') == 2
         if index == 2:
+            assert {"extract", "confirmation_requirements", "request_delivery"} <= set(names)
             assert json.loads(replies[1])["strings"] == 2
         if index == 4:
             ref = json.loads(replies[2])["source_ref"]

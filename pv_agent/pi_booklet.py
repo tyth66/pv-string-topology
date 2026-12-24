@@ -429,6 +429,18 @@ class BookletTools:
                     fields = ("candidate_id", "base_candidate_id", "experiment_id", "status",
                               "open_issues", "unresolved_issues", "next_query")
                     exported.update({key: result[key] for key in fields if key in result})
+                elif name == "run_engine" and isinstance(result, dict):
+                    for key in ("instructions", "guidance", "status", "strings", "membership_supported",
+                                "label_bindings_supported"):
+                        if key in result:
+                            exported[key] = result[key]
+                    if "investigation" in result:
+                        scope = result["investigation"]
+                        exported["investigation"] = {
+                            key: scope[key] for key in ("total", "automatic", "extractable") if key in scope
+                        }
+                        if "pending" in scope:
+                            exported["investigation"]["pending"] = len(scope["pending"])
                 elif name in {"extract", "commit_candidate"} and isinstance(result, dict):
                     exported["acceptance"] = result["acceptance"]
                 blocks[index] = _content(exported)[0]
