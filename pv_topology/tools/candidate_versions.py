@@ -75,6 +75,7 @@ def _candidate_entry(data: dict, *, selected: bool) -> dict:
     summary = topology.get("summary") if isinstance(topology, dict) else None
     return {
         "candidate_id": data["root"].name,
+        "base_candidate_id": data["inputs"].get("base_candidate_id"),
         "valid": data["valid"],
         "status": data["stage"] or "missing",
         "stage": data["stage"],
@@ -330,7 +331,7 @@ def diff_candidates(store: TaskStore, task_id: str, candidate_a: str, candidate_
             or any(section["added"] or section["removed"] or section["changed"]
                    for section in sections.values())
         )
-        return {
+        result = {
             "task_id": task_id,
             "candidate_a": candidate_a,
             "candidate_b": candidate_b,
@@ -344,6 +345,18 @@ def diff_candidates(store: TaskStore, task_id: str, candidate_a: str, candidate_
             "changed": changed,
             "equal": not changed,
         }
+        if left["validated"] and right["validated"]:
+            # Preserve investigation IDs, independent of the published station's issue UIDs.
+            before = {row["issue_id"]: row["status"] for row in issues_a}
+            after = {row["issue_id"]: row["status"] for row in issues_b}
+            shared = before.keys() & after.keys()
+            result["issue_changes"] = {
+                "introduced": sorted(after.keys() - before.keys()),
+                "absent": sorted(before.keys() - after.keys()),
+                "deferred": sorted(k for k in shared if before[k] == "open" and after[k] == "unresolved"),
+                "reopened": sorted(k for k in shared if before[k] == "unresolved" and after[k] == "open"),
+            }
+        return result
 
 
 def _build_selection(store: TaskStore, task_id: str, candidate_id: str, *, rationale: str,

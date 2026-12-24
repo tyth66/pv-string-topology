@@ -558,6 +558,9 @@ def expand_review_group_corrections(directory, ledger, corrections, issues_docum
         group_id = item.get("group")
         review_ref = item.get("review_ref")
         if group_id in group_index:
+            if "checked_refs" in item:
+                raise ValueError("Review groups use review_ref from review_evidence. "
+                                 "Use checked_refs with an issue_id or an issue group from read_artifact(role='issues').")
             refs = _review_refs_for_group(
                 directory, ledger, task_id, group_id, groups_doc["issues_digest"], review_ref)
             group = group_index[group_id]

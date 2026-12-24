@@ -72,11 +72,16 @@ def register_tools(server, store: tools.TaskStore, tool_errors, glyph_reply):
 
     @server.tool()
     @tool_errors
-    def merge_regions(task_id: str, selections: dict[str, str], config: dict | None = None) -> dict:
+    def merge_regions(task_id: str, selections: dict[str, str] | None = None, config: dict | None = None,
+                      base_candidate_id: str | None = None) -> dict:
         """Map every region_id to its chosen trial_id. Supply matching settings and corrections in extract config.
+        To revise a validated candidate, supply base_candidate_id and config.corrections.
+        Replayed wiring_observations on a base replace just the specified wiring regions and their local corrections.
         Returns a candidate_id for read_candidate and match_access. No official artifacts are replaced.
         """
-        return tools.merge_regions(store, task_id, selections, settings(task_id, config))
+        if base_candidate_id is None:
+            config = settings(task_id, config)
+        return tools.merge_regions(store, task_id, selections, config, base_candidate_id=base_candidate_id)
 
     @server.tool()
     @tool_errors
@@ -99,11 +104,14 @@ def register_tools(server, store: tools.TaskStore, tool_errors, glyph_reply):
     @server.tool()
     @tool_errors
     def read_candidate(task_id: str, candidate_id: str,
-                       section: Literal["strings", "topology", "manifest", "issues", "routes", "labels",
+                       section: Literal["strings", "topology", "manifest", "issues", "investigation", "routes", "labels",
                                         "access_rows", "unresolved"] = "strings",
                        string_id: str | None = None, page: int | None = None,
                        offset: int = 0, limit: int = 50, fragment: int = 0) -> dict:
         """Inspect merged routes, matched rows, compiled strings or validated issues.
+        investigation lists open questions in priority order. Pass each views entry to view_unit to inspect
+        the original. wiring_targets lists possible wiring region_id and route_id pairs for corrections.
+        Repeated string labels can yield multiple targets. A finding alone does not register a view or resolve the issue.
         Use page for strings and single-string topology/manifest detail. Other lists use offset and fragment.
         """
         return tools.read_candidate(store, task_id, candidate_id, section, string_id, page, offset, limit, fragment)

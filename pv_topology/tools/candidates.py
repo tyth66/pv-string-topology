@@ -1,6 +1,7 @@
 """Station candidates stay isolated until an explicit, verified publication."""
 
 from copy import deepcopy
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -11,7 +12,9 @@ from uuid import uuid4
 from pv_topology.contracts import ARTIFACT_PATHS
 from pv_topology.contracts.artifacts import fingerprint
 from pv_topology.extract.sources import source_info
-from pv_topology.workflow.issues import issue_groups_summary
+from pv_topology.topology.revisions import merge_changes
+from pv_topology.workflow.evidence import _validate_evidence
+from pv_topology.workflow.issues import expand_group_decisions, issue_groups_summary
 from pv_topology.workflow.query import paged_strings, string_detail
 from pv_topology.workspace import TaskStore
 from pv_topology.workspace.freeze import require_unfrozen
@@ -20,10 +23,12 @@ from pv_topology.workspace.io import read_json
 
 from .extraction import publish
 from .inspection import record_page
-from .planning import ExtractionPlan, prepare_plan, reconcile_revisions
+from .planning import ExtractionPlan, prepare_plan, reconcile_revisions, validate_observations
+from .review import candidate_investigation
 from .station import compile_topology, match_access, merge_wiring
 from .trials import (
-    checked_directory, evidence_snapshot, require_originals, selected_observations, verify_evidence,
+    bind_trial_electrical, checked_directory, evidence_snapshot, measure_trial, require_originals,
+    selected_observations, verify_evidence,
 )
 from .validation import validate_station
 
@@ -194,13 +199,57 @@ def _require_stable_config(inputs):
         raise ValueError("Candidate config changed after it was built.")
 
 
-def merge_regions(store: TaskStore, task_id: str, selections: dict[str, str], config: dict | None = None) -> dict:
-    """Combine a region_id to trial_id selection in booklet order, preserving unjoined tables."""
+def _revised_plan(store, task_id, candidate_id, config):
+    root, plan, inputs = _candidate_state(store, task_id, candidate_id)
+    _require_stable_config(inputs)
+    directory = store.task_directory(task_id)
+    if inputs["origin"] != _origin(directory):
+        raise ValueError("Stale candidate. The working station changed since this candidate was created.")
+    issues = _stage(root, "validated")["issues"]["issues"]
+    if config and "wiring_observations" in config:
+        updates = config["wiring_observations"]
+        if (set(config) - {"wiring_observations", "corrections"}
+                or not isinstance(updates, dict) or not updates):
+            raise ValueError("Replace one or more wiring regions using wiring_observations.")
+        wiring = {r["region_id"]: "automatic" for r in plan.regions if r["role"] == "wiring"}
+        wiring.update(plan.config.get("wiring_observations", {}))
+        wiring.update(updates)
+        validate_observations(plan.ledger, plan.regions, wiring)
+        plan.config["wiring_observations"] = wiring
+        regions = [r for r in plan.regions if r["region_id"] in updates]
+        trial = measure_trial(store, replace(plan, regions=regions))
+        if trial["problems"]:
+            raise ValueError(str(trial["problems"][:3]))
+        inputs["selections"].update(dict.fromkeys(updates, trial["trial_id"]))
+        # Replaced regions must not retain label, geometry or connection overrides from the old wiring.
+        plan.changes = [c for c in plan.changes if c.get("region_id") not in updates]
+        changes = deepcopy(config.get("corrections", []))
+        bind_trial_electrical(trial, changes)
+    else:
+        if (not config or set(config) != {"corrections"}
+                or not isinstance(config["corrections"], list) or not config["corrections"]):
+            raise ValueError("A candidate revision requires only a nonempty corrections array.")
+        changes = expand_group_decisions(config["corrections"], lambda: issues)
+    plan.changes = merge_changes(plan.changes, changes, issues,
+                                 lambda item, issue: _validate_evidence(plan.ledger, item, issue))
+    return plan, inputs["selections"]
+
+
+def merge_regions(store: TaskStore, task_id: str, selections: dict[str, str] | None = None,
+                  config: dict | None = None, *, base_candidate_id: str | None = None) -> dict:
+    """Combine selected trials or revise a validated candidate using its unaffected trials."""
     with store.lock(task_id):
         directory = store.task_directory(task_id)
         require_unfrozen(directory)
-        plan = prepare_plan(store, task_id, config)
-        require_originals(plan.task)
+        if base_candidate_id is None:
+            if selections is None:
+                raise ValueError("Supply selections or base_candidate_id.")
+            plan = prepare_plan(store, task_id, config)
+            require_originals(plan.task)
+        else:
+            if selections is not None:
+                raise ValueError("A revision reuses the base candidate's trials. Omit selections.")
+            plan, selections = _revised_plan(store, task_id, base_candidate_id, config)
         observations = selected_observations(directory, plan, selections)
         evidence = evidence_snapshot(directory, plan, selections)
         cache = ArtifactCache(directory)
@@ -225,6 +274,8 @@ def merge_regions(store: TaskStore, task_id: str, selections: dict[str, str], co
             "evidence": evidence,
             "origin": _origin(directory),
         }
+        if base_candidate_id is not None:
+            inputs["base_candidate_id"] = base_candidate_id
         _save_stage(store, root, inputs, "merged", merged, cache=cache)
         manifest = merged["manifest"]
         return _with_invalidations({"candidate_id": candidate_id, "merge": merged["merge"],
@@ -288,8 +339,11 @@ def validate_candidate(store: TaskStore, task_id: str, candidate_id: str) -> dic
             snapshot = {**inputs.get("snapshot", {}), "invalidations": plan.invalidations}
             inputs = {**inputs, "snapshot": snapshot, "snapshot_digest": fingerprint(snapshot)}
         _save_stage(store, root, inputs, "validated", artifacts, cache=cache)
-        return _with_invalidations({**artifacts["result"], "candidate_id": candidate_id,
-                                    "issue_groups": issue_groups_summary(artifacts["issues"])}, plan)
+        result = {**artifacts["result"], "candidate_id": candidate_id,
+                  "issue_groups": issue_groups_summary(artifacts["issues"], candidate_id=candidate_id)}
+        if "base_candidate_id" in inputs:
+            result["base_candidate_id"] = inputs["base_candidate_id"]
+        return _with_invalidations(result, plan)
 
 
 def read_candidate(store: TaskStore, task_id: str, candidate_id: str, section: str = "strings",
@@ -305,8 +359,10 @@ def read_candidate(store: TaskStore, task_id: str, candidate_id: str, section: s
                 payload = string_detail(topology, "topology", string_id, page)
             else:
                 payload = paged_strings(topology, 1 if page is None else page)
-        elif section == "issues":
-            records = _stage(root, "validated")["issues"]["issues"]
+        elif section in ("issues", "investigation"):
+            validated = _stage(root, "validated")
+            records = (candidate_investigation(validated, plan.ledger) if section == "investigation"
+                       else validated["issues"]["issues"])
             payload = {"section": section, "total": len(records),
                        **record_page(records, offset, limit, fragment)}
         else:

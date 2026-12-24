@@ -631,6 +631,9 @@ class Gateway:
             mapping = self._region_units(args.get("config"))
             if any(mapping.get(region_id) not in units for region_id in region_ids):
                 raise ValueError("Trial region outside assigned scope")
+        elif name == "merge_regions" and args.get("base_candidate_id") is not None:
+            if not self._candidate_units(args["base_candidate_id"]) <= units:
+                raise ValueError("Candidate outside assigned scope")
         elif name == "merge_regions":
             selections = args.get("selections")
             if not isinstance(selections, dict):

@@ -146,7 +146,7 @@ def issue_groups(document):
     return sorted(groups.values(), key=lambda entry: (-entry["count"], entry["group"]))
 
 
-def issue_groups_summary(document):
+def issue_groups_summary(document, *, candidate_id=None):
     groups = issue_groups(document)
     members: dict[Any, Any] = {}
     for issue in document["issues"]:
@@ -173,16 +173,23 @@ def issue_groups_summary(document):
                     if entry.get("type") == "inferred_inverter" else None)
         if guidance:
             entry["guidance"] = guidance
-    return {
+    summary = {
         "group_key": "type, plus reason/basis/source_section when present and different",
         "issues_total": len(document["issues"]),
         "open": document.get("open"),
         "unresolved": document.get("unresolved"),
         "group_count": len(groups),
         "groups": groups,
-        "read_group": "read_artifact(role='issues', group='<group>', page=N) reads that group's records by page.",
-        "read_all": "read_artifact(role='issues', page=N) reads the whole list by page; merge pages 1..pages in order.",
     }
+    if candidate_id is not None:
+        summary["read_group"] = (f"read_candidate(candidate_id='{candidate_id}', section='investigation') "
+                                 "lists open questions with their group and original views.")
+        summary["read_all"] = (f"read_candidate(candidate_id='{candidate_id}', section='issues'). "
+                               "Pass next_offset as offset for the next page.")
+    else:
+        summary["read_group"] = "read_artifact(role='issues', group='<group>', page=N) reads that group's records by page."
+        summary["read_all"] = "read_artifact(role='issues', page=N) reads the whole list by page; merge pages 1..pages in order."
+    return summary
 
 
 def expand_group_decisions(corrections, load_issues):

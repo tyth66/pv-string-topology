@@ -22,6 +22,24 @@ def issue(issue_id, kind, *, string_id=None, region_id=None, status="open", **ex
 
 
 class ReviewGroupTests(unittest.TestCase):
+    def test_candidate_investigation_distinguishes_table_and_wiring_targets(self):
+        from pv_topology.tools.review import candidate_investigation
+
+        targets = [dict(string_id="S01", string_uid=uid, route_id=route, region_id="wiring")
+                   for uid, route in (("first", "R1"), ("second", "R2"))]
+        items = [issue("a", "access_table_count_conflict", string_id="S01", region_id="table"),
+                 issue("b", "missing_terminal", string_id="S01", string_uid="second"),
+                 issue("c", "missing_terminal", string_id="S01", route_id="R1"),
+                 issue("d", "missing_terminal", string_id="S01", route_id="stale")]
+        validated = dict(issues=dict(issues=items), topology=dict(strings=targets, modules={}, unresolved=items),
+                         result=dict(reverse_check={}, region_results={}), manifest=dict(unresolved=[]))
+        records = {row["issue_id"]: row for row in candidate_investigation(validated, {})}
+        self.assertEqual(records["a"]["region_id"], "table")
+        self.assertEqual(records["a"]["wiring_targets"], targets)
+        self.assertEqual(records["b"]["wiring_targets"], [targets[1]])
+        self.assertEqual(records["c"]["wiring_targets"], [targets[0]])
+        self.assertEqual(records["d"]["wiring_targets"], [])
+
     def test_count_focus_includes_trace_and_nearby_unassigned_modules_without_joining_groups(self):
         from pv_topology.tools.review import _tile_specs, review_focus
 
@@ -282,6 +300,16 @@ class ReviewEvidenceTests(unittest.TestCase):
         self.assertEqual(closed["unresolved_issues"], 3)
         issues = tools.read_artifact(self.store, self.task, "issues")
         self.assertTrue(all(item["status"] == "unresolved" for item in issues["issues"]))
+
+    def test_review_group_cannot_silently_replace_supplied_checked_refs(self):
+        group_id = self.result["review"]["groups_ready"][0]
+        tools.review_evidence(self.store, self.task, [group_id], "original")
+        with self.assertRaisesRegex(ValueError, "review_ref.*checked_refs"):
+            tools.extract(self.store, self.task, {"corrections": [{
+                "type": "unresolved_group", "group": group_id, "reason": "wrong page",
+                "checked_refs": [{"unit_id": "P99"}],
+            }]})
+        self.assertEqual(tools.read_artifact(self.store, self.task, "issues")["open"], 3)
 
     def test_comparison_evidence_cannot_close_issues(self):
         group_id = self.result["review"]["groups_ready"][0]

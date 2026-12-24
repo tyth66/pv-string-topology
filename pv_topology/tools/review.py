@@ -10,6 +10,7 @@ import hashlib
 from math import isfinite
 
 from pv_topology.workflow import review as review_workflow
+from pv_topology.workflow.issues import issue_group
 from pv_topology.workflow.units import record_view
 from pv_topology.workspace import TaskStore
 
@@ -395,18 +396,21 @@ def review_focus(document, issues_document, ledger, regions):
     return focus
 
 
+def _tile_scale(spec):
+    if ((spec["table_review"] or spec["outline_seqnos"])
+            and spec["source_ref"]["coordinate_frame"] == "pdf_display_pt"):
+        x0, y0, x1, y1 = spec["bbox"]
+        return max(REVIEW_INITIAL_SCALE, min(8.0, 600 / max(x1 - x0, y1 - y0)))
+    return REVIEW_INITIAL_SCALE
+
+
 def _render_tiles(store, task_id, specs, mode):
     overlay = mode == "comparison"
     factor = 1.0
     while True:
         tiles = []
         for spec in specs:
-            scale = REVIEW_INITIAL_SCALE
-            if ((spec["table_review"] or spec["outline_seqnos"])
-                    and spec["source_ref"]["coordinate_frame"] == "pdf_display_pt"):
-                x0, y0, x1, y1 = spec["bbox"]
-                scale = max(scale, min(8.0, 600 / max(x1 - x0, y1 - y0)))
-            scale = max(REVIEW_MIN_SCALE, scale * factor)
+            scale = max(REVIEW_MIN_SCALE, _tile_scale(spec) * factor)
             record = render_unit(store, task_id, spec["unit_id"], spec["bbox"], scale, overlay)
             scale = record["meta"].get("scale", scale)
             overview = scale < 1.0
@@ -445,6 +449,40 @@ def _issue_brief(issue, modules):
             elif isinstance(value, (str, int, float, bool)) or value is None:
                 brief[field] = deepcopy(value)
     return brief
+
+
+def candidate_investigation(validated, ledger):
+    """Locate open questions on the original drawing without marking any views as seen."""
+    issues = {i["issue_id"]: i for i in validated["issues"]["issues"] if i["status"] == "open"}
+    if not issues:
+        return []
+    topology, result = validated["topology"], validated["result"]
+    findings = measured_access_disputes(topology, result["reverse_check"], validated["manifest"]["unresolved"])
+    document = review_workflow.build_review_groups({"issues": list(issues.values())})
+    groups = [(g["review_group_id"], g) for g in document["groups"]]
+    views = defaultdict(list)
+    for tile in _tile_specs(issues, groups, ledger, result["region_results"]):
+        for key in tile["issue_ids"]:
+            views[key].append({"unit_id": tile["unit_id"], "bbox": tile["bbox"], "scale": _tile_scale(tile)})
+    targets = defaultdict(list)
+    for row in topology["strings"]:
+        if row.get("region_id") and row.get("route_id"):
+            targets[row["string_id"]].append({field: row[field] for field in
+                                              ("string_id", "string_uid", "region_id", "route_id")})
+    records = []
+    for issue in sorted(issues.values(), key=_priority):
+        key = issue["issue_id"]
+        record = _issue_brief(issue, topology["modules"])
+        record["group"] = issue_group(issue)
+        record["wiring_targets"] = [
+            target for target in targets.get(issue.get("string_id"), [])
+            if all(not issue.get(field) or issue[field] == target[field] for field in ("string_uid", "route_id"))
+        ]
+        record["views"] = views[key]
+        if key in findings:
+            record["finding"] = findings[key]
+        records.append(record)
+    return records
 
 
 def review_evidence(store: TaskStore, task_id: str, groups: list[str], mode: str = "original",
