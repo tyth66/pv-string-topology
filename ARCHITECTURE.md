@@ -1,5 +1,7 @@
 # 图纸拓扑与真实设备关联
 
+**自主编程交付**见 [工程事实契约、独立验证与原图取证](ENGINEERING_FACTS.md)。Pi 主 Agent 可用 `drawing_facts` 检查图纸事实、调取原图、复跑采纳的计算并用 `submit` 提交验收。服务将通过的事实编译成同一份 2.0 快照。图纸工作区始终隔离设备数据，关联任务核对发布版本和基线归档后才获取设备。
+
 调用方提交 `plant_id` 和施工图后，能沿真实逆变器、MPPT、业务组串查到有证据支持的组件成员，也能从任一组件反查最具体的已确认设备和剩余候选。
 
 用户提交一次，后端协调图纸提取、设备拉取、双向核验和结果发布。图纸、设备与电气映射独立保存。电站组件拥有跨任务、跨版本的独立身份，供图纸、正射影像和巡检缺陷共同引用。
@@ -12,8 +14,8 @@
 
 ```mermaid
 flowchart TD
-    U["调用方提交电站 ID 和一册或多册图纸"] --> S["pv_service 创建关联任务"]
-    S --> T["独立提取、逐册验收、站级合并"]
+    U["调用方提交电站 ID 和一册或多册图纸"] --> S["pv_service 创建图纸任务"]
+    S --> T["一个主 Pi 跨册调查、整站提交和验收"]
     D --> F["按电站读取设备数据"]
     T --> D["已发布的站级图纸快照"]
     F --> E["设备快照"]
@@ -47,12 +49,12 @@ flowchart TD
 
 | 边界 | 仓库现状 | 设计决策 |
 | --- | --- | --- |
-| 上传与任务 | [API](pv_service/api.py) 的 `/jobs` 和 `/station-jobs` 接收项目和图纸。[Worker](pv_service/worker.py) 按册数调用 `run_booklet` 或 `run_station` | 新入口复用上传校验、图册清单和图纸任务。设备请求在服务端执行 |
-| 图纸验收 | [单册](pv_agent/runtime.py) 和 [多册](pv_agent/station_runtime.py) 通过 [AcceptedStation](pv_agent/delivery.py) 交付。多册已有整站合并、跨册登记和确认 | 关联只消费验收完成的整站版本。跨册重复实体由原流程处理一次 |
+| 上传与任务 | [API](pv_service/api.py) 的 `/jobs` 和 `/station-jobs` 接收项目和图纸。[Worker](pv_service/worker.py) 统一调用 [run_station_agent](pv_agent/runtime.py) | 新入口复用上传校验、图册清单和图纸任务。设备请求在服务端执行 |
+| 图纸验收 | 所有图册共用一个工作区和一次整站验收，通过 [AcceptedStation 或 AcceptedFacts](pv_agent/delivery.py) 交付 | 关联只消费验收完成的整站版本。跨册同名对象需由主 Pi 核查身份 |
 | 图纸读取 | [正式包](pv_topology/contracts/bundle.py) 含 manifest、topology、evidence、issues、report 五份 JSON。[站级快照](pv_topology/contracts/snapshot.py) 提供 UID 索引 | 从正式索引读取并经 `read_bundle` 校验。允许带未决的正式包，拒绝预览、混版和缺失引用 |
 | 发布与恢复 | [任务库](pv_service/database.py) 的 `finish` 以 attempt 和终态限制提交。[存储](pv_service/storage.py) 按任务和版本发布图纸 | 关联使用独立的执行记录、对象前缀和结果索引。图纸终态只读，设备更新另建关联执行 |
 
-单册任务在本轮调查截止前写出验收收据后，[Worker](pv_service/worker.py) 将任务 ID、版本和验收时间与工作区恢复点一并提交。发布从验收时刻起另计一个 `PV_TASK_TIMEOUT_SECONDS`，接管不重置时限。接管者在自己的工作根目录下按任务 ID 恢复文件，复验原图、选稿、模型确认和交付版本，不重启 Agent。多册中的单册收据只代表该册通过验收。
+电站任务在本轮调查截止前写出验收收据后，[Worker](pv_service/worker.py) 将任务 ID、版本和验收时间与工作区恢复点一并提交。发布从验收时刻起另计一个 `PV_TASK_TIMEOUT_SECONDS`，接管不重置时限。接管者在自己的工作根目录下按任务 ID 恢复文件，按提交类型复核原图和独立事实，或复核引擎选稿与模型确认。交付版本一致即可继续发布，无需重启 Pi。
 
 跨目录恢复时，`runs/<task_id>/source-root.json` 保留首次记录图纸的目录。[TaskStore](pv_topology/workspace/store.py) 把主图、参考图和转换文件定位到当前工作区。试验文件、候选快照和验收收据保持原样，复测时沿用原始证据中的文件标识。Pi 继续核对图纸、沙箱镜像和引擎源码摘要。
 
@@ -62,7 +64,9 @@ flowchart TD
 
 沙箱提供只读源码 `/opt/pv/pv_topology`、Python 库和 `python -m pv_topology --help`。独立复跑只带入只读输入和工作区的 Python 脚本。`experiment_reproduced` 表示 `candidate.json` 和 `evidence.png` 可逐字节复现。
 
-在后端 Worker 或本地 `pv-topology-runner` 环境配置 `PV_BOOKLET_RUNTIME=pi` 切换整册运行时，默认仍为 `deepagents`。主 Pi 可并行委派两个子任务，共享只读图纸。沙箱空闲 `PV_SANDBOX_IDLE_SECONDS` 秒后释放，默认 120 秒。自编脚本通过 `propose_candidate` 复跑并提交 `corrections` 或按区域提交接线图元 `wiring_observations`，须通过整册确认和验收。首次提交图元须列出所有接线区，自编算法区提供原图引用和图元，其余区填 `"automatic"`。
+后端 Worker 和本地 `pv-topology-runner` 均通过 [Pi RPC](pv_agent/pi_runtime.py) 执行整站调查。启动时只提供原图和客观清单。主 Pi 可并行委派两个子任务，共享只读图纸。沙箱空闲 `PV_SANDBOX_IDLE_SECONDS` 秒后释放，默认 120 秒。独立程序通过 [drawing_facts](ENGINEERING_FACTS.md) 直接提交整站事实。需要工程引擎时可调用 `run_engine`，或按需调用单项专业工具。在引擎工作稿路径上，自编脚本通过 `propose_candidate` 复跑并提交 `corrections` 或按区域提交接线图元 `wiring_observations`，须通过整册确认和验收。首次提交图元须列出所有接线区，自编算法区提供原图引用和图元，其余区填 `"automatic"`。
+
+独立计数、整册分批复核、跨册配准与关联裁图判读使用[独立 Pi 会话](pv_agent/pi_review.py)，不继承主会话、文件工具或终端。服务端限定原图及工具范围，将调用次数记入任务预算或关联复核记录。配准会话只能提交本批判断，正式验收与发布仍由服务执行。
 
 对已校验的候选，`read_candidate(section="investigation")` 按优先级列出开放问题。用 `views` 调用 `view_unit` 才会登记查阅。`wiring_targets` 给出可能的接线区和路径，重号时可有多个目标。表格所在区域与接线区分别保留。
 
@@ -152,7 +156,7 @@ CAD 可按正、负顺序提交 `terminal_handles`，服务从原图复核圆形
 
 ### Pi 调查逆变器身份和组串接入顺序
 
-配置 `PV_BOOKLET_RUNTIME=pi` 后，已验收图纸包含 PDF 页且仍有候选逆变器或可调查的接入顺序缺口时，关联 Worker 在独立沙箱中运行 [Pi 调查](pv_agent/pi_association.py)。Pi 可读取原图、拓扑和设备清单。`case.json` 提供型号单元格候选、缺序组串、页码和 MPPT 对照表。Pi 编写分析程序，查看截图，提交原文词序号或跨页证据 ID。新沙箱复跑必须生成相同的候选和截图。服务端按原图摘要、编号证据框、表头及单元格[复核型号](pv_topology/tools/inverter_evidence.py)，独立计算设备绑定。
+已验收图纸包含 PDF 页且仍有候选逆变器或可调查的接入顺序缺口时，关联 Worker 在独立沙箱中运行 [Pi 调查](pv_agent/pi_association.py)。Pi 可读取原图、拓扑和设备清单。`case.json` 提供型号单元格候选、缺序组串、页码和 MPPT 对照表。Pi 编写分析程序，查看截图，提交原文词序号或跨页证据 ID。新沙箱复跑必须生成相同的候选和截图。服务端按原图摘要、编号证据框、表头及单元格[复核型号](pv_topology/tools/inverter_evidence.py)，独立计算设备绑定。
 
 `case.json.evidence_types` 由服务端的 `EvidenceSource` 定义生成。每类声明调查触发条件、核查清单、定位格式和复核方法。Pi 可单独提交 `models`、`access` 或 `plans`，也可组合提交。全部未决时为已查类型提交空数组。服务只接收定位，拒绝未知类型及覆盖同一事实字段的多个结果。恢复时按同一契约重新核对原图及定位摘要。证据类型或调查配置改变时重新调查。
 
@@ -323,7 +327,7 @@ Pi 关联调查在模型请求和工具执行前登记用量。每个完整工�
 1. 服务创建关联执行并绑定图纸任务，独立拉取设备。两份快照就绪后，逐个可行的逆变器配对比较串数、选取匹配规则并核查双向覆盖。组件身份登记与电气消歧分别进行。
 2. 智能体回看接入表、线路标注、跨页续接与组件路径。先记录原图观察，再与设备对照。设备配置可辅助推断缺失的标签，推断结果另存于关联证据。新增线路或组件须有原图证据。
 3. 身份线索进入关联证据。原图能证明单条路径的 `original_code`、`drawing_string_no`、`drawing_mppt_no` 或 `connection_order` 有误时，每次关联最多创建一次独立图纸修订，保留原任务与设备快照。修订图须重新验收并生成新版本。原串 UID 缺失或目标字段仍与原图读数不一致时，关联进入 `incomplete`，不发布映射。
-4. 每轮记录问题、已查范围、证据摘要、结论变化和停止原因。相同问题与相同证据禁止重复调度。相关来源已查尽仍有多解时交付未决。还有必要调查未执行且预算耗尽时记为 `incomplete`。可用 [沙箱](pv_agent/sandbox.py) 在本任务内运行临时 Python，保存输入及脚本摘要、输出与复核依据。脚本只提出线索，结论须经过相同验收。
+4. 每轮记录问题、已查范围、证据摘要、结论变化和停止原因。相同问题与相同证据禁止重复调度。相关来源已查尽仍有多解时交付未决。还有必要调查未执行且预算耗尽时记为 `incomplete`。可用 [沙箱](pv_agent/pi_sandbox.py) 在本任务内运行临时 Python，保存输入及脚本摘要、输出与复核依据。脚本只提出线索，结论须经过相同验收。
 
 生产 [cleanup_delivery](pv_service/storage.py) 清理工作、预览和检查点并保留已发布版本，成功路径仍保留输入。回查按输入登记及摘要只读打开原图，使用新工作区。原图缺失且调查依赖该原图时记录输入缺失。重建能力须用清理后的实际存储验证。
 

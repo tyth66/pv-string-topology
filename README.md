@@ -11,9 +11,9 @@ uv sync --frozen --extra service --no-install-project
 .venv/bin/python -B -m uvicorn pv_service.api:app --host 0.0.0.0 --port 8000
 ```
 
-配置字段见 [pv_service/settings.py](pv_service/settings.py) 与 [pv_agent/settings.py](pv_agent/settings.py)，HTTP 路由见 [pv_service/api.py](pv_service/api.py)。
+Worker 需先配置下方的 Pi 与沙箱。配置字段见 [pv_service/settings.py](pv_service/settings.py) 与 [pv_agent/settings.py](pv_agent/settings.py)，HTTP 路由见 [pv_service/api.py](pv_service/api.py)。
 
-用 `POST /plants/{plant_id}/associations` 提交图纸时，服务同时记录图纸所属电站。单独调用 `POST /jobs` 或 `POST /station-jobs` 后还要做设备关联时，请在上传表单中提供 `plant_id`。未绑定电站的图纸仍可独立提取、验收和下载。
+`POST /plants/{plant_id}/associations` 自动绑定电站。通过 `POST /jobs` 或 `POST /station-jobs` 上传时，后续要关联设备才需提供 `plant_id`。
 
 ## 开发校验
 
@@ -49,9 +49,11 @@ export PATH="$PWD/.local/pi/node_modules/.bin:$PATH"
   --prompt '调查第 13 页重复的组串标注，给出原图坐标和局部截图'
 ```
 
-每次使用新目录。加 `--resume-from /tmp/pv-investigation` 可恢复。Worker 设置 `PV_BOOKLET_RUNTIME=pi` 后启用整册 Pi，默认 `deepagents`。见 [Pi 工作区与图元提交](ARCHITECTURE.md#pi-工作区与图元提交)。
+新目录可用 `--resume-from /tmp/pv-investigation` 恢复。整站由一个主 Pi 调查，可直接提交[图纸事实](ENGINEERING_FACTS.md)，或按需调用 [run_engine](ARCHITECTURE.md#pi-工作区与图元提交)。
 
-HTTP 回归使用真实 Pi、OpenSandbox 和模拟模型，覆盖双 Worker 并发与故障恢复。
+只读 Pi 模拟 HTTP 回归见 `tests/test_model_failure.py`，无需沙箱。
+
+整站 HTTP 回归使用真实 Pi、OpenSandbox 和模拟模型，覆盖跨册取证、引擎按需调用、双 Worker 并发、故障恢复和设备差异修订。
 
 ```bash
 PV_TEST_PI_SANDBOX_DOMAIN="$PV_SANDBOX_DOMAIN" .venv/bin/python -m pytest -q tests/test_pi_http.py
