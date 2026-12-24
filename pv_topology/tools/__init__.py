@@ -6,6 +6,7 @@ from .booklet import classify_units, discover, read_artifact, view_unit
 from .candidates import (
     commit_candidate, compile_candidate, match_candidate, merge_regions, read_candidate, validate_candidate,
 )
+from .comparison import compare_mppts
 from .extraction import extract
 from .inspection import calibrate_region, query_primitives
 from .planning import ExtractionPlan, prepare_plan
@@ -21,5 +22,5 @@ __all__ = [
     "merge_regions", "match_candidate", "compile_candidate", "validate_candidate", "read_candidate", "commit_candidate",
     "ExtractionPlan", "RegionObservations", "prepare_plan", "measure_regions",
     "station_page", "merge_wiring", "match_access", "compile_topology", "validate_station",
-    "review_evidence",
+    "review_evidence", "compare_mppts",
 ]
