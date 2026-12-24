@@ -252,17 +252,13 @@ def _booklet_sources(
     if not isinstance(inputs, Mapping) or not inputs:
         raise PermanentJobError("Job inputs are missing")
     if station_job is not None:
-        from pv_topology.contracts import validate_station_job
+        from pv_topology.contracts.station_job import station_drawings, validate_station_job
 
         try:
             station_job = validate_station_job(station_job, expected_job_id=expected_job_id)
         except ValueError as exc:
             raise PermanentJobError(str(exc)) from exc
-        if len(station_job["booklets"]) != 1:
-            raise PermanentJobError(
-                "Multiple booklets require the station executor; the booklet worker accepts one booklet"
-            )
-        booklet = station_job["booklets"][0]
+        booklet = station_drawings(station_job)
         source = booklet["source"]
         station_references = {
             f"ref{index}": name for index, name in enumerate(booklet["references"], start=1)
@@ -443,12 +439,10 @@ def _recovery_state(progress: Mapping[str, Any]) -> tuple[int, float | None, dic
     return attempts, _epoch_seconds(recovery.get("started_at")), dict(recovery)
 
 
-def _acceptance_report(root: Path, booklet_ids: tuple[str, ...] = ()) -> dict[str, Any] | None:
+def _acceptance_report(root: Path) -> dict[str, Any] | None:
     try:
         from pv_agent.acceptance import acceptance_for_root
 
-        if booklet_ids:
-            return acceptance_for_root(root, booklet_ids=booklet_ids)
         return acceptance_for_root(root)
     except (OSError, ValueError, KeyError, TypeError) as error:
         logger.warning("Could not compute acceptance for %s: %s", root, type(error).__name__)
@@ -550,7 +544,6 @@ class _ProgressPublisher:
         }
         self.last_status: str | None = None
         self._last_acceptance_at = float("-inf")
-        self.booklet_ids: tuple[str, ...] = ()
         self._last_saved_status: str | None = None
         self._last_saved_data: dict[str, Any] | None = None
         self._last_saved_at = time.monotonic()
@@ -620,8 +613,7 @@ class _ProgressPublisher:
         if now - self._last_acceptance_at < ACCEPTANCE_REFRESH_SECONDS:
             return
         self._last_acceptance_at = now
-        report = (_acceptance_report(self.root, self.booklet_ids)
-                  if self.booklet_ids else _acceptance_report(self.root))
+        report = _acceptance_report(self.root)
         if report is not None:
             self._context["acceptance"] = report
 
@@ -676,12 +668,13 @@ class _ProgressPublisher:
             raise ValueError(f"Worker cannot publish status {status!r}")
         payload = dict(data or {})
         publication = payload.pop("publication", None)
-        if publication is not None and not self.booklet_ids:
-            # Only expose the handoff after the receipt is in the committed snapshot.
+        if publication is not None or payload.get("checkpoint") == "pi_turn":
+            # Announce a completed turn or publication only after the recovery CAS.
             self.lease.ensure_owned()
             self._save_work(publication=publication)
             self._record_saved(status, payload)
-            self.publication = publication
+            if publication is not None:
+                self.publication = publication
             save = False
         self._emit_progress(status, payload)
         self._remember_compact(payload)
@@ -1197,9 +1190,12 @@ def _run_claimed(
     preview = raw_preview if isinstance(raw_preview, Mapping) else None
     previous = repository.recovery_point(job_id)
 
+    call_budget: Any = _BatchedCallBudget(repository, job_id, attempt)
+
     def commit_point(digest, publication):
         nonlocal previous
         lease.ensure_owned()
+        call_budget.flush()
         if not repository.commit_recovery(job_id, attempt, previous, digest, publication=publication):
             raise AttemptLost("Recovery point no longer belongs to this attempt")
         previous = digest
@@ -1249,39 +1245,30 @@ def _run_claimed(
     except ValueError as exc:
         raise PermanentJobError(_safe_error(exc, settings)) from None
     station_job = input_document.get("station_job") if isinstance(input_document, Mapping) else None
-    if station_job is not None:
-        from pv_topology.contracts import validate_station_job
-
-        try:
-            station_job = validate_station_job(station_job, expected_job_id=job_id)
-        except ValueError as exc:
-            raise PermanentJobError(str(exc)) from exc
-    if station_job is None or len(station_job["booklets"]) == 1:
-        source, references = _booklet_sources(inputs, station_job=station_job, expected_job_id=job_id)
-    else:
-        source, references = None, {}
-    booklet_ids = (
-        tuple(item["booklet_id"] for item in station_job["booklets"])
-        if station_job is not None and len(station_job["booklets"]) > 1 else ()
-    )
-    publisher.booklet_ids = booklet_ids
-    if booklet_ids and publisher.publication is not None:
-        raise PermanentJobError("Single-booklet receipt cannot publish a multi-booklet station")
+    source, references = _booklet_sources(inputs, station_job=station_job, expected_job_id=job_id)
     if expired():
         return _finish_incomplete(publisher, [timeout()], save=True)
-    publisher.mark("running", {}, save=False)
+    booklets = station_job["booklets"] if station_job else []
+    station_progress = {}
+    if len(booklets) > 1:
+        station_progress = {"phase": "investigate", "booklets": {
+            b["booklet_id"]: {"status": "investigating"} for b in booklets
+        }}
+    publisher.mark("running", station_progress, save=False)
 
     revision_finding = progress.get("revision_finding")
+    parent = None
+    if "revision" in progress:
+        from .drawing_revision import load_fact_parent
 
-    call_budget: Any = _BatchedCallBudget(repository, job_id, attempt)
+        try:
+            parent = load_fact_parent(repository, storage, job)
+        except ValueError as exc:
+            raise PermanentJobError(str(exc)) from exc
 
     from pv_agent.budget import CALL_LEDGER
+    from pv_agent.delivery import AcceptedFacts
 
-    from .settings import ServiceSettings
-
-    # Multi-booklet registration still uses the LangGraph station reviewer.
-    pi_only = isinstance(settings, ServiceSettings) and settings.booklet_runtime == "pi" and not booklet_ids
-    checkpointer = None if pi_only else storage.checkpointer()
     token = CALL_LEDGER.set(call_budget)
     recovery_state = dict(existing_recovery) if recovery_used and existing_recovery is not None else None
     try:
@@ -1292,24 +1279,11 @@ def _run_claimed(
                 revision_finding=dict(revision_finding) if isinstance(revision_finding, Mapping) else None,
                 recovery_round=recovery_used,
             )
+            if parent is not None:
+                runtime_settings._fact_parent = parent
             review = None
             try:
-                if booklet_ids:
-                    from pv_agent.station_runtime import run_station
-
-                    review = _run_runtime(
-                        run_station,
-                        root,
-                        station_job,
-                        runtime_settings,
-                        job.get("expected"),
-                        job_id,
-                        checkpointer,
-                        publisher,
-                        booklet_runtime=runtime,
-                        freeze_after_delivery=False,
-                    )
-                elif publisher.publication is None:
+                if publisher.publication is None:
                     review = _run_runtime(
                         runtime,
                         root,
@@ -1318,7 +1292,6 @@ def _run_claimed(
                         runtime_settings,
                         job.get("expected"),
                         job_id,
-                        checkpointer,
                         publisher,
                     )
             except TimeoutError:
@@ -1336,10 +1309,15 @@ def _run_claimed(
                     from pv_agent.delivery import recover_delivery
 
                     lease.ensure_owned()
-                    delivery, problems = recover_delivery(root, publication["task_id"], job.get("expected"), runtime_settings)
+                    delivery, problems = recover_delivery(
+                        root, publication["task_id"], job.get("expected"), runtime_settings,
+                        require_model_confirmation=True,
+                    )
                     if delivery is None:
                         return _finish_incomplete(publisher, problems or [{"type": "missing_accepted"}], save=False)
-                if delivery.version != publication["version"] or "model_confirmation_record" not in delivery.provenance:
+                if delivery.version != publication["version"] or (
+                    not isinstance(delivery, AcceptedFacts) and "model_confirmation_record" not in delivery.provenance
+                ):
                     return _finish_incomplete(publisher, [{"type": "stale_accepted"}], save=False)
             elif expired():
                 problems = _with_timeout_problem(problems, timeout())
@@ -1369,15 +1347,17 @@ def _run_claimed(
                 final = publisher.finish_data({})
                 preview_state = final.get("preview", {})
                 progress = {key: final[key] for key in _STATION_PROGRESS_KEYS if key in final}
+                if station_progress:
+                    progress.update(station_phase="completed", booklets={
+                        b["booklet_id"]: {"status": "completed"} for b in booklets
+                    })
                 for key in ("revision", "revision_finding"):
                     if key in final:
                         progress[key] = final[key]
                 progress.update(version=version, cleanup_pending=True,
                                 preview={"available": False, **{k: preview_state[k] for k in
                                          ("first_available_at", "first_version") if k in preview_state}})
-                final_acceptance = (
-                    _acceptance_report(root, booklet_ids) if booklet_ids else _acceptance_report(root)
-                )
+                final_acceptance = delivery.acceptance() if isinstance(delivery, AcceptedFacts) else _acceptance_report(root)
                 if final_acceptance is not None:
                     progress["acceptance"] = final_acceptance
                 if recovery_state is not None:
@@ -1392,7 +1372,7 @@ def _run_claimed(
                 if not accepted:
                     return _job_summary(repository, job_id)
                 return {"job_id": job_id, "status": status, "version": version}
-            acceptance = _acceptance_report(root, booklet_ids) if booklet_ids else _acceptance_report(root)
+            acceptance = _acceptance_report(root)
             if recovery_used < recovery_max and _recoverable_incomplete(problems, acceptance):
                 recovery_used += 1
                 started_at = time.time()
@@ -1569,10 +1549,10 @@ def _load_storage(settings: Any) -> Any:
 
 
 def _load_runtime(*args: Any, **kwargs: Any) -> Any:
-    from pv_agent.runtime import run_booklet
+    from pv_agent.runtime import run_station_agent
 
     kwargs.setdefault("freeze_after_delivery", False)
-    return run_booklet(*args, **kwargs)
+    return run_station_agent(*args, **kwargs)
 
 
 def _redis_client(url: str) -> Any:
@@ -1589,23 +1569,9 @@ def _enqueue_job(job_id: str) -> Any:
 
 
 def _investigate_association(context):
-    settings = _load_settings()
-    if settings.booklet_runtime == "pi":
-        from pv_agent import pi_association
+    from pv_agent.pi_association import review
 
-        if pi_association.has_work(context):
-            return _run_runtime(pi_association.investigate, context, settings)
-
-    from pv_agent.association_review import investigate
-    from pv_agent.model import build_model
-
-    return investigate(
-        context, build_model(settings), max_calls=settings.max_model_calls,
-        model_identity=(
-            settings.vlm_provider, settings.vlm_base_url, settings.vlm_model,
-            settings.vlm_temperature, settings.vlm_max_tokens,
-        ),
-    )
+    return _run_runtime(review, context, _load_settings())
 
 
 DEFAULT_DEPENDENCIES = WorkerDependencies(

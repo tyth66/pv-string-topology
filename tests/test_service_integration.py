@@ -23,8 +23,6 @@ pytest.importorskip("celery")
 pytest.importorskip("redis")
 pytest.importorskip("pymongo")
 pytest.importorskip("minio")
-pytest.importorskip("langgraph.checkpoint.mongodb")
-pytest.importorskip("deepagents")
 pytest.importorskip("jsonschema")
 pytest.importorskip("langchain_core")
 pytest.importorskip("opentelemetry")
@@ -41,7 +39,7 @@ from minio import Minio
 from pymongo import MongoClient
 from redis import Redis
 
-from pv_agent.runtime import run_booklet
+import pi_script
 from pv_service import worker
 from pv_service.api import create_app
 from pv_service.database import Repository
@@ -352,7 +350,7 @@ def _confirmation_tool_call(messages: list[Any], index: int) -> AIMessage:
 
 
 class ScriptedBookletModel(BaseChatModel):
-    """Deterministic LangChain chat model that drives the real Deep Agents graph."""
+    """Scripted tool calls for the Pi RPC fixture."""
 
     responses: list[AIMessage]
     index: int = 0
@@ -593,11 +591,11 @@ def test_default_upload_runs_celery_and_shared_model_to_immutable_bundle(isolate
 
     seen = {}
 
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         observe, seen["live"] = _observing_progress(progress, {"client": client}, thread_id, {})
         model = DeferUnresolvedBookletModel() if unresolved else ScriptedBookletModel(responses=_booklet_responses())
-        return await run_booklet(root, source, references, agent_settings, expected, thread_id,
-                                 checkpointer, observe, model=model, freeze_after_delivery=False)
+        return await pi_script.booklet(root, source, references, agent_settings, expected, thread_id,
+                                 observe, model=model, freeze_after_delivery=False)
 
     _install_worker(monkeypatch, settings, runtime)
     repo = Repository(settings)

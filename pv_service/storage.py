@@ -22,7 +22,6 @@ import time
 from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import uuid4
 
-from langgraph.checkpoint.mongodb import MongoDBSaver
 from minio import Minio
 from minio.error import S3Error
 from pymongo import MongoClient
@@ -38,7 +37,7 @@ from pymongo.errors import (
 )
 from urllib3.exceptions import HTTPError as Urllib3HTTPError
 
-from pv_agent.delivery import AcceptedStation, public_delivery_data
+from pv_agent.delivery import AcceptedFacts, AcceptedStation, public_delivery_data
 from pv_topology.contracts.station_job import booklet_inputs, joint_booklet
 
 from .errors import error_category
@@ -237,7 +236,6 @@ class Storage:
         self._lock = threading.RLock()
         self._closed = False
         self._bucket_ready = False
-        self._saver: MongoDBSaver | None = None
         self._bundle_cache: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
         self._bundle_cache_bytes = 0
         self._bucket = str(settings.minio_bucket)
@@ -290,7 +288,6 @@ class Storage:
             if self._closed:
                 return
             self._closed = True
-            self._saver = None
             self._work_snapshot = None
             self._bundle_cache.clear()
             self._bundle_cache_bytes = 0
@@ -974,25 +971,6 @@ class Storage:
                     logger.warning("Could not remove restore staging %s: %s", staging.name, type(cleanup_error).__name__)
         return input_document
 
-    # -- official LangGraph checkpoint persistence ----------------------------
-
-    def checkpointer(self) -> MongoDBSaver:
-        """Return the official MongoDB-backed LangGraph checkpointer for this service."""
-        self._ensure_open()
-        if self._saver is not None:
-            return self._saver
-        with self._lock:
-            self._ensure_open()
-            if self._saver is None:
-                database_name = getattr(self.settings, "mongodb_database", "pv_topology")
-                self._saver = _retry_call(lambda: MongoDBSaver(
-                    self._mongo,
-                    db_name=database_name,
-                    checkpoint_collection_name="checkpoints",
-                    writes_collection_name="checkpoint_writes",
-                ))
-            return self._saver
-
     # -- publication, paged queries and downloads -----------------------------
 
     def _save_bundle(self, job_id, data, inputs, *, preview=False):
@@ -1011,6 +989,10 @@ class Storage:
         version = manifest["version"]
         namespace = "previews" if preview else "published"
         prefix = f"jobs/{job_id}/{namespace}/{version}/"
+        if isinstance(data, AcceptedFacts):
+            for name, contents in data.archive.items():
+                media = "application/json" if name.endswith(".json") else "application/gzip"
+                self._put_bytes(prefix + "private/" + name, contents, _sha256_bytes(contents), content_type=media)
         for name, body in bundle.items():
             raw = _canonical_json(body)
             digest = _sha256_bytes(raw)
@@ -1103,6 +1085,17 @@ class Storage:
                 bundle[name] = json.loads(body)
                 objects.append((prefix + name, item["sha256"], item["size_bytes"]))
             snapshot = read_bundle(bundle, preview=preview)
+            for proof in snapshot.evidence.get("source_reviews", []):
+                review_id = _normalize_sha(proof["review_id"], "review ID")
+                expected = {"baseline.json"}
+                if "replay_id" in proof:
+                    expected.update({"replay.json", "scripts.tar.gz"})
+                if set(proof["archive"]) != expected:
+                    raise StorageIntegrityError("Incomplete drawing fact archive")
+                for name, item in proof["archive"].items():
+                    private_key = prefix + f"private/{review_id}/{name}"
+                    self._verify_stored_object(private_key, item["sha256"], item["size"])
+                    objects.append((private_key, item["sha256"], item["size"]))
             if (len(snapshot.topology["strings"]) != index["total"]
                     or snapshot.report["status"] != index["status"]):
                 raise StorageIntegrityError("Snapshot summary differs from the selected version")
@@ -1232,6 +1225,12 @@ class Storage:
         """Read and verify one immutable published drawing snapshot."""
         _, snapshot = self._read_bundle(job_id, index, False)
         return snapshot
+
+    def fact_baseline(self, job_id, index, proof):
+        review_id = _normalize_sha(proof["review_id"], "review ID")
+        entry = proof["archive"]["baseline.json"]
+        key = f"jobs/{job_id}/published/{index['version']}/private/{review_id}/baseline.json"
+        return json.loads(self._get_bytes(key, entry["sha256"], entry["size"]))
 
     def original_inputs(self, job_id: str) -> dict[str, bytes]:
         """Return the retained original files after verifying their digests."""

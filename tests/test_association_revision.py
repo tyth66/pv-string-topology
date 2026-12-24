@@ -604,3 +604,30 @@ def test_review_checkpoint_survives_reclaim_and_is_private_and_attempt_fenced(
     )
     assert result["status"] == "completed"
     assert "review_checkpoint" not in repo.get("run-1")["progress"]
+
+
+@pytest.mark.parametrize("changed", ["owner", "plant", "version", "finding"])
+def test_revision_requires_own_published_parent_before_opening_archive(changed):
+    from unittest.mock import Mock
+    from pv_service.drawing_revision import load_fact_parent
+
+    finding = dict(source_version="v1", drawing_uids=["string"])
+    revision = dict(source_drawing_job_id="original", source_version="v1", finding=finding)
+    job = dict(owner="alice", project="site", plant_id="1",
+               progress=dict(revision=revision, revision_finding=dict(finding)))
+    parent = dict(project="site", plant_id="1", status="completed", index=dict(version="v1"))
+    if changed == "owner":
+        parent = None
+    elif changed == "plant":
+        parent["plant_id"] = "2"
+    elif changed == "version":
+        parent["index"]["version"] = "v2"
+    elif changed == "finding":
+        job["progress"]["revision_finding"]["drawing_uids"] = ["other"]
+    repo, storage = Mock(), Mock()
+    repo.get.return_value = parent
+    with pytest.raises(ValueError, match="REVISION_SOURCE_MISMATCH"):
+        load_fact_parent(repo, storage, job)
+    repo.get.assert_called_once_with("original", owner="alice")
+    storage.published_snapshot.assert_not_called()
+    storage.fact_baseline.assert_not_called()

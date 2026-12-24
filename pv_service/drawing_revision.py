@@ -83,3 +83,24 @@ def clone_inputs(storage: Any, drawing_job_id: str, revision_job_id: str) -> dic
         set(original_files),
     )
     return storage.put_inputs(revision_job_id, dict(original_files), contract=contract)
+
+
+def load_fact_parent(repository, storage, job):
+    from pv_topology.contracts.fact_revision import FactParent
+
+    lineage = job["progress"]["revision"]
+    finding = lineage["finding"]
+    job_id = lineage["source_drawing_job_id"]
+    source = repository.get(job_id, owner=job["owner"])
+    if (not source or source["project"] != job["project"] or source["plant_id"] != job["plant_id"]
+            or source["status"] not in {"completed", "completed_with_unresolved"}
+            or source["index"]["version"] != lineage["source_version"]
+            or finding["source_version"] != lineage["source_version"]
+            or job["progress"]["revision_finding"] != finding):
+        raise ValueError("REVISION_SOURCE_MISMATCH")
+    snapshot = storage.published_snapshot(job_id, source["index"])
+    if not snapshot.evidence.get("source_reviews"):
+        return None
+    proof, = snapshot.evidence["source_reviews"]
+    baseline = storage.fact_baseline(job_id, source["index"], proof)
+    return FactParent.load(job_id, snapshot, baseline, finding)

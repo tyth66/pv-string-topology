@@ -49,7 +49,7 @@ def test_review_and_publish_partial_booklet(services, tmp_path):
         root = tmp_path / job_id
         preview = {}
 
-        def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+        def runtime(root, source, references, agent_settings, expected, thread_id, progress):
             store = tools.TaskStore(root)
             task = tools.discover(store, "main.pdf")["task_id"]
             _, view = tools.view_unit(store, task, "P1")
@@ -379,7 +379,7 @@ def test_http_evaluation_and_worker_restore_use_the_same_v2_snapshot(services, t
     wiring_pdf(source)
     attempts = []
 
-    def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         budget = TaskBudget(root, agent_settings)
         attempts.append(budget.snapshot()["used"])
         store = tools.TaskStore(root)

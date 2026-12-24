@@ -218,7 +218,6 @@ class FakeStorage:
         self.save_calls: list[dict] = []
         self.publish_calls: list[tuple[str, object]] = []
         self.deleted_inputs: list[str] = []
-        self.checkpoint = object()
         self.closed = 0
 
     def restore(self, job_id, inputs, root, *, recovery_digest):
@@ -264,10 +263,6 @@ class FakeStorage:
 
     def cleanup_pending_inputs(self, limit=50):
         return {"scanned": 0, "cleaned": [], "failed": []}
-
-    def checkpointer(self):
-        self.events.append("checkpointer")
-        return self.checkpoint
 
     def publish(self, job_id, delivery):
         self.events.append("publish")
@@ -364,7 +359,7 @@ def test_successful_delivery_publishes_validated_version_under_lock(tmp_path):
     seen = {}
     delivery = SimpleNamespace(version="version-7", status="completed", decision="station checks pass")
 
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         events.append("runtime")
         seen.update({
             "root": root,
@@ -373,7 +368,6 @@ def test_successful_delivery_publishes_validated_version_under_lock(tmp_path):
             "settings": agent_settings,
             "expected": expected,
             "thread_id": thread_id,
-            "checkpointer": checkpointer,
         })
         progress("running", {"stage": "extract", "coverage": 1.0})
         return SimpleNamespace(problems=[], delivery=delivery)
@@ -392,7 +386,6 @@ def test_successful_delivery_publishes_validated_version_under_lock(tmp_path):
         "settings": settings,
         "expected": 200,
         "thread_id": job_id,
-        "checkpointer": storage.checkpoint,
     }
     assert seen["settings"] is settings
     assert not root.exists()
@@ -414,7 +407,7 @@ def test_successful_delivery_publishes_validated_version_under_lock(tmp_path):
     assert cached["status"] == "validating"
     assert cached["job_id"] == job_id
 
-    assert events.index("restore") < events.index("checkpointer") < events.index("runtime")
+    assert events.index("restore") < events.index("runtime")
     assert max(index for index, item in enumerate(events) if item == "save") < events.index("publish")
     assert events.index("publish") < events.index("finish") < events.index("close")
 
@@ -428,7 +421,7 @@ def test_incomplete_review_saves_work_without_publishing(tmp_path):
     storage = FakeStorage(redis_client, repository, events)
     problems = [{"type": "missing_page", "page": 14}]
 
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         progress("correcting", {"gaps": len(problems)})
         return SimpleNamespace(problems=problems, delivery=None)
 
@@ -478,7 +471,7 @@ def test_recoverable_incomplete_retries_in_workspace_with_fresh_round_budget(tmp
         "open_issues": 0,
     }
 
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         seen.append({
             "root": root,
             "round": agent_settings.recovery_round,
@@ -540,7 +533,7 @@ def test_recovery_stops_after_bounded_attempts_and_reports_exhaustion(tmp_path, 
     storage = FakeStorage(redis_client, repository)
     seen = []
 
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         seen.append(agent_settings.recovery_round)
         return SimpleNamespace(
             problems=[{"type": "incomplete", "reason": "delivery_not_requested"}],
@@ -590,7 +583,7 @@ def test_retryable_model_failure_delays_and_recovers_without_acceptance(tmp_path
     seen = []
     delivery = SimpleNamespace(version="version-recovered", status="completed", decision="done")
 
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         seen.append((agent_settings.recovery_round, agent_settings.job_started_at))
         if len(seen) == 1:
             clock["now"] = 1010.0
@@ -647,7 +640,7 @@ def test_authentication_failure_ends_without_consuming_recovery(tmp_path, monkey
     storage = FakeStorage(redis_client, repository)
     calls = []
 
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         calls.append(agent_settings.recovery_round)
         return SimpleNamespace(
             problems=[{
@@ -694,7 +687,7 @@ def test_progress_exposes_live_acceptance_and_final_success_summary(tmp_path, mo
     monkeypatch.setattr(worker, "ACCEPTANCE_REFRESH_SECONDS", 0.0)
     monkeypatch.setattr(worker, "_acceptance_report", lambda _root: report)
 
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         progress("running", {
             "workspace_revision": 1, "preview_task_id": task_id,
             "coverage": {"total": 5, "classified": 5}, "open_issues": 2,
@@ -734,7 +727,7 @@ def test_terminal_progress_preserves_compact_fields_for_valid_preview(tmp_path, 
     }
     delivery = SimpleNamespace(version="version-terminal", status="completed", decision="done")
 
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         progress("running", {"workspace_revision": 1, "preview_task_id": task_id, **compact})
         if outcome == "timeout":
             clock["now"] = 1120.0
@@ -770,7 +763,7 @@ def test_progress_saves_on_meaningful_data_not_repeated_empty_updates(tmp_path):
     storage = FakeStorage(redis_client, repository)
     observed: list[int] = []
 
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         for _ in range(3):
             progress("running", {})
         observed.append(len(storage.save_calls))
@@ -801,7 +794,7 @@ def test_progress_keeps_compact_details_for_valid_preview_until_invalidation(tmp
         "topology_summary": {"module_count": 3, "string_count": 2},
     }
 
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         progress(
             "running",
             {
@@ -849,7 +842,7 @@ def test_new_preview_version_rebuilds_compact_progress_without_old_fields(tmp_pa
     storage = FakeStorage(redis_client, repository)
     observed: list[dict] = []
 
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         progress(
             "running",
             {
@@ -902,7 +895,7 @@ def test_progress_retains_valid_preview_details_on_retry_not_invalidated_state(t
         "topology_summary": {"module_count": 3},
     }
 
-    async def capture_then_fail(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def capture_then_fail(root, source, references, agent_settings, expected, thread_id, progress):
         progress("running", {"workspace_revision": 1, "preview_task_id": task_id, **compact})
         raise RuntimeError("transient failure")
 
@@ -918,7 +911,7 @@ def test_progress_retains_valid_preview_details_on_retry_not_invalidated_state(t
     observed: dict = {}
     delivery = SimpleNamespace(version="version-retry", status="completed", decision="done")
 
-    async def resume(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def resume(root, source, references, agent_settings, expected, thread_id, progress):
         progress("running", {})
         observed.update(deepcopy(repository.job["progress"]))
         return SimpleNamespace(problems=[], delivery=delivery)
@@ -946,7 +939,7 @@ def test_progress_retains_valid_preview_details_on_retry_not_invalidated_state(t
     invalid_storage = FakeStorage(invalid_redis, invalid_repo)
     invalid_observed: dict = {}
 
-    async def update_invalid(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def update_invalid(root, source, references, agent_settings, expected, thread_id, progress):
         progress("running", {})
         invalid_observed.update(deepcopy(invalid_repo.job["progress"]))
         return SimpleNamespace(problems=[], delivery=None)
@@ -969,7 +962,7 @@ def test_progress_throttles_revision_only_workspace_saves(tmp_path, monkeypatch)
     storage = FakeStorage(redis_client, repository)
     observed: list[int] = []
 
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         progress("running", {"workspace_revision": 1})
         observed.append(len(storage.save_calls))
         progress("running", {"workspace_revision": 1})
@@ -1007,7 +1000,7 @@ def test_progress_saves_dirty_workspace_after_interval(tmp_path, monkeypatch):
     storage = FakeStorage(redis_client, repository)
     observed: list[int] = []
 
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         import asyncio
 
         progress("running", {"workspace_revision": 1})
@@ -1061,7 +1054,7 @@ def test_lost_lock_stops_before_progress_save_or_publish(tmp_path):
     repository = FakeRepository(make_job(job_id), events)
     storage = FakeStorage(redis_client, repository, events)
 
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         redis_client.values[worker.lock_key(job_id)] = "another-worker"
         progress("running", {"late": True})
         raise AssertionError("progress callback should stop after lock loss")
@@ -1090,7 +1083,7 @@ def test_cancel_during_run_is_not_overwritten_or_published(tmp_path):
     repository = FakeRepository(make_job(job_id), events)
     storage = FakeStorage(redis_client, repository, events)
 
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         repository.cancel(job_id, "alice")
         progress("running", {"late": True})
         raise AssertionError("progress callback should stop after cancellation")
@@ -1116,7 +1109,7 @@ def test_superseded_attempt_cannot_save_progress_or_finish(tmp_path):
     repository = FakeRepository(make_job(job_id), events)
     storage = FakeStorage(redis_client, repository, events)
 
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         repository.current_attempt = "new-attempt"
         progress("running", {"from": "old-attempt"})
         raise AssertionError("stale attempt should stop")
@@ -1148,7 +1141,7 @@ def test_cancel_after_storage_write_blocks_mysql_index(tmp_path):
     )
     delivery = SimpleNamespace(version="version-race", status="completed", decision="ok")
 
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         return SimpleNamespace(problems=[], delivery=delivery)
 
     result = worker.execute_job(
@@ -1173,7 +1166,7 @@ def test_transient_failure_is_sanitized_and_resumes_on_fixed_root(tmp_path):
     first_storage = FakeStorage(first_redis, repository, first_events)
     first_root = None
 
-    async def fail_runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def fail_runtime(root, source, references, agent_settings, expected, thread_id, progress):
         nonlocal first_root
         first_root = root
         progress("running", {"checkpoint": "saved"})
@@ -1210,7 +1203,7 @@ def test_transient_failure_is_sanitized_and_resumes_on_fixed_root(tmp_path):
     delivery = SimpleNamespace(version="version-resumed", status="completed", decision="resume")
     second_root = None
 
-    async def resume_runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def resume_runtime(root, source, references, agent_settings, expected, thread_id, progress):
         nonlocal second_root
         second_root = root
         progress("running", {"resumed": True})
@@ -1238,7 +1231,7 @@ def test_final_attempt_records_sanitized_failure(tmp_path):
     repository = FakeRepository(make_job(job_id))
     storage = FakeStorage(redis_client, repository)
 
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         raise RuntimeError("password=minio-super-secret")
 
     result = worker.execute_job(
@@ -1268,7 +1261,7 @@ def test_final_failure_preserves_compact_only_for_available_preview(tmp_path):
         "topology_summary": {"module_count": 2},
     }
 
-    async def fail_with_valid_preview(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def fail_with_valid_preview(root, source, references, agent_settings, expected, thread_id, progress):
         progress("running", {"workspace_revision": 1, "preview_task_id": task_id, **compact})
         raise RuntimeError("final failure")
 
@@ -1287,7 +1280,7 @@ def test_final_failure_preserves_compact_only_for_available_preview(tmp_path):
     retry_redis = FakeRedis()
     retry_storage = FakeStorage(retry_redis, retry_repo)
 
-    async def invalidate_then_fail(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def invalidate_then_fail(root, source, references, agent_settings, expected, thread_id, progress):
         progress("running", {"workspace_revision": 1, "preview_task_id": task_id, **compact})
         progress("running", {"workspace_revision": 2, "preview_invalidated": True})
         raise RuntimeError("retryable failure")
@@ -1299,7 +1292,7 @@ def test_final_failure_preserves_compact_only_for_available_preview(tmp_path):
             dependencies=make_dependencies(settings, retry_redis, retry_repo, retry_storage, invalidate_then_fail),
         )
 
-    async def fail_after_retry(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def fail_after_retry(root, source, references, agent_settings, expected, thread_id, progress):
         raise RuntimeError("final failure")
 
     retry_result = worker.execute_job(
@@ -1349,7 +1342,7 @@ def test_final_lease_loss_marks_failed_only_when_attempt_still_current(tmp_path)
     repository = FakeRepository(make_job(job_id))
     storage = FakeStorage(redis_client, repository)
 
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         redis_client.values[worker.lock_key(job_id)] = "replacement-lock"
         raise worker.LeaseLost("The job lock was lost")
 
@@ -1380,7 +1373,7 @@ def test_final_lease_loss_respects_cancelled_or_superseded_attempt(
     repository = FakeRepository(make_job(job_id))
     storage = FakeStorage(redis_client, repository)
 
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         redis_client.values[worker.lock_key(job_id)] = "replacement-lock"
         if outcome == "cancelled":
             repository.cancel(job_id, "alice")
@@ -1421,7 +1414,7 @@ def test_execute_job_with_real_repository_attempt_guards(tmp_path):
     storage = FakeStorage(redis_client, repository)
     delivery = SimpleNamespace(version="version-real", status="completed", decision="ok")
 
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         progress("running", {"coverage": "complete"})
         return SimpleNamespace(problems=[], delivery=delivery)
 
@@ -1453,7 +1446,7 @@ def test_preview_capture_uses_runtime_settings_copy_and_preserves_pointer(tmp_pa
     seen: dict[str, object] = {}
     delivery = SimpleNamespace(version="version-preview", status="completed", decision="done")
 
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         seen["settings"] = agent_settings
         progress(
             "running",
@@ -1499,7 +1492,7 @@ def test_preview_invalidation_and_recapture_preserve_first_available_time(tmp_pa
     storage = FakeStorage(redis_client, repository)
     observed: list[dict] = []
 
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         progress("running", {"workspace_revision": 1, "preview_task_id": task_id})
         observed.append(deepcopy(repository.job["progress"]["preview"]))
         progress("running", {"workspace_revision": 2, "preview_invalidated": True})
@@ -1552,7 +1545,7 @@ def test_preview_pointer_requires_current_attempt(tmp_path, mode):
 
     storage.save_work = save_then_cancel
 
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         if mode == "superseded":
             repository.current_attempt = "newer-attempt"
         progress("running", {"workspace_revision": 1, "preview_task_id": task_id})
@@ -1581,7 +1574,7 @@ def test_retry_claim_and_terminal_failure_preserve_preview(tmp_path):
     first_redis = FakeRedis()
     first_storage = FakeStorage(first_redis, repository)
 
-    async def fail_after_preview(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def fail_after_preview(root, source, references, agent_settings, expected, thread_id, progress):
         progress("running", {"workspace_revision": 1, "preview_task_id": task_id})
         raise RuntimeError("transient failure")
 
@@ -1602,7 +1595,7 @@ def test_retry_claim_and_terminal_failure_preserve_preview(tmp_path):
     second_storage = FakeStorage(second_redis, repository)
     delivery = SimpleNamespace(version="version-retry", status="completed", decision="resumed")
 
-    async def finish_after_retry(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def finish_after_retry(root, source, references, agent_settings, expected, thread_id, progress):
         progress("running", {"phase": "resume"})
         return SimpleNamespace(problems=[], delivery=delivery)
 
@@ -1626,7 +1619,7 @@ def test_retry_claim_and_terminal_failure_preserve_preview(tmp_path):
     failed_redis = FakeRedis()
     failed_storage = FakeStorage(failed_redis, failed_repo)
 
-    async def capture_then_fail(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def capture_then_fail(root, source, references, agent_settings, expected, thread_id, progress):
         progress("running", {"workspace_revision": 1, "preview_task_id": task_id})
         raise RuntimeError("final failure")
 
@@ -1728,7 +1721,7 @@ def test_publication_recovers_only_a_timely_verified_receipt(tmp_path, monkeypat
     monkeypatch.setattr(agent, "time", lambda: now[0])
     versions = []
 
-    async def runtime(root, source, references, config, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, config, expected, thread_id, progress):
         assert not versions, "publication must not restart the agent"
         root.mkdir(parents=True, exist_ok=True)
         booklet(root / source)
@@ -1801,7 +1794,7 @@ def test_runtime_deadline_expiry_marks_incomplete_without_publishing(tmp_path, m
     seen: dict[str, object] = {}
     delivery = SimpleNamespace(version="version-too-late", status="completed", decision="done")
 
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         seen["settings"] = agent_settings
         progress("running", {"workspace_revision": 1, "preview_task_id": task_id})
         clock["now"] = 1200.0
@@ -1855,7 +1848,7 @@ def test_publish_deadline_checks_stop_before_final_index(tmp_path, monkeypatch, 
 
         storage.save_work = expire_on_validating_save
 
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         progress("running", {"workspace_revision": 1, "preview_task_id": task_id})
         return SimpleNamespace(problems=[], delivery=delivery)
 
@@ -1982,7 +1975,7 @@ def test_unpublished_terminal_cleanup_deletes_inputs(tmp_path):
     repository = FakeRepository(make_job(job_id))
     storage = FakeStorage(redis_client, repository)
 
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         return SimpleNamespace(problems=[], delivery=None)
 
     result = worker.execute_job(
@@ -2302,29 +2295,33 @@ def test_service_default_runtime_defers_freeze_until_publish(monkeypatch):
 
     calls = []
 
-    def fake_run_booklet(*args, **kwargs):
+    def fake_run_station_agent(*args, **kwargs):
         calls.append((args, kwargs))
         return "review"
 
-    monkeypatch.setattr(runtime_module, "run_booklet", fake_run_booklet)
+    monkeypatch.setattr(runtime_module, "run_station_agent", fake_run_station_agent)
     assert worker._load_runtime("root", "main.pdf") == "review"
     assert calls == [(("root", "main.pdf"), {"freeze_after_delivery": False})]
 
 
-def test_pi_single_booklet_uses_workspace_instead_of_langgraph_checkpoint(tmp_path):
-    settings = _service_settings(tmp_path, booklet_runtime="pi")
+def test_worker_requires_pi_and_uses_the_booklet_workspace(tmp_path, monkeypatch):
+    monkeypatch.delenv("PV_BOOKLET_RUNTIME", raising=False)
+    settings = _service_settings(tmp_path)
+    monkeypatch.setenv("PV_BOOKLET_RUNTIME", "deepagents")
+    with pytest.raises(ValueError, match="booklet_runtime"):
+        _service_settings(tmp_path)
+    monkeypatch.delenv("PV_BOOKLET_RUNTIME")
     redis_client = FakeRedis()
     events = []
     repository = FakeRepository(make_job("pi-booklet"), events)
     storage = FakeStorage(redis_client, repository, events)
 
-    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+    async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         assert agent_settings.booklet_runtime == "pi"
-        assert checkpointer is None
         return SimpleNamespace(problems=[], delivery=SimpleNamespace(
             version="pi-version", status="completed", decision="test"))
 
     result = worker.execute_job("pi-booklet", dependencies=make_dependencies(
         settings, redis_client, repository, storage, runtime))
     assert result["status"] == "completed"
-    assert "checkpointer" not in events
+    assert repository.job["index"]["version"] == "pi-version"

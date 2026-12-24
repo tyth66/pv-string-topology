@@ -10,7 +10,7 @@ import secrets
 import shutil
 import subprocess
 import time
-from typing import Any, TypedDict
+from typing import Any
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 from uuid import uuid4
@@ -19,7 +19,6 @@ import pytest
 
 pytest.importorskip("pymongo")
 pytest.importorskip("minio")
-pytest.importorskip("langgraph.checkpoint.mongodb")
 pytest.importorskip("pydantic_settings")
 
 from minio import Minio
@@ -343,45 +342,6 @@ def test_retries_upload_and_failed_restore_preserve_state(
 
     finally:
         storage.close()
-
-
-def test_official_mongodb_checkpointer_persists_and_resumes(services: dict[str, Any]) -> None:
-    pytest.importorskip("langgraph.graph")
-    from langgraph.graph import END, START, StateGraph
-
-    class State(TypedDict):
-        count: int
-        trail: list[str]
-
-    def increment(state: State) -> dict[str, Any]:
-        return {"count": state["count"] + 1, "trail": [*state.get("trail", []), "incremented"]}
-
-    settings = services["settings"]
-    storage = Storage(settings)
-    reopened = Storage(settings)
-    try:
-        saver = storage.checkpointer()
-        assert storage.checkpointer() is saver
-        builder = StateGraph(State)
-        builder.add_node("increment", increment)
-        builder.add_edge(START, "increment")
-        builder.add_edge("increment", END)
-        graph = builder.compile(checkpointer=saver)
-        thread_id = f"thread-{uuid4().hex}"
-        config = {"configurable": {"thread_id": thread_id}}
-        output = graph.invoke({"count": 0, "trail": []}, config)
-        assert output == {"count": 1, "trail": ["incremented"]}
-
-        restored_saver = reopened.checkpointer()
-        snapshot = graph.get_state(config)
-        assert snapshot.values == output
-        assert restored_saver.get_tuple(config) is not None
-        assert restored_saver.get_tuple({"configurable": {"thread_id": f"other-{uuid4().hex}"}}) is None
-        database = services["mongo"][services["database"]]
-        assert database["checkpoints"].count_documents({"thread_id": thread_id}) >= 1
-    finally:
-        storage.close()
-        reopened.close()
 
 
 def test_association_workspace_is_run_scoped_verified_and_temporary(services, tmp_path):
