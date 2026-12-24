@@ -320,6 +320,7 @@ class Gateway:
                 if digest is not None:
                     receipt["string_count_digest"] = digest
                 write_json_atomic(self.receipt, receipt)
+                self.gaps = []
                 detail["preview_task_id"] = self.task
             elif name == "classify_units" and isinstance(data, dict) and data.get("result_invalidated"):
                 self.receipt.unlink(missing_ok=True)

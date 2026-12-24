@@ -2110,6 +2110,25 @@ async def run_booklet(
                             if accepted is not None and not revision_gate:
                                 return await finish_accepted(accepted)
 
+                        if settings.booklet_runtime == "pi":
+                            from .pi_booklet import investigate
+
+                            if accepted is not None:
+                                return await finish_accepted(accepted)
+                            conclusion = await investigate(
+                                gateway, budget, source, references, automatic_result,
+                                [_confirm_booklet_tool(gateway),
+                                 _request_delivery_tool(gateway, revision_finding=settings.revision_finding)], audit,
+                            )
+                            if gateway.delivery is not None:
+                                return await finish_accepted(gateway.delivery)
+                            status = "incomplete"
+                            gaps = _cleaned_problems(gateway.gaps) or [
+                                {"type": "incomplete", "reason": "delivery_not_requested", "detail": conclusion[:1000]}]
+                            _record_run_end(audit, status=status, delivery=None, problems=len(gaps),
+                                            seconds=round(monotonic() - started, 3))
+                            return Review(problems=gaps)
+
                         skill_files, skill_warnings = load_skill_files(settings)
                         audit.record("runtime", "skills_loaded", count=len(skill_files), warnings=len(skill_warnings))
                         callbacks, langfuse_client = _telemetry(settings, audit)
