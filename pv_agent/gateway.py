@@ -1226,7 +1226,8 @@ class Gateway:
                     write_json_atomic(self.root / "accepted.json", delivery.model_dump(mode="json"))
                 except _MODEL_TOOL_ERRORS as exc:
                     raise WorkspacePersistenceError("Accepted delivery save failed") from exc
-                await self._commit_workspace(status="validating")
+                publication = {"task_id": self.task, "version": delivery.version, "accepted_at": time()}
+                await self._commit_workspace(status="validating", detail={"publication": publication})
                 self.delivery = delivery
                 return {"accepted": delivery.version}
             await self._aprog("correcting", {"gaps": self.gaps[:20]})

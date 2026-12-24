@@ -517,7 +517,7 @@ class _ProgressPublisher:
         repository: Any,
         storage: Any,
         lease: RedisJobLease,
-        recovery_writer: Callable[[str], None],
+        recovery_writer: Callable[[str, dict | None], None],
         redis_client: Any,
         job_id: str,
         attempt: str,
@@ -541,6 +541,7 @@ class _ProgressPublisher:
             for key in ("revision", "revision_finding")
             if progress and key in progress
         }
+        self.publication = progress.get("publication") if progress else None
         self._context = {
             key: deepcopy(progress[key])
             for key in ("acceptance", "recovery", "problems")
@@ -594,6 +595,8 @@ class _ProgressPublisher:
             if key in payload:
                 self._context[key] = deepcopy(payload[key])
         data = {**self._lineage, **self._station, **self._context, **payload}
+        if self.publication is not None:
+            data["publication"] = self.publication
         state = self._preview if preview is None else preview
         if isinstance(state, Mapping) and state.get("available") is True:
             retained = self._compact_progress if compact is None else compact
@@ -636,10 +639,13 @@ class _ProgressPublisher:
         if "workspace_revision" in payload:
             self._last_revision = payload["workspace_revision"]
 
-    def _save_work(self, *, preview_task_id: str | None = None, booklet_id: str | None = None) -> Any:
+    def _save_work(
+        self, *, preview_task_id: str | None = None, booklet_id: str | None = None, publication: dict | None = None,
+    ) -> Any:
         scope = {"preview_booklet_id": booklet_id} if booklet_id is not None else {}
         return self.storage.save_work(
-            self.job_id, self.root, preview_task_id=preview_task_id, recovery_writer=self.recovery_writer,
+            self.job_id, self.root, preview_task_id=preview_task_id,
+            recovery_writer=lambda digest: self.recovery_writer(digest, publication),
             **scope,
         )
 
@@ -660,13 +666,22 @@ class _ProgressPublisher:
         self._preview = state
         self._compact_progress = {}
 
-    def clear_context(self) -> None:
-        self._context.clear()
+    def clear_problems(self) -> None:
+        self._context.pop("acceptance", None)
+        self._context.pop("problems", None)
 
     def mark(self, status: str, data: Mapping[str, Any] | None = None, *, save: bool) -> None:
         if status not in WORKING_STATUSES:
             raise ValueError(f"Worker cannot publish status {status!r}")
         payload = dict(data or {})
+        publication = payload.pop("publication", None)
+        if publication is not None and not self.booklet_ids:
+            # Only expose the handoff after the receipt is in the committed snapshot.
+            self.lease.ensure_owned()
+            self._save_work(publication=publication)
+            self._record_saved(status, payload)
+            self.publication = publication
+            save = False
         self._emit_progress(status, payload)
         self._remember_compact(payload)
         if save:
@@ -1179,10 +1194,10 @@ def _run_claimed(
     preview = raw_preview if isinstance(raw_preview, Mapping) else None
     previous = repository.recovery_point(job_id)
 
-    def commit_point(digest):
+    def commit_point(digest, publication):
         nonlocal previous
         lease.ensure_owned()
-        if not repository.commit_recovery(job_id, attempt, previous, digest):
+        if not repository.commit_recovery(job_id, attempt, previous, digest, publication=publication):
             raise AttemptLost("Recovery point no longer belongs to this attempt")
         previous = digest
 
@@ -1205,10 +1220,22 @@ def _run_claimed(
     recovery_max = _recovery_max_attempts(settings)
     recovery_delay = _recovery_delay_seconds(settings)
 
+    def publication_start() -> float | None:
+        if publisher.publication is None:
+            return None
+        accepted_at = publisher.publication["accepted_at"]
+        if started_at <= accepted_at < deadline and accepted_at <= time.time():
+            return accepted_at
+        return None
+
     def expired() -> bool:
-        return time.time() >= deadline
+        accepted_at = publication_start()
+        return time.time() >= (deadline if accepted_at is None else accepted_at + timeout_seconds)
 
     def timeout() -> dict[str, Any]:
+        accepted_at = publication_start()
+        if accepted_at is not None:
+            return _timeout_problem(accepted_at, timeout_seconds, accepted_at + timeout_seconds)
         return _timeout_problem(started_at, timeout_seconds, deadline)
 
     publisher.mark("recovering", {"resumed": bool(job.get("progress"))}, save=False)
@@ -1235,6 +1262,8 @@ def _run_claimed(
         if station_job is not None and len(station_job["booklets"]) > 1 else ()
     )
     publisher.booklet_ids = booklet_ids
+    if booklet_ids and publisher.publication is not None:
+        raise PermanentJobError("Single-booklet receipt cannot publish a multi-booklet station")
     if expired():
         return _finish_incomplete(publisher, [timeout()], save=True)
     publisher.mark("running", {}, save=False)
@@ -1245,7 +1274,11 @@ def _run_claimed(
 
     from pv_agent.budget import CALL_LEDGER
 
-    checkpointer = storage.checkpointer()
+    from .settings import ServiceSettings
+
+    # Multi-booklet registration still uses the LangGraph station reviewer.
+    pi_only = isinstance(settings, ServiceSettings) and settings.booklet_runtime == "pi" and not booklet_ids
+    checkpointer = None if pi_only else storage.checkpointer()
     token = CALL_LEDGER.set(call_budget)
     recovery_state = dict(existing_recovery) if recovery_used and existing_recovery is not None else None
     try:
@@ -1256,9 +1289,9 @@ def _run_claimed(
                 revision_finding=dict(revision_finding) if isinstance(revision_finding, Mapping) else None,
                 recovery_round=recovery_used,
             )
-            timed_out = False
+            review = None
             try:
-                if station_job is not None and len(station_job["booklets"]) > 1:
+                if booklet_ids:
                     from pv_agent.station_runtime import run_station
 
                     review = _run_runtime(
@@ -1273,7 +1306,7 @@ def _run_claimed(
                         booklet_runtime=runtime,
                         freeze_after_delivery=False,
                     )
-                else:
+                elif publisher.publication is None:
                     review = _run_runtime(
                         runtime,
                         root,
@@ -1286,28 +1319,37 @@ def _run_claimed(
                         publisher,
                     )
             except TimeoutError:
-                if not expired():
+                if time.time() < deadline:
                     raise
-                timed_out = True
-                review = None
             finally:
                 call_budget.flush()
-            if timed_out or expired():
-                review_problems = list(getattr(review, "problems", None) or []) if review is not None else []
-                problems = _with_timeout_problem(review_problems, timeout())
+            publication = publisher.publication
+            problems = list(review.problems) if review is not None else []
+            delivery = review.delivery if review is not None else None
+            if publication is not None:
+                if publication_start() is None or expired():
+                    return _finish_incomplete(publisher, [timeout()], save=False)
+                if delivery is None or time.time() >= deadline:
+                    from pv_agent.delivery import recover_delivery
+
+                    lease.ensure_owned()
+                    delivery, problems = recover_delivery(root, publication["task_id"], job.get("expected"), runtime_settings)
+                    if delivery is None:
+                        return _finish_incomplete(publisher, problems or [{"type": "missing_accepted"}], save=False)
+                if delivery.version != publication["version"] or "model_confirmation_record" not in delivery.provenance:
+                    return _finish_incomplete(publisher, [{"type": "stale_accepted"}], save=False)
+            elif expired():
+                problems = _with_timeout_problem(problems, timeout())
                 delivery = None
-            else:
-                if review is None:
-                    raise PermanentJobError("The runtime returned no review")
-                problems = list(getattr(review, "problems", None) or [])
-                delivery = getattr(review, "delivery", None)
+            elif review is None:
+                raise PermanentJobError("The runtime returned no review")
             if delivery is not None:
                 status = getattr(delivery, "status", None)
                 version = getattr(delivery, "version", None)
                 if status not in {"completed", "completed_with_unresolved"} or not version:
                     raise PermanentJobError("The runtime returned an invalid delivery version")
-                publisher.clear_context()
-                publisher.mark("validating", {"problem_count": len(problems)}, save=True)
+                publisher.clear_problems()
+                publisher.mark("validating", {"problem_count": len(problems)}, save=publication is None)
                 if expired():
                     return _finish_incomplete(
                         publisher, _with_timeout_problem(problems, timeout()), save=False

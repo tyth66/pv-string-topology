@@ -76,7 +76,9 @@ class FakeRepository:
     def recovery_point(self, job_id):
         return None
 
-    def commit_recovery(self, job_id, attempt, previous, digest):
+    def commit_recovery(self, job_id, attempt, previous, digest, *, publication=None):
+        if publication is not None:
+            self.job["progress"]["publication"] = publication
         return True
 
     def cleanup_complete(self, job_id, version):
@@ -1701,6 +1703,86 @@ def test_timeout_before_and_after_restore_marks_incomplete_and_keeps_preview(tmp
     assert restored_repo.job["progress"]["problems"][0]["type"] == "task_timeout"
 
 
+@pytest.mark.parametrize("outcome", [
+    "accepted", "lost_worker", "lost_publisher", "corrupt", "wrong_version", "late", "expired_publication",
+])
+def test_publication_recovers_only_a_timely_verified_receipt(tmp_path, monkeypatch, outcome):
+    from pv_agent import gateway as agent
+    from pv_topology.contracts.confirmations import relation_confirmation_requirements
+    from test_agent_automatic_delivery import booklet
+
+    settings = _service_settings(tmp_path, booklet_runtime="pi", task_timeout_seconds=120, recovery_max_attempts=0)
+    job = dict(make_job(expected=None), created_at=1000.0, inputs={"main.pdf": "sha-main"})
+    if outcome == "lost_publisher":
+        job.update(created_at=800.0, progress={"recovery": {
+            "attempts": 1, "started_at": datetime.fromtimestamp(1000, tz=timezone.utc).isoformat(),
+        }})
+    client = FakeRedis()
+    repo = FakeRepository(job)
+    storage = FakeStorage(client, repo)
+    now = [1100.0]
+    monkeypatch.setattr(worker.time, "time", lambda: now[0])
+    monkeypatch.setattr(agent, "time", lambda: now[0])
+    versions = []
+
+    async def runtime(root, source, references, config, expected, thread_id, checkpointer, progress):
+        assert not versions, "publication must not restart the agent"
+        root.mkdir(parents=True, exist_ok=True)
+        booklet(root / source)
+        async with agent.client_for(root) as tools:
+            gateway = agent.Gateway(root, tools, config, expected, progress)
+            gateway.enable_model_confirmation()
+            await gateway.bind(source, references)
+            await gateway.extract_automatically()
+            refs = []
+            for uid in sorted(gateway.units):
+                view = await gateway.invoke("lead", "view_unit", {"unit_id": uid}, gateway.units)
+                refs.append(json.loads(view[0]["text"])["source_ref"])
+            rows = relation_confirmation_requirements(
+                gateway.store.read_artifact(gateway.task, "topology"),
+                gateway.store.read_artifact(gateway.task, "units"),
+            )
+            decisions = [dict(target_object=r["target_object"], field=r["field"], status="confirmed",
+                              evidence_class="direct", reason="fixture") for r in rows]
+            await gateway.confirm_booklet(unit_ids=sorted(gateway.units), region_ids=[], source_refs=refs,
+                                          observation="fixture", decisions=decisions)
+            now[0] = 1120.0 if outcome == "late" else 1119.9
+            response = await gateway.request_delivery("fixture")
+            assert "accepted" in response, response
+            versions.append(response["accepted"])
+            if outcome == "corrupt":
+                (root / source).write_bytes(b"changed")
+            now[0] = 1240.0 if outcome == "expired_publication" else 1121.0
+            if outcome in ("lost_worker", "wrong_version"):
+                raise SystemExit
+            raise TimeoutError
+
+    deps = make_dependencies(settings, client, repo, storage, runtime)
+    if outcome == "lost_publisher":
+        def interrupt(*args):
+            raise SystemExit
+
+        with monkeypatch.context() as patch:
+            patch.setattr(storage, "publish", interrupt)
+            with pytest.raises(SystemExit):
+                worker.execute_job(job["id"], dependencies=deps)
+    if outcome in ("lost_worker", "wrong_version"):
+        with pytest.raises(SystemExit):
+            worker.execute_job(job["id"], dependencies=deps)
+        if outcome == "wrong_version":
+            repo.job["progress"]["publication"]["version"] = "0" * 64
+    result = worker.execute_job(job["id"], dependencies=deps)
+    if outcome in ("accepted", "lost_worker", "lost_publisher"):
+        assert result["status"] == "completed", repo.job["progress"]
+        assert result["version"] == versions[0] == repo.job["index"]["version"]
+        assert len(storage.publish_calls) == 1
+    else:
+        assert result["status"] == "incomplete"
+        assert not storage.publish_calls
+        if outcome == "corrupt":
+            assert repo.job["progress"]["problems"][0]["type"] == "source_changed"
+
+
 @pytest.mark.parametrize("outcome", ["returned", "timeout_error"])
 def test_runtime_deadline_expiry_marks_incomplete_without_publishing(tmp_path, monkeypatch, outcome):
     job_id = f"job-deadline-{outcome}"
@@ -2197,3 +2279,22 @@ def test_service_default_runtime_defers_freeze_until_publish(monkeypatch):
     monkeypatch.setattr(runtime_module, "run_booklet", fake_run_booklet)
     assert worker._load_runtime("root", "main.pdf") == "review"
     assert calls == [(("root", "main.pdf"), {"freeze_after_delivery": False})]
+
+
+def test_pi_single_booklet_uses_workspace_instead_of_langgraph_checkpoint(tmp_path):
+    settings = _service_settings(tmp_path, booklet_runtime="pi")
+    redis_client = FakeRedis()
+    events = []
+    repository = FakeRepository(make_job("pi-booklet"), events)
+    storage = FakeStorage(redis_client, repository, events)
+
+    async def runtime(root, source, references, agent_settings, expected, thread_id, checkpointer, progress):
+        assert agent_settings.booklet_runtime == "pi"
+        assert checkpointer is None
+        return SimpleNamespace(problems=[], delivery=SimpleNamespace(
+            version="pi-version", status="completed", decision="test"))
+
+    result = worker.execute_job("pi-booklet", dependencies=make_dependencies(
+        settings, redis_client, repository, storage, runtime))
+    assert result["status"] == "completed"
+    assert "checkpointer" not in events

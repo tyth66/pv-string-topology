@@ -379,7 +379,7 @@ class Repository:
         with self._guard(), Session(self.engine) as session:
             return session.scalar(select(RecoveryPoint.digest).where(RecoveryPoint.job_id == job_id))
 
-    def commit_recovery(self, job_id, attempt, previous, digest):
+    def commit_recovery(self, job_id, attempt, previous, digest, *, publication=None):
         with self._guard(), Session(self.engine) as session, session.begin():
             job = session.get(Job, job_id, with_for_update=True)
             if not job or job.attempt != attempt or job.status in TERMINAL_STATUSES:
@@ -391,6 +391,8 @@ class Repository:
                 point.digest = digest
             else:
                 session.add(RecoveryPoint(job_id=job_id, digest=digest))
+            if publication is not None:
+                job.progress = {**job.progress, "publication": publication}
             return True
 
     def call_budget(self, job_id, attempt, previous, *, role=None, counter=None):
