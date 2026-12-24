@@ -6,7 +6,7 @@ from typing import Any
 from .access_order import connection_orders
 from .association_drawing import drawing_rows
 from .association_identity import group_string_candidates, inverter_choices, resolve_scopes
-from .association_scopes import inverter_scopes, string_scopes
+from .association_scopes import inverter_scopes, model_scopes, string_scopes
 from .association_strings import attach_members, device_path, pair_strings
 from .device_snapshot import DeviceSnapshot, ranked_strings
 from .drawing import uid
@@ -44,11 +44,24 @@ def _resolve(snapshot, devices, bindings, observations, *, discover):
             active[device["id"]] = ranked_strings(device)
         except ValueError as error:
             conflicts.append(dict(kind="inverter", device_id=device["id"], reason=str(error)))
-    if discover and (parents_scope := list(inverter_scopes(
-            inverters, devices.inverters, drawing, active, choices, fixed))):
-        observations["inverter_scopes"] = parents_scope
+    partitions = observations.get("route_partitions", [])
+    if discover or partitions:
+        parents_scope = list(inverter_scopes(inverters, devices.inverters, drawing, active, choices, fixed))
+        if discover and parents_scope:
+            observations["inverter_scopes"] = parents_scope
     resolve_scopes("inverter", choices, fixed, observations.get("inverter_scopes", []),
                    {device["id"] for device in devices.inverters}, groups, conflicts)
+    if partitions:
+        eligible = {s["drawing_uids"][0]: s["device_ids"][0] for s in parents_scope if len(s["drawing_uids"]) == 1}
+        for partition in partitions:
+            for key in partition["frames"]:
+                if key in access or key not in eligible or fixed.get(key) != eligible[key]:
+                    raise ValueError("Route partition does not match the active inverter inventory")
+    inferred_profiles = {}
+    if models := observations.get("inverter_models"):
+        scopes_by_model = list(model_scopes(snapshot, devices.inverters, drawing, active, models, fixed, groups))
+        resolve_scopes("inverter", choices, fixed, scopes_by_model, active.keys(), groups, conflicts)
+        inferred_profiles = {key: scope["basis"] for scope in scopes_by_model for key in scope["drawing_uids"]}
     if discover and (tracks := list(string_scopes(snapshot.topology, drawing, active, fixed))):
         observations["string_scopes"] = tracks
     scopes = _scope_index(observations, drawing, fixed)
@@ -63,6 +76,8 @@ def _resolve(snapshot, devices, bindings, observations, *, discover):
             status=_status(selected, choices[key]), method="direct" if key in direct else "inferred" if selected else None,
             evidence_refs=inv["evidence_uids"], drawing_count=len(rows),
         )
+        if key in inferred_profiles and (selected or len(choices[key]) > 1):
+            parents[key]["basis"] = inferred_profiles[key]
         for target in sorted(choices[key]):
             if target not in active:
                 continue

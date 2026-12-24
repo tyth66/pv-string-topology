@@ -4,6 +4,7 @@ import re
 import unicodedata
 
 from .access_order import access_inverters, connection_orders
+from .route_partition import verified_partition_links
 
 
 def drawing_discrepancy(row, revision):
@@ -76,16 +77,23 @@ def _parents(relations, name):
 
 def _observations(snapshot, observations):
     known = {row["uid"] for row in snapshot.evidence["evidence"]}
-    if observations.keys() - {"orders", "labels", "inverter_scopes", "string_scopes", "reviews"}:
+    if observations.keys() - {"orders", "labels", "inverter_scopes", "string_scopes", "reviews", "inverter_models", "route_partitions"}:
         raise ValueError("Unknown association observation")
     for kind, findings in observations.items():
-        if kind == "reviews":
+        if kind in ("reviews", "inverter_models"):
             continue
         for finding in findings:
             refs = finding["evidence_uids"]
             if not refs or not set(refs) <= known or not finding["basis"].strip():
                 raise ValueError("Missing original drawing evidence")
-    result = {}
+    partitions: dict[str, tuple[str, int, list[str]]] = {}
+    for proof in observations.get("route_partitions", []):
+        resolved = verified_partition_links(snapshot, proof)
+        if not resolved or partitions.keys() & resolved.keys():
+            raise ValueError("Invalid or overlapping route partition")
+        for sid, (key, number) in resolved.items():
+            partitions[sid] = (key, number, proof["evidence_uids"])
+    result = {"partitions": partitions}
     for kind in ("orders", "labels"):
         rows = observations.get(kind, [])
         index = {item["string_uid"]: item for item in rows}
@@ -122,7 +130,11 @@ def drawing_rows(snapshot, observations):
             refs.update(link[level]["evidence_uids"])
         if sid in orders:
             refs.update(link["connection_order"]["evidence_uids"])
-        if inverter:
+        if sid in findings["partitions"]:
+            inverter, label, proof = findings["partitions"][sid]
+            label_status = "inferred"
+            refs.update(proof)
+        elif inverter:
             label = _string_number(_drawing_code(string), inverters.get(inverter))
             label_status = _label_status(string, label)
             if (sid in orders or any(link[level]["basis"] == "access_table"
@@ -158,6 +170,8 @@ def drawing_rows(snapshot, observations):
             evidence_refs=evidence_refs,
             membership_status=series[sid]["membership"]["status"],
         )
+        if sid in findings["partitions"]:
+            row["inferred_code"] = f"{inverters[inverter]['original_code']}-{label}"
         if inverter is None:
             candidates = []
             if inv_candidates:
