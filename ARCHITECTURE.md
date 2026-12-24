@@ -52,6 +52,28 @@ flowchart TD
 | 图纸读取 | [正式包](pv_topology/contracts/bundle.py) 含 manifest、topology、evidence、issues、report 五份 JSON。[站级快照](pv_topology/contracts/snapshot.py) 提供 UID 索引 | 从正式索引读取并经 `read_bundle` 校验。允许带未决的正式包，拒绝预览、混版和缺失引用 |
 | 发布与恢复 | [任务库](pv_service/database.py) 的 `finish` 以 attempt 和终态限制提交。[存储](pv_service/storage.py) 按任务和版本发布图纸 | 关联使用独立的执行记录、对象前缀和结果索引。图纸终态只读，设备更新另建关联执行 |
 
+单册任务在本轮调查截止前写出验收收据后，[Worker](pv_service/worker.py) 将任务 ID、版本和验收时间与工作区恢复点一并提交。发布从验收时刻起另计一个 `PV_TASK_TIMEOUT_SECONDS`，接管不重置时限。接管者在自己的工作根目录下按任务 ID 恢复文件，复验原图、选稿、模型确认和交付版本，不重启 Agent。多册中的单册收据只代表该册通过验收。
+
+跨目录恢复时，`runs/<task_id>/source-root.json` 保留首次记录图纸的目录。[TaskStore](pv_topology/workspace/store.py) 把主图、参考图和转换文件定位到当前工作区。试验文件、候选快照和验收收据保持原样，复测时沿用原始证据中的文件标识。Pi 继续核对图纸、沙箱镜像和引擎源码摘要。
+
+### Pi 工作区与图元提交
+
+独立调查每次使用新输出目录。用同一图纸追加 `--resume-from /tmp/pv-investigation` 可从上次完整工具轮的 `checkpoint.zip` 恢复会话和工作文件。检查点绑定原图、镜像名称和引擎源码摘要，保留压缩后不超过 64 MiB 的普通文件，不含符号链接和 Python 缓存。会话和检查点含图纸内容。
+
+沙箱提供只读源码 `/opt/pv/pv_topology`、Python 库和 `python -m pv_topology --help`。独立复跑只带入只读输入和工作区的 Python 脚本。`experiment_reproduced` 表示 `candidate.json` 和 `evidence.png` 可逐字节复现。
+
+在后端 Worker 或本地 `pv-topology-runner` 环境配置 `PV_BOOKLET_RUNTIME=pi` 切换整册运行时，默认仍为 `deepagents`。主 Pi 可并行委派两个子任务，共享只读图纸。沙箱空闲 `PV_SANDBOX_IDLE_SECONDS` 秒后释放，默认 120 秒。自编脚本通过 `propose_candidate` 复跑并提交 `corrections` 或按区域提交接线图元 `wiring_observations`，须通过整册确认和验收。首次提交图元须列出所有接线区，自编算法区提供原图引用和图元，其余区填 `"automatic"`。
+
+对已校验的候选，`read_candidate(section="investigation")` 按优先级列出开放问题。用 `views` 调用 `view_unit` 才会登记查阅。`wiring_targets` 给出可能的接线区和路径，重号时可有多个目标。表格所在区域与接线区分别保留。
+
+脚本用 `{base_candidate_id, corrections}` 修订候选并复用全部试算。用 `{base_candidate_id, wiring_observations}` 只重测列出的接线区，同时替换这些区的标注、走线和电气修订。两种方式均重新执行全册验收。
+
+同一脚本可提交 `{base_candidate_id, hypotheses: {方案名: {corrections: [...]}, 另一方案名: {wiring_observations: {...}}}}`。至少两个方案，每个方案消耗一次工具预算。服务独立复跑脚本一次，各方案都基于指定的父候选，逐项写入 `proposals/<experiment_id>/comparison.json`。问题编号消失可能源于身份变化，须结合新增问题和 `diff_candidates` 判断。多个候选通过时，提交选择理由和已查看的原图引用，显式提交后才更新工作稿。
+
+PDF 的 `label` 可用原始词下标，或提交 `{"seqnos":[...]}` 引用整段矢量串标。服务从原图复读字形并恢复走线。用 `query_primitives` 查询 `rectangles`，可将分段边框的 `{seqnos,bbox}` 直接放入 `modules`。查询 `filled_cables` 后将整根线的 `seqnos` 作为 `path`。分图缺少串标时将 `string_id` 和 `label` 同时置空，跨页配准不能唯一确认时保留未决。电气关系可用 `source_refs` 同时引用多张已查看的原图。
+
+CAD 可按正、负顺序提交 `terminal_handles`，服务从原图复核圆形极性图块和走线端点。跨册配准继续使用原有运行时。
+
 ### 模块职责与实现入口
 
 沿用 [包依赖方向](tests/test_architecture_boundaries.py)。表中列出主要入口，完整签名见实现。
@@ -127,6 +149,30 @@ flowchart TD
 例如图纸 V1 的 M17 和 V2 的 M42 经配准确认为同一组件，均关联电站组件 C8。影像组件 P5 和缺陷 D9 也分别指向 C8。按指定映射反查时，先从 C8 取得该图纸版本的组件 UID，再沿图纸串查询真实设备。历史缺陷保留发生时的关联版本。
 
 ## 3. 关联判定
+
+### Pi 调查逆变器身份和组串接入顺序
+
+配置 `PV_BOOKLET_RUNTIME=pi` 后，已验收图纸包含 PDF 页且仍有候选逆变器或可调查的接入顺序缺口时，关联 Worker 在独立沙箱中运行 [Pi 调查](pv_agent/pi_association.py)。Pi 可读取原图、拓扑和设备清单。`case.json` 提供型号单元格候选、缺序组串、页码和 MPPT 对照表。Pi 编写分析程序，查看截图，提交原文词序号或跨页证据 ID。新沙箱复跑必须生成相同的候选和截图。服务端按原图摘要、编号证据框、表头及单元格[复核型号](pv_topology/tools/inverter_evidence.py)，独立计算设备绑定。
+
+`case.json.evidence_types` 由服务端的 `EvidenceSource` 定义生成。每类声明调查触发条件、核查清单、定位格式和复核方法。Pi 可单独提交 `models`、`access` 或 `plans`，也可组合提交。全部未决时为已查类型提交空数组。服务只接收定位，拒绝未知类型及覆盖同一事实字段的多个结果。恢复时按同一契约重新核对原图及定位摘要。证据类型或调查配置改变时重新调查。
+
+Pi 可用 `preview_association` 试算当前 `candidate.json`。服务先核验定位，再从同一份初始关联重新求解并校验。返回的工作区文件列出绑定变化、已排除的逆变器候选、等价组、逐条未决设备串的图纸候选和原图依据。每次成功试算的候选摘要和映射 ID 记入实验报告的 `trials`。试算不会发布，也不会给下一次提交追加证据。
+
+[跨页框号核验](pv_topology/tools/plan_evidence.py)适用于无接入表的矢量 PDF。服务复读接线图和总图中的同号逆变器框，逐项核对连续串标的原图位置、图元序号和已验收的组件路径。图纸与设备编号须各自唯一，完整串标数须与有效输入数相同。Pi 复核后仅提交 `case.json` 中 `plan_candidates` 的两处定位。单台核查项的 `claim=inverter_identity` 只涉及逆变器身份，`pending` 中的接线争议不阻断身份核查。若漏交且还有调用余量，服务最多提示复核一次，复查后仍可省略。服务将依据写入 `observations.inverter_scopes`，未决接线仍保留候选，组件只挂接到已确认的组串。
+
+[重号路径核验](pv_topology/contracts/route_partition.py)处理同一张矢量接线图上两台逆变器的前缀重号。Pi 在 `plans` 中一次提交两对跨页框号和全部争议路径定位。服务按原图逐串复读字形、走线图元和线色。沿框号中心间距最大的轴取中线，各区至少两条已确认走线作对照，全部路径须在各自一侧且区内同色、区间异色。每个重号须在两区各出现一次，保留数字后缀后，两区编号须分别完整覆盖同号设备的启用串。沙箱程序可用 `partition_links` 分析框号和路线。候选生成与映射重算都通过 `verified_partition_links` 复核框号及每条路径的完整证据引用。只有整组通过才使用 `observations.route_partitions` 推断归属。映射保留印刷值 `original_code`，另记 `inferred_code` 和 `label_status=inferred`。空间位置不参与串内次序或接入排名计算。
+
+[接入顺序核验](pv_topology/tools/access_evidence.py)支持单页原生文字表，端子从 1 连续编号，按行从左到右排列，组串编号位于端子下方。每个端子都要有原图标记，`/` 表示空闲。重复编号占用接入位置。原图编号唯一、端子和 MPPT 归属明确、成员已确认且与既有顺序一致时，可在关联记录的 `observations.orders` 中补充位置。
+
+若整表仅有一对重号和缺号，另外两页不同视图的原始字形都能核对两串的编号、MPPT 和组件数，且每串均有反查支持、各自 MPPT 只有一个占用端子并与唯一候选相符，服务可按物理端子排列推断这两串的接入顺序。记录保留 `printed_number`、跨页证据和 `inference=cross_page_mppt`。证据不足时保留候选。图纸端子状态保持不变。
+
+服务在同一型号系列内核对整组逆变器的台数、每个物理 MPPT 的端子总数和已接入串数。图纸端子占用与逐串归属必须一致。KTL 型号仅在厂商前缀、额定规格、系列字母和电压后缀相同时允许版本数字差异，依据中保留两端完整型号。同一侧存在多个型号版本或全组分布不一致时保留候选。唯一关系标为 `inferred`，同配置多解保留等价组。
+
+独立实验、子任务和设备关联调查在 Pi 退出前检查提交。候选格式、原图定位或独立复跑未通过时，Pi 会收到原因，在同一会话修正程序并重新查看截图。模型调用、工具调用与时间预算连续累计。独立调查在每次模型请求前提示距本次实验截止的剩余秒数，包含独立复跑时间。相同提交重复失败会停止。原图定位核验时，改变 JSON 键顺序和空白仍视为同一提交。独立复跑按原始文件逐字节比较。复跑前释放调查沙箱，需修正时恢复工作区。`report.json` 的 `checks` 记录每次提交的核验阶段、结果、调用次数和可用的产物摘要。
+
+Pi 关联调查在模型请求和工具执行前登记用量。每个完整工具回合及提交被退回时，服务把会话和工作区作为私有快照上传到该任务的 `work/pi/` 目录，再以当前执行权更新 SQL 中的摘要。接管进程只恢复 SQL 指向的快照，重新核对原图、参考输入、镜像和引擎摘要。接管沿用原截止时间和调用用量。超时后有完整快照且调用预算未耗尽时，按 `PV_RECOVERY_MAX_ATTEMPTS` 最多追加相应次数的时间窗口，每个窗口为 `PV_TASK_TIMEOUT_SECONDS`，不重置调用额度。恢复后须重新查看最终截图并通过独立复跑。任务终止后清理私有快照。
+
+关联任务在对象存储保留复跑脚本、候选、截图和报告。`GET /associations/{run_id}` 的 `experiment` 列出这些文件的对象键和摘要。重试时按任务、图纸版本和设备版本核对调查记录，重新验证原文位置。设备更新后重新调查。
 
 ### 逆变器和组串的匹配顺序
 
@@ -344,3 +390,7 @@ flowchart TD
 | 5 | 跨版本组件身份与巡检反查 | 用两版图纸、影像组件和缺陷样例核对 C8 复用、并发登记、设备改绑和历史反查。无法唯一判定时保留候选 |
 
 发布前逐条验证有效串恰好归入单串确认、等价组内待定、普通候选、未关联或冲突之一。空闲串挂接数、违反设备快照父级的挂接数、组件重复挂接数必须为零。分别报告单串确认数、等价组覆盖串数、唯一挂接组件数、MPPT 差异和未决原因。只有经独立核实的单串真值才能进入身份准确率评估。
+
+### 整站冷启动评估标注
+
+可设置 `PV_COLD_TRUTH` 指向电站目录外的独立标注 JSON。`topology` 遵循 [拓扑评估格式](pv_topology/evaluation/topology_eval.py)，`association` 可只标注部分设备组串，例如 `{"association":{"str-1":{"original_code":"S01"}}}`。原图重号时可再指定 `drawing_string_uid`，否则记为歧义。标注在请求前读取并计算摘要，不上传给 Agent。未提供标注时对应的 `metrics` 为 `null`，测试通过仅表示完成评估并通过一致性检查。
