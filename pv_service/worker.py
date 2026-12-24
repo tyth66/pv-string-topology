@@ -49,7 +49,6 @@ _MAIN_SOURCE = re.compile(r"main\.[A-Za-z0-9][A-Za-z0-9._-]*")
 _REFERENCE_SOURCE = re.compile(r"ref([1-9][0-9]*)\.[A-Za-z0-9][A-Za-z0-9._-]*")
 _COMPACT_PROGRESS_KEYS = ("coverage", "open_issues", "topology_summary")
 _STATION_PROGRESS_KEYS = ("booklets", "station_phase", "booklet_id")
-ACCEPTANCE_REFRESH_SECONDS = 5.0
 _URL_CREDENTIALS = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s@]+@")
 _NAMED_SECRET = re.compile(r"(?i)((?:password|passwd|secret|token|api[_-]?key)\s*[=:]\s*)[^\s,;]+")
 _TASK_ID = re.compile(r"[0-9a-f]{32}")
@@ -439,16 +438,6 @@ def _recovery_state(progress: Mapping[str, Any]) -> tuple[int, float | None, dic
     return attempts, _epoch_seconds(recovery.get("started_at")), dict(recovery)
 
 
-def _acceptance_report(root: Path) -> dict[str, Any] | None:
-    try:
-        from pv_agent.acceptance import acceptance_for_root
-
-        return acceptance_for_root(root)
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        logger.warning("Could not compute acceptance for %s: %s", root, type(error).__name__)
-        return None
-
-
 _PERMANENT_RECOVERY_PROBLEMS = frozenset({
     "source_changed", "missing_task", "invalid_task", "invalid_input",
 })
@@ -465,26 +454,16 @@ def _recovery_blocked(problems: list[Any]) -> bool:
     return False
 
 
-def _recoverable_incomplete(problems: list[Any], acceptance: Mapping[str, Any] | None) -> bool:
+def _recoverable_incomplete(problems: list[Any]) -> bool:
     if _recovery_blocked(problems):
         return False
-    if isinstance(acceptance, Mapping):
-        if int(acceptance.get("missing_fields") or 0) > 0:
-            return True
-        if int(acceptance.get("open_issues") or 0) > 0:
-            return True
     return any(
         isinstance(problem, Mapping) and problem.get("retryable") is True
         for problem in problems
     )
 
 
-def _recovery_reason(problems: list[Any], acceptance: Mapping[str, Any] | None) -> str:
-    if isinstance(acceptance, Mapping):
-        if int(acceptance.get("missing_fields") or 0) > 0:
-            return "missing_acceptance_fields"
-        if int(acceptance.get("open_issues") or 0) > 0:
-            return "open_issues"
+def _recovery_reason(problems: list[Any]) -> str:
     for problem in problems:
         if isinstance(problem, Mapping) and problem.get("retryable") is True:
             return str(problem.get("type") or "retryable_failure")
@@ -543,7 +522,6 @@ class _ProgressPublisher:
             if progress and key in progress
         }
         self.last_status: str | None = None
-        self._last_acceptance_at = float("-inf")
         self._last_saved_status: str | None = None
         self._last_saved_data: dict[str, Any] | None = None
         self._last_saved_at = time.monotonic()
@@ -578,7 +556,6 @@ class _ProgressPublisher:
         preview: Mapping[str, Any] | None = None,
         compact: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        self._maybe_refresh_acceptance(payload)
         if "booklets" in payload:
             self._station = {
                 "booklets": deepcopy(payload["booklets"]),
@@ -605,17 +582,6 @@ class _ProgressPublisher:
         self.last_status = status
         _cache_progress(self.redis_client, self.job_id, self.attempt, status, data)
         return data
-
-    def _maybe_refresh_acceptance(self, payload: Mapping[str, Any]) -> None:
-        if "workspace_revision" not in payload:
-            return
-        now = time.monotonic()
-        if now - self._last_acceptance_at < ACCEPTANCE_REFRESH_SECONDS:
-            return
-        self._last_acceptance_at = now
-        report = _acceptance_report(self.root)
-        if report is not None:
-            self._context["acceptance"] = report
 
     def _remember_compact(self, payload: Mapping[str, Any]) -> None:
         if not isinstance(self._preview, Mapping) or self._preview.get("available") is not True:
@@ -870,20 +836,15 @@ def _finish_incomplete(
     problems: list[Any],
     *,
     save: bool,
-    acceptance: Mapping[str, Any] | None = None,
     recovery: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {"problems": problems, "problem_count": len(problems)}
-    if acceptance is not None:
-        payload["acceptance"] = dict(acceptance)
     if recovery is not None:
         payload["recovery"] = dict(recovery)
     if save:
         publisher.persist(payload)
     publisher.lease.ensure_owned()
     data: dict[str, Any] = {"problems": problems, "cleanup_pending": True}
-    if acceptance is not None:
-        data["acceptance"] = dict(acceptance)
     if recovery is not None:
         data["recovery"] = dict(recovery)
     accepted = publisher.repository.finish(
@@ -1310,14 +1271,10 @@ def _run_claimed(
                     lease.ensure_owned()
                     delivery, problems = recover_delivery(
                         root, publication["task_id"], job.get("expected"), runtime_settings,
-                        require_model_confirmation=True,
                     )
                     if delivery is None:
                         return _finish_incomplete(publisher, problems or [{"type": "missing_accepted"}], save=False)
-                if delivery.version != publication["version"] or (
-                    not getattr(delivery, "facts_delivery", False)
-                    and "model_confirmation_record" not in getattr(delivery, "provenance", {})
-                ):
+                if delivery.version != publication["version"]:
                     return _finish_incomplete(publisher, [{"type": "stale_accepted"}], save=False)
             elif expired():
                 problems = _with_timeout_problem(problems, timeout())
@@ -1359,8 +1316,6 @@ def _run_claimed(
                                          ("first_available_at", "first_version") if k in preview_state}})
                 acceptance_method = getattr(delivery, "acceptance", None)
                 final_acceptance = acceptance_method() if callable(acceptance_method) else None
-                if final_acceptance is None:
-                    final_acceptance = _acceptance_report(root)
                 if final_acceptance is not None:
                     progress["acceptance"] = final_acceptance
                 if recovery_state is not None:
@@ -1375,12 +1330,11 @@ def _run_claimed(
                 if not accepted:
                     return _job_summary(repository, job_id)
                 return {"job_id": job_id, "status": status, "version": version}
-            acceptance = _acceptance_report(root)
-            if recovery_used < recovery_max and _recoverable_incomplete(problems, acceptance):
+            if recovery_used < recovery_max and _recoverable_incomplete(problems):
                 recovery_used += 1
                 started_at = time.time()
                 deadline = started_at + timeout_seconds
-                reason = _recovery_reason(problems, acceptance)
+                reason = _recovery_reason(problems)
                 reasons = list(recovery_state.get("reasons", ())) if isinstance(recovery_state, Mapping) else []
                 recovery_state = {
                     "attempts": recovery_used,
@@ -1392,8 +1346,6 @@ def _run_claimed(
                     "previous_attempt": attempt,
                 }
                 payload: dict[str, Any] = {"problems": problems, "recovery": recovery_state}
-                if acceptance is not None:
-                    payload["acceptance"] = acceptance
                 publisher.mark("recovering", payload, save=True)
                 if recovery_delay:
                     time.sleep(recovery_delay)
@@ -1407,7 +1359,6 @@ def _run_claimed(
                 publisher,
                 problems,
                 save=True,
-                acceptance=acceptance,
                 recovery=recovery_state,
             )
     finally:

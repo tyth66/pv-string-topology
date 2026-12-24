@@ -21,10 +21,8 @@ def _content(result):
 
 
 class ReviewTools:
-    def __init__(self, gateway, scope, *, confirmation=None):
+    def __init__(self, gateway, scope):
         self.tools = {tool.name: tool for tool in gateway.available("reviewer", scope)}
-        if confirmation:
-            self.tools[confirmation.name] = confirmation
         self.schemas = [convert_to_openai_tool(tool)["function"] for tool in self.tools.values()]
         self.complete = False
 
@@ -35,8 +33,6 @@ class ReviewTools:
             result = await self.tools[name].ainvoke(args)
         except (TypeError, ValueError) as exc:
             return {"error": str(exc)[:1500]}
-        if name == "confirm_station_registration":
-            self.complete = True
         return {"content": _content(result), "details": {}}
 
 

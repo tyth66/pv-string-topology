@@ -1,5 +1,5 @@
 """Bind professional calls to one booklet and expose only the tools allowed for each role."""
-from pv_topology.contracts.boundary import DELIVERY_BOUNDARY_ERRORS, boundary_adapter
+from pv_topology.contracts.boundary import boundary_adapter
 
 import asyncio
 from contextlib import contextmanager
@@ -28,9 +28,8 @@ from pv_topology.tools.review import measured_access_disputes
 from pv_topology.workflow.review import build_review_groups
 from pv_topology.workspace.io import read_json, write_json_atomic
 
-from . import confirmations, coverage, review_context
+from . import coverage, review_context
 from .budget import workspace_revisions
-from .delivery import DELIVERY_RULES_VERSION, inspect_delivery, recover_delivery
 
 
 ORIGINAL = {"view_unit", "query_primitives", "calibrate_region"}
@@ -274,11 +273,7 @@ class Gateway:
         self.revision, self.effective_revision = workspace_revisions(self.root)
         self._view_keys: set[Any] | None = None
         self._review_view_keys: dict[str, set[Any]] = {}
-        self.require_model_confirmation = False
         self._deferred_engine = False
-
-    def enable_model_confirmation(self):
-        self.require_model_confirmation = True
 
     def _bound_task(self) -> str:
         if self.task is None:
@@ -412,43 +407,6 @@ class Gateway:
                 )
             except OSError as exc:
                 raise WorkspacePersistenceError("Independent review evidence save failed") from exc
-
-    async def confirm_booklet(self, *, unit_ids, region_ids, source_refs, observation, decisions):
-        """Persist one model confirmation batch backed by original drawing views."""
-        async with self.lock:
-            if self._task_frozen():
-                return {"error": "Task is frozen; modifications are not allowed"}
-            try:
-                batch = confirmations.record_batch(
-                    self.store,
-                    self.task,
-                    unit_ids=unit_ids,
-                    region_ids=region_ids,
-                    source_refs=source_refs,
-                    observation=observation,
-                    decisions=decisions,
-                    model=self.settings.vlm_model,
-                )
-            except (OSError, TypeError, ValueError, KeyError) as exc:
-                self.record("lead", "confirm_booklet", error=type(exc).__name__,
-                            detail=str(exc)[:500] if isinstance(exc, ValueError) else None)
-                return {"error": str(exc)[:1500]}
-            await self._commit_workspace(status="running", detail={
-                "confirmation_id": batch["confirmation_id"],
-                "confirmed_units": len(batch["unit_ids"]),
-                "confirmation_batches": batch["summary"]["batch_count"],
-            })
-            self.record(
-                "lead",
-                "confirm_booklet",
-                confirmation_id=batch["confirmation_id"],
-                unit_ids=batch["unit_ids"],
-                region_ids=batch["region_ids"],
-                source_refs=batch["source_refs"],
-                decisions=batch["decisions"],
-                summary=batch["summary"],
-            )
-            return batch
 
     def _input_file(self, name, label):
         if not isinstance(name, str) or not name or "\x00" in name:
@@ -1151,103 +1109,6 @@ class Gateway:
                     review=review_context.review_summary(result["review"]),
                     trial_scope=scope_gaps, trial_problems=trial["problem_groups"], measured=measured,
                     delivery_problems=self.gaps[:3])
-
-    @boundary_adapter
-    async def request_delivery(self, decision: str, *, automatic: bool = False) -> dict:
-        """Submit the current station for release with the reasoning behind its selection. Correct any gaps returned."""
-        actor = "runtime" if automatic else "lead"
-        async with self.lock:
-            if self.task is None:
-                return {"error": "Task is not bound"}
-            if self.delivery:
-                return {"accepted": self.delivery.version}
-            if self.settings._fact_parent:
-                return {"count": 1, "problems": [{"type": "revision_requires_drawing_facts"}]}
-            evidence = {}
-            if self.require_model_confirmation:
-                try:
-                    evidence = await asyncio.to_thread(confirmations.delivery_evidence, self.store, self.task)
-                except (OSError, TypeError, ValueError, KeyError) as exc:
-                    self.gaps = [{
-                        "type": ("model_relation_confirmation_required"
-                                 if isinstance(exc, confirmations.RelationConfirmationError)
-                                 else "model_confirmation_required"),
-                        "detail": str(exc)[:1000],
-                    }]
-                    self.record(actor, "request_delivery", decision=decision, problems=1)
-                    await self._aprog("correcting", {"gaps": self.gaps[:20]})
-                    return {"count": 1, "problems": self.gaps[:20]}
-            if self._task_frozen():
-                accepted, problems = await asyncio.to_thread(
-                    recover_delivery, self.root, self.task, self.expected, self.settings,
-                    require_model_confirmation=self.require_model_confirmation,
-                )
-                if accepted is None:
-                    return {"error": "Task is frozen; accepted delivery is unavailable", "problems": problems}
-                self.delivery = accepted
-                return {"accepted": accepted.version}
-            if not isinstance(decision, str) or not decision.strip() or not self.receipt.exists():
-                return {"error": "Select a working station using extract or commit_candidate and explain the decision"}
-            try:
-                receipt = read_json(self.receipt)
-                if not isinstance(receipt, dict):
-                    raise ValueError("Selection receipt must be an object")
-                current_digest = coverage.selection_digest(self.store, self.task)
-            except (OSError, ValueError, TypeError) as exc:
-                self.gaps = [{"type": "selection", "detail": str(exc)[:500]}]
-                self.record(actor, "request_delivery", decision=decision, problems=1)
-                await self._aprog("correcting", {"gaps": self.gaps[:20]})
-                return {"count": 1, "problems": self.gaps[:20]}
-            if receipt.get("string_count_digest") != current_digest:
-                self.gaps = [{
-                    "type": "stale_selection",
-                    "detail": (
-                        "String count expectation changed after the working station was selected; "
-                        "run extract or commit_candidate again before requesting delivery."
-                    ),
-                }]
-                self.record(actor, "request_delivery", decision=decision, problems=1)
-                await self._aprog("correcting", {"gaps": self.gaps[:20]})
-                return {"count": 1, "problems": self.gaps[:20]}
-            try:
-                plan = await asyncio.to_thread(tools.prepare_plan, self.store, self.task)
-            except (OSError, ValueError, TypeError, KeyError) as exc:
-                self.gaps = [{"type": "stale_version", "detail": str(exc)[:500]}]
-                self.record(actor, "request_delivery", decision=decision, problems=1)
-                await self._aprog("correcting", {"gaps": self.gaps[:20]})
-                return {"count": 1, "problems": self.gaps[:20]}
-            invalidations = getattr(plan, "invalidations", None)
-            if invalidations:
-                values = invalidations if isinstance(invalidations, list) else [invalidations]
-                self.gaps = [{
-                    "type": "revision_invalidations",
-                    "count": len(values),
-                    "invalidations": values[:10],
-                    "detail": "Resolved revision invalidations are required before delivery.",
-                }]
-                self.record(actor, "request_delivery", decision=decision, problems=1)
-                await self._aprog("correcting", {"gaps": self.gaps[:20]})
-                return {"count": 1, "problems": self.gaps[:20]}
-            await self._aprog("validating", {})
-            provenance = {
-                **receipt,
-                **evidence,
-                "model": None if automatic else self.settings.vlm_model,
-                "rules": DELIVERY_RULES_VERSION,
-            }
-            delivery = None
-            try:
-                review = await asyncio.to_thread(inspect_delivery, self.store, self.task, self.expected,
-                                                 decision, provenance)
-                delivery = review.delivery
-                self.gaps = review.problems
-            except DELIVERY_BOUNDARY_ERRORS as exc:
-                self.gaps = [{"type": "validation_error", "detail": str(exc)[:1000]}]
-            self.record(actor, "request_delivery", decision=decision, problems=len(self.gaps))
-            if delivery is not None:
-                return await self._accept(delivery)
-            await self._aprog("correcting", {"gaps": self.gaps[:20]})
-            return {"count": len(self.gaps), "problems": self.gaps[:20]}
 
     async def _accept(self, delivery):
         try:

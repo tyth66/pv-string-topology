@@ -134,22 +134,6 @@ def test_commit_candidate_can_record_selection_without_cleaning(tmp_path):
     assert set(listed["valid_candidate_ids"]) == set(candidates.values())
 
 
-def test_failed_delivery_and_invalid_freeze_do_not_remove_candidates(tmp_path):
-    pytest.importorskip("pydantic")
-    from pv_agent.delivery import inspect_delivery
-
-    store, task, reference, config, trial, configs, candidates = _fixture(tmp_path)
-    a = candidates["a"]
-    versions.select_candidate(store, task, a, rationale="best evidence", evidence_refs=[reference])
-    review = inspect_delivery(store, task, 2, "reviewed synthetic station", {"tool": "test", "rules": 1})
-    assert review.delivery is None
-    with pytest.raises(ValueError, match="does not match"):
-        versions.freeze_candidate_selection(store, task, candidates["b"])
-    directory = store.task_directory(task)
-    assert all((directory / "candidates" / candidate_id).is_dir() for candidate_id in candidates.values())
-    assert (directory / "trials" / trial).is_dir()
-
-
 def test_freeze_removes_only_eliminated_system_artifacts_and_is_idempotent(tmp_path):
     store, task, reference, config, trial, configs, candidates = _fixture(tmp_path)
     route_id = tools.read_artifact(store, task, "topology")["strings"][0]["route_id"]

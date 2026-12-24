@@ -490,19 +490,6 @@ def test_recoverable_incomplete_retries_in_workspace_with_fresh_round_budget(tmp
     storage = FakeStorage(redis_client, repository)
     seen = []
     delivery = SimpleNamespace(version="version-recovered", status="completed", decision="done")
-    acceptance_calls = []
-    report = {
-        "required_fields": 2,
-        "reviewed_fields": 1,
-        "confirmed_fields": 1,
-        "inferred_fields": 0,
-        "unresolved_fields": 0,
-        "missing_fields": 1,
-        "review_complete": False,
-        "affected_strings": 1,
-        "open_issues": 0,
-    }
-
     async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         seen.append({
             "root": root,
@@ -512,16 +499,11 @@ def test_recoverable_incomplete_retries_in_workspace_with_fresh_round_budget(tmp
         if len(seen) == 1:
             clock["now"] = 1010.0
             return SimpleNamespace(
-                problems=[{"type": "incomplete", "reason": "delivery_not_requested"}],
+                problems=[{"type": "model_rate_limited", "retryable": True}],
                 delivery=None,
             )
         return SimpleNamespace(problems=[], delivery=delivery)
 
-    def acceptance(root):
-        acceptance_calls.append(root)
-        return report
-
-    monkeypatch.setattr(worker, "_acceptance_report", acceptance)
     result = worker.execute_job(
         job_id,
         dependencies=make_dependencies(settings, redis_client, repository, storage, runtime),
@@ -532,18 +514,15 @@ def test_recoverable_incomplete_retries_in_workspace_with_fresh_round_budget(tmp
     assert [item["round"] for item in seen] == [0, 1]
     assert [item["started"] for item in seen] == [1000.0, 1010.0]
     assert [item["root"] for item in seen] == [root, root]
-    assert len(acceptance_calls) == 2
     recovering = [
         data for _attempt, status, data in repository.progress_calls
         if status == "recovering" and "recovery" in data
     ]
     assert len(recovering) == 1
     assert recovering[0]["recovery"]["attempts"] == 1
-    assert recovering[0]["acceptance"]["missing_fields"] == 1
     assert storage.publish_calls == [(job_id, delivery)]
     assert repository.job["status"] == "completed"
     final = repository.finish_calls[-1][2]
-    assert final["acceptance"] == report
     assert final["recovery"]["state"] == "recovered"
     assert final["recovery"]["attempts"] == 1
 
@@ -568,18 +547,10 @@ def test_recovery_stops_after_bounded_attempts_and_reports_exhaustion(tmp_path, 
     async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         seen.append(agent_settings.recovery_round)
         return SimpleNamespace(
-            problems=[{"type": "incomplete", "reason": "delivery_not_requested"}],
+            problems=[{"type": "model_rate_limited", "retryable": True}],
             delivery=None,
         )
 
-    report = {
-        "required_fields": 2,
-        "confirmed_fields": 1,
-        "missing_fields": 1,
-        "affected_strings": 1,
-        "recoverable": True,
-    }
-    monkeypatch.setattr(worker, "_acceptance_report", lambda _root: report)
     result = worker.execute_job(
         job_id,
         dependencies=make_dependencies(settings, redis_client, repository, storage, runtime),
@@ -589,7 +560,6 @@ def test_recovery_stops_after_bounded_attempts_and_reports_exhaustion(tmp_path, 
     assert seen == [0, 1]
     assert not storage.publish_calls
     final = repository.finish_calls[-1][2]
-    assert final["acceptance"] == report
     assert final["recovery"]["attempts"] == 1
     assert final["recovery"]["max_attempts"] == 1
     assert final["recovery"]["state"] == "exhausted"
@@ -625,7 +595,6 @@ def test_retryable_model_failure_delays_and_recovers_without_acceptance(tmp_path
             )
         return SimpleNamespace(problems=[], delivery=delivery)
 
-    monkeypatch.setattr(worker, "_acceptance_report", lambda _root: None)
     result = worker.execute_job(
         job_id,
         dependencies=make_dependencies(settings, redis_client, repository, storage, runtime),
@@ -641,17 +610,15 @@ def test_retryable_model_failure_delays_and_recovers_without_acceptance(tmp_path
     {"type": "model_access_denied", "retryable": False, "reason": "non_retryable", "status_code": 403},
 ])
 def test_non_retryable_model_failure_does_not_trigger_recovery(problem):
-    assert not worker._recoverable_incomplete(
-        [problem], {"missing_fields": 30, "open_issues": 0},
-    )
+    assert not worker._recoverable_incomplete([problem])
 
 
 def test_rate_limit_and_gateway_failures_remain_recoverable():
     assert worker._recoverable_incomplete(
-        [{"type": "model_rate_limited", "retryable": True, "status_code": 429}], None,
+        [{"type": "model_rate_limited", "retryable": True, "status_code": 429}],
     )
     assert worker._recoverable_incomplete(
-        [{"type": "model_service_unavailable", "retryable": True, "status_code": 502}], None,
+        [{"type": "model_service_unavailable", "retryable": True, "status_code": 502}],
     )
 
 
@@ -682,12 +649,6 @@ def test_authentication_failure_ends_without_consuming_recovery(tmp_path, monkey
             delivery=None,
         )
 
-    report = {
-        "required_fields": 2, "reviewed_fields": 1, "confirmed_fields": 1,
-        "inferred_fields": 0, "unresolved_fields": 0, "missing_fields": 1,
-        "review_complete": False,
-    }
-    monkeypatch.setattr(worker, "_acceptance_report", lambda _root: report)
     result = worker.execute_job(
         job_id,
         dependencies=make_dependencies(settings, redis_client, repository, storage, runtime),
@@ -695,7 +656,6 @@ def test_authentication_failure_ends_without_consuming_recovery(tmp_path, monkey
 
     assert result["status"] == "incomplete"
     assert calls == [0]
-    assert repository.finish_calls[-1][2]["acceptance"] == report
     assert "recovery" not in repository.finish_calls[-1][2]
 
 
@@ -714,10 +674,9 @@ def test_progress_exposes_live_acceptance_and_final_success_summary(tmp_path, mo
         "inferred_fields": 1, "unresolved_fields": 1, "missing_fields": 1,
         "review_complete": False, "affected_strings": 1, "open_issues": 2,
     }
-    delivery = SimpleNamespace(version="version-live", status="completed", decision="done")
+    delivery = SimpleNamespace(version="version-live", status="completed", decision="done",
+                               acceptance=lambda: dict(report))
     task_id = "a" * 32
-    monkeypatch.setattr(worker, "ACCEPTANCE_REFRESH_SECONDS", 0.0)
-    monkeypatch.setattr(worker, "_acceptance_report", lambda _root: report)
 
     async def runtime(root, source, references, agent_settings, expected, thread_id, progress):
         progress("running", {
@@ -732,11 +691,6 @@ def test_progress_exposes_live_acceptance_and_final_success_summary(tmp_path, mo
     )
 
     assert result == {"job_id": job_id, "status": "completed", "version": "version-live"}
-    live = [
-        data for _attempt, status, data in repository.progress_calls
-        if status == "running" and "acceptance" in data
-    ]
-    assert live and live[0]["acceptance"] == report
     assert repository.finish_calls[-1][2]["acceptance"] == report
 
 
@@ -1729,86 +1683,6 @@ def test_timeout_before_and_after_restore_marks_incomplete_and_keeps_preview(tmp
     assert not called
     assert restored_repo.job["progress"]["preview"] == preview
     assert restored_repo.job["progress"]["problems"][0]["type"] == "task_timeout"
-
-
-@pytest.mark.parametrize("outcome", [
-    "accepted", "lost_worker", "lost_publisher", "corrupt", "wrong_version", "late", "expired_publication",
-])
-def test_publication_recovers_only_a_timely_verified_receipt(tmp_path, monkeypatch, outcome):
-    from pv_agent import gateway as agent
-    from pv_topology.contracts.confirmations import relation_confirmation_requirements
-    from test_agent_automatic_delivery import booklet
-
-    settings = _service_settings(tmp_path, booklet_runtime="pi", task_timeout_seconds=120, recovery_max_attempts=0)
-    job = dict(make_job(expected=None), created_at=1000.0, inputs={"main.pdf": "sha-main"})
-    if outcome == "lost_publisher":
-        job.update(created_at=800.0, progress={"recovery": {
-            "attempts": 1, "started_at": datetime.fromtimestamp(1000, tz=timezone.utc).isoformat(),
-        }})
-    client = FakeRedis()
-    repo = FakeRepository(job)
-    storage = FakeStorage(client, repo)
-    now = [1100.0]
-    monkeypatch.setattr(worker.time, "time", lambda: now[0])
-    monkeypatch.setattr(agent, "time", lambda: now[0])
-    versions = []
-
-    async def runtime(root, source, references, config, expected, thread_id, progress):
-        assert not versions, "publication must not restart the agent"
-        root.mkdir(parents=True, exist_ok=True)
-        booklet(root / source)
-        async with agent.client_for(root) as tools:
-            gateway = agent.Gateway(root, tools, config, expected, progress)
-            gateway.enable_model_confirmation()
-            await gateway.bind(source, references)
-            await gateway.extract_automatically()
-            refs = []
-            for uid in sorted(gateway.units):
-                view = await gateway.invoke("lead", "view_unit", {"unit_id": uid}, gateway.units)
-                refs.append(json.loads(view[0]["text"])["source_ref"])
-            rows = relation_confirmation_requirements(
-                gateway.store.read_artifact(gateway.task, "topology"),
-                gateway.store.read_artifact(gateway.task, "units"),
-            )
-            decisions = [dict(target_object=r["target_object"], field=r["field"], status="confirmed",
-                              evidence_class="direct", reason="fixture") for r in rows]
-            await gateway.confirm_booklet(unit_ids=sorted(gateway.units), region_ids=[], source_refs=refs,
-                                          observation="fixture", decisions=decisions)
-            now[0] = 1120.0 if outcome == "late" else 1119.9
-            response = await gateway.request_delivery("fixture")
-            assert "accepted" in response, response
-            versions.append(response["accepted"])
-            if outcome == "corrupt":
-                (root / source).write_bytes(b"changed")
-            now[0] = 1240.0 if outcome == "expired_publication" else 1121.0
-            if outcome in ("lost_worker", "wrong_version"):
-                raise SystemExit
-            raise TimeoutError
-
-    deps = make_dependencies(settings, client, repo, storage, runtime)
-    if outcome == "lost_publisher":
-        def interrupt(*args):
-            raise SystemExit
-
-        with monkeypatch.context() as patch:
-            patch.setattr(storage, "publish", interrupt)
-            with pytest.raises(SystemExit):
-                worker.execute_job(job["id"], dependencies=deps)
-    if outcome in ("lost_worker", "wrong_version"):
-        with pytest.raises(SystemExit):
-            worker.execute_job(job["id"], dependencies=deps)
-        if outcome == "wrong_version":
-            repo.job["progress"]["publication"]["version"] = "0" * 64
-    result = worker.execute_job(job["id"], dependencies=deps)
-    if outcome in ("accepted", "lost_worker", "lost_publisher"):
-        assert result["status"] == "completed", repo.job["progress"]
-        assert result["version"] == versions[0] == repo.job["index"]["version"]
-        assert len(storage.publish_calls) == 1
-    else:
-        assert result["status"] == "incomplete"
-        assert not storage.publish_calls
-        if outcome == "corrupt":
-            assert repo.job["progress"]["problems"][0]["type"] == "source_changed"
 
 
 @pytest.mark.parametrize("outcome", ["returned", "timeout_error"])

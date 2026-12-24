@@ -356,8 +356,7 @@ def test_exported_engine_facts_review_and_submit_through_gateway(tmp_path):
             assert proof_name in gateway.delivery.snapshot.evidence["source_reviews"][0]["archive"]
             assert f"{review['review_id']}/{proof_name}" in gateway.delivery.archive
             assert any(status == "validating" for status, _ in events)
-            restored, errors = recover_delivery(root, task, None, gateway.settings,
-                                                require_model_confirmation=True)
+            restored, errors = recover_delivery(root, task, None, gateway.settings)
             assert not errors and restored.version == gateway.delivery.version
             assert restored.snapshot == gateway.delivery.snapshot
 

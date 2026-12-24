@@ -162,9 +162,6 @@ def test_partial_draft_survives_model_timeout_and_reuses_measurements(tmp_path, 
             for name, args in [("extract", {}), ("read_artifact", {"role": "topology"}),
                                ("read_artifact", {"role": "first_trial"})]:
                 assert "error" in await gateway.invoke("lead", name, args, gateway.units)
-            blocked = await gateway.request_delivery("partial")
-            assert blocked["problems"][0]["type"] == "scope"
-            assert blocked["problems"][0]["pending"] == [pending]
             view = {"unit_id": pending}
             if heading:
                 view["bbox"] = ledger["questions"][pending]["bbox"]

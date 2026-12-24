@@ -75,55 +75,6 @@ def test_label_and_count_checked_at_original_coordinates(tmp_path):
     assert (issue["observed_label"], issue["observed_count"]) == ("Q1-01", 3)
 
 
-def test_reviewed_gap_preserves_only_supported_segments(tmp_path, monkeypatch):
-    from pv_topology.tools import reverse
-    from pv_topology.contracts.integrity import validate_references
-    from pv_agent.delivery import inspect_delivery
-    from test_structural_issue_gates import PROVENANCE
-
-    store, task, views = booklet(tmp_path, [("Q1-01", 4)])
-    # Simulate independent measurement recovering two pieces, with no connecting stroke.
-    observe = reverse._observe
-
-    def fragments(path, units):
-        data = observe(path, units)
-        route, = data["P1"]["paths"]
-        data["P1"]["paths"] = [dict(route, outlines=route["outlines"][i:i + 2]) for i in (0, 2)]
-        return data
-
-    monkeypatch.setattr(reverse, "_observe", fragments)
-    result = tools.extract(store, task, wiring_config())
-    assert result["reverse_check"]["unsupported_edges"] == 1
-    issues = store.read_artifact(task, "issues")["issues"]
-    reviews = [dict(type="unresolved", issue_id=i["issue_id"], checked_refs=views,
-                    reason="Original reviewed. Middle bridge and device allocation remain unclear.") for i in issues]
-    result = tools.extract(store, task, {"corrections": reviews})
-    assert result["status"] == "completed_with_unresolved"
-    assert result["topology_summary"]["series_edge_count"] == 2
-    review = inspect_delivery(store, task, 1, "Preserve the two confirmed sections", PROVENANCE)
-    assert not review.problems
-    snapshot = review.delivery.snapshot
-    series, = snapshot.topology["relations"]["series"]
-    assert series["ordered_module_uids"] is None and series["order"]["status"] == "unresolved"
-    assert [len(s) for s in series["confirmed_segments"]] == [2, 2]
-    assert series["membership"]["status"] == "unresolved"
-    assert series["membership_reverse_status"] == "insufficient"
-    assert len(series["unresolved_edges"]) == 1
-    assert all(edge["evidence_uids"] for edge in series["edge_observations"])
-    assert snapshot.report["reverse_check"]["checked_edges"] == 3
-    observations = series["edge_observations"]
-    original = observations[0]["evidence_uids"]
-    observations[0]["evidence_uids"] = []
-    snapshot.report["reverse_check"]["unsupported_edges"] += 1
-    with pytest.raises(ValueError, match="Reverse check"):
-        validate_references(snapshot.bodies())
-    observations[0]["evidence_uids"] = original
-    snapshot.report["reverse_check"]["unsupported_edges"] -= 1
-    series.pop("edge_observations")
-    with pytest.raises(ValueError, match="Reverse check"):
-        validate_references(snapshot.bodies())
-
-
 def test_native_access_scope_and_cell_conflicts(tmp_path):
     from test_minimal_pipeline import access_table_pdf, access_config, wiring_pdf
 
@@ -329,31 +280,6 @@ def test_cad_label_uses_actual_entity_even_when_neighbor_is_inside_box(tmp_path,
     assert reverse_check(plan, work)[1]["labels_matched"] == 1
     row["source_ref"]["entity_handles"] = [neighbor.dxf.handle]
     assert reverse_check(plan, work)[1]["labels_review"] == 1
-
-
-def test_exact_members_without_sequence_need_no_order_review(tmp_path):
-    from pv_agent.delivery import inspect_delivery
-    from test_structural_issue_gates import PROVENANCE
-
-    store, task, views = booklet(tmp_path, [("Q1-01", 4)])
-    tools.extract(store, task, wiring_config())
-    row, = store.read_artifact(task, "topology")["strings"]
-    change = dict(type="route", region_id=row["region_id"], route_id=row["route_id"],
-                  member_ids=row["member_ids"][::-1], basis="Original path identifies the group only.")
-    result = tools.extract(store, task, {"corrections": [change]})
-    assert result["reverse_check"]["membership_supported"] == 1
-    assert result["reverse_check"]["checked_edges"] == 0
-    issues = store.read_artifact(task, "issues")["issues"]
-    assert not {"membership_only", "missing_sequence"} & {i["type"] for i in issues}
-    reviews = [dict(type="unresolved", issue_id=i["issue_id"], checked_refs=views,
-                    reason="Device identity unclear in the original.") for i in issues]
-    tools.extract(store, task, {"corrections": reviews})
-    review = inspect_delivery(store, task, 1, "Only the members are known", PROVENANCE)
-    assert not review.problems
-    series, = review.delivery.snapshot.topology["relations"]["series"]
-    assert series["membership"]["status"] == "confirmed"
-    assert series["order"]["status"] == "unresolved"
-    assert not series["ordered_module_uids"] and not series["edge_observations"]
 
 
 def test_competing_orders_preserve_members_only_and_common_edges(tmp_path, monkeypatch):

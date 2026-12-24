@@ -5,7 +5,6 @@ import time
 
 import pytest
 
-from pv_agent import station_state
 from pv_topology.contracts.snapshot import StationSnapshot
 from pv_topology.tools import planning, station_page
 from pv_topology.workspace import TaskStore, store as workspace_store
@@ -174,47 +173,6 @@ def test_task_lock_table_retains_waiters_and_reclaims_nested_use(tmp_path):
 
     assert key not in workspace_store._LOCKS
     assert key not in workspace_store._LOCK_USERS
-
-
-def test_station_state_lock_table_retains_waiters_and_reclaims_nested_use(tmp_path):
-    path = tmp_path / "station_review_state.json"
-    key = path.resolve()
-    entered = threading.Event()
-    waiter_entered = threading.Event()
-    release = threading.Event()
-
-    def holder():
-        with station_state._lock_for(path):
-            with station_state._lock_for(path):
-                entered.set()
-                assert release.wait(2)
-
-    def waiter():
-        with station_state._lock_for(path):
-            waiter_entered.set()
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        try:
-            first = pool.submit(holder)
-            assert entered.wait(2)
-            second = pool.submit(waiter)
-            _wait_for_users(
-                station_state._LOCK_USERS,
-                station_state._LOCKS_GUARD,
-                key,
-                3,
-            )
-            assert key in station_state._LOCKS
-            assert not waiter_entered.wait(0.05)
-            release.set()
-            first.result(2)
-            second.result(2)
-            assert waiter_entered.is_set()
-        finally:
-            release.set()
-
-    assert key not in station_state._LOCKS
-    assert key not in station_state._LOCK_USERS
 
 
 def test_snapshot_pagination_reuses_issue_index_and_preserves_order():

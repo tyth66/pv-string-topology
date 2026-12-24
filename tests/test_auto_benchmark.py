@@ -12,13 +12,17 @@ from unittest.mock import patch
 import pytest
 pytest.importorskip("opensandbox")
 
-from pv_agent.delivery import inspect_delivery
+from pv_agent.delivery import Review
+from pv_agent.fact_baseline import fact_delivery
 from pv_topology.contracts.bundle import read_delivery_directory
 from pv_topology.evaluation.topology_eval import main as score
 from pv_topology import tools
+from pv_topology.workflow.engine_facts import export_engine_facts
+from pv_topology.workflow.fact_validation import validate
+from pv_topology.workspace.engine_proofs import load_engine_proofs
+from pv_topology.workspace.fact_sources import observe_drawing, review_sources, task_inventory
 from test_professional_observations import wiring_labeled_pdf
 from test_minimal_pipeline import wiring_config
-from test_structural_issue_gates import PROVENANCE
 
 
 async def reviewed_booklet(root, source, references, settings, expected, thread, progress):
@@ -36,7 +40,19 @@ async def reviewed_booklet(root, source, references, settings, expected, thread,
         dict(type="unresolved", issue_id=i["issue_id"], checked_refs=[view["source_ref"]],
              reason="No equipment labels on the wiring page or blank second page") for i in issues
     ]})
-    return inspect_delivery(store, task, expected, "Reviewed paths", PROVENANCE)
+    exported = export_engine_facts(store, task)
+    raw = json.dumps(exported["facts"])
+    proofs = load_engine_proofs(store.root / "facts", raw)
+    context = task_inventory(store.read_task(task))
+    report = validate(raw, context=context, task_id=task, engine_proofs=proofs)
+    views = [observe_drawing(store.root / "facts", context, task, unit)[0]["view_id"]
+             for unit in context.units()]
+    reviewed = review_sources(store.root / "facts", context, raw, task_id=task, view_ids=views,
+                              basis="Reviewed paths", expected_count=expected, facts_digest=report.facts_digest)
+    if "review_id" not in reviewed:
+        return Review(problems=[{"type": "review_blocked", "detail": str(reviewed.get("blocking"))}])
+    delivery = fact_delivery(store, task, expected, raw, reviewed["review_id"], None, settings=settings)
+    return Review([], delivery)
 
 
 class BenchmarkTests(unittest.TestCase):

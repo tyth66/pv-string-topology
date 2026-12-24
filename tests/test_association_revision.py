@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
 from hashlib import sha256
-import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
 
 import pytest
 
@@ -19,13 +16,11 @@ from sqlalchemy import select
 
 from pv_agent import runtime as runtime_module
 from pv_agent.association_review import DrawingRevision
-from pv_agent.runtime import _request_delivery_tool
 from pv_agent.settings import AgentSettings
 from pv_service import association as association_service
 from pv_service import worker
 from pv_service.database import Job, Repository
 from pv_service.settings import ServiceSettings
-from pv_topology.contracts.drawing import uid as drawing_unit_uid
 
 
 def _settings(tmp_path: Path) -> ServiceSettings:
@@ -426,130 +421,6 @@ def test_revision_settings_require_reviewable_fields() -> None:
     with pytest.raises(ValidationError):
         AgentSettings(_env_file=None, otel_enabled=False, revision_finding={})
 
-
-def test_revision_delivery_requires_target_view_and_new_acceptance_work(tmp_path: Path) -> None:
-    finding = {
-        **_finding().finding,
-        "unit_uids": ["unit_1d33f0b9b5038de89fbcc1e654c67322"],
-        "source_version": "drawing-v1",
-    }
-    gateway = SimpleNamespace(
-        root=tmp_path,
-        units={"P11"},
-        request_delivery=AsyncMock(return_value={"accepted": "v1"}),
-    )
-    tool = _request_delivery_tool(gateway, revision_finding=finding)
-    actions = tmp_path / "actions.jsonl"
-    actions.write_text(
-        "\n".join(
-            json.dumps(event, ensure_ascii=False)
-            for event in (
-                {"role": "lead", "tool": "view_unit", "args": {"unit_id": "P11"}},
-                {"role": "lead", "tool": "extract", "args": {}},
-                {"role": "runtime", "tool": "run_start"},
-                {"role": "runtime", "tool": "extract"},
-            )
-        ) + "\n",
-        encoding="utf-8",
-    )
-
-    blocked = json.loads(asyncio.run(tool.ainvoke({"decision": "修订完成"})))
-    assert blocked["problems"][0]["type"] == "revision_review_required"
-    gateway.request_delivery.assert_not_awaited()
-
-    with actions.open("a", encoding="utf-8") as stream:
-        stream.write(json.dumps(
-            {"role": "lead", "tool": "view_unit", "args": {"unit_id": "P11"}},
-            ensure_ascii=False,
-        ) + "\n")
-        stream.write(json.dumps(
-            {"role": "lead", "tool": "extract", "args": {}},
-            ensure_ascii=False,
-        ) + "\n")
-    accepted = json.loads(asyncio.run(tool.ainvoke({"decision": "已按原图修订并复验"})))
-    assert accepted == {"accepted": "v1"}
-    gateway.request_delivery.assert_awaited_once_with("已按原图修订并复验")
-
-
-def test_revision_delivery_does_not_accept_overlay_view(tmp_path: Path) -> None:
-    finding = {
-        **_finding().finding,
-        "unit_uids": ["unit_1d33f0b9b5038de89fbcc1e654c67322"],
-        "source_version": "drawing-v1",
-    }
-    gateway = SimpleNamespace(
-        root=tmp_path,
-        units={"P11"},
-        request_delivery=AsyncMock(return_value={"accepted": "v1"}),
-    )
-    (tmp_path / "actions.jsonl").write_text(
-        "\n".join(
-            json.dumps(event, ensure_ascii=False)
-            for event in (
-                {"role": "runtime", "tool": "run_start"},
-                {
-                    "role": "lead",
-                    "tool": "view_unit",
-                    "args": {"unit_id": "P11", "overlay": True},
-                },
-                {"role": "lead", "tool": "extract", "args": {}},
-            )
-        ) + "\n",
-        encoding="utf-8",
-    )
-
-    blocked = json.loads(
-        asyncio.run(
-            _request_delivery_tool(gateway, revision_finding=finding).ainvoke(
-                {"decision": "修订完成"}
-            )
-        )
-    )
-    assert blocked["problems"][0]["type"] == "revision_review_required"
-    gateway.request_delivery.assert_not_awaited()
-
-
-@pytest.mark.parametrize(
-    "finding_units,workspace_units",
-    [
-        (["P11"], {"P11"}),
-        ([drawing_unit_uid("unit", "P12")], {"P11"}),
-    ],
-)
-def test_revision_delivery_rejects_raw_or_unmapped_unit_uids(
-    tmp_path: Path, finding_units: list[str], workspace_units: set[str]
-) -> None:
-    finding = {
-        **_finding().finding,
-        "unit_uids": finding_units,
-        "source_version": "drawing-v1",
-    }
-    gateway = SimpleNamespace(
-        root=tmp_path,
-        units=workspace_units,
-        request_delivery=AsyncMock(return_value={"accepted": "v1"}),
-    )
-    (tmp_path / "actions.jsonl").write_text(
-        "\n".join(
-            json.dumps(event, ensure_ascii=False)
-            for event in (
-                {"role": "runtime", "tool": "run_start"},
-                {"role": "lead", "tool": "view_unit", "args": {"unit_id": "P11"}},
-                {"role": "lead", "tool": "extract", "args": {}},
-            )
-        ) + "\n",
-        encoding="utf-8",
-    )
-
-    blocked = json.loads(
-        asyncio.run(
-            _request_delivery_tool(gateway, revision_finding=finding).ainvoke(
-                {"decision": "修订完成"}
-            )
-        )
-    )
-    assert blocked["problems"][0]["type"] == "revision_review_required"
-    gateway.request_delivery.assert_not_awaited()
 
 
 def test_revision_prompt_shows_mapped_workspace_units() -> None:

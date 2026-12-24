@@ -117,14 +117,14 @@ def test_accepted_facts_recover_and_attach_enabled_port(tmp_path):
     ports = project(mapping, snapshot, tree)["inverters"][0]["mppts"][0]["strings"]
     assert ports[1]["association"]["module_uids"] == item["series"]["module_uids"]
     assert not ports[0].get("association", {}).get("module_uids")
-    restored, errors = recover_delivery(tmp_path, task, None, gateway.settings, require_model_confirmation=True)
+    restored, errors = recover_delivery(tmp_path, task, None, gateway.settings)
     assert not errors and restored.version == accepted.version
     assert restored.snapshot == accepted.snapshot
     baseline = tmp_path / "facts" / "baseline.json"
     record = json.loads(baseline.read_bytes())
     record["facts"]["relations"][1]["connection_order"]["value"] = 2
     baseline.write_text(json.dumps(record))
-    restored, errors = recover_delivery(tmp_path, task, None, gateway.settings, require_model_confirmation=True)
+    restored, errors = recover_delivery(tmp_path, task, None, gateway.settings)
     assert not restored and errors[0]["type"] == "stale_accepted"
 
 
@@ -260,47 +260,8 @@ def test_access_reference_can_be_a_cad_layout(tmp_path):
     assert ev["entity_handles"] == [frame.dxf.handle]
     assert snapshot.topology["relations"]["string_connections"][0]["connection_order"]["evidence_uids"] == [ev["uid"]]
     (tmp_path / "ref1.dxf").write_bytes(b"changed")
-    recovered, errors = recover_delivery(tmp_path, gw.task, None, gw.settings, require_model_confirmation=True)
+    recovered, errors = recover_delivery(tmp_path, gw.task, None, gw.settings)
     assert not recovered and errors
-
-
-def test_two_booklets_keep_separate_evidence_for_same_label(tmp_path):
-    from hashlib import sha256
-
-    import pi_script
-    from pv_agent.delivery import Review
-    from pv_topology.contracts.station_job import build_station_job
-    from pv_topology.workspace.store import bind_station
-    from test_station_merge import _StationReviewModel
-
-    docs, files, booklets = {}, {}, []
-    for name in ("east", "west"):
-        path = tmp_path / f"{name}.pdf"
-        wiring_pdf(path)
-        digest = sha256(path.read_bytes()).hexdigest()
-        doc = read_drawing(path, digest)
-        explain_access(doc)
-        docs[path.name] = doc
-        files[path.name] = dict(object_key=path.name, size=path.stat().st_size, sha256=digest,
-                                content_type="application/pdf")
-        booklets.append(dict(booklet_id=name, source=path.name, references=[]))
-    station = build_station_job("plant", "site", 2, booklets)
-    inputs = dict(files=files, station_job=station, project="site", expected=2, created_at="2026-01-01T00:00:00Z")
-    bind_station(tmp_path, "plant", inputs)
-
-    async def runtime(root, source, *args, **kwargs):
-        gw = await asyncio.to_thread(submit, root, root / source, docs[source])
-        return Review([], gw.delivery)
-
-    result = asyncio.run(pi_script.station(tmp_path, station, _settings(), 2, "plant", lambda *_: None,
-                                           booklet_runtime=runtime, model=_StationReviewModel(judgment="not_matched")))
-    assert not result.problems, result.problems
-    snapshot = read_bundle(result.delivery.bundle("plant", inputs))
-    strings = snapshot.topology["strings"]
-    assert len({s["uid"] for s in strings}) == len({s["code"] for s in strings}) == 2
-    assert len({s["original_code"] for s in strings}) == 1
-    assert len(snapshot.evidence["source_reviews"]) == len(result.delivery.archive) == 2
-    assert snapshot.report["status"] == "completed_with_unresolved"
 
 
 def test_cad_handle_must_identify_geometry_in_its_own_layout(tmp_path):

@@ -121,8 +121,7 @@ async def _conversation(process, sandbox: DrawingSandbox | Workspace | None, pro
                 evidence = reads[event["toolCallId"]]
             name = event["toolName"]
             report["tools"].append({"tool": name, "error": event["isError"], "image": image})
-            if audit and (not tools or name not in tools.tools
-                          or name in {"independent_review", "review_batches", "confirm_station_registration"}):
+            if audit and (not tools or name not in tools.tools or name == "independent_review"):
                 audit.record(role, name, error="PiToolError" if event["isError"] else None)
             if sandbox is None and tools and tools.complete:
                 report["conclusion"] = "confirmed"

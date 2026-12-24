@@ -1,6 +1,5 @@
 import json
 from copy import deepcopy
-from types import SimpleNamespace
 
 import pytest
 pytest.importorskip("pydantic_settings")
@@ -10,7 +9,6 @@ pymupdf = pytest.importorskip("pymupdf")
 
 from mcp.server.mcpserver.exceptions import ToolError
 
-from pv_agent.delivery import _check_corrections, inspect_delivery
 from pv_topology import tools
 from pv_topology.interfaces import mcp_server
 from pv_topology.topology import corrections
@@ -455,37 +453,6 @@ def test_invalid_route_statuses_and_shapes_are_rejected_atomically():
     assert manifest == before
 
 
-def test_delivery_route_checks_allow_inferred_and_reject_invalid_status():
-    def check(changes):
-        problems = []
-        _check_corrections(SimpleNamespace(changes=changes, ledger={}), {"issues": []}, problems)
-        return problems
-
-    ordered = {"type": "route", "region_id": "P1-R1", "route_id": "R1",
-               "ordered_module_ids": ["M1", "M2"], "basis": "Checked path"}
-    members = {"type": "route", "region_id": "P1-R1", "route_id": "R1",
-               "member_ids": ["M1", "M2"], "basis": "Checked membership"}
-    assert check([
-        ordered,
-        {**ordered, "status": "traced"},
-        {**ordered, "status": "inferred"},
-        members,
-        {**members, "status": "membership_only"},
-    ]) == []
-    for change in (
-        {**ordered, "status": "confirmed"},
-        {**ordered, "status": "guessed"},
-        {**members, "status": "inferred"},
-        {**members, "status": "traced"},
-        {**ordered, "member_ids": ["M1"]},
-        {**ordered, "ordered_module_ids": "M1"},
-        {"type": "route", "region_id": "P1-R1", "route_id": "R1", "basis": "No list"},
-    ):
-        problems = check([change])
-        assert [(item["type"], item["detail"]) for item in problems] == [
-            ("invalid_correction", "invalid route correction")]
-
-
 def _two_route_pdf(path):
     with pymupdf.open() as document:
         page = document.new_page(width=160, height=140)
@@ -615,149 +582,3 @@ def test_stale_route_correction_keeps_old_feedback_through_extract(tmp_path, mon
     stale = [item for item in store.read_artifact(task, "issues")["issues"]
              if item["type"] == "stale_correction"]
     assert {item["route_id"] for item in stale} == {"expired-route", route_id}
-
-
-def test_candidate_commit_and_delivery_reject_conflicting_move(tmp_path, monkeypatch):
-    store, _ = _workspace(tmp_path, monkeypatch)
-    task = tools.discover(store, "array.pdf")["task_id"]
-    _, meta = tools.view_unit(store, task, "P1")
-    tools.classify_units(store, task, {"P1": {"decision": "extract", "roles": ["wiring"],
-                                            "reason": "two visible string paths"}})
-    config = _two_route_config()
-    tools.extract(store, task, config)
-    manifest = store.read_artifact(task, "manifest")
-    valid = {**config, "corrections": _electrical(manifest, meta)}
-    assert tools.extract(store, task, valid)["status"] == "completed"
-    invalid, _ = _invalid_move(manifest, valid)
-
-    rejected_trial = tools.trial_regions(store, task, ["P1-R1"], invalid)["trial_id"]
-    with pytest.raises(ValueError, match="drawing_route_conflict"):
-        tools.merge_regions(store, task, {"P1-R1": rejected_trial}, invalid)
-
-    valid_trial = tools.trial_regions(store, task, ["P1-R1"], valid)["trial_id"]
-    candidate = tools.merge_regions(store, task, {"P1-R1": valid_trial}, valid)["candidate_id"]
-    tools.match_candidate(store, task, candidate)
-    tools.compile_candidate(store, task, candidate)
-    assert tools.validate_candidate(store, task, candidate)["status"] == "completed"
-    candidate_root = store.task_directory(task) / "candidates" / candidate
-    inputs = json.loads((candidate_root / "inputs.json").read_text(encoding="utf-8"))
-    inputs["config"]["corrections"] = invalid["corrections"]
-    (candidate_root / "inputs.json").write_text(json.dumps(inputs), encoding="utf-8")
-    before_result = store.read_artifact(task, "result")
-    with pytest.raises(ValueError, match="drawing_route_conflict"):
-        tools.commit_candidate(store, task, candidate)
-    assert store.read_artifact(task, "result") == before_result
-
-    saved = store.read_artifact(task, "corrections")
-    store.write_artifact(task, "corrections", {"corrections": [*saved["corrections"], *invalid["corrections"][-2:]]})
-    review = inspect_delivery(store, task, 2, "selected the completed station",
-                              {"tool": "extract", "model": "synthetic-test", "rules": 1})
-    assert review.delivery is None
-    assert any(item["type"] == "replay_error" and "drawing_route_conflict" in item["detail"]
-               for item in review.problems)
-
-
-def test_real_pdf_reorder_rejected_and_inferred_direction_kept(tmp_path, monkeypatch):
-    store, task, meta, config = _four_module_setup(tmp_path, monkeypatch)
-    manifest = store.read_artifact(task, "manifest")
-    route = manifest["routes"][0]
-    order = route["ordered_module_ids"]
-    assert len(order) == 4
-    assert manifest["source"]["coordinate_frame"] == "drawing_xy"
-    assert route["source_ref"]["coordinate_frame"] == "pdf_display_pt"
-    assert all(module["source_ref"]["coordinate_frame"] == "pdf_display_pt"
-               for module in manifest["inventory"]["modules"])
-
-    bad_order = [order[0], order[2], order[1], order[3]]
-    before = {role: store.read_artifact(task, role) for role in ("result", "topology", "corrections")}
-    bad_change = {"type": "route", "region_id": "P1-R1", "route_id": route["route_id"],
-                  "ordered_module_ids": bad_order, "basis": "table count suggests a reorder"}
-    with pytest.raises(ToolError, match="drawing_route_conflict") as caught:
-        mcp_server.extract(task, {"corrections": [bad_change]})
-    detail = json.loads(str(caught.value).split("drawing_route_conflict: ", 1)[1])
-    assert detail["source_ordered_module_ids"] == order
-    assert detail["submitted_ordered_module_ids"] == bad_order
-    assert detail["route_source_ref"]["coordinate_frame"] == "pdf_display_pt"
-    assert [ref["module_id"] for ref in detail["module_source_refs"]] == order
-    assert all(ref["coordinate_frame"] == "pdf_display_pt" and ref["bbox"]
-               for ref in detail["module_source_refs"])
-    assert {role: store.read_artifact(task, role) for role in before} == before
-
-    with pytest.raises(ToolError, match="status"):
-        mcp_server.extract(task, {"corrections": [
-            {**bad_change, "ordered_module_ids": order[::-1], "status": "confirmed"}]})
-    assert {role: store.read_artifact(task, role) for role in before} == before
-
-    route_change = {"type": "route", "region_id": "P1-R1", "route_id": route["route_id"],
-                    "ordered_module_ids": order[::-1], "status": "inferred",
-                    "basis": "Rechecked the two string ends on the original"}
-    valid = {**config, "corrections": [route_change, *_electrical(manifest, meta)]}
-    assert tools.extract(store, task, valid)["status"] == "completed"
-    string = store.read_artifact(task, "topology")["strings"][0]
-    assert (string["status"], string["ordered_module_ids"]) == ("inferred", order[::-1])
-    assert all(string["evidence_status"][field] == "inferred" for field in ("membership", "order", "edges"))
-    assert all(string["evidence_status"][field] == "confirmed"
-               for field in ("inverter_id", "mppt", "terminal"))
-    saved = store.read_artifact(task, "corrections")["corrections"]
-    assert next(item for item in saved if item["type"] == "route")["status"] == "inferred"
-
-    direction = {"type": "route", "region_id": "P1-R1", "route_id": route["route_id"],
-                 "ordered_module_ids": order, "direction_basis": "verified_polarity",
-                 "source_ref": meta["source_ref"],
-                 "basis": "Positive and negative blocks read on the original"}
-    assert tools.extract(store, task, {"corrections": [direction]})["status"] == "completed"
-    string = store.read_artifact(task, "topology")["strings"][0]
-    assert (string["status"], string["ordered_module_ids"]) == ("inferred", order)
-    assert "direction_basis" not in string and "direction_evidence" not in string
-    assert all(string["evidence_status"][field] == "inferred" for field in ("membership", "order", "edges"))
-
-    saved = store.read_artifact(task, "corrections")
-    store.write_artifact(task, "corrections", {
-        "corrections": [*saved["corrections"], {**bad_change, "status": "inferred"}]})
-    review = inspect_delivery(store, task, 1, "checked the final station", {"tool": "extract", "rules": 1})
-    assert review.delivery is None
-    assert any(item["type"] == "replay_error" and "drawing_route_conflict" in item.get("detail", "")
-               for item in review.problems)
-
-
-def test_real_pdf_candidate_commit_and_delivery_preserve_inferred_route(tmp_path, monkeypatch):
-    store, task, meta, config = _four_module_setup(tmp_path, monkeypatch)
-    manifest = store.read_artifact(task, "manifest")
-    route = manifest["routes"][0]
-    order = route["ordered_module_ids"]
-    route_change = {"type": "route", "region_id": "P1-R1", "route_id": route["route_id"],
-                    "ordered_module_ids": order[::-1], "status": "inferred",
-                    "basis": "Rechecked the original string path"}
-    electrical = _electrical(manifest, meta)
-    candidate_config = {**config, "corrections": [route_change, *electrical]}
-
-    bad_change = {"type": "route", "region_id": "P1-R1", "route_id": route["route_id"],
-                  "ordered_module_ids": [order[0], order[2], order[1], order[3]],
-                  "status": "inferred", "basis": "table count suggests a reorder"}
-    rejected_trial = tools.trial_regions(store, task, ["P1-R1"], {
-        **config, "corrections": [bad_change, *electrical]})["trial_id"]
-    with pytest.raises(ValueError, match="drawing_route_conflict"):
-        tools.merge_regions(store, task, {"P1-R1": rejected_trial}, {
-            **config, "corrections": [bad_change, *electrical]})
-
-    trial = tools.trial_regions(store, task, ["P1-R1"], candidate_config)["trial_id"]
-    candidate = tools.merge_regions(store, task, {"P1-R1": trial}, candidate_config)["candidate_id"]
-    tools.match_candidate(store, task, candidate)
-    tools.compile_candidate(store, task, candidate)
-    assert tools.validate_candidate(store, task, candidate)["status"] == "completed"
-    root = store.task_directory(task) / "candidates" / candidate
-    compiled = json.loads((root / "compiled.json").read_text(encoding="utf-8"))
-    compiled_string = compiled["strings"][0]
-    assert (compiled_string["status"], compiled_string["ordered_module_ids"]) == (
-        "inferred", order[::-1])
-    assert all(compiled_string["evidence_status"][field] == "inferred"
-               for field in ("membership", "order", "edges"))
-
-    assert tools.commit_candidate(store, task, candidate)["status"] == "completed"
-    string = store.read_artifact(task, "topology")["strings"][0]
-    assert (string["status"], string["ordered_module_ids"]) == ("inferred", order[::-1])
-    assert all(string["evidence_status"][field] == "inferred" for field in ("membership", "order", "edges"))
-    review = inspect_delivery(store, task, 1, "committed the validated inferred path",
-                              {"tool": "commit_candidate", "rules": 1})
-    assert review.problems == []
-    assert review.delivery is not None and review.delivery.status == "completed"

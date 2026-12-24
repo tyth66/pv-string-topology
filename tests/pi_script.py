@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, patch
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from pv_agent import pi_runtime, runtime, station_runtime
+from pv_agent import pi_runtime, runtime
 from pv_agent.model_errors import classify_model_error
 
 
@@ -99,8 +99,3 @@ async def booklet(*args, model, **kwargs):
             patch.object(pi_runtime, "_run_pi", script(model)):
         return await runtime.run_station_agent(*args, **kwargs)
 
-
-async def station(*args, model, **kwargs):
-    with patch.object(pi_runtime, "pi_executable", return_value="pi"), \
-            patch.object(pi_runtime, "_run_pi", script(model)):
-        return await station_runtime.run_booklet_pipeline(*args, **kwargs)

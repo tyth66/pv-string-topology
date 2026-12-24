@@ -16,6 +16,27 @@ from test_drawing_facts import explain_access, read_drawing
 from test_minimal_pipeline import wiring_pdf
 
 
+def _prepare_pdf(root, fixture=wiring_pdf):
+    from pv_topology import tools
+
+    fixture(root / "array.pdf")
+    store = tools.TaskStore(root)
+    task = tools.discover(store, "array.pdf")["task_id"]
+    return store, task
+
+
+def _independent_observation(store, task, unit_id, source_ref, count, basis, review_session="test-review"):
+    from pv_agent import coverage
+
+    coverage.record_reviewer_views(store, task, [{
+        "role": "reviewer", "unit_id": unit_id, "source_ref": source_ref,
+        "full": True, "overlay": False, "review_session": review_session,
+    }])
+    return coverage.record_independent_observation(
+        store, task, unit_ids=[unit_id], count=count, basis=basis, review_session=review_session
+    )
+
+
 @pytest.fixture
 def source(tmp_path):
     path = tmp_path / "drawing.pdf"
@@ -94,8 +115,6 @@ def test_pi_only_accepts_independent_count_from_trusted_ledger(tmp_path):
     pytest.importorskip("opensandbox")
     from pv_agent.pi_booklet import BookletTools
     from pv_topology import tools
-    from test_agent_delivery import _independent_observation, _prepare_pdf
-
     store, task = _prepare_pdf(tmp_path)
     path = tmp_path / "array.pdf"
     context = DrawingInventory.from_bytes(path.read_bytes())
@@ -174,7 +193,6 @@ def test_unrelated_reviewer_page_cannot_justify_a_changed_count(tmp_path):
     pytest.importorskip("pydantic_settings")
     from pv_agent.coverage import fact_count_evidence, record_count
     from pv_topology import tools
-    from test_agent_delivery import _independent_observation, _prepare_pdf
     from test_minimal_pipeline import two_page_pdf
 
     store, task = _prepare_pdf(tmp_path, two_page_pdf)

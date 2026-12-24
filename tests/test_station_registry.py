@@ -20,7 +20,42 @@ from pv_topology.contracts.integrity import validate_references
 from pv_topology.contracts.station_merge import _namespace_snapshot
 from pv_topology.contracts.snapshot import StationSnapshot
 
-from test_station_merge import _snapshot
+
+def _snapshot(name: str) -> StationSnapshot:
+    frame = {
+        "uid": f"frame-{name}", "type": "pdf_display", "unit": "pt", "origin": [0, 0],
+        "x_direction": "right", "y_direction": "down", "bounds": [0, 0, 10, 10],
+        "rotation_deg": 0, "registration_status": "independent",
+    }
+    source = {
+        "uid": f"source-{name}", "role": "main", "filename": f"{name}.pdf",
+        "sha256": "a" * 64, "size_bytes": 1, "media_type": "application/pdf",
+    }
+    unit = {
+        "uid": f"unit-{name}", "source_uid": source["uid"], "kind": "pdf_page", "page": 1,
+        "layout": None, "frame_uid": frame["uid"], "decision": "extract", "duplicate_of": None,
+        "reason": "test",
+    }
+    evidence = {
+        "uid": f"ev-{name}", "unit_uid": unit["uid"], "coordinate_frame_uid": frame["uid"],
+        "bbox": [0, 0, 10, 10], "description": "test",
+    }
+    topology = {
+        "station": {"uid": f"station-{name}", "code": None, "name": name, "evidence_uids": []},
+        "coordinate_frames": [frame], "coordinate_transforms": [], "modules": [], "strings": [],
+        "relations": {"series": [], "string_connections": [], "terminal_mppts": [], "mppt_inverters": []},
+        "inverters": [], "mppts": [], "terminals": [],
+    }
+    report = {
+        "status": "completed",
+        "summary": {"module_count": 0, "assigned_module_count": 0, "string_count": 0, "series_edge_count": 0},
+        "claims": [], "counts": {}, "unresolved_count": 0,
+        "coverage": {"total_units": 1, "classified_units": 1, "extracted_units": 1,
+                     "reference_units": 0, "ignored_units": 0},
+        "validation": {"coverage_complete": True, "replay_consistent": True, "revisions_resolved": True},
+    }
+    return StationSnapshot(topology, {"sources": [source], "units": [unit], "evidence": [evidence]},
+                           {"issues": []}, report)
 
 
 def _snapshot_with_entities(name: str, *, string_code: str = "S01"):

@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 from pv_topology.contracts.boundary import DELIVERY_BOUNDARY_ERRORS, boundary_adapter
-from pv_topology.contracts.confirmations import RelationField
-from pv_topology.contracts.evidence import EvidenceClass, ResolutionStatus
-
 import asyncio
 from collections.abc import Mapping
 from contextlib import nullcontext
@@ -17,18 +14,17 @@ from typing import Any
 from langchain_core.tools import StructuredTool
 from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
-from pydantic import BaseModel, ConfigDict, Field, StrictInt
+from pydantic import BaseModel, ConfigDict, Field
 from pv_topology import tools
 from pv_topology.contracts.drawing import uid as drawing_unit_uid
 from pv_topology.tools.candidate_versions import freeze_candidate_selection
 
-from . import confirmations, delivery as delivery_module
+from . import delivery as delivery_module
 from .budget import TaskBudget, TaskBudgetExceeded
-from .booklet_review import BookletReview
 from .delivery import DeliveryReceipt, Review
 from .gateway import Gateway, WRITE_TOOLS, client_for
 from .model_errors import PiModelError
-from .pi_review import ReviewTools, read_blocks, review_originals
+from .pi_review import ReviewTools, review_originals
 from .review_json import parse_review
 from .settings import AgentSettings
 
@@ -57,28 +53,6 @@ REVIEWER_PROMPT = """你是独立复核子智能体。只根据本册原图和�
 
 class _StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
-
-
-class RequestDeliveryInput(_StrictModel):
-    decision: str = Field(min_length=1, description="选择当前工作版本并申请确定性交付校验的理由")
-
-
-class ConfirmationDecisionInput(_StrictModel):
-    target_object: str = Field(min_length=1, description="被确认的拓扑对象或关系")
-    value: str | StrictInt | list[str] | None = Field(default=None, description="设备 UID、接入序号、组件 UID 列表或未决 null")
-    source_refs: list[dict[str, Any]] = Field(default_factory=list, min_length=1, description="本项实际引用的批次原图视图")
-    field: RelationField
-    status: ResolutionStatus
-    evidence_class: EvidenceClass
-    reason: str = Field(min_length=1, description="基于原图观察的简短原因")
-
-
-class ConfirmBookletInput(_StrictModel):
-    unit_ids: list[str] = Field(min_length=1, description="本批次明确确认的整册单元范围")
-    region_ids: list[str] = Field(default_factory=list, description="本批次涉及的区域范围，可为空")
-    source_refs: list[dict[str, Any]] = Field(min_length=1, description="已查看的非叠加原图 source_ref")
-    observation: str = Field(min_length=1, description="本批次原图观察摘要")
-    decisions: list[ConfirmationDecisionInput] = Field(min_length=1, description="逐对象逐字段确认判断")
 
 
 class IndependentReviewInput(_StrictModel):
@@ -126,7 +100,7 @@ class AgentAudit:
         }
         agent_tools = [event for event in events if event["role"] != "runtime"]
         automatic_tools = [event for event in events if event["role"] == "runtime"
-                           and (event["tool"] in WRITE_TOOLS or event["tool"] == "request_delivery")]
+                           and event["tool"] in WRITE_TOOLS]
         views = [event for event in events if event["tool"] in {"view_unit", "review_evidence"}
                  and isinstance(event.get("args"), dict)]
         view_events = [event for event in views if event["role"] != "runtime"]
@@ -261,27 +235,6 @@ def load_skill_files(
     return files, warnings
 
 
-_REVISION_ACCEPTANCE_WRITES = frozenset({
-    "extract",
-    "commit_candidate",
-    "select_candidate",
-    "confirm_booklet",
-})
-
-
-def _action_unit_ids(args: Any) -> set[str]:
-    if not isinstance(args, Mapping):
-        return set()
-    values: list[Any] = []
-    for key in ("unit_id", "unit_ids"):
-        value = args.get(key)
-        if isinstance(value, str):
-            values.append(value)
-        elif isinstance(value, list):
-            values.extend(value)
-    return {value for value in values if isinstance(value, str) and value}
-
-
 def _revision_workspace_unit_mapping(
     finding: Mapping[str, Any], workspace_units: set[str]
 ) -> tuple[set[str], list[str]]:
@@ -305,114 +258,6 @@ def _revision_workspace_unit_mapping(
         else:
             unmapped.append(evidence_uid)
     return mapped, unmapped
-
-
-def _revision_difference_reviewed(
-    root: Path,
-    finding: Mapping[str, Any],
-    workspace_units: set[str],
-) -> bool:
-    targets, unmapped = _revision_workspace_unit_mapping(finding, workspace_units)
-    if not targets or unmapped:
-        return False
-    path = Path(root) / "actions.jsonl"
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return False
-    events: list[dict[str, Any]] = []
-    for line in lines:
-        if not line.strip():
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            return False
-        if not isinstance(event, dict):
-            return False
-        if event.get("tool") == "run_start":
-            events.clear()
-        events.append(event)
-    viewed = False
-    for event in events:
-        if event.get("role") == "runtime" or event.get("error"):
-            continue
-        tool = event.get("tool")
-        args = event.get("args")
-        if (
-            tool == "view_unit"
-            and not (isinstance(args, Mapping) and args.get("overlay") is True)
-            and _action_unit_ids(args) & targets
-        ):
-            viewed = True
-            continue
-        if viewed and tool in _REVISION_ACCEPTANCE_WRITES:
-            return True
-    return False
-
-
-def _request_delivery_tool(
-    gateway: Gateway, *, revision_finding: Mapping[str, Any] | None = None,
-    batch_review: BookletReview | None = None,
-) -> StructuredTool:
-    async def request_delivery(decision: str):
-        if revision_finding is not None and not _revision_difference_reviewed(
-            gateway.root, revision_finding, gateway.units
-        ):
-            return json.dumps({
-                "count": 1,
-                "problems": [{
-                    "type": "revision_review_required",
-                    "detail": (
-                        "修订任务必须先查看修订线索指向的原图单元，并重新提取或确认差异后才能申请交付。"
-                    ),
-                }],
-            }, ensure_ascii=False)
-        result = await batch_review.finish_pending() if batch_review is not None else None
-        if result is None:
-            result = await gateway.request_delivery(decision)
-        if any(isinstance(item, dict) and item.get("invalidations") for item in result.get("problems", [])):
-            return await gateway.reanalysis_reply(result, gateway.units)
-        return json.dumps(result, ensure_ascii=False)
-
-    return StructuredTool.from_function(
-        coroutine=request_delivery,
-        name="request_delivery",
-        description=(
-            "选定当前工作版本并申请服务端确定性交付校验。传入 decision 说明选择理由。"
-            "若返回 problems，按问题位置调查或修正后再次调用；只有 accepted 才表示版本已通过校验。"
-        ),
-        args_schema=RequestDeliveryInput,
-    )
-
-
-def _confirm_booklet_tool(gateway: Gateway) -> StructuredTool:
-    async def confirm_booklet(
-        unit_ids: list[str],
-        region_ids: list[str],
-        source_refs: list[dict[str, Any]],
-        observation: str,
-        decisions: list[ConfirmationDecisionInput],
-    ):
-        result = await gateway.confirm_booklet(
-            unit_ids=unit_ids,
-            region_ids=region_ids,
-            source_refs=source_refs,
-            observation=observation,
-            decisions=[item.model_dump(mode="json", exclude_unset=True) for item in decisions],
-        )
-        return json.dumps(result, ensure_ascii=False)
-
-    return StructuredTool.from_function(
-        coroutine=confirm_booklet,
-        name="confirm_booklet",
-        description=(
-            "记录模型对明确单元范围的原图确认。存在 connection_order 时也必须确认其值。每个 unit_id 必须出现在 source_refs 中，"
-            "source_refs 必须来自已查看的非叠加原图。每个 decision 必须区分直接证据、推断和未决关系。"
-            "判断与当前拓扑的已解析或未决状态冲突时，先复查原图并修订提取结果或判断。"
-        ),
-        args_schema=ConfirmBookletInput,
-    )
 
 
 def _validated_unit_scope(
@@ -452,7 +297,7 @@ def _booklet_instructions(gateway):
 
 def _booklet_tools(gateway, budget, audit):
     settings = gateway.settings
-    available = [_confirm_booklet_tool(gateway), _independent_review_tool(gateway, settings, budget, audit)]
+    available = [_independent_review_tool(gateway, settings, budget, audit)]
 
     async def run_engine():
         await gateway.prepare_engine(measure=True)
@@ -468,32 +313,6 @@ def _booklet_tools(gateway, budget, audit):
         coroutine=run_engine, name="run_engine",
         description="按需运行图纸分类和提取，生成可复核的工作稿，返回待查范围和试算结果。",
     ))
-    batches = None
-    if settings.revision_finding is None and gateway.expected is None:
-        async def read(blocks):
-            return await read_blocks(settings, blocks, role="booklet-reviewer", audit=audit)
-
-        batches = BookletReview(gateway, read, budget)
-
-        async def review_batches():
-            if not gateway.receipt.is_file():
-                raise ValueError("Select a working station before reviewing batches")
-            if confirmations.record_path(gateway.store, gateway.task).is_file():
-                await batches.resume()
-            else:
-                reverse = gateway.store.read_artifact(gateway.task, "result")["reverse_check"]
-                await batches.review(reverse_complete=(
-                    reverse["membership_supported"] == reverse["label_bindings_supported"] == reverse["strings"]
-                ))
-            return json.dumps({"accepted": gateway.delivery.version if gateway.delivery else None,
-                               "problems": gateway.gaps}, ensure_ascii=False)
-
-        available.append(StructuredTool.from_function(
-            coroutine=review_batches, name="review_batches",
-            description="委派 Pi 按原图分批复核已提取的关系，续查未确认项。完整复核通过时申请交付。",
-        ))
-    available.append(_request_delivery_tool(gateway, revision_finding=settings.revision_finding,
-                                             batch_review=batches))
     return available
 
 
@@ -686,7 +505,6 @@ async def run_station_agent(
 
     audit = AgentAudit(root)
     started = monotonic()
-    revision_gate = settings.revision_finding is not None
     audit.record(
         "runtime",
         "run_start",
@@ -727,7 +545,6 @@ async def run_station_agent(
                     progress("running", {"phase": "bind", "model": settings.vlm_model})
                     async with client_for(root) as client:
                         gateway = Gateway(root, client, settings, expected, progress)
-                        gateway.enable_model_confirmation()
                         await gateway.bind(source, references, inventory_only=True)
                         bound_task = gateway.task
                         bound_booklet = gateway.booklet
@@ -754,24 +571,7 @@ async def run_station_agent(
                             bound_task,
                             expected,
                             settings,
-                            require_model_confirmation=True,
                         )
-                        if revision_gate and accepted is not None and not getattr(accepted, "facts_delivery", False):
-                            audit.record(
-                                "runtime",
-                                "revision_accepted_rejected",
-                                version=accepted.version,
-                            )
-                            accepted = None
-                            accepted_issues = [
-                                *accepted_issues,
-                                {
-                                    "type": "revision_review_required",
-                                    "detail": (
-                                        "修订任务不能沿用既有验收；请先对照当前原图定位差异并重新验收。"
-                                    ),
-                                },
-                            ]
                         budget.ensure_open()
 
                         if accepted is not None:
@@ -828,7 +628,4 @@ async def run_station_agent(
         try:
             clear_source_caches()
         finally:
-            try:
-                delivery_module.clear_verified_regions()
-            finally:
-                clear_render_cache()
+            clear_render_cache()

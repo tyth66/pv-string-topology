@@ -121,7 +121,7 @@ def _copy_task_inputs(store, task_id: str, target: Path):
         if isinstance(task.get(field), str):
             task[field] = local(task[field])
     temp_store.write_artifact(task_id, "task", task)
-    for name in ("units.json", "settings.json", "corrections.json", "discovery.json"):
+    for name in ("units.json", "settings.json", "discovery.json"):
         path = source / name
         if path.is_file():
             (directory / name).write_bytes(path.read_bytes())
@@ -145,7 +145,14 @@ def _independent_engine_facts(store, task_id: str, candidate_id, inventory, snap
         temp_store, task = _copy_task_inputs(store, task_id, work)
         directory = temp_store.task_directory(task_id)
         if candidate_id is None:
+            temp_store.write_artifact(task_id, "corrections", {"corrections": []})
             extract(temp_store, task_id, use_cache=False)
+            corrections_path = store.task_directory(task_id) / "corrections.json"
+            original = read_json(corrections_path).get("corrections") if corrections_path.is_file() else []
+            manual = [item for item in (original or []) if not (
+                isinstance(item, dict) and isinstance(item.get("auto_repair"), dict))]
+            if manual:
+                extract(temp_store, task_id, {"corrections": deepcopy(manual)}, use_cache=False)
             artifacts = {role: temp_store.read_artifact(task_id, role)
                          for role in ("topology", "manifest", "issues", "result")}
             decisions = dict(temp_store.read_artifact(task_id, "units").get("decisions") or {})

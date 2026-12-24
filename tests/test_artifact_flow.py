@@ -7,9 +7,7 @@ import pytest
 pytest.importorskip("pydantic_settings")
 
 from pv_topology import tools
-from pv_topology.tools import candidate_versions as versions
 from pv_topology.workspace.artifacts import ArtifactCache
-from pv_topology.workspace.io import read_json
 import pv_topology.tools.station as station
 from test_minimal_pipeline import wiring_config, wiring_pdf
 
@@ -174,35 +172,6 @@ def test_candidate_build_reuses_task_nodes_and_preserves_snapshots(tmp_path):
     assert result["topology_summary"]["string_count"] == 0
 
 
-def test_commit_candidate_and_delivery_bypass_corrupt_artifact_cache(tmp_path):
-    pytest.importorskip("pydantic")
-    from pv_agent.delivery import inspect_delivery
-
-    store, task, reference = _booklet(tmp_path)
-    config = wiring_config()
-    tools.extract(store, task, config)
-    route_id = tools.read_artifact(store, task, "topology")["strings"][0]["route_id"]
-    candidate_config = {**config, "corrections": [_electrical_correction(route_id, reference)]}
-    trial = tools.trial_regions(store, task, ["P1-R1"], candidate_config)["trial_id"]
-    candidate = tools.merge_regions(
-        store, task, {"P1-R1": trial}, candidate_config)["candidate_id"]
-    tools.match_candidate(store, task, candidate)
-    tools.compile_candidate(store, task, candidate)
-    assert tools.validate_candidate(store, task, candidate)["status"] == "completed"
-
-    directory = store.task_directory(task)
-    corrupt = _corrupt_artifact_nodes(directory)
-    committed = tools.commit_candidate(store, task, candidate)
-    assert committed["status"] == "completed"
-    assert _artifact_node_snapshot(directory) == corrupt
-
-    review = inspect_delivery(store, task, 1, "reviewed synthetic station", PROVENANCE)
-    assert review.problems == []
-    assert review.delivery is not None
-    assert review.delivery.status == "completed"
-    assert _artifact_node_snapshot(directory) == corrupt
-
-
 def test_extract_with_cache_disabled_ignores_and_preserves_artifact_nodes(tmp_path):
     store, task, _ = _booklet(tmp_path)
     config = wiring_config()
@@ -218,72 +187,3 @@ def test_extract_with_cache_disabled_ignores_and_preserves_artifact_nodes(tmp_pa
     assert result["topology_summary"] == initial["topology_summary"]
     assert result["region_results"]["P1-R1"]["reused"] is False
     assert _artifact_node_snapshot(directory) == corrupt
-
-
-def test_candidate_selection_matches_publication_and_rolls_back_on_publish_error(tmp_path, monkeypatch):
-    pytest.importorskip("pydantic")
-    from pv_agent.delivery import inspect_delivery
-
-    store, task, reference = _booklet(tmp_path)
-    config = wiring_config()
-    tools.extract(store, task, config)
-    route_id = tools.read_artifact(store, task, "topology")["strings"][0]["route_id"]
-    trial = tools.trial_regions(store, task, ["P1-R1"], config)["trial_id"]
-
-    def build(mppt, terminal):
-        candidate_config = {
-            **config,
-            "corrections": [_electrical_correction(route_id, reference, mppt, terminal)],
-        }
-        candidate_id = tools.merge_regions(
-            store, task, {"P1-R1": trial}, candidate_config)["candidate_id"]
-        tools.match_candidate(store, task, candidate_id)
-        tools.compile_candidate(store, task, candidate_id)
-        assert tools.validate_candidate(store, task, candidate_id)["status"] == "completed"
-        return candidate_id
-
-    a, b = build("MPPT1", "PV1"), build("MPPT2", "PV2")
-    directory = store.task_directory(task)
-
-    versions.select_candidate(store, task, b, rationale="B matches the original labels",
-                              evidence_refs=[reference])
-    assert tools.commit_candidate(store, task, a)["status"] == "completed"
-    with pytest.raises(ValueError, match="Multiple valid candidates"):
-        versions.require_candidate_selection(store, task, b)
-    review = inspect_delivery(store, task, 1, "claim B after committing A",
-                              {"tool": "commit_candidate", "candidate": b})
-    assert review.delivery is None
-    assert any(item["type"] == "candidate_selection" for item in review.problems)
-
-    versions.select_candidate(store, task, b, rationale="B matches the original labels",
-                              evidence_refs=[reference])
-    assert versions.require_candidate_selection(store, task, b)["candidate_id"] == b
-    with pytest.raises(ValueError, match="Published artifacts do not match"):
-        versions.require_candidate_selection(store, task, b, require_published=True)
-    review = inspect_delivery(store, task, 1, "claim B while A is published",
-                              {"tool": "commit_candidate", "candidate": b})
-    assert review.delivery is None
-    assert any("Published artifacts do not match" in item.get("detail", "")
-               for item in review.problems)
-
-    selection_a = versions.select_candidate(
-        store, task, a, rationale="A matches the original labels", evidence_refs=[reference])
-    formal_before = {role: store.read_artifact(task, role) for role in FORMAL_ROLES}
-    replace = Path.replace
-
-    def interrupt(path, target):
-        if target == directory / "result/result.json" and "previous" not in path.parts:
-            raise OSError("interrupted candidate publication")
-        return replace(path, target)
-
-    with monkeypatch.context() as context:
-        context.setattr(Path, "replace", interrupt)
-        with pytest.raises(OSError, match="interrupted candidate publication"):
-            tools.commit_candidate(store, task, b, rationale="B should win", evidence_refs=[reference])
-
-    selection = read_json(directory / "candidates" / "selection.json")
-    assert selection["candidate_id"] == a
-    assert selection["selection_digest"] == selection_a["selection_digest"]
-    assert {role: store.read_artifact(task, role) for role in FORMAL_ROLES} == formal_before
-    assert versions.require_candidate_selection(
-        store, task, a, require_published=True)["selection_digest"] == selection_a["selection_digest"]

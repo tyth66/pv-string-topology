@@ -13,7 +13,6 @@ from pv_topology.contracts.issues import (
 from pv_topology.contracts.units import UNIT_DECISIONS, UNIT_ROLES
 from pv_topology.contracts.evidence import EVIDENCE_CLASSES, EVIDENCE_FOR_STATUS, RESOLUTION_STATUSES
 from pv_topology.contracts import entity_candidates, registration
-from pv_agent import station_confirmations
 
 
 class IssueCorrectionContractTests(unittest.TestCase):
@@ -28,8 +27,6 @@ class IssueCorrectionContractTests(unittest.TestCase):
         self.assertIs(registration.REGISTRATION_STATUSES, RESOLUTION_STATUSES)
         self.assertIs(registration.EVIDENCE_CLASSES, EVIDENCE_CLASSES)
         self.assertIs(entity_candidates.EVIDENCE_CLASSES, EVIDENCE_CLASSES)
-        self.assertIs(station_confirmations.STATUSES, RESOLUTION_STATUSES)
-        self.assertIs(station_confirmations.EVIDENCE_CLASSES, EVIDENCE_CLASSES)
         self.assertEqual(EVIDENCE_FOR_STATUS, {
             "confirmed": "direct",
             "inferred": "inferred",

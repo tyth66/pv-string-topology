@@ -14,13 +14,13 @@ CLI 诊断单份 PDF。Pi 支持主图与参考图组合、PDF 页面、DXF 布�
 
 **电站工作区。** 单册和多册共用一个 [Pi 主 Agent](pv_agent/runtime.py)。它可以直接读原图、编程、委派子任务或调用现有引擎。唯一必须对齐的数据是提交时的整站图纸事实。服务端依据原图和可信记录验算，决定是否冻结、是否开放设备、哪些关系能发布。启动时只登记原件、转换 DWG 并列出文件、页和布局。Pi 可直接用 `drawing_facts` 全程调查，也可用 `run_engine` 生成工作稿。
 
-**设备差异修订。** 关联任务冻结设备快照，独立回查原图并定位单条组串的差异。修订任务只读挂载同站已发布的 `/inputs/parent.json`，由 Pi 在新工作区核验原图、复跑采纳的计算并提交完整事实。`parent` 填父版本，`review` 的 `difference_basis` 说明改判依据。[修订校验](pv_topology/contracts/fact_revision.py)核对原串身份、组件成员、目标字段和原图证据。公开包的 `evidence.source_reviews[].revision` 记录父版本与本次差异，旧包保留。新任务统一由事实基线产生修订；父版中的引擎证明绑定原任务，修订稿须移除旧 `computations` 或由当前任务重新导出。旧引擎验收仅保留历史任务兼容。
+**设备差异修订。** 关联任务冻结设备快照，独立回查原图并定位单条组串的差异。修订任务只读挂载同站已发布的 `/inputs/parent.json`，由 Pi 在新工作区核验原图、复跑采纳的计算并提交完整事实。`parent` 填父版本，`review` 的 `difference_basis` 说明改判依据。[修订校验](pv_topology/contracts/fact_revision.py)核对原串身份、组件成员、目标字段和原图证据。公开包的 `evidence.source_reviews[].revision` 记录父版本与本次差异，旧包保留。修订统一由事实基线产生；父版中的引擎证明绑定原任务，修订稿须移除旧 `computations` 或由当前任务重新导出。
 
 清单中的 `main` 和 `ref1` 等别名按上传清单分配，保留各册 `booklet_id` 与文件在册内的 `source_role`。接线图可以在任意册。使用 `station.inventory.files` 查沙箱路径，使用 `station.units` 查原图编号 `unit_id` 和引擎编号 `engine_unit_id`。例如第二份 PDF 的第一页分别为 `ref1-U1` 和 `ref1-P1`。
 
 ## 1. 输入和交付分开
 
-模型工具面不再暴露 `request_delivery`、`confirm_booklet`、`confirm_from_file`、`confirmation_requirements`、`review_batches` 等旧交付工具；引擎工作稿通过 `drawing_facts` 的 `from_engine` 导出为事实草稿，和自主调查一样经 `validate / view / review / submit` 交付，正式快照统一由 [fact_snapshot.compile_facts](pv_topology/contracts/fact_snapshot.py) 编译。原引擎的 [Pi 候选入口](pv_agent/pi_booklet.py#L57) 仍生成可导出的工作稿；模型工具面不再暴露 [旧单册验收](pv_agent/delivery.py#L1048) 的确认与交付状态机，仅在历史任务读取与清理阶段兼容保留。
+旧确认与交付工具已从运行时和模型工具面删除。引擎工作稿通过 `drawing_facts` 的 `from_engine` 导出为事实草稿，和自主调查一样经 `validate / view / review / submit` 交付，正式快照统一由 [fact_snapshot.compile_facts](pv_topology/contracts/fact_snapshot.py) 编译。原引擎的 [Pi 候选入口](pv_agent/pi_booklet.py#L57) 仍生成可导出的工作稿，模型只能通过统一事实路径申请交付。
 
 | 备选边界 | 收益 | 代价与决定 |
 | --- | --- | --- |
@@ -121,7 +121,7 @@ flowchart LR
 ```python
 def validate(facts, *, context, scope=None) -> ValidationReport: ...
 def freeze_baseline(candidate_id, *, expected_parent=None) -> BaselineReceipt: ...
-def deliver(candidate_id, *, expected_parent) -> AcceptedStation: ...
+def deliver(candidate_id, *, expected_parent) -> AcceptedFacts: ...
 ```
 
 `context` 由服务端按任务绑定，包含输入清单、原图只读访问、证据与复跑记录、规则版本和当前权限阶段。独立阶段的预期数量和诊断信息也只能来自图纸侧，不能通过报错泄露设备统计。验证过程不调用模型，不执行 Agent 代码，不写入正式状态。需要模型判断或复跑时返回缺失项，外层收集证据后再验。开放设备、冻结、发布分别由服务层执行。
@@ -243,7 +243,7 @@ Pi 可用 `{"action":"validate","previous":"old.json"}` 重新验算工作区旧
 | 判断与缺口 | 按真实的原图复核生成确认记录，未决绑定到具体对象、字段和证据。服务端重算数量、覆盖、反查、质量与版本。若投影会掩盖影响电气判断的差异，返回 `PROJECTION_LOSS`，不静默丢弃 |
 | 设备差异 | 快照中保留图纸观察。设备优先级、有效排名、空闲排除、等价组和数量差异交给[关联契约](pv_topology/contracts/association.py)校验。只有原图重新调查能改变图纸值 |
 
-发布前重新读取生成的包，核对来源、关系、统计、未决和关联输入。恢复时从冻结事实及可信记录重建并核对版本。已有收据继续沿用原来的恢复方式。新路径不伪造旧 `selection.json`、区域试算或模型确认批次。
+发布前重新读取生成的包，核对来源、关系、统计、未决和关联输入。恢复时只从冻结事实及可信记录重建并核对版本；旧模型确认批次与旧引擎验收状态机不再参与交付。
 
 ## 5. 实现边界和第一批验收
 
@@ -266,7 +266,7 @@ Pi 可用 `{"action":"validate","previous":"old.json"}` 重新验算工作区旧
 - [交付回归](tests/test_fact_delivery.py)覆盖双页接入表、PDF 和 DXF 联查、跨册同号、证据篡改与空闲端口排除。接入次序必须引用接入图。CAD 实体定位用 `entity_handles`，逐个核对布局和包围框。
 - [Pi HTTP 回归](tests/test_pi_http.py)使用模拟模型与设备响应。单册和跨册样例禁用候选检测和后台试算。[反向排列回归](tests/test_station_agent.py)将接入表放在第一册，漏看第二册时不能取得复核凭据。丢弃内存结果后检查收据恢复、五件包下载、设备关联和组件反查。删除测试基线后再次读取快照必须失败。
 
-**尚未覆盖。** 显式调用[分册合并工具](pv_agent/station_runtime.py)时，跨册混用自主事实与含旧引擎反查的交付会返回 `PROJECTION_LOSS`，避免将部分反查当作全站反查。独立事实记录成员和相邻边证据，不签发旧引擎反查结论。设备组件数量冲突仍须保留。
+**多册边界。** 所有图册通过同一个事实草稿和整站验收路径交付。独立事实记录成员和相邻边证据，不签发旧引擎反查结论；设备组件数量冲突仍须保留。
 
 ### 建设与验收顺序
 

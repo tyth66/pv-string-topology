@@ -20,8 +20,6 @@ from pv_topology.workspace.fact_sources import observe_drawing, review_sources, 
 from pv_topology.workspace.io import write_json_atomic
 from pv_topology.workflow.evidence import _nonoverlay_view_matches, _validate_evidence
 
-from .acceptance import booklet_acceptance
-from .confirmations import review_requirements
 from .coverage import fact_count_evidence
 from .fact_replay import replay_facts
 from .gateway import Gateway
@@ -35,13 +33,6 @@ CORE_LEAD_TOOLS = frozenset({
     "view_unit", "query_primitives", "calibrate_region",
     "drawing_facts", "run_engine", "independent_review", "delegate_investigation",
 })
-
-# The legacy engine delivery state machine stays callable for historical tasks in this
-# transition, but new model sessions can only submit engineering facts.
-LEGACY_DELIVERY_TOOLS = frozenset({
-    "request_delivery", "confirm_booklet", "confirm_from_file", "confirmation_requirements", "review_batches",
-})
-
 
 def _wiring_config(proposal):
     """Split electrical claims from geometry until the trial assigns route IDs."""
@@ -191,14 +182,6 @@ class BookletTools:
                 }, "required": ["action"], "additionalProperties": False},
             })
         self.schemas.extend([
-            {"name": "confirmation_requirements",
-             "description": "查阅工作稿关系和原图位置。summary 和 unconfirmed_units 始终覆盖整册。pending_only=true 仅列未确认或改稿后失效的关系。missing_views 可直接传给 view_unit 补看原图，仍需另行确认。",
-             "parameters": {"type": "object", "properties": {"unit_id": {"type": "string"},
-                                                           "pending_only": {"type": "boolean"}},
-                            "additionalProperties": False}},
-            {"name": "confirm_from_file",
-             "description": "提交 /workspace/confirmation.json，格式与 confirm_booklet 参数完全一致。可用 Python 分批生成。仍需逐项检查原图和关系。",
-             "parameters": {"type": "object", "properties": {}, "additionalProperties": False}},
             {"name": "propose_candidate",
              "description": "复跑工作区 analysis.py 生成 candidate.json。可提交 corrections 数组，或按区提交 wiring_observations 对象，"
                             "修订已验证的候选时提交 {base_candidate_id,corrections}，复用原试算，生成新候选。"
@@ -227,7 +210,6 @@ class BookletTools:
             for schema in self.schemas:
                 if schema["name"] not in CORE_LEAD_TOOLS:
                     schema["defaultActive"] = False
-        self.schemas = [schema for schema in self.schemas if schema["name"] not in LEGACY_DELIVERY_TOOLS]
         self.default_active_tools = tuple(
             schema["name"] for schema in self.schemas if schema.get("defaultActive", True)
         )
@@ -358,22 +340,9 @@ class BookletTools:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def acceptance(self):
-        report = await asyncio.to_thread(
-            booklet_acceptance, self.gateway.store, self.gateway._bound_task(), max_groups=1)
-        if report["missing_fields"]:
-            report["next_query"] = {"confirmation_requirements": {"pending_only": True}}
-        return report
-
     async def invoke(self, name, args, sandbox):
         try:
-            if name == "confirmation_requirements":
-                task = self.gateway._bound_task()
-                store = self.gateway.store
-                if not self.gateway.receipt.exists():
-                    return {"error": "Select a working station first"}
-                result = await asyncio.to_thread(review_requirements, store, task, **args)
-            elif name == "drawing_facts" and args["action"] in ("view", "coverage", "review"):
+            if name == "drawing_facts" and args["action"] in ("view", "coverage", "review"):
                 if "scope" in args:
                     raise ValueError("Source evidence requires the entire submission")
                 raw = await sandbox.read("facts.json") if args["action"] == "review" else None
@@ -427,21 +396,14 @@ class BookletTools:
             elif name == "delegate_investigation":
                 result = await self._investigate(args["prompt"])
             else:
-                if name == "confirm_from_file":
-                    args = json.loads(await sandbox.read("confirmation.json"))
-                    if not isinstance(args, dict) or "type" in args:
-                        raise ValueError("Expected confirm_booklet arguments")
-                    name = "confirm_booklet"
                 result = await self.tools[name].ainvoke(args)
-                if name in {"confirm_booklet", "request_delivery"} and isinstance(result, str):
-                    result = json.loads(result)
         except (ValueError, KeyError, TypeError) as exc:
             return {"error": str(exc)[:1500]}
         self.budget.after_tool_call("lead", name, result)
         if isinstance(result, dict) and "error" in result:
             return result
         if name in {"extract", "commit_candidate"} and isinstance(result, str):
-            result = dict(json.loads(result), acceptance=await self.acceptance())
+            result = json.loads(result)
         if name == "propose_candidate" and "hypotheses" not in result and result["open_issues"]:
             result["next_query"] = {"read_candidate": {"candidate_id": result["candidate_id"],
                                                        "section": "investigation"}}
@@ -454,9 +416,7 @@ class BookletTools:
                 data = block["text"].encode()
                 path = await sandbox.export(data)
                 exported = {"file": path, "bytes": len(data), "hint": "用 Python 按需读取完整工具结果"}
-                if name == "confirmation_requirements":
-                    exported["summary"] = result["summary"]
-                elif name == "drawing_facts":
+                if name == "drawing_facts":
                     exported.update({k: result[k] for k in ("review_id", "replay_id", "facts_digest", "summary") if k in result})
                 elif name == "propose_candidate":
                     fields = ("candidate_id", "base_candidate_id", "experiment_id", "status",
@@ -474,8 +434,6 @@ class BookletTools:
                         }
                         if "pending" in scope:
                             exported["investigation"]["pending"] = len(scope["pending"])
-                elif name in {"extract", "commit_candidate"} and isinstance(result, dict):
-                    exported["acceptance"] = result["acceptance"]
                 blocks[index] = _content(exported)[0]
         return {"content": blocks, "details": {}}
 
@@ -512,13 +470,12 @@ async def investigate(gateway: Gateway, budget, source, references, extra_tools,
             inputs = {"main": path, **{key: location for key, (location, _) in refs.items()}}
             if previous:
                 report["restored"] = await checkpoint.restore(previous, sandbox)
-            acceptance = await bridge.acceptance() if gateway.receipt.exists() else None
             assert gateway.booklet is not None
             prompt = (
                 instructions
                 + json.dumps({"inputs": inputs, "station": {k: gateway.booklet[k] for k in ("inventory", "units")
                                                           if k in gateway.booklet},
-                              "acceptance": acceptance, "recovery_issues": recovery_issues,
+                              "recovery_issues": recovery_issues,
                               "expected": gateway.expected, "revision": settings.revision_finding}, ensure_ascii=False))
             await _run_pi(executable, settings, sandbox, prompt, output, report, checkpoint,
                           gateway=gateway, tools=bridge, budget=budget, audit=audit)
