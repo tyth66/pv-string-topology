@@ -329,7 +329,8 @@ def _refs(value):
 
 
 def validate(raw: str | bytes, *, context: DrawingInventory, scope: str | None = None,
-             task_id: str | None = None, replay: ReplayRecord | None = None) -> ValidationReport:
+             task_id: str | None = None, replay: ReplayRecord | None = None,
+             engine_proofs: dict | None = None) -> ValidationReport:
     report = ValidationReport(scope, context.inventory_id)
     report.checked_rules("contract")
     try:
@@ -378,7 +379,8 @@ def validate(raw: str | bytes, *, context: DrawingInventory, scope: str | None =
     if focus is None:
         report.checked_rules("station_coverage", "gaps")
         _check_survey(doc, context.units(), evidence, objects, report)
-        check_replay(doc, report, task_id, replay, list(context.filenames.values()))
+        check_replay(doc, report, task_id, replay, list(context.filenames.values()),
+                     context=context, engine_proofs=engine_proofs)
     _check_relations(doc, objects, evidence, focus, report)
     _locate_issues(report, evidence, context.units())
     report.issues.sort(key=lambda i: (i["code"], i["targets"], i["issue_id"]))

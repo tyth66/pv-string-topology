@@ -10,6 +10,7 @@ import tarfile
 from pv_topology.contracts.facts import parse_facts, parse_replay_output
 from pv_topology.workflow.fact_replay import ReplayRecord
 from pv_topology.workflow.fact_validation import validate
+from pv_topology.workspace.engine_proofs import load_engine_proofs
 from pv_topology.workspace.fact_replay import load_replay, save_replay
 
 from .pi_sandbox import MAX_WORKSPACE, drawing_sandbox
@@ -32,7 +33,8 @@ def _script_archive(files):
 
 
 async def replay_facts(settings, workspace, context, raw, *, task_id, output, budget):
-    report = await asyncio.to_thread(validate, raw, context=context)
+    engine_proofs = load_engine_proofs(output, raw)
+    report = await asyncio.to_thread(validate, raw, context=context, task_id=task_id, engine_proofs=engine_proofs)
     if report.blocking != ["REPLAY_REQUIRED"]:
         return asdict(report)
 
@@ -53,7 +55,8 @@ async def replay_facts(settings, workspace, context, raw, *, task_id, output, bu
     else:
         scripts = await workspace.snapshot(scripts_only=True)
     await workspace.suspend()
-    return await _execute(settings, context, raw, report, scripts, task_id, budget, output=output)
+    return await _execute(settings, context, raw, report, scripts, task_id, budget, output=output,
+                          engine_proofs=engine_proofs)
 
 
 async def replay_archive(settings, context, raw, *, task_id, folder, budget):
@@ -66,7 +69,8 @@ async def replay_archive(settings, context, raw, *, task_id, folder, budget):
     return await _execute(settings, context, raw, report, scripts, task_id, budget, archived=replay)
 
 
-async def _execute(settings, context, raw, report, scripts, task_id, budget, *, output=None, archived=None):
+async def _execute(settings, context, raw, report, scripts, task_id, budget, *, output=None, archived=None,
+                   engine_proofs=None):
     results = {}
     environment = archived.environment if archived else {}
     for index, job in enumerate(parse_facts(raw)["computations"]):
@@ -96,7 +100,8 @@ async def _execute(settings, context, raw, report, scripts, task_id, budget, *, 
 
     replay = ReplayRecord(task_id, context.inventory_id, report.facts_digest, report.rules,
                           sha256(scripts).hexdigest(), environment, results)
-    checked = await asyncio.to_thread(validate, raw, context=context, task_id=task_id, replay=replay)
+    checked = await asyncio.to_thread(validate, raw, context=context, task_id=task_id, replay=replay,
+                                      engine_proofs=engine_proofs)
     if checked.blocking:
         return asdict(checked)
     if archived is None:

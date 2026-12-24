@@ -15,6 +15,7 @@ from pv_topology import tools
 from pv_topology.contracts.facts import parse_facts
 from pv_topology.workflow.engine_facts import build_engine_facts, export_engine_facts
 from pv_topology.workflow.fact_validation import DrawingInventory, validate
+from pv_topology.workspace.engine_proofs import load_engine_proofs
 from pv_topology.workspace.fact_sources import task_inventory
 
 
@@ -45,7 +46,10 @@ def test_engine_facts_export_keeps_wiring_and_unresolved_connections(tmp_path):
     assert connection["inverter"]["status"] == "unresolved" and connection["inverter"]["method"] == "reasoned"
     assert {(gap["target"], gap["field"]) for gap in doc["gaps"]} == {
         ("connection:Q1-01", "inverter"), ("connection:Q1-01", "mppt"), ("connection:Q1-01", "terminal")}
-    report = validate(json.dumps(doc), context=task_inventory(store.read_task(task)))
+    proofs = load_engine_proofs(store.root / "facts", doc)
+    assert list(proofs) == [doc["computations"][0]["proof_id"]]
+    report = validate(json.dumps(doc), context=task_inventory(store.read_task(task)), task_id=task,
+                      engine_proofs=proofs)
     assert not report.blocking
     assert [issue["code"] for issue in report.issues] == ["UNRESOLVED", "UNRESOLVED", "UNRESOLVED"]
 
@@ -86,7 +90,9 @@ def test_engine_facts_export_keeps_access_devices_and_parent_relations(tmp_path)
     assert parent["target"]["status"] == "confirmed" and parent["target"]["method"] == "observed"
     gap, = doc["gaps"]
     assert (gap["target"], gap["field"]) == ("connection:Q1-01", "terminal")
-    report = validate(json.dumps(doc), context=task_inventory(store.read_task(task)))
+    proofs = load_engine_proofs(store.root / "facts", doc)
+    report = validate(json.dumps(doc), context=task_inventory(store.read_task(task)), task_id=task,
+                      engine_proofs=proofs)
     assert not report.blocking
     assert [(issue["code"], issue["severity"]) for issue in report.issues] == [("UNRESOLVED", "unresolved")]
 
@@ -168,7 +174,9 @@ def test_engine_facts_export_reads_a_validated_candidate(tmp_path):
     exported = export_engine_facts(store, task, candidate_id=candidate)
     assert exported["summary"]["modules"] == 2 and exported["summary"]["strings"] == 1
     assert exported["unresolved"] == 3 and exported["conversion_issues"] == []
-    report = validate(json.dumps(exported["facts"]), context=task_inventory(store.read_task(task)))
+    proofs = load_engine_proofs(store.root / "facts", exported["facts"])
+    report = validate(json.dumps(exported["facts"]), context=task_inventory(store.read_task(task)),
+                      task_id=task, engine_proofs=proofs)
     assert not report.blocking
     with pytest.raises(ValueError, match="candidate"):
         export_engine_facts(store, task, candidate_id="missing")

@@ -6,6 +6,7 @@ import re
 
 from pv_topology.contracts.artifacts import fingerprint
 from pv_topology.contracts.facts import parse_replay_output
+from .engine_proofs import PROOF_SCHEMA, engine_source_sha256
 
 
 @dataclass(frozen=True)
@@ -25,8 +26,9 @@ class ReplayRecord:
 
 _FIELDS = {
     "relations": ("membership", "order", "inverter", "mppt", "terminal", "connection_order", "target", "edges"),
-    "objects": ("polygon", "declared_module_count", "original_code"),
-    "evidence": ("bbox", "seqnos"),
+    "objects": ("polygon", "declared_module_count", "original_code", "inferred_code", "label_status",
+                "label_basis", "name", "model", "usage_status"),
+    "evidence": ("bbox", "seqnos", "entity_handles"),
 }
 
 
@@ -34,7 +36,7 @@ def workspace_file(name, extension):
     return isinstance(name, str) and bool(re.fullmatch(r"(?:\w[\w.-]*/)*\w[\w.-]*\." + extension, name))
 
 
-def _targets(doc):
+def fact_targets(doc):
     values = {}
     for section, names in _FIELDS.items():
         for row in doc[section]:
@@ -71,7 +73,7 @@ def _matches(path, expected, observed):
     if isinstance(expected, list):
         if not isinstance(observed, list) or len(expected) != len(observed):
             return False
-        if path.endswith(("/membership", "/seqnos", "/edges")):
+        if path.endswith(("/membership", "/seqnos", "/edges", "/entity_handles")):
             return sorted(map(fingerprint, expected)) == sorted(map(fingerprint, observed))
         return all(_matches(path, a, b) for a, b in zip(expected, observed))
     if path.endswith(("/bbox", "/polygon")) and type(expected) in (float, int):
@@ -94,37 +96,103 @@ def compare_outputs(left_raw, right_raw):
                 added={p: right[p] for p in sorted(right.keys() - left.keys())})
 
 
-def check_replay(doc, report, task_id, replay: ReplayRecord | None, filenames):
+def _check_engine_computations(jobs, report, task_id, context, engine_proofs, targets):
+    ok = True
+    for index, job in jobs:
+        proof_id = job.get("proof_id")
+        proof = engine_proofs.get(proof_id) if isinstance(engine_proofs, dict) else None
+        fields_path = [f"/computations/{index}/proof_id"]
+        if not isinstance(proof, dict):
+            report.issue("ENGINE_PROOF_UNKNOWN", job["id"], fields=fields_path, proof_id=proof_id)
+            ok = False
+            continue
+        if proof.get("schema") != PROOF_SCHEMA or fingerprint(proof) != proof_id:
+            report.issue("ENGINE_PROOF_CORRUPTED", job["id"], fields=fields_path)
+            ok = False
+            continue
+        if proof.get("task_id") != task_id or proof.get("inventory_id") != context.inventory_id:
+            report.issue("ENGINE_PROOF_BINDING", job["id"], fields=fields_path, reason="Task or inventory differs")
+            ok = False
+            continue
+        if proof.get("engine_sha256") != engine_source_sha256():
+            report.issue("ENGINE_PROOF_STALE", job["id"], fields=fields_path, reason="Engine implementation changed")
+            ok = False
+            continue
+        if proof.get("inputs") != context.hashes:
+            report.issue("ENGINE_PROOF_BINDING", job["id"], fields=fields_path, reason="Original inputs changed")
+            ok = False
+            continue
+        fields = proof.get("fields")
+        if not isinstance(fields, dict) or not all(isinstance(name, str) for name in fields):
+            report.issue("ENGINE_PROOF_CORRUPTED", job["id"], fields=fields_path)
+            ok = False
+            continue
+        paths = job["fact_paths"]
+        unknown = sorted(path for path in paths if path not in fields)
+        if unknown:
+            report.issue("ENGINE_PROOF_FIELDS", job["id"], fields=[f"/computations/{index}/fact_paths"], unknown=unknown)
+            ok = False
+            continue
+        for path in paths:
+            if path not in targets:
+                report.issue("ENGINE_PROOF_FIELDS", job["id"], identity=path, fields=[path],
+                             reason="Field is not present in submitted facts")
+                ok = False
+                continue
+            if not _matches(path, fields[path], targets[path]):
+                report.issue("ENGINE_PROOF_MISMATCH", job["id"], identity=path, fields=[path],
+                             expected=fields[path], observed=targets[path])
+                ok = False
+    return ok
+
+
+def check_replay(doc, report, task_id, replay: ReplayRecord | None, filenames, *, context=None, engine_proofs=None):
     jobs = doc["computations"]
+    program = [job for job in jobs if (job.get("source") or "program") == "program"]
+    engines = [(index, job) for index, job in enumerate(jobs) if job.get("source") == "engine"]
     if scripts := doc.get("scripts"):
-        entries = {job["argv"][1] for job in jobs if len(job["argv"]) >= 2}
+        entries = {job["argv"][1] for job in program if len(job["argv"]) >= 2}
         invalid = [name for name in scripts if not workspace_file(name, "py")]
         selected = set(scripts)
         missing = sorted(entries - selected)
         duplicate = len(selected) != len(scripts)
-        if not jobs or invalid or duplicate or missing:
+        if not program or invalid or duplicate or missing:
             report.issue("INVALID_SCRIPT_SELECTION", fields=["/scripts"], invalid=invalid, missing=missing,
-                         duplicate=duplicate, no_computations=not jobs)
-    if not jobs and replay is None:
+                         duplicate=duplicate, no_computations=not program)
+    if not jobs:
+        if replay is not None:
+            report.issue("REPLAY_BINDING")
         return
-    targets = _targets(doc)
+    targets = fact_targets(doc)
     for index, job in enumerate(jobs):
-        invalid = _invalid_fields(job, targets, filenames)
-        if invalid:
-            report.issue("INVALID_COMPUTATION", job["id"],
-                         fields=[f"/computations/{index}/{name}" for name in invalid])
+        if (job.get("source") or "program") == "program":
+            invalid = _invalid_fields(job, targets, filenames)
+            if invalid:
+                report.issue("INVALID_COMPUTATION", job["id"],
+                             fields=[f"/computations/{index}/{name}" for name in invalid])
+    engine_ok = True
+    if engines:
+        if context is None or engine_proofs is None:
+            report.issue("ENGINE_PROOF_REQUIRED", fields=["/computations"])
+            engine_ok = False
+        else:
+            engine_ok = _check_engine_computations(engines, report, task_id, context, engine_proofs, targets)
+    if not program:
+        if engine_ok and not report.blocking:
+            report.checked_rules("replay")
+        return
     if replay is None:
         report.issue("REPLAY_REQUIRED")
         return
-    if (not jobs or replay.task_id != task_id or replay.inventory_id != report.inventory_id
+    if (replay.task_id != task_id or replay.inventory_id != report.inventory_id
             or replay.facts_digest != report.facts_digest or replay.rules != report.rules
-            or replay.results.keys() != {job["id"] for job in jobs}):
+            or replay.results.keys() != {job["id"] for job in program}):
         report.issue("REPLAY_BINDING")
         return
     if report.blocking:
         return
     report.checked_rules("replay")
-    for job in jobs:
+    for job in program:
         result = replay.results[job["id"]]
         paths = set(job["fact_paths"])
         if paths != result.keys():

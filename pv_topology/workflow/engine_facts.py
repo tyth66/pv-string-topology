@@ -5,11 +5,12 @@ from collections import defaultdict
 from math import isfinite
 from typing import Any, TypeGuard
 
+from pv_topology.contracts.artifacts import fingerprint
 from pv_topology.contracts.units import UNIT_DECISIONS, UNIT_ROLES
+from .engine_proofs import build_engine_proof
 
 
-def export_engine_facts(store, task_id: str, candidate_id: str | None = None) -> dict:
-    """Build a drawing-facts/1 draft from the current engine draft or a validated candidate."""
+def _load_engine_inputs(store, task_id: str, candidate_id: str | None = None):
     from pv_topology.tools.candidates import candidate_artifacts
     from pv_topology.workspace.fact_sources import task_inventory
 
@@ -25,8 +26,49 @@ def export_engine_facts(store, task_id: str, candidate_id: str | None = None) ->
         record = candidate_artifacts(store, task_id, candidate_id)
         artifacts = record["artifacts"]
         decisions = record["decisions"]
-    return build_engine_facts(task=task, artifacts=artifacts, decisions=decisions,
-                              inventory=task_inventory(task))
+    return task, artifacts, decisions, task_inventory(task)
+
+
+def export_engine_facts(store, task_id: str, candidate_id: str | None = None) -> dict:
+    """Build a drawing-facts/1 draft with a worker-owned engine provenance proof."""
+    from pv_topology.workspace.engine_proofs import save_engine_proof
+
+    task, artifacts, decisions, inventory = _load_engine_inputs(store, task_id, candidate_id)
+    result = build_engine_facts(task=task, artifacts=artifacts, decisions=decisions, inventory=inventory)
+    from .fact_replay import fact_targets
+
+    fields = fact_targets(result["facts"])
+    proof_id, proof = build_engine_proof(task_id=task_id, context=inventory, candidate_id=candidate_id,
+                                         artifacts=artifacts, decisions=decisions, fields=fields)
+    save_engine_proof(store.root / "facts", proof)
+    result["facts"]["computations"] = [{
+        "id": "engine",
+        "source": "engine",
+        "proof_id": proof_id,
+        "fact_paths": sorted(fields),
+    }]
+    result["proof_id"] = proof_id
+    return result
+
+
+def verify_engine_proof_state(store, task_id: str, proof: dict) -> str | None:
+    """Recheck that the proof still matches the current engine artifacts and decisions."""
+    try:
+        task, artifacts, decisions, inventory = _load_engine_inputs(store, task_id, proof.get("candidate_id"))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return f"Engine artifacts unavailable: {str(exc)[:200]}"
+    if proof.get("inputs") != inventory.hashes:
+        return "Original inputs changed"
+    if proof.get("artifacts_digest") != fingerprint(artifacts):
+        return "Engine artifacts changed"
+    if proof.get("decisions_digest") != fingerprint(decisions):
+        return "Engine decisions changed"
+    from .fact_replay import fact_targets
+
+    current = build_engine_facts(task=task, artifacts=artifacts, decisions=decisions, inventory=inventory)
+    if proof.get("fields") != fact_targets(current["facts"]):
+        return "Engine computation differs"
+    return None
 
 
 def _number(value) -> TypeGuard[int | float]:

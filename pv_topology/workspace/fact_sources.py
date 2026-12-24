@@ -9,6 +9,7 @@ from pv_topology.contracts.facts import parse_facts
 from pv_topology.workflow.fact_inventory import DrawingInventory
 from pv_topology.workflow.fact_sources import check_sources, coverage_gaps, render_original, view_requests
 from pv_topology.workflow.fact_validation import RULES, validate
+from .engine_proofs import load_engine_proofs
 from .fact_replay import load_replay
 from .io import read_json, write_json_atomic
 
@@ -82,7 +83,8 @@ def review_sources(root: Path, context, raw, *, task_id, view_ids=None, coverage
         if not folder.is_dir():
             raise ValueError("REPLAY_UNKNOWN")
         replay, _ = load_replay(folder)
-    report = validate(raw, context=context, task_id=task_id, replay=replay)
+    engine_proofs = load_engine_proofs(root, raw)
+    report = validate(raw, context=context, task_id=task_id, replay=replay, engine_proofs=engine_proofs)
     if set(report.blocking) - {"REPLAY_REQUIRED"}:
         return asdict(report)
     if facts_digest != report.facts_digest:

@@ -152,16 +152,34 @@ class Gap(Record):
 
 
 class Computation(Record):
-    """复跑只恢复工作区 Python 源码，原图位于 /inputs，文件名见 inventory.files。输出 JSON 对象的键必须与 fact_paths 完全相同，值为计算出的工程值。"""
+    """采纳计算。program 在干净沙箱复跑工作区源码；engine 引用服务端保存的引擎证明。"""
 
     id: Text
-    archive: Text = Field(description="scripts 表示采纳的 .py 源码归档", examples=["scripts"])
-    argv: Refs = Field(description="python、工作区相对脚本路径及参数，不经 shell 展开", examples=[["python", "analysis.py"]])
-    lock: Text = Field(description="sandbox 绑定复跑镜像、引擎和 Python 包版本", examples=["sandbox"])
-    inputs: Refs = Field(description="按清单顺序列出全部原图文件名", examples=[["drawing.pdf"]])
-    outputs: Refs = Field(description="根目录下单个 JSON 文件，不能用 facts.json", examples=[["computed.json"]])
+    source: Literal["program", "engine"] | None = None
+    archive: Text | None = Field(default=None, description="scripts 表示采纳的 .py 源码归档", examples=["scripts"])
+    argv: Refs | None = Field(default=None, description="python、工作区相对脚本路径及参数，不经 shell 展开", examples=[["python", "analysis.py"]])
+    lock: Text | None = Field(default=None, description="sandbox 绑定复跑镜像、引擎和 Python 包版本", examples=["sandbox"])
+    inputs: Refs | None = Field(default=None, description="按清单顺序列出全部原图文件名", examples=[["drawing.pdf"]])
+    outputs: Refs | None = Field(default=None, description="根目录下单个 JSON 文件，不能用 facts.json", examples=[["computed.json"]])
+    proof_id: Text | None = Field(default=None, description="engine 计算引用的服务端引擎证明 ID")
     fact_paths: Refs = Field(description="/集合/局部 ID/字段，判断取 value，edges 取有向端点对数组",
                              examples=[["/relations/R1/membership", "/relations/R1/order"]])
+
+    @model_validator(mode="after")
+    def check_source(self):
+        source = self.source or "program"
+        program_fields = (self.archive, self.argv, self.lock, self.inputs, self.outputs)
+        if source == "program":
+            if any(value is None for value in program_fields):
+                raise ValueError("Program computations require archive, argv, lock, inputs and outputs")
+            if self.proof_id is not None:
+                raise ValueError("Only engine computations declare proof_id")
+        else:
+            if self.source != "engine" or self.proof_id is None:
+                raise ValueError("Engine computations require source=engine and proof_id")
+            if any(value is not None for value in program_fields):
+                raise ValueError("Engine computations cannot declare program replay fields")
+        return self
 
 
 class DrawingFacts(Record):

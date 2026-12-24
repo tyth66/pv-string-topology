@@ -1087,10 +1087,12 @@ class Storage:
             snapshot = read_bundle(bundle, preview=preview)
             for proof in snapshot.evidence.get("source_reviews", []):
                 review_id = _normalize_sha(proof["review_id"], "review ID")
+                names = set(proof["archive"])
                 expected = {"baseline.json"}
                 if "replay_id" in proof:
                     expected.update({"replay.json", "scripts.tar.gz"})
-                if set(proof["archive"]) != expected:
+                engine_proofs = {name for name in names if re.fullmatch(r"engine-[0-9a-f]{64}\.json", name)}
+                if not expected <= names or names - expected - engine_proofs:
                     raise StorageIntegrityError("Incomplete drawing fact archive")
                 for name, item in proof["archive"].items():
                     private_key = prefix + f"private/{review_id}/{name}"

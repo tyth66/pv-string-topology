@@ -14,16 +14,18 @@ from pv_topology.contracts.fact_snapshot import compile_facts
 from pv_topology.contracts.facts import facts_digest, normalized_facts, parse_facts
 from pv_topology.contracts.station_job import drawing_inputs
 from pv_topology.workflow.fact_validation import DrawingInventory, validate
+from pv_topology.workspace.engine_proofs import load_engine_proofs
 from pv_topology.workspace.fact_replay import load_replay, save_replay
 from pv_topology.workspace.fact_sources import task_inventory, verify_review
 
 
 def _verify(raw: str | bytes, *, context: DrawingInventory, task_id: str, review: Path | None,
-            replay_dir: Path | None = None, expected_count: int | None = None, count_store=None):
+            replay_dir: Path | None = None, expected_count: int | None = None, count_store=None,
+            engine_proofs: dict | None = None):
     replay = scripts = None
     if replay_dir is not None:
         replay, scripts = load_replay(replay_dir)
-    report = validate(raw, context=context, task_id=task_id, replay=replay)
+    report = validate(raw, context=context, task_id=task_id, replay=replay, engine_proofs=engine_proofs)
     if report.blocking:
         raise ValueError(", ".join(report.blocking))
     if review is None:
@@ -49,9 +51,12 @@ def _verify(raw: str | bytes, *, context: DrawingInventory, task_id: str, review
 
 
 def freeze_baseline(path: Path, raw: str | bytes, *, context: DrawingInventory, task_id: str, review: Path | None,
-                    replay_dir: Path | None = None, expected_count: int | None = None, count_store=None):
+                    replay_dir: Path | None = None, expected_count: int | None = None, count_store=None,
+                    proof_root: Path | None = None):
+    engine_proofs = load_engine_proofs(proof_root, raw) if proof_root is not None else None
     record, replay, scripts = _verify(raw, context=context, task_id=task_id, review=review, replay_dir=replay_dir,
-                                      expected_count=expected_count, count_store=count_store)
+                                      expected_count=expected_count, count_store=count_store,
+                                      engine_proofs=engine_proofs)
     if replay:
         save_replay(path.parent, replay, scripts)
     _save(path, record)
@@ -106,8 +111,15 @@ def fact_delivery(store, task_id, expected, raw, review_id, replay_id, *, settin
     folder = root / "fact-replays" / replay_id if replay_id else None
     if folder and not folder.is_dir():
         raise ValueError("REPLAY_UNKNOWN")
+    engine_proofs = load_engine_proofs(root, raw)
     record, replay, scripts = _verify(raw, context=context, task_id=task_id, review=review, replay_dir=folder,
-                                      expected_count=expected, count_store=store)
+                                      expected_count=expected, count_store=store, engine_proofs=engine_proofs)
+    from pv_topology.workflow.engine_facts import verify_engine_proof_state
+
+    for proof in engine_proofs.values():
+        problem = verify_engine_proof_state(store, task_id, proof)
+        if problem:
+            raise ValueError(f"ENGINE_PROOF_STALE: {problem}")
     receipt = record["receipt"]
     record["facts"] = normalized_facts(record["facts"])
     snapshot = compile_facts(dict(inputs, files=files), context.units(), record["facts"], receipt,
@@ -116,6 +128,8 @@ def fact_delivery(store, task_id, expected, raw, review_id, replay_id, *, settin
         revision = parent.verify(snapshot, receipt["review"]["difference_basis"])
         receipt["revision"] = snapshot.evidence["source_reviews"][0]["revision"] = revision
     archive = {"baseline.json": encode(record)}
+    for proof_id, proof in sorted(engine_proofs.items()):
+        archive[f"engine-{proof_id}.json"] = encode(proof)
     if replay:
         archive.update({"replay.json": encode(asdict(replay)), "scripts.tar.gz": scripts})
     snapshot.evidence["source_reviews"][0]["archive"] = {
