@@ -12,6 +12,7 @@ from pv_topology.contracts.confirmations import (
     RelationConfirmationError,
     bind_relation_decisions,
     confirmation_digest,
+    missing_original_views,
     prune_stale_relation_decisions,
     relation_confirmation_binding as relation_confirmation_binding,
     relation_confirmation_requirements as relation_confirmation_requirements,
@@ -204,6 +205,38 @@ def _legacy_relations_changed(document, digest):
         for batch in document.get("batches") or []
         for decision in batch.get("decisions") or []
     )
+
+
+def review_requirements(store, task_id, *, unit_id=None, pending_only=False):
+    ledger = store.read_artifact(task_id, "units")
+    topology = store.read_artifact(task_id, "topology")
+    document = load_document(store, task_id)
+    pruned = prune_stale_relation_decisions(document, topology, ledger=ledger)
+    current = unique_decisions(pruned)
+    covered = {uid for batch in pruned["batches"] for uid in batch["unit_ids"]}
+    unconfirmed = [u["unit_id"] for u in ledger["units"] if u["unit_id"] not in covered]
+    issues = store.read_artifact(task_id, "issues")["issues"]
+    units = [unit_id] if unit_id is not None else None
+    rows = relation_confirmation_requirements(topology, ledger, unit_ids=units)
+    for row in rows:
+        row["needs_confirmation"] = (row["target_object"], row["field"]) not in current
+    if pending_only:
+        rows = [row for row in rows if row["needs_confirmation"]]
+    views = [v for v in ledger.get("views", []) if not v["overlay"] and not v.get("overview")]
+    full = [v["source_ref"] for v in views if v["full"]]
+    crops = [v["source_ref"] for v in views if not v["full"]]
+    return {
+        "summary": {
+            "missing_fields": len(required_relation_decisions(topology)) - len(current),
+            "unconfirmed_units": len(unconfirmed),
+            "open_issues_by_type": dict(Counter(i["type"] for i in issues if i["status"] == "open")),
+        },
+        "unconfirmed_units": unconfirmed,
+        "relations": rows,
+        "full_views": full,
+        "crop_views": crops,
+        "missing_views": missing_original_views(rows, full + crops),
+    }
 
 
 def delivery_evidence(store, task_id):

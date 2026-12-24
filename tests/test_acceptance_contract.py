@@ -142,3 +142,18 @@ def test_relation_pages_observes_printed_code_not_inferred_code():
     facts = next(facts for records in acceptance.relation_pages(topology).values()
                   for facts, _fields in records)
     assert facts[0] == "N04ZC02@P13-R1-B"
+
+
+def test_wiring_without_system_sheet_reports_outstanding_relations():
+    topology = _topology()
+    del topology["system_inverters"]
+    topology["source"] = {
+        "regions": [{"region_id": "P2-R1", "unit_id": "P2"}],
+        "mppt_inventory": [{"inverter_id": "I", "mppt": "MPPT1", "source_ref": {"region_id": "P2-R1"}}],
+    }
+    topology["devices"]["mppts"] = [{"uid": "mppt", "original_code": "MPPT1"}]
+    topology["relations"]["mppt_inverters"] = [
+        {"uid": "mp-inv", "source_uid": "mppt", "target": {"status": "confirmed", "target_uid": "inv"}}]
+    report = acceptance.acceptance_report(topology, {"units": []}, {"batches": []}, {})
+    assert report["missing_fields"] == 6
+    assert [(row["label"], row["unit_id"]) for row in report["missing"]] == [("S01", "P1"), ("MPPT1", "P2")]

@@ -69,7 +69,7 @@ _RELATIONS = (("inverter", "inverter_id"), ("mppt", "mppt"), ("terminal", "termi
 _LOCATOR_FIELDS = ("source_id", "unit_id", "region_id", "page", "layout", "coordinate_frame", "bbox")
 _ACCESS_ROW_REF_FIELDS = ("label_source_ref", "mppt_source_ref", "terminal_source_ref",
                           "count_source_ref", "row_source_ref")
-DELIVERY_RULES_VERSION = 14
+DELIVERY_RULES_VERSION = 15
 _VERIFIED_REGIONS = VerifiedRegionCache()
 
 
@@ -156,7 +156,7 @@ def _correction_problem(plan, change, issue_by_id, *, strict=False):
         status = change.get("status", "confirmed")
         if (not fields or "inverter" in change or not isinstance(basis, str) or not basis.strip()
                 or status not in {"confirmed", "inferred", "unresolved"}
-                or (status == "confirmed" and not change.get("source_ref"))):
+                or (status == "confirmed" and not change.get("source_ref") and not change.get("source_refs"))):
             return "invalid graded electrical correction"
     elif kind == "route":
         ordered, members = change.get("ordered_module_ids"), change.get("member_ids")

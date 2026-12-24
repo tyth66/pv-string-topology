@@ -36,7 +36,7 @@ def relation_pages(topology: Mapping[str, Any]) -> dict[Any, list[tuple[list[Any
     """Keep model-visible coordinates in the same display frame as the original PDF."""
     pages = defaultdict(list)
     devices = {item["uid"]: item["original_code"] for group in topology["devices"].values() for item in group}
-    sheets = {d["inverter_id"]: d["source_refs"][0]["unit_id"] for d in topology["system_inverters"]}
+    sheets = {d["inverter_id"]: d["source_refs"][0]["unit_id"] for d in topology.get("system_inverters", [])}
     links = {r["string_uid"]: r for r in topology["relations"]["string_connections"]}
     series = {r["string_uid"]: r for r in topology["relations"]["series"]}
     parents = {r["source_uid"]: devices.get(r["target"]["target_uid"])
@@ -63,8 +63,11 @@ def relation_pages(topology: Mapping[str, Any]) -> dict[Any, list[tuple[list[Any
                                 key=lambda pair: (pair[0] or "", pair[1])))
         pages[ref["unit_id"]].append((facts, fields))
     source = topology.get("source") or {}
-    tracks = {(i["inverter_id"], i["mppt"]): i["source_ref"]["unit_id"]
-              for i in source.get("mppt_inventory", [])}
+    region_units = {r["region_id"]: r["unit_id"] for r in source.get("regions", [])}
+    tracks = {}
+    for item in source.get("mppt_inventory", []):
+        ref = item["source_ref"]
+        tracks[item["inverter_id"], item["mppt"]] = ref.get("unit_id") or region_units[ref["region_id"]]
     for row in topology["relations"]["mppt_inverters"]:
         parent = parents[row["source_uid"]]
         code = devices[row["source_uid"]]

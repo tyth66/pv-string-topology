@@ -339,7 +339,17 @@ def test_evidence_change_requires_new_view_and_prunes_affected_confirmations(tmp
         locator for locator in new_mppt["source_refs"] if locator["unit_id"] == "P2"
         and locator["bbox"] == [66.0, 6.0, 91.0, 16.0]
     )
+    store.write_artifact(task, "issues", {"issues": [
+        {"type": "missing_mppt", "status": "open"}, {"type": "missing_mppt", "status": "unresolved"},
+    ]})
+    pending = confirmations.review_requirements(store, task, unit_id="P2", pending_only=True)
+    assert pending["summary"]["open_issues_by_type"] == {"missing_mppt": 1}
+    request, = pending["missing_views"]
+    assert request == {"unit_id": "P2", "bbox": [18.0, -42.0, 139.0, 64.0], "scale": 6}
+    assert new_locator in next(row for row in pending["relations"] if row["field"] == "mppt")["source_refs"]
+    assert all(row["needs_confirmation"] for row in pending["relations"])
     _, new_meta = tools.view_unit(store, task, "P2", bbox=new_locator["bbox"])
+    assert not confirmations.review_requirements(store, task, pending_only=True)["missing_views"]
     new_ref = new_meta["source_ref"]
     ledger = store.read_artifact(task, "units")
     new_views = {**views, ("P2", (66.0, 6.0, 91.0, 16.0)): new_ref}
@@ -360,6 +370,7 @@ def test_evidence_change_requires_new_view_and_prunes_affected_confirmations(tmp
         ("terminal-parent-1", "target"),
     }
     assert len(retained) == 5
+    assert {(row["target_object"], row["field"]) for row in pending["relations"]} == affected
     assert retained.isdisjoint(affected)
     remaining = [changed_requirements[key] for key in sorted(affected - {("conn-1", "mppt")})]
     confirmations.record_batch(store, task, **_batch(remaining, new_views))

@@ -727,6 +727,26 @@ def _covered(references, required):
     return bool(areas) and union_all(areas).buffer(1e-6).covers(shape_box(*required_bbox))
 
 
+def missing_original_views(requirements, references):
+    """Return distinct view_unit requests for required areas not covered by the original views."""
+    locators = {
+        _view_identity(ref): ref
+        for row in requirements if row["needs_confirmation"]
+        for ref in row["source_refs"]
+    }
+    requests = []
+    for ref in locators.values():
+        if _covered(references, ref):
+            continue
+        bbox, scale = ref["bbox"], 1
+        x, y, r, b = bbox
+        if ref["coordinate_frame"] == "pdf_display_pt" and max(r - x, b - y) < 96:
+            # Leave neighboring labels and wiring visible around small PDF text.
+            bbox, scale = [x - 48, y - 48, r + 48, b + 48], 6
+        requests.append({"unit_id": ref["unit_id"], "bbox": bbox, "scale": scale})
+    return requests
+
+
 def _view_identity(reference):
     return (
         reference.get("source_id") or "main",
