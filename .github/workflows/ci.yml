@@ -167,7 +167,24 @@ jobs:
           : "${PV_TEST_PI_SANDBOX_DOMAIN:?Configure PV_SANDBOX_DOMAIN or PV_TEST_PI_SANDBOX_DOMAIN for the real OpenSandbox HTTP gate}"
           : "${PV_SANDBOX_KEY:?Configure PV_SANDBOX_KEY for the real OpenSandbox HTTP gate}"
           : "${PV_SANDBOX_IMAGE:?Configure PV_SANDBOX_IMAGE for the real OpenSandbox HTTP gate}"
-          .venv/bin/python -B -m pytest -q tests/test_pi_http.py
+          .venv/bin/python -B -m pytest -q --junitxml=pi-http.xml tests/test_pi_http.py
+      - name: Reject skipped or empty real HTTP regressions
+        run: |
+          .venv/bin/python - <<'PY'
+          import sys
+          from xml.etree import ElementTree
+
+          cases = ElementTree.parse("pi-http.xml").findall(".//testcase")
+          skipped = [case.get("name") for case in cases if case.find("skipped") is not None]
+          failed = [case.get("name") for case in cases
+                    if case.find("failure") is not None or case.find("error") is not None]
+          if not cases or skipped or failed:
+              sys.exit(
+                  f"HTTP regression incomplete: {len(cases)} collected, "
+                  f"{len(skipped)} skipped, {len(failed)} failed"
+              )
+          print(f"{len(cases)} HTTP regressions passed without skips")
+          PY
 
   lint:
     name: ruff
