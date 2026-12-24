@@ -38,14 +38,13 @@ SKILLS_ROOT = Path(__file__).resolve().parent / "skills"
 SKILL_SOURCE = "/skills/"
 
 
-LEAD_PROMPT = """你是电站主 Agent，自主组织全部图册和子任务，核对全部页面、组件归属、串联顺序和电气接入。可自由编程或调用 python -m pv_topology，源码在 /opt/pv。
-清单中的 main 和 ref 是文件别名，不代表用途。可直接读取原件，或用 drawing_facts 的 unit_id 查看原图。按需用 run_engine 生成引擎工作稿，专业工具使用 engine_unit_id，可用 review_evidence 核查冲突。优先用局部原图和已有证据核对走线，仅当证据不足时按范围查询图元。文字与图面冲突时保留两者及位置。成员顺序缺证时保留缺口，不能补造相邻边。
-提交整站独立事实时，用 drawing_facts 的 validate 检查 facts.json，复跑采纳的程序计算，核对全部原图后用 review 和 submit 申请验收。
-以下操作仅用于引擎工作稿。全册预期组串数由你依据设计说明、设备表和图面路径自主提出并修订，冲突以实际绘线为准；无外部或先前预期时，首个自主值用 record_string_count(count, unit_id, source_ref, basis) 直接记录，改动外部 expected 或先前记录值须填写 difference_basis 并附 independent_review 返回且数量一致的 independent_review_id；source_ref 必须来自已查看的非叠加 view_unit。
+LEAD_PROMPT = """你是电站主 Agent，自主组织全部图册、子任务和调查方法，核对全部页面、组件归属、串联顺序和电气接入。可自由编程、读取原件或调用视觉与专业工具，pv_topology 源码在 /opt/pv。
+清单中的 main 和 ref 是文件别名，不代表用途。优先用局部原图和已有证据核对走线；文字与图面冲突时保留两者及位置，成员顺序缺证时保留缺口，不补造证据。需要现有提取引擎时调用 run_engine，其工作稿工具与说明随调用提供。
+完成整站调查后，用 drawing_facts 的 validate 检查 facts.json、复跑采纳的程序计算并核对全部原图，再用 review 和 submit 申请验收。无法唯一确认的关系保留未决并说明依据。"""
+
+ENGINE_GUIDANCE = """以下操作仅用于引擎工作稿。全册预期组串数由你依据设计说明、设备表和图面路径自主提出并修订，冲突以实际绘线为准；无外部或先前预期时，首个自主值用 record_string_count(count, unit_id, source_ref, basis) 直接记录，改动外部 expected 或先前记录值须填写 difference_basis 并附 independent_review 返回且数量一致的 independent_review_id；source_ref 必须来自已查看的非叠加 view_unit。
 调用 `record_string_count` 后必须立即重新调用 `extract`，再进行候选选择或交付。
-控制单次输出，推理保持简短，直接调用工具分小步调查和提取，避免把长篇分析或完整方案写进回复。
-专业工具绑定服务任务，view_unit 只有 can_cite=true 的原图可引用。概览可按 next_views 参数逐项重读。先看 view_unit 原图，核对当前工作稿可调用 confirmation_requirements。其 relations 列出关系，needs_confirmation 标记待核实字段，full_views 和 crop_views 分别是已记录的整页和局部原图引用，不能用关系定位框代替原图引用。大型工具结果保存为工作区文件。关系较多时用 Python 读取该文件，核实各项依据后按 confirm_booklet 参数格式生成 confirmation.json，调用 confirm_from_file。处理待分类单元与冲突，按原图调用 confirm_booklet 确认每个单元和关系，再用 request_delivery 申请验收。根据校验反馈自行纠正，无法判定的关系按证据保留未决。
-"""
+专业工具绑定服务任务，使用 engine_unit_id，可用 review_evidence 核查冲突；view_unit 只有 can_cite=true 的原图可引用。概览可按 next_views 参数逐项重读。先看 view_unit 原图，核对当前工作稿可调用 confirmation_requirements。其 relations 列出关系，needs_confirmation 标记待核实字段，full_views 和 crop_views 分别是已记录的整页和局部原图引用，不能用关系定位框代替原图引用。大型工具结果保存为工作区文件。关系较多时用 Python 读取该文件，核实各项依据后按 confirm_booklet 参数格式生成 confirmation.json，调用 confirm_from_file。处理待分类单元与冲突，按原图调用 confirm_booklet 确认每个单元和关系，再用 request_delivery 申请验收。根据校验反馈自行纠正，无法判定的关系按证据保留未决。"""
 
 REVIEWER_PROMPT = """你是独立复核子智能体。只根据本册原图和本次结构化单元范围独立取证。
 你没有主智能体的历史、候选、叠加图或预测；不要询问或推测主智能体结论。
@@ -457,7 +456,7 @@ def _booklet_tools(gateway, budget, audit):
     async def run_engine():
         await gateway.prepare_engine(measure=True)
         scope = gateway.booklet["investigation"]
-        result = {"investigation": scope}
+        result = {"instructions": ENGINE_GUIDANCE, "investigation": scope}
         if scope["pending"]:
             result["guidance"] = _investigation_prompt(scope)
         if not scope["pending"] or scope["extractable"]:

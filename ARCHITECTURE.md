@@ -64,7 +64,7 @@ flowchart TD
 
 沙箱提供只读源码 `/opt/pv/pv_topology`、Python 库和 `python -m pv_topology --help`。独立复跑只带入只读输入和工作区的 Python 脚本。`experiment_reproduced` 表示 `candidate.json` 和 `evidence.png` 可逐字节复现。
 
-后端 Worker 和本地 `pv-topology-runner` 均通过 [Pi RPC](pv_agent/pi_runtime.py) 执行整站调查。启动时只提供原图和客观清单。主 Pi 可并行委派两个子任务，共享只读图纸。沙箱空闲 `PV_SANDBOX_IDLE_SECONDS` 秒后释放，默认 120 秒。独立程序通过 [drawing_facts](ENGINEERING_FACTS.md) 直接提交整站事实。需要工程引擎时可调用 `run_engine`，或按需调用单项专业工具。在引擎工作稿路径上，自编脚本通过 `propose_candidate` 复跑并提交 `corrections` 或按区域提交接线图元 `wiring_observations`，须通过整册确认和验收。首次提交图元须列出所有接线区，自编算法区提供原图引用和图元，其余区填 `"automatic"`。
+后端 Worker 和本地 `pv-topology-runner` 均通过 [Pi RPC](pv_agent/pi_runtime.py) 执行整站调查。启动时只提供原图和客观清单。主 Pi 可并行委派两个子任务，共享只读图纸。沙箱空闲 `PV_SANDBOX_IDLE_SECONDS` 秒后释放，默认 120 秒。独立程序通过 [drawing_facts](ENGINEERING_FACTS.md) 直接提交整站事实。主 Agent 默认只获得环境与事实契约工具；需要工程引擎时调用 `run_engine`，引擎工作稿工具及使用说明随调用激活。在引擎工作稿路径上，自编脚本通过 `propose_candidate` 复跑并提交 `corrections` 或按区域提交接线图元 `wiring_observations`，须通过整册确认和验收。首次提交图元须列出所有接线区，自编算法区提供原图引用和图元，其余区填 `"automatic"`。
 
 独立计数、整册分批复核、跨册配准与关联裁图判读使用[独立 Pi 会话](pv_agent/pi_review.py)，不继承主会话、文件工具或终端。服务端限定原图及工具范围，将调用次数记入任务预算或关联复核记录。配准会话只能提交本批判断，正式验收与发布仍由服务执行。
 

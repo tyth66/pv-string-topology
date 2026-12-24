@@ -3,7 +3,7 @@
 Examples::
     python -m pv_agent.rule_ablation list
     python -m pv_agent.rule_ablation plan book.pdf
-    python -m pv_agent.rule_ablation run book.pdf --rule count-reextract --repeat 3
+    python -m pv_agent.rule_ablation run book.pdf --rule preserve-conflicts --repeat 3
 """
 
 from __future__ import annotations
@@ -18,15 +18,15 @@ from . import cli, runtime
 
 
 RULES: dict[str, dict[str, str]] = {
-    "count-reextract": {
+    "preserve-conflicts": {
         "source": "runtime.LEAD_PROMPT",
-        "text": "调用 `record_string_count` 后必须立即重新调用 `extract`，再进行候选选择或交付。",
-        "claim": "服务端已通过 stale_selection 守卫拒绝旧选择；比较有无该句时的无效选择次数与恢复成本。",
+        "text": "文字与图面冲突时保留两者及位置，成员顺序缺证时保留缺口，不补造证据。",
+        "claim": "比较有无该句时冲突和缺证缺口的保留情况，以及把缺失证据写成已确认的次数。",
     },
-    "bounded-output": {
+    "unresolved-evidence": {
         "source": "runtime.LEAD_PROMPT",
-        "text": "控制单次输出，推理保持简短，直接调用工具分小步调查和提取，避免把长篇分析或完整方案写进回复。",
-        "claim": "比较有无该句时的续行率、截断次数、总 Token、耗时和交付成功率。",
+        "text": "无法唯一确认的关系保留未决并说明依据。",
+        "claim": "比较有无该句时无法唯一确认关系的处理（保留未决或强行确认）与返工成本。",
     },
 }
 

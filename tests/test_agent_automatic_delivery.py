@@ -48,7 +48,8 @@ def test_ordinary_booklet_requires_model_confirmation(tmp_path, monkeypatch):
     actions = [event["tool"] for event in events]
     assert actions.count("extract") == 1
     assert "request_delivery" not in actions
-    assert "confirm_booklet" in model.calls[0]["tool_names"]
+    assert "confirm_booklet" not in model.calls[0]["tool_names"]
+    assert "confirm_booklet" in model.calls[1]["tool_names"]
     assert json.loads((tmp_path / "task_budget.json").read_text())["used"]["model_calls"] == 3
 
 
@@ -65,7 +66,7 @@ def test_requested_engine_reports_conflict_to_agent(tmp_path, count, expected):
     assert report["strings"] == 2 and not report["investigation"]["pending"]
     if count == 5:
         assert "focus" in report["review"] and "groups_ready" not in report["review"]
-        assert "review_evidence" in prompt
+        assert "review_evidence" in report["instructions"]
     assert (tmp_path / "selection.json").exists()
 
 

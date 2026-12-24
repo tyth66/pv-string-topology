@@ -350,7 +350,7 @@ def test_string_count_guidance_distinguishes_first_value_from_revisions():
 def test_runtime_guidance_distinguishes_first_value_from_revisions():
     runtime = pytest.importorskip("pv_agent.runtime")
 
-    line = next(line for line in runtime.LEAD_PROMPT.splitlines() if "首个自主值" in line)
+    line = next(line for line in runtime.ENGINE_GUIDANCE.splitlines() if "首个自主值" in line)
     assert "首个自主值" in line and "record_string_count(count, unit_id, source_ref, basis)" in line
     assert "difference_basis" in line and "independent_review_id" in line
     assert "数量一致" in line

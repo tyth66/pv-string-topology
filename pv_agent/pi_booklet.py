@@ -31,6 +31,12 @@ from .pi_sandbox import drawing_sandbox
 from .pi_workspace import Checkpoint, Workspace
 
 
+CORE_LEAD_TOOLS = frozenset({
+    "view_unit", "query_primitives", "calibrate_region",
+    "drawing_facts", "run_engine", "independent_review", "delegate_investigation",
+})
+
+
 def _wiring_config(proposal):
     """Split electrical claims from geometry until the trial assigns route IDs."""
     config = deepcopy(proposal)
@@ -135,7 +141,8 @@ def _view_metadata(meta, batch):
 
 
 class BookletTools:
-    def __init__(self, gateway, budget, extra_tools, drawing, output, audit, *, references=None, fact_root=None):
+    def __init__(self, gateway, budget, extra_tools, drawing, output, audit, *, references=None, fact_root=None,
+                 engine_active=False):
         self.gateway = gateway
         self.budget = budget
         self.drawing = drawing
@@ -208,6 +215,16 @@ class BookletTools:
              ]}},
                             "required": ["prompt"], "additionalProperties": False}},
         ])
+        if not engine_active:
+            for schema in self.schemas:
+                if schema["name"] not in CORE_LEAD_TOOLS:
+                    schema["defaultActive"] = False
+        self.default_active_tools = tuple(
+            schema["name"] for schema in self.schemas if schema.get("defaultActive", True)
+        )
+        self.deferred_tools = tuple(
+            schema["name"] for schema in self.schemas if schema.get("defaultActive") is False
+        )
 
     @cached_property
     def _inventory(self):
@@ -437,8 +454,9 @@ async def investigate(gateway: Gateway, budget, source, references, extra_tools,
         refs["skill:" + key] = (f"/inputs/skill{index}.md", content.encode())
     checkpoint = Checkpoint(output, sha256(data).hexdigest(), path, settings.sandbox_image, refs)
     checkpoint.binding["task_id"] = gateway._bound_task()
+    engine_active = previous is not None or gateway.receipt.exists() or gateway.delivery is not None
     bridge = BookletTools(gateway, budget, extra_tools, drawing, output, audit, references=refs,
-                          fact_root=gateway.root / "facts")
+                          fact_root=gateway.root / "facts", engine_active=engine_active)
     report = {"status": "failed", "model": settings.vlm_model, "tools": [], "model_calls": 0, "sandboxes": []}
 
     def create(record):

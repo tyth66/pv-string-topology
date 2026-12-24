@@ -34,24 +34,24 @@ def test_run_ablation_invokes_runner_and_restores_prompt(tmp_path):
         return {"status": "completed", "elapsed_seconds": 1.25, "vlm_calls": 3, "tool_calls": 5}
 
     report = rule_ablation.run_ablation(
-        source, {"ref1": source}, rules=["count-reextract", "bounded-output"],
+        source, {"ref1": source}, rules=["preserve-conflicts", "unresolved-evidence"],
         repeats=2, workspace=tmp_path / "runs", runner=fake_runner,
     )
     assert len(seen) == 6
     assert runtime.LEAD_PROMPT == original
     assert [entry["variant"] for entry in report["results"][::2]] == [
-        "baseline", "count-reextract", "bounded-output"
+        "baseline", "preserve-conflicts", "unresolved-evidence"
     ]
     assert all(entry["metrics"]["status"] == "completed" for entry in report["results"])
     assert report["plan"]["baseline_chars"] == len(original)
     baseline_prompts = [prompt for _, prompt, _ in seen[:2]]
     assert all(prompt == original for prompt in baseline_prompts)
-    count_prompts = [prompt for _, prompt, _ in seen[2:4]]
-    bounded_prompts = [prompt for _, prompt, _ in seen[4:6]]
-    assert all(rule_ablation.RULES["count-reextract"]["text"] not in prompt for prompt in count_prompts)
-    assert all(rule_ablation.RULES["bounded-output"]["text"] in prompt for prompt in count_prompts)
-    assert all(rule_ablation.RULES["bounded-output"]["text"] not in prompt for prompt in bounded_prompts)
-    assert all(rule_ablation.RULES["count-reextract"]["text"] in prompt for prompt in bounded_prompts)
+    conflict_prompts = [prompt for _, prompt, _ in seen[2:4]]
+    unresolved_prompts = [prompt for _, prompt, _ in seen[4:6]]
+    assert all(rule_ablation.RULES["preserve-conflicts"]["text"] not in prompt for prompt in conflict_prompts)
+    assert all(rule_ablation.RULES["unresolved-evidence"]["text"] in prompt for prompt in conflict_prompts)
+    assert all(rule_ablation.RULES["unresolved-evidence"]["text"] not in prompt for prompt in unresolved_prompts)
+    assert all(rule_ablation.RULES["preserve-conflicts"]["text"] in prompt for prompt in unresolved_prompts)
     assert seen[0][2] == {"ref1": source}
 
 

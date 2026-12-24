@@ -58,7 +58,9 @@ def test_service_pi_uses_shared_confirmation_and_delivery_gate(tmp_path, monkeyp
         assert gateway.require_model_confirmation
         assert not gateway.receipt.exists()
         engine = next(tool for tool in args[3] if tool.name == "run_engine")
-        assert (await engine.ainvoke({}))["strings"] == 2
+        engine_reply = await engine.ainvoke({})
+        assert engine_reply["strings"] == 2
+        assert "record_string_count" in engine_reply["instructions"]
         assert gateway.receipt.exists()
         denied = await gateway.request_delivery("text alone")
         assert "accepted" not in denied
@@ -765,6 +767,38 @@ def test_pi_diagnoses_pdf_facts_without_creating_candidate(tmp_path):
     assert "MISSING_STRING_CONNECTIONS" in {i["code"] for i in request("validate")["issues"]}
     sandbox.read.assert_called_with("facts.json")
     assert not gateway.delivery and list(tmp_path.iterdir()) == [path]
+
+
+def test_engine_workflow_tools_stay_deferred_until_run_engine(tmp_path):
+    from langchain_core.tools import StructuredTool
+    from pv_agent import runtime
+    from pv_agent.pi_booklet import BookletTools
+
+    async def stub():
+        return {}
+
+    def tool(name):
+        return StructuredTool.from_function(coroutine=stub, name=name, description=name)
+
+    gateway = Mock()
+    gateway.available.return_value = [tool("view_unit"), tool("extract")]
+    path = tmp_path / "book.pdf"
+    deferred = BookletTools(gateway, Mock(), [tool("run_engine"), tool("request_delivery")],
+                            path, tmp_path, None)
+    schemas = {schema["name"]: schema for schema in deferred.schemas}
+    for name in ("view_unit", "drawing_facts", "delegate_investigation", "run_engine"):
+        assert name in deferred.default_active_tools, name
+        assert schemas[name].get("defaultActive", True) is not False
+    for name in ("extract", "request_delivery", "confirmation_requirements", "confirm_from_file", "propose_candidate"):
+        assert name in deferred.deferred_tools, name
+        assert schemas[name]["defaultActive"] is False
+
+    active = BookletTools(gateway, Mock(), [tool("run_engine")], path, tmp_path, None, engine_active=True)
+    assert active.deferred_tools == ()
+    assert {"view_unit", "extract", "run_engine", "drawing_facts"} <= set(active.default_active_tools)
+    assert "record_string_count" not in runtime.LEAD_PROMPT
+    assert "confirmation_requirements" not in runtime.LEAD_PROMPT
+    assert "record_string_count" in runtime.ENGINE_GUIDANCE
 
 
 def test_pi_compares_workspace_facts_without_trusting_reports(tmp_path):

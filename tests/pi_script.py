@@ -14,10 +14,19 @@ def run_engine():
     return AIMessage(content="", tool_calls=[dict(name="run_engine", args={}, id="request-engine")])
 
 
+def _active_tools(tools, *, engine_active=False):
+    names = getattr(tools, "default_active_tools", None)
+    if names is None:
+        return list(tools.tools.values())
+    active = {*names, *(getattr(tools, "deferred_tools", ()) if engine_active else ())}
+    return [tool for tool in tools.tools.values() if tool.name in active]
+
+
 def script(model):
     async def run(executable, settings, sandbox, prompt, output, report, checkpoint, *, tools, **kwargs):
         messages = [HumanMessage(content=prompt)]
-        model.bind_tools(list(tools.tools.values()))
+        engine_active = False
+        model.bind_tools(_active_tools(tools))
         sent = []
 
         def rpc(op, **fields):
@@ -25,6 +34,7 @@ def script(model):
                         id="request", placeholder=json.dumps(dict(op=op, **fields)))
 
         async def events():
+            nonlocal engine_active
             while True:
                 yield rpc("model")
                 note = json.loads(sent[-1]["value"]).get("note")
@@ -64,6 +74,9 @@ def script(model):
                     messages.append(ToolMessage(content=text, name=name, tool_call_id=call["id"]))
                     yield dict(type="tool_execution_end", toolName=name, toolCallId=call["id"],
                                isError="error" in result, result=dict(content=blocks))
+                    if name == "run_engine" and not engine_active:
+                        engine_active = True
+                        model.bind_tools(_active_tools(tools, engine_active=True))
 
         async def stream():
             async for event in events():

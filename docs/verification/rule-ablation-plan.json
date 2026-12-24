@@ -1,20 +1,20 @@
 {
-  "baseline_chars": 1175,
-  "baseline_bytes": 2371,
+  "baseline_chars": 325,
+  "baseline_bytes": 771,
   "variants": [
     {
-      "rule": "count-reextract",
-      "claim": "服务端已通过 stale_selection 守卫拒绝旧选择；比较有无该句时的无效选择次数与恢复成本。",
-      "removed_chars": 56,
-      "prompt_chars": 1119,
-      "prompt_bytes": 2269
+      "rule": "preserve-conflicts",
+      "claim": "比较有无该句时冲突和缺证缺口的保留情况，以及把缺失证据写成已确认的次数。",
+      "removed_chars": 34,
+      "prompt_chars": 291,
+      "prompt_bytes": 669
     },
     {
-      "rule": "bounded-output",
-      "claim": "比较有无该句时的续行率、截断次数、总 Token、耗时和交付成功率。",
-      "removed_chars": 46,
-      "prompt_chars": 1129,
-      "prompt_bytes": 2233
+      "rule": "unresolved-evidence",
+      "claim": "比较有无该句时无法唯一确认关系的处理（保留未决或强行确认）与返工成本。",
+      "removed_chars": 19,
+      "prompt_chars": 306,
+      "prompt_bytes": 714
     }
   ]
 }

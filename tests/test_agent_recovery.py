@@ -207,7 +207,7 @@ def test_changed_count_acceptance_failure_reaches_model_without_checkpoint(
     assert model.index == 1
     feedback = _text(model.calls[0])
     assert "string_coverage" in feedback
-    assert "request_delivery" in feedback
+    assert "drawing_facts" in feedback
     assert any(item.get("type") == "string_coverage" for item in review.problems)
 
 

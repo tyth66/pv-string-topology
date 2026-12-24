@@ -45,12 +45,23 @@ export default function (pi: ExtensionAPI) {
     }
 
     const catalog = process.env.HOME + "/tools.json"
+    const deferred: string[] = []
     if (existsSync(catalog)) {
         for (const spec of JSON.parse(readFileSync(catalog, "utf8"))) {
+            const {defaultActive = true, ...definition} = spec
+            if (defaultActive === false) deferred.push(spec.name)
             pi.registerTool({
-                ...spec, label: spec.name,
+                ...definition, label: spec.name, defaultActive,
                 async execute(id, args, _, __, ctx) {
-                    return calls.run({id, ui: ctx.ui}, () => request("professional", {name: spec.name, args}))
+                    return calls.run({id, ui: ctx.ui}, async () => {
+                        try {
+                            return await request("professional", {name: spec.name, args})
+                        } finally {
+                            if (spec.name === "run_engine" && deferred.length > 0) {
+                                pi.setActiveTools([...new Set([...pi.getActiveTools(), ...deferred])])
+                            }
+                        }
+                    })
                 },
             })
         }
