@@ -9,12 +9,14 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from test_drawing_facts import explain_access, read_drawing
 from test_minimal_pipeline import wiring_config, wiring_pdf
 from pv_topology import tools
 from pv_topology.contracts.facts import facts_digest
 from pv_topology.workflow.engine_facts import export_engine_facts, verify_engine_proof_state
-from pv_topology.workflow.fact_replay import ReplayRecord, fact_targets
-from pv_topology.workflow.fact_validation import RULES, validate
+from pv_topology.workflow.engine_proofs import build_engine_proof
+from pv_topology.workflow.fact_replay import ReplayRecord, fact_bindings, fact_targets
+from pv_topology.workflow.fact_validation import DrawingInventory, RULES, validate
 from pv_topology.workspace.engine_proofs import load_engine_proofs
 from pv_topology.workspace.fact_sources import task_inventory
 
@@ -42,8 +44,12 @@ def _reverse_series_order(doc):
 
 
 def _replay(task, context, doc, results):
+    bindings = fact_bindings(doc)
+    paths = {path for job in doc["computations"]
+             if (job.get("source") or "program") == "program" for path in job["fact_paths"]}
     return ReplayRecord(task_id=task, inventory_id=context.inventory_id, facts_digest=facts_digest(doc),
-                        rules=RULES, scripts_sha256="0" * 64, environment={}, results=results)
+                        rules=RULES, scripts_sha256="0" * 64, environment={}, results=results,
+                        bindings={path: bindings[path] for path in paths})
 
 
 def test_engine_proof_binds_fields_and_rejects_unproven_edits(tmp_path):
@@ -74,6 +80,63 @@ def test_engine_proof_binds_fields_and_rejects_unproven_edits(tmp_path):
     corrupted[proof_id]["fields"][order_path] = ["P1-Q1", "P1-Q0"]
     assert validate(json.dumps(doc), context=context, task_id=task, engine_proofs=corrupted).blocking == [
         "ENGINE_PROOF_CORRUPTED"]
+
+
+def test_engine_proof_rejects_swapped_series_subject(tmp_path):
+    path = tmp_path / "drawing.pdf"
+    wiring_pdf(path)
+    context = DrawingInventory.from_bytes(path.read_bytes())
+    doc = read_drawing(path, context.inventory_id)
+    explain_access(doc)
+    doc["objects"][2].pop("declared_module_count")
+    doc["objects"].append({"id": "S2", "kind": "string", "refs": ["path"]})
+    series = doc["relations"][0]
+    series["membership"]["value"] = ["M1"]
+    series["order"]["value"] = ["M1"]
+    series["edges"] = []
+    series["membership"]["method"] = "computed"
+    series["order"]["method"] = "computed"
+    second = deepcopy(series)
+    second.update(id="R3", subject="S2", membership={**deepcopy(series["membership"]), "value": ["M2"]},
+                  order={**deepcopy(series["order"]), "value": ["M2"]})
+    doc["relations"].append(second)
+    connection = deepcopy(doc["relations"][1])
+    connection.update(id="R4", subject="S2")
+    doc["relations"].append(connection)
+    for target in ("R4",):
+        for field in ("inverter", "mppt", "terminal"):
+            doc["gaps"].append({"target": target, "field": field, "refs": ["page"],
+                                 "attempts": ["追踪接线至两端"], "candidates": [], "reason": "无接入表"})
+    fields = fact_targets(doc)
+    bindings = fact_bindings(doc)
+    proof_id, proof = build_engine_proof(task_id="job", context=context, candidate_id=None,
+                                         artifacts={}, decisions={}, fields=fields, bindings=bindings)
+    doc["computations"] = [{"id": "engine", "source": "engine", "proof_id": proof_id,
+                             "fact_paths": sorted(fields)}]
+    base = validate(json.dumps(doc), context=context, task_id="job", engine_proofs={proof_id: proof})
+    assert not base.blocking, base.blocking
+    swapped = deepcopy(doc)
+    first, other = (rel for rel in swapped["relations"] if rel["kind"] == "series")
+    first["subject"], other["subject"] = other["subject"], first["subject"]
+    rejected = validate(json.dumps(swapped), context=context, task_id="job", engine_proofs={proof_id: proof})
+    assert "ENGINE_PROOF_TARGET" in rejected.blocking
+
+
+def test_computed_order_without_declared_source_is_rejected(tmp_path):
+    _, task, _, doc, context, proofs = _engine_export(tmp_path)
+    targets = fact_targets(doc)
+    order_path = next(path for path in targets if path.endswith("/order"))
+    edges_path = next(path for path in targets if path.endswith("/edges"))
+    edited = deepcopy(doc)
+    _reverse_series_order(edited)
+    job = edited["computations"][0]
+    job["fact_paths"].remove(order_path)
+    job["fact_paths"].remove(edges_path)
+    rejected = validate(json.dumps(edited), context=context, task_id=task, engine_proofs=proofs)
+    assert "COMPUTED_WITHOUT_PROOF" in rejected.blocking
+    edited["relations"][0]["order"]["method"] = "observed"
+    accepted = validate(json.dumps(edited), context=context, task_id=task, engine_proofs=proofs)
+    assert not accepted.blocking
 
 
 def test_engine_proof_rejects_changed_engine_version(tmp_path, monkeypatch):
@@ -135,6 +198,12 @@ def test_revision_copy_cannot_reuse_parent_engine_proof(tmp_path):
     rejected = validate(json.dumps(copied), context=context, task_id="revision-task", engine_proofs=proofs)
     assert rejected.blocking == ["ENGINE_PROOF_BINDING"]
     copied["computations"] = []
+    unsupported = validate(json.dumps(copied), context=context, task_id="revision-task", engine_proofs={})
+    assert set(unsupported.blocking) == {"COMPUTED_WITHOUT_PROOF"}
+    for row in copied["relations"]:
+        for field in ("membership", "order", "inverter", "mppt", "terminal"):
+            if isinstance(row.get(field), dict):
+                row[field]["method"] = "reasoned"
     clean = validate(json.dumps(copied), context=context, task_id="revision-task", engine_proofs={})
     assert not clean.blocking
 

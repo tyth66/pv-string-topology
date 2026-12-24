@@ -8,7 +8,7 @@ from shlex import join
 import tarfile
 
 from pv_topology.contracts.facts import parse_facts, parse_replay_output
-from pv_topology.workflow.fact_replay import ReplayRecord
+from pv_topology.workflow.fact_replay import ReplayRecord, fact_bindings
 from pv_topology.workflow.fact_validation import validate
 from pv_topology.workspace.engine_proofs import load_engine_proofs
 from pv_topology.workspace.fact_replay import load_replay, save_replay
@@ -73,7 +73,8 @@ async def _execute(settings, context, raw, report, scripts, task_id, budget, *, 
                    engine_proofs=None):
     results = {}
     environment = archived.environment if archived else {}
-    for index, job in enumerate(parse_facts(raw)["computations"]):
+    doc = parse_facts(raw)
+    for index, job in enumerate(doc["computations"]):
         if index:
             budget.reserve_tool_call("lead")
         record: dict = {}
@@ -98,8 +99,12 @@ async def _execute(settings, context, raw, report, scripts, task_id, budget, *, 
             except ValueError as exc:
                 return _failure(report, job["id"], "REPLAY_OUTPUT_INVALID", str(exc))
 
+    all_bindings = fact_bindings(doc)
+    paths = {path for job in doc["computations"]
+             if (job.get("source") or "program") == "program" for path in job["fact_paths"]}
+    bindings = {path: all_bindings[path] for path in paths}
     replay = ReplayRecord(task_id, context.inventory_id, report.facts_digest, report.rules,
-                          sha256(scripts).hexdigest(), environment, results)
+                          sha256(scripts).hexdigest(), environment, results, bindings)
     checked = await asyncio.to_thread(validate, raw, context=context, task_id=task_id, replay=replay,
                                       engine_proofs=engine_proofs)
     if checked.blocking:

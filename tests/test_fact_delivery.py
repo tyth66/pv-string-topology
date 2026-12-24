@@ -140,7 +140,7 @@ def test_published_snapshot_keeps_methods_inferred_codes_and_equipment_fields(tm
     connection = next(rel for rel in doc["relations"] if rel["kind"] == "string_connections")
     connection["inverter"]["method"] = "reasoned"
     connection["mppt"]["method"] = "observed"
-    connection["terminal"]["method"] = "computed"
+    connection["terminal"]["method"] = "reasoned"
     connection["connection_order"]["method"] = "reasoned"
     gateway = submit(tmp_path, path, doc)
     accepted = gateway.delivery
@@ -157,7 +157,7 @@ def test_published_snapshot_keeps_methods_inferred_codes_and_equipment_fields(tm
     link, = snapshot.topology["relations"]["string_connections"]
     assert link["inverter"]["method"] == "reasoned"
     assert link["mppt"]["method"] == "observed"
-    assert link["terminal"]["method"] == "computed"
+    assert link["terminal"]["method"] == "reasoned"
     assert link["connection_order"]["method"] == "reasoned"
 
 

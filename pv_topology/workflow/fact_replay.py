@@ -1,7 +1,7 @@
 """Compare declared engineering values to clean-run outputs without executing user code."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import re
 
 from pv_topology.contracts.artifacts import fingerprint
@@ -18,6 +18,7 @@ class ReplayRecord:
     scripts_sha256: str
     environment: dict
     results: dict[str, dict]
+    bindings: dict[str, dict] = field(default_factory=dict)
 
     @property
     def replay_id(self):
@@ -30,6 +31,8 @@ _FIELDS = {
                 "label_basis", "name", "model", "usage_status"),
     "evidence": ("bbox", "seqnos", "entity_handles"),
 }
+
+_RELATION_JUDGMENTS = ("membership", "order", "inverter", "mppt", "terminal", "connection_order", "target")
 
 
 def workspace_file(name, extension):
@@ -50,6 +53,53 @@ def fact_targets(doc):
                 if value is not None:
                     values[f"/{section}/{key}/{name}"] = value
     return values
+
+
+def _path_part(value):
+    return value.replace("~", "~0").replace("/", "~1")
+
+
+def fact_bindings(doc):
+    """Bind each targetable field to its owning object identity and evidence dependencies."""
+    bindings = {}
+    for row in doc["relations"]:
+        rid = _path_part(row["id"])
+        for name in _FIELDS["relations"]:
+            raw = row.get(name)
+            value = raw.get("value") if isinstance(raw, dict) else raw
+            if name == "edges":
+                if value is None:
+                    continue
+                bindings[f"/relations/{rid}/{name}"] = {
+                    "kind": row["kind"], "subject": row["subject"],
+                    "refs": sorted(([edge["from"], edge["to"], sorted(edge.get("refs") or [])]
+                                    for edge in value), key=lambda item: (item[0], item[1], item[2])),
+                }
+                continue
+            if value is None:
+                continue
+            binding = {"kind": row["kind"], "subject": row["subject"]}
+            if isinstance(raw, dict):
+                binding.update(status=raw.get("status"), method=raw.get("method"),
+                               refs=sorted(set(raw.get("refs") or [])))
+                if "direction" in raw:
+                    binding["direction"] = raw.get("direction")
+            bindings[f"/relations/{rid}/{name}"] = binding
+    for row in doc["objects"]:
+        oid = _path_part(row["id"])
+        for name in _FIELDS["objects"]:
+            if row.get(name) is None:
+                continue
+            bindings[f"/objects/{oid}/{name}"] = {
+                "kind": row["kind"], "refs": sorted(set(row.get("refs") or [])),
+            }
+    for row in doc["evidence"]:
+        eid = _path_part(row["id"])
+        for name in _FIELDS["evidence"]:
+            if row.get(name) is None:
+                continue
+            bindings[f"/evidence/{eid}/{name}"] = {"unit_id": row["unit_id"]}
+    return bindings
 
 
 def _invalid_fields(job, targets, filenames):
@@ -96,7 +146,7 @@ def compare_outputs(left_raw, right_raw):
                 added={p: right[p] for p in sorted(right.keys() - left.keys())})
 
 
-def _check_engine_computations(jobs, report, task_id, context, engine_proofs, targets):
+def _check_engine_computations(jobs, report, task_id, context, engine_proofs, targets, bindings_current):
     ok = True
     for index, job in jobs:
         proof_id = job.get("proof_id")
@@ -127,8 +177,14 @@ def _check_engine_computations(jobs, report, task_id, context, engine_proofs, ta
             report.issue("ENGINE_PROOF_CORRUPTED", job["id"], fields=fields_path)
             ok = False
             continue
+        bindings = proof.get("bindings")
+        if not isinstance(bindings, dict) or not all(
+                isinstance(name, str) and isinstance(value, dict) for name, value in bindings.items()):
+            report.issue("ENGINE_PROOF_CORRUPTED", job["id"], fields=fields_path)
+            ok = False
+            continue
         paths = job["fact_paths"]
-        unknown = sorted(path for path in paths if path not in fields)
+        unknown = sorted(path for path in paths if path not in fields or path not in bindings)
         if unknown:
             report.issue("ENGINE_PROOF_FIELDS", job["id"], fields=[f"/computations/{index}/fact_paths"], unknown=unknown)
             ok = False
@@ -143,7 +199,26 @@ def _check_engine_computations(jobs, report, task_id, context, engine_proofs, ta
                 report.issue("ENGINE_PROOF_MISMATCH", job["id"], identity=path, fields=[path],
                              expected=fields[path], observed=targets[path])
                 ok = False
+            if bindings[path] != bindings_current.get(path):
+                report.issue("ENGINE_PROOF_TARGET", job["id"], identity=path, fields=[path],
+                             expected=bindings[path], observed=bindings_current.get(path))
+                ok = False
     return ok
+
+
+def check_computed_methods(doc, report):
+    supported = {path for job in doc["computations"] for path in job.get("fact_paths") or []}
+    for row in doc["relations"]:
+        if not isinstance(row, dict):
+            continue
+        rid = _path_part(row["id"])
+        for name in _RELATION_JUDGMENTS:
+            value = row.get(name)
+            if isinstance(value, dict) and value.get("method") == "computed" and value.get("value") is not None:
+                path = f"/relations/{rid}/{name}"
+                if path not in supported:
+                    report.issue("COMPUTED_WITHOUT_PROOF", row["id"], fields=[path], identity=path,
+                                 reason="A computed judgment requires a verified computation covering this field")
 
 
 def check_replay(doc, report, task_id, replay: ReplayRecord | None, filenames, *, context=None, engine_proofs=None):
@@ -164,6 +239,7 @@ def check_replay(doc, report, task_id, replay: ReplayRecord | None, filenames, *
             report.issue("REPLAY_BINDING")
         return
     targets = fact_targets(doc)
+    bindings_current = fact_bindings(doc)
     for index, job in enumerate(jobs):
         if (job.get("source") or "program") == "program":
             invalid = _invalid_fields(job, targets, filenames)
@@ -176,9 +252,12 @@ def check_replay(doc, report, task_id, replay: ReplayRecord | None, filenames, *
             report.issue("ENGINE_PROOF_REQUIRED", fields=["/computations"])
             engine_ok = False
         else:
-            engine_ok = _check_engine_computations(engines, report, task_id, context, engine_proofs, targets)
+            engine_ok = _check_engine_computations(engines, report, task_id, context, engine_proofs, targets,
+                                                   bindings_current)
     if not program:
-        if engine_ok and not report.blocking:
+        if replay is not None:
+            report.issue("REPLAY_BINDING")
+        elif engine_ok and not report.blocking:
             report.checked_rules("replay")
         return
     if replay is None:
@@ -201,3 +280,6 @@ def check_replay(doc, report, task_id, replay: ReplayRecord | None, filenames, *
         for path in sorted(paths):
             if not _matches(path, targets[path], result[path]):
                 report.issue("REPLAY_MISMATCH", job["id"], identity=path, fields=[path], expected=targets[path], observed=result[path])
+            if replay.bindings.get(path) != bindings_current.get(path):
+                report.issue("REPLAY_TARGET", job["id"], identity=path, fields=[path],
+                             expected=replay.bindings.get(path), observed=bindings_current.get(path))

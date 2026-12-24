@@ -35,11 +35,14 @@ def export_engine_facts(store, task_id: str, candidate_id: str | None = None) ->
 
     task, artifacts, decisions, inventory = _load_engine_inputs(store, task_id, candidate_id)
     result = build_engine_facts(task=task, artifacts=artifacts, decisions=decisions, inventory=inventory)
-    from .fact_replay import fact_targets
+    from .fact_replay import fact_bindings, fact_targets
 
     fields = fact_targets(result["facts"])
+    all_bindings = fact_bindings(result["facts"])
+    bindings = {path: all_bindings[path] for path in fields}
     proof_id, proof = build_engine_proof(task_id=task_id, context=inventory, candidate_id=candidate_id,
-                                         artifacts=artifacts, decisions=decisions, fields=fields)
+                                         artifacts=artifacts, decisions=decisions, fields=fields,
+                                         bindings=bindings)
     save_engine_proof(store.root / "facts", proof)
     result["facts"]["computations"] = [{
         "id": "engine",
@@ -63,11 +66,15 @@ def verify_engine_proof_state(store, task_id: str, proof: dict) -> str | None:
         return "Engine artifacts changed"
     if proof.get("decisions_digest") != fingerprint(decisions):
         return "Engine decisions changed"
-    from .fact_replay import fact_targets
+    from .fact_replay import fact_bindings, fact_targets
 
     current = build_engine_facts(task=task, artifacts=artifacts, decisions=decisions, inventory=inventory)
-    if proof.get("fields") != fact_targets(current["facts"]):
+    current_fields = fact_targets(current["facts"])
+    if proof.get("fields") != current_fields:
         return "Engine computation differs"
+    current_bindings = fact_bindings(current["facts"])
+    if proof.get("bindings") != {path: current_bindings[path] for path in current_fields}:
+        return "Engine fact identity differs"
     return None
 
 

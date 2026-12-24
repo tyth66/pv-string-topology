@@ -8,7 +8,7 @@ import pv_topology
 from pv_topology.contracts.artifacts import fingerprint
 
 
-PROOF_SCHEMA = "engine-proof/1"
+PROOF_SCHEMA = "engine-proof/2"
 
 
 def engine_source_sha256() -> str:
@@ -25,7 +25,7 @@ def engine_source_sha256() -> str:
 
 
 def build_engine_proof(*, task_id: str, context, candidate_id: str | None, artifacts: dict,
-                       decisions: dict, fields: dict) -> tuple[str, dict]:
+                       decisions: dict, fields: dict, bindings: dict) -> tuple[str, dict]:
     proof = {
         "schema": PROOF_SCHEMA,
         "task_id": task_id,
@@ -36,5 +36,6 @@ def build_engine_proof(*, task_id: str, context, candidate_id: str | None, artif
         "artifacts_digest": fingerprint(artifacts),
         "decisions_digest": fingerprint(decisions),
         "fields": fields,
+        "bindings": bindings,
     }
     return fingerprint(proof), proof

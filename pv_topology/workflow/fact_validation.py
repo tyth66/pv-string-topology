@@ -11,7 +11,7 @@ from shapely.geometry import Polygon
 from pv_topology.contracts.artifacts import fingerprint
 from pv_topology.contracts.facts import facts_digest, parse_facts
 from .fact_inventory import DrawingInventory
-from .fact_replay import ReplayRecord, check_replay
+from .fact_replay import ReplayRecord, check_computed_methods, check_replay
 from .fact_sources import view_requests
 
 RULES = "drawing-facts/station-1"
@@ -381,6 +381,7 @@ def validate(raw: str | bytes, *, context: DrawingInventory, scope: str | None =
         _check_survey(doc, context.units(), evidence, objects, report)
         check_replay(doc, report, task_id, replay, list(context.filenames.values()),
                      context=context, engine_proofs=engine_proofs)
+        check_computed_methods(doc, report)
     _check_relations(doc, objects, evidence, focus, report)
     _locate_issues(report, evidence, context.units())
     report.issues.sort(key=lambda i: (i["code"], i["targets"], i["issue_id"]))

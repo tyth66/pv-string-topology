@@ -39,8 +39,13 @@ def load_engine_proofs(root: Path, raw) -> dict[str, dict]:
         proof_id = job.get("proof_id")
         if not isinstance(proof_id, str) or not re.fullmatch("[0-9a-f]{64}", proof_id):
             continue
-        path = Path(root) / "engine-proofs" / f"{proof_id}.json"
-        if not path.is_file():
+        root_path = Path(root)
+        candidates = [root_path / "engine-proofs" / f"{proof_id}.json",
+                      root_path / f"engine-{proof_id}.json"]
+        if root_path.parent.name == "fact-replays":
+            candidates.append(root_path.parent.parent / "engine-proofs" / f"{proof_id}.json")
+        path = next((item for item in candidates if item.is_file()), None)
+        if path is None:
             continue
         try:
             proof = json.loads(path.read_bytes())

@@ -110,7 +110,7 @@ def test_facts_contract_accepts_methods_inferred_labels_and_equipment_fields(tmp
                            "name": "INV-1", "model": "KTL", "usage_status": "used",
                            "polygon": [[32, 40], [52, 40], [52, 50], [32, 50]]})
     for judgment in (doc["relations"][0]["membership"], doc["relations"][0]["order"]):
-        judgment["method"] = "computed"
+        judgment["method"] = "reasoned"
     doc["relations"][1]["inverter"]["method"] = "reasoned"
     report = validate(json.dumps(doc), context=inventory)
     assert not report.blocking
@@ -118,7 +118,10 @@ def test_facts_contract_accepts_methods_inferred_labels_and_equipment_fields(tmp
     saved = next(obj for obj in parsed["objects"] if obj["kind"] == "string")
     assert (saved["original_code"], saved["inferred_code"], saved["label_status"], saved["label_basis"]) == (
         "S01", "S02", "inferred", "接入表与走线关系相互印证")
-    assert parsed["relations"][0]["membership"]["method"] == "computed"
+    assert parsed["relations"][0]["membership"]["method"] == "reasoned"
+    unsupported = deepcopy(doc)
+    unsupported["relations"][0]["membership"]["method"] = "computed"
+    assert validate(json.dumps(unsupported), context=inventory).blocking == ["COMPUTED_WITHOUT_PROOF"]
 
     missing_code = deepcopy(doc)
     next(obj for obj in missing_code["objects"] if obj["kind"] == "string").pop("inferred_code")
