@@ -99,7 +99,7 @@ def _check_evidence(context, evidence, report):
 def _check_modules(objects, evidence, report):
     identical = defaultdict(list)
     for oid, obj in objects.items():
-        if obj["kind"] != "module":
+        if obj["kind"] != "module" and obj.get("polygon") is None:
             continue
         refs = [evidence[r] for r in obj["refs"]]
         polygon = Polygon(obj["polygon"])
@@ -107,7 +107,7 @@ def _check_modules(objects, evidence, report):
             _contains(r["bbox"], polygon.bounds) for r in refs
         ):
             report.issue("MODULE_OUTSIDE_EVIDENCE", oid, refs=obj["refs"])
-        else:
+        elif obj["kind"] == "module":
             identical[refs[0]["unit_id"], polygon.normalize().wkb].append(oid)
     for ids in identical.values():
         if len(ids) > 1:

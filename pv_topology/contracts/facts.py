@@ -13,6 +13,7 @@ Text = Annotated[str, StringConstraints(min_length=1, pattern=r"\S")]
 Refs = Annotated[list[Text], Field(min_length=1)]
 Positive = Annotated[int, Field(gt=0)]
 Point = Annotated[list[float], Field(min_length=2, max_length=2)]
+Method = Literal["observed", "computed", "reasoned"]
 T = TypeVar("T")
 
 
@@ -61,15 +62,38 @@ class Module(Entity):
 class String(Entity):
     kind: Literal["string"]
     declared_module_count: Positive | None = None
+    inferred_code: Text | None = None
+    label_status: Literal["observed", "inferred"] | None = None
+    label_basis: Text | None = None
+
+    @model_validator(mode="after")
+    def check_label(self):
+        if self.label_status == "inferred":
+            if self.inferred_code is None or self.label_basis is None:
+                raise ValueError("An inferred string label requires inferred_code and label_basis")
+        elif self.inferred_code is not None or self.label_basis is not None:
+            raise ValueError("Only inferred string labels carry inferred_code or label_basis")
+        return self
 
 
 class Equipment(Entity):
     kind: Literal["inverter", "mppt", "terminal"]
+    polygon: Annotated[list[Point], Field(min_length=3)] | None = None
+    name: Text | None = None
+    model: Text | None = None
+    usage_status: Literal["used", "unused", "unknown"] | None = None
+
+    @model_validator(mode="after")
+    def check_equipment(self):
+        if self.kind != "inverter" and (self.name is not None or self.model is not None):
+            raise ValueError("Only inverters carry name or model")
+        return self
 
 
 class Judgment(Observation, Generic[T]):
     status: Literal["confirmed", "unresolved"]
     value: T | None
+    method: Method | None = None
 
     @model_validator(mode="after")
     def check_status(self):

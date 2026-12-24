@@ -162,9 +162,11 @@ class BookletTools:
                                "coverage 查询全册未查看区域，next_views 可逐条用于 view，has_more 时补查后重查。"
                                "review 用 coverage_id 或 view_ids、facts_digest、basis 确认原图，可带 replay_id。改判组串总数须 difference_basis 和 independent_review_id。"
                                "compare 用 left、right 比较两份计算输出 JSON 的事实路径和值，文件名相对工作区。"
+                               "from_engine 将当前引擎工作稿或指定 candidate_id 导出为可编辑事实草稿，不覆盖 facts.json。"
                                "replay 按 facts.json 的 scripts 源码清单在干净沙箱复跑 computations，省略清单时带入全部 .py。用 submit 提交 review_id 和可选 replay_id 正式验收 facts.json。",
                 "parameters": {"type": "object", "properties": {
-                    "action": {"enum": ["inventory", "schema", "validate", "view", "coverage", "review", "compare", "replay", "submit"], "type": "string"},
+                    "action": {"enum": ["inventory", "schema", "validate", "view", "coverage", "review", "from_engine", "compare", "replay", "submit"], "type": "string"},
+                    "candidate_id": {"type": "string"},
                     "previous": {"type": "string"},
                     "left": {"type": "string"},
                     "right": {"type": "string"},
@@ -368,6 +370,24 @@ class BookletTools:
                     raise ValueError("Submit requires the entire drawing")
                 result = await self.gateway.submit_facts(await sandbox.read("facts.json"), args["review_id"],
                                                          args.get("replay_id"))
+            elif name == "drawing_facts" and args["action"] == "from_engine":
+                if set(args) - {"action", "candidate_id"}:
+                    raise ValueError("from_engine accepts only candidate_id")
+                candidate_id = args.get("candidate_id")
+                if candidate_id is not None and (not isinstance(candidate_id, str) or not candidate_id.strip()):
+                    raise ValueError("candidate_id must be a non-empty string")
+                from pv_topology.workflow.engine_facts import export_engine_facts
+
+                task_id = self.gateway._bound_task()
+                exported = await asyncio.to_thread(export_engine_facts, self.gateway.store, task_id, candidate_id)
+                content = json.dumps(exported["facts"], ensure_ascii=False, allow_nan=False)
+                relative = f"drafts/engine-{sha256(content.encode()).hexdigest()[:12]}.json"
+                await sandbox.operation({"op": "mkdir", "path": "drafts"})
+                written = await sandbox.operation({"op": "write", "path": relative, "content": content})
+                if isinstance(written, dict) and written.get("error"):
+                    raise ValueError(str(written["error"])[:500])
+                result = {"file": relative, "summary": exported["summary"], "unresolved": exported["unresolved"],
+                          "conversion_issues": exported["conversion_issues"]}
             elif name == "drawing_facts" and args["action"] == "compare":
                 if set(args) != {"action", "left", "right"} or not all(
                     workspace_file(args[key], "json") for key in ("left", "right")

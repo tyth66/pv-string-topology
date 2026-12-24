@@ -128,6 +128,39 @@ def test_accepted_facts_recover_and_attach_enabled_port(tmp_path):
     assert not restored and errors[0]["type"] == "stale_accepted"
 
 
+def test_published_snapshot_keeps_methods_inferred_codes_and_equipment_fields(tmp_path):
+    path = tmp_path / "main.pdf"
+    doc = access_pdf(path)
+    string = next(obj for obj in doc["objects"] if obj["kind"] == "string")
+    string.update(original_code="S01", label_status="inferred", inferred_code="S02",
+                  label_basis="接入表与走线关系相互印证")
+    inverter = next(obj for obj in doc["objects"] if obj["kind"] == "inverter")
+    inverter.update(name="INV-1", model="KTL", usage_status="used",
+                    polygon=[[10, 10], [30, 10], [30, 30], [10, 30]])
+    connection = next(rel for rel in doc["relations"] if rel["kind"] == "string_connections")
+    connection["inverter"]["method"] = "reasoned"
+    connection["mppt"]["method"] = "observed"
+    connection["terminal"]["method"] = "computed"
+    connection["connection_order"]["method"] = "reasoned"
+    gateway = submit(tmp_path, path, doc)
+    accepted = gateway.delivery
+    inputs = gateway.store.station_inputs(gateway.task, gateway.store.read_task(gateway.task))
+    snapshot = read_bundle(accepted.bundle(gateway.task, inputs))
+    string_row, = snapshot.topology["strings"]
+    assert (string_row["code"], string_row["original_code"], string_row["inferred_code"],
+            string_row["label_status"], string_row["label_basis"]) == (
+        "S02", "S01", "S02", "inferred", "接入表与走线关系相互印证")
+    inverter_row, = snapshot.topology["inverters"]
+    assert (inverter_row["name"], inverter_row["model"], inverter_row["usage_status"]) == (
+        "INV-1", "KTL", "used")
+    assert inverter_row["geometry"]["polygon"] == [[10, 10], [30, 10], [30, 30], [10, 30]]
+    link, = snapshot.topology["relations"]["string_connections"]
+    assert link["inverter"]["method"] == "reasoned"
+    assert link["mppt"]["method"] == "observed"
+    assert link["terminal"]["method"] == "computed"
+    assert link["connection_order"]["method"] == "reasoned"
+
+
 def test_unresolved_connections_remain_unresolved(tmp_path):
     path = tmp_path / "main.pdf"
     wiring_pdf(path)

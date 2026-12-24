@@ -1,0 +1,201 @@
+"""Engine-to-facts conversion and extended engineering-fact contract."""
+from __future__ import annotations
+
+import asyncio
+from copy import deepcopy
+import json
+from unittest.mock import AsyncMock, Mock
+
+import ezdxf
+import pytest
+
+from test_drawing_facts import explain_access, read_drawing
+from test_minimal_pipeline import wiring_config, wiring_pdf
+from pv_topology import tools
+from pv_topology.contracts.facts import parse_facts
+from pv_topology.workflow.engine_facts import build_engine_facts, export_engine_facts
+from pv_topology.workflow.fact_validation import DrawingInventory, validate
+from pv_topology.workspace.fact_sources import task_inventory
+
+
+def _wiring_task(root):
+    path = root / "book.pdf"
+    wiring_pdf(path)
+    store = tools.TaskStore(root)
+    task = tools.discover(store, "book.pdf")["task_id"]
+    tools.view_unit(store, task, "P1")
+    tools.classify_units(store, task, {"P1": {"roles": ["wiring"], "decision": "extract", "reason": "module array"}})
+    tools.extract(store, task, wiring_config())
+    return store, task, path
+
+
+def test_engine_facts_export_keeps_wiring_and_unresolved_connections(tmp_path):
+    store, task, _ = _wiring_task(tmp_path)
+    exported = export_engine_facts(store, task)
+    assert exported["summary"] == {"modules": 2, "strings": 1, "inverters": 0, "mppts": 0,
+                                   "terminals": 0, "evidence": 5}
+    assert exported["unresolved"] == 3 and exported["conversion_issues"] == []
+    doc = exported["facts"]
+    parse_facts(json.dumps(doc))
+    assert [obj["kind"] for obj in doc["objects"]] == ["module", "module", "string"]
+    assert doc["claims"] == [{"field": "access_diagram", "value": "absent", "refs": ["EV1"],
+                              "basis": "引擎分类未包含接入图纸单元"}]
+    series, connection = doc["relations"]
+    assert series["membership"]["method"] == "computed" and series["order"]["status"] == "confirmed"
+    assert connection["inverter"]["status"] == "unresolved" and connection["inverter"]["method"] == "reasoned"
+    assert {(gap["target"], gap["field"]) for gap in doc["gaps"]} == {
+        ("connection:Q1-01", "inverter"), ("connection:Q1-01", "mppt"), ("connection:Q1-01", "terminal")}
+    report = validate(json.dumps(doc), context=task_inventory(store.read_task(task)))
+    assert not report.blocking
+    assert [issue["code"] for issue in report.issues] == ["UNRESOLVED", "UNRESOLVED", "UNRESOLVED"]
+
+
+def test_engine_facts_export_keeps_access_devices_and_parent_relations(tmp_path):
+    wiring_pdf(tmp_path / "book.pdf")
+    document = ezdxf.new()
+    layout = document.modelspace()
+    for height in (0, 10, 20):
+        layout.add_line((10, height), (30, height), dxfattribs={"layer": "grid"})
+    for offset in (10, 20):
+        layout.add_line((offset, 0), (offset, 20), dxfattribs={"layer": "grid"})
+    for text, position in (("Q1逆变器接入组串参数", (15, 25)), ("MPPT1", (12, 15)),
+                           ("Q1-01", (14, 15)), ("2块/串", (18, 15))):
+        layout.add_text(text, dxfattribs={"layer": "grid", "insert": position})
+    document.saveas(tmp_path / "table.dxf")
+    store = tools.TaskStore(tmp_path)
+    found = tools.discover(store, "book.pdf", {"table": "table.dxf"})
+    task = found["task_id"]
+    for unit_id in ("P1", "ref1-L1", "ref1-L2"):
+        tools.view_unit(store, task, unit_id)
+    tools.classify_units(store, task, {
+        "P1": {"roles": ["wiring"], "decision": "extract", "reason": "module array"},
+        "ref1-L1": {"decision": "reference", "roles": ["access"], "reason": "table",
+                    "access": {"access_table_layer": "grid", "inverter_group": ["Q1=INV"]}},
+        "ref1-L2": {"decision": "ignore", "roles": [], "reason": "empty paper space"},
+    })
+    tools.extract(store, task, wiring_config())
+    exported = export_engine_facts(store, task)
+    doc = exported["facts"]
+    assert exported["summary"]["inverters"] == 1 and exported["summary"]["mppts"] == 1
+    assert exported["unresolved"] == 1 and exported["conversion_issues"] == []
+    inverter, = [obj for obj in doc["objects"] if obj["kind"] == "inverter"]
+    assert (inverter["original_code"], inverter["usage_status"]) == ("INV", "used")
+    connection, = [rel for rel in doc["relations"] if rel["kind"] == "string_connections"]
+    assert connection["inverter"]["status"] == "confirmed" and connection["mppt"]["status"] == "confirmed"
+    parent, = [rel for rel in doc["relations"] if rel["kind"] == "mppt_inverters"]
+    assert parent["target"]["status"] == "confirmed" and parent["target"]["method"] == "observed"
+    gap, = doc["gaps"]
+    assert (gap["target"], gap["field"]) == ("connection:Q1-01", "terminal")
+    report = validate(json.dumps(doc), context=task_inventory(store.read_task(task)))
+    assert not report.blocking
+    assert [(issue["code"], issue["severity"]) for issue in report.issues] == [("UNRESOLVED", "unresolved")]
+
+
+def test_facts_contract_accepts_methods_inferred_labels_and_equipment_fields(tmp_path):
+    path = tmp_path / "book.pdf"
+    wiring_pdf(path)
+    inventory = DrawingInventory.from_bytes(path.read_bytes())
+    doc = read_drawing(path, inventory.inventory_id)
+    explain_access(doc)
+    string = next(obj for obj in doc["objects"] if obj["kind"] == "string")
+    string.update(original_code="S01", label_status="inferred", inferred_code="S02",
+                  label_basis="接入表与走线关系相互印证")
+    doc["objects"].append({"id": "INV1", "kind": "inverter", "refs": ["page"], "original_code": "INV1",
+                           "name": "INV-1", "model": "KTL", "usage_status": "used",
+                           "polygon": [[32, 40], [52, 40], [52, 50], [32, 50]]})
+    for judgment in (doc["relations"][0]["membership"], doc["relations"][0]["order"]):
+        judgment["method"] = "computed"
+    doc["relations"][1]["inverter"]["method"] = "reasoned"
+    report = validate(json.dumps(doc), context=inventory)
+    assert not report.blocking
+    parsed = parse_facts(json.dumps(doc))
+    saved = next(obj for obj in parsed["objects"] if obj["kind"] == "string")
+    assert (saved["original_code"], saved["inferred_code"], saved["label_status"], saved["label_basis"]) == (
+        "S01", "S02", "inferred", "接入表与走线关系相互印证")
+    assert parsed["relations"][0]["membership"]["method"] == "computed"
+
+    missing_code = deepcopy(doc)
+    next(obj for obj in missing_code["objects"] if obj["kind"] == "string").pop("inferred_code")
+    with pytest.raises(ValueError, match="inferred_code and label_basis"):
+        parse_facts(json.dumps(missing_code))
+    bad_equipment = deepcopy(doc)
+    next(obj for obj in bad_equipment["objects"] if obj["kind"] == "inverter").update(kind="mppt")
+    with pytest.raises(ValueError, match="Only inverters carry name or model"):
+        parse_facts(json.dumps(bad_equipment))
+
+
+def test_engine_facts_export_preserves_inferred_string_labels(tmp_path):
+    path = tmp_path / "book.pdf"
+    wiring_pdf(path)
+    inventory = DrawingInventory.from_bytes(path.read_bytes())
+    source_ref = {"source_id": "main", "unit_id": "P1", "page": 1, "coordinate_frame": "pdf_display_pt",
+                  "bbox": [34, 32, 66, 43]}
+    artifacts = {
+        "topology": {
+            "modules": {},
+            "strings": [{"string_id": "A-01@legacy", "original_code": "A-01", "label_status": "inferred",
+                         "label_evidence": "接入表与走线推断编号", "member_ids": [], "ordered_module_ids": [],
+                         "edges": [], "source_ref": source_ref, "source_refs": [source_ref]}],
+            "devices": {}, "relations": {}, "connection_observations": [],
+        },
+        "manifest": {}, "issues": {},
+    }
+    exported = build_engine_facts(
+        task={"sources": {"main": {}}}, artifacts=artifacts,
+        decisions={"P1": {"roles": ["wiring"], "decision": "extract", "reason": "module array"}},
+        inventory=inventory,
+    )
+    string, = exported["facts"]["objects"]
+    assert (string["kind"], string["id"], string["original_code"], string["inferred_code"],
+            string["label_status"], string["label_basis"]) == (
+        "string", "A-01@legacy", "A-01", "A-01", "inferred", "接入表与走线推断编号")
+
+
+def test_engine_facts_export_reads_a_validated_candidate(tmp_path):
+    path = tmp_path / "book.pdf"
+    wiring_pdf(path)
+    store = tools.TaskStore(tmp_path)
+    task = tools.discover(store, "book.pdf")["task_id"]
+    tools.view_unit(store, task, "P1")
+    tools.classify_units(store, task, {"P1": {"roles": ["wiring"], "decision": "extract", "reason": "module array"}})
+    config = wiring_config()
+    tools.extract(store, task, config)
+    trial = tools.trial_regions(store, task, ["P1-R1"], config)["trial_id"]
+    candidate = tools.merge_regions(store, task, {"P1-R1": trial}, config)["candidate_id"]
+    tools.match_candidate(store, task, candidate)
+    tools.compile_candidate(store, task, candidate)
+    tools.validate_candidate(store, task, candidate)
+    exported = export_engine_facts(store, task, candidate_id=candidate)
+    assert exported["summary"]["modules"] == 2 and exported["summary"]["strings"] == 1
+    assert exported["unresolved"] == 3 and exported["conversion_issues"] == []
+    report = validate(json.dumps(exported["facts"]), context=task_inventory(store.read_task(task)))
+    assert not report.blocking
+    with pytest.raises(ValueError, match="candidate"):
+        export_engine_facts(store, task, candidate_id="missing")
+
+
+def test_drawing_facts_from_engine_writes_an_editable_draft(tmp_path):
+    pytest.importorskip("opensandbox")
+    from pv_agent.pi_booklet import BookletTools
+
+    store, task, path = _wiring_task(tmp_path)
+    gateway = Mock()
+    gateway.available.return_value = []
+    gateway.store = store
+    gateway._bound_task.return_value = task
+    bridge = BookletTools(gateway, Mock(), [], path, tmp_path, None)
+    schema = next(item for item in bridge.schemas if item["name"] == "drawing_facts")
+    assert "from_engine" in schema["parameters"]["properties"]["action"]["enum"]
+    assert "candidate_id" in schema["parameters"]["properties"]
+    sandbox = AsyncMock()
+    response = asyncio.run(bridge.invoke("drawing_facts", {"action": "from_engine"}, sandbox))
+    result = json.loads(response["content"][0]["text"])
+    assert result["file"].startswith("drafts/engine-") and result["summary"]["modules"] == 2
+    assert result["unresolved"] == 3 and result["conversion_issues"] == []
+    assert sandbox.operation.await_count == 2
+    mkdir_call, write_call = sandbox.operation.await_args_list
+    assert mkdir_call.args[0] == {"op": "mkdir", "path": "drafts"}
+    write = write_call.args[0]
+    assert write["op"] == "write" and write["path"] == result["file"] and write["path"] != "facts.json"
+    draft = parse_facts(write["content"])
+    assert draft["inventory_id"] == task_inventory(store.read_task(task)).inventory_id

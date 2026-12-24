@@ -20,7 +20,8 @@ def _relations(doc, identifiers, refs, gaps):
     result: dict[str, list[dict]] = {key: [] for key in ("series", "string_connections", "mppt_inverters", "terminal_mppts")}
 
     def decision(item):
-        return assessment(item["status"] == "confirmed", item["basis"], refs(item))
+        return assessment(item["status"] == "confirmed", item["basis"], refs(item),
+                          item.get("method") or "observed")
 
     for row in sorted(doc["relations"], key=lambda r: r["id"]):
         kind = row["kind"]
@@ -103,10 +104,18 @@ def compile_facts(inputs, units, doc, receipt, *, namespace=None):
             item["geometry"] = drawing.device_geometry(evidence[obj["refs"][0]], obj["polygon"])
         elif kind == "string":
             item["declared_module_count"] = obj.get("declared_module_count")
+            if obj.get("label_status") == "inferred":
+                item.update(code=obj["inferred_code"], inferred_code=obj["inferred_code"],
+                            label_status="inferred", label_basis=obj["label_basis"])
+            elif obj.get("label_status") == "observed":
+                item["label_status"] = "observed"
         else:
-            item.update(geometry=None, usage_status="used" if item["uid"] in used else "unknown")
+            geometry = (drawing.device_geometry(evidence[obj["refs"][0]], obj["polygon"])
+                        if obj.get("polygon") else None)
+            item.update(geometry=geometry,
+                        usage_status=obj.get("usage_status") or ("used" if item["uid"] in used else "unknown"))
             if kind == "inverter":
-                item.update(name=None, model=None, access_diagram=dict(
+                item.update(name=obj.get("name"), model=obj.get("model"), access_diagram=dict(
                     status=access["value"], basis=access["basis"], evidence_uids=refs(access)))
     number(topology["modules"], "MOD", issue)
     number(topology["inverters"], "INV", issue)

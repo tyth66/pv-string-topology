@@ -1,0 +1,772 @@
+"""Convert verified extraction-engine artifacts into editable drawing facts."""
+from __future__ import annotations
+
+from collections import defaultdict
+from math import isfinite
+from typing import Any, TypeGuard
+
+from pv_topology.contracts.units import UNIT_DECISIONS, UNIT_ROLES
+
+
+def export_engine_facts(store, task_id: str, candidate_id: str | None = None) -> dict:
+    """Build a drawing-facts/1 draft from the current engine draft or a validated candidate."""
+    from pv_topology.tools.candidates import candidate_artifacts
+    from pv_topology.workspace.fact_sources import task_inventory
+
+    task = store.read_task(task_id)
+    ledger = store.read_artifact(task_id, "units")
+    if candidate_id is None:
+        artifacts = {role: store.read_artifact(task_id, role)
+                     for role in ("topology", "manifest", "issues", "result")}
+        decisions = dict(ledger.get("decisions") or {})
+    else:
+        if not isinstance(candidate_id, str) or not candidate_id.strip():
+            raise ValueError("candidate_id must be a non-empty string")
+        record = candidate_artifacts(store, task_id, candidate_id)
+        artifacts = record["artifacts"]
+        decisions = record["decisions"]
+    return build_engine_facts(task=task, artifacts=artifacts, decisions=decisions,
+                              inventory=task_inventory(task))
+
+
+def _number(value) -> TypeGuard[int | float]:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value)
+
+
+def _mapping(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _list(value) -> list:
+    return value if isinstance(value, list) else []
+
+
+def _box(value):
+    if isinstance(value, (list, tuple)) and len(value) == 4 and all(_number(v) for v in value):
+        box = [float(v) for v in value]
+        if box[0] < box[2] and box[1] < box[3]:
+            return box
+    return None
+
+
+def _clip(box, frame):
+    if box is None:
+        return list(frame)
+    clipped = [max(box[0], frame[0]), max(box[1], frame[1]), min(box[2], frame[2]), min(box[3], frame[3])]
+    if clipped[0] >= clipped[2] or clipped[1] >= clipped[3]:
+        return list(frame)
+    return clipped
+
+
+def _contains(outer, inner):
+    return outer[0] <= inner[0] and outer[1] <= inner[1] and outer[2] >= inner[2] and outer[3] >= inner[3]
+
+
+def _points(value):
+    if not isinstance(value, list) or len(value) < 3:
+        return None
+    result = []
+    for point in value:
+        if not isinstance(point, (list, tuple)) or len(point) < 2 or not _number(point[0]) or not _number(point[1]):
+            return None
+        result.append([float(point[0]), float(point[1])])
+    if result[0] == result[-1]:
+        result = result[:-1]
+    return result if len(result) >= 3 else None
+
+
+def _bounds(points):
+    xs = [p[0] for p in points]
+    ys = [p[1] for p in points]
+    return [min(xs), min(ys), max(xs), max(ys)]
+
+
+def _method(value, fallback="computed"):
+    return value if value in {"observed", "computed", "reasoned"} else fallback
+
+
+def _judgment(value, status, method, basis, refs):
+    return {"value": value, "status": status, "method": method, "basis": basis, "refs": refs}
+
+
+def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
+    topology = artifacts.get("topology")
+    manifest = artifacts.get("manifest")
+    issue_doc = artifacts.get("issues")
+    if not isinstance(topology, dict) or not isinstance(manifest, dict) or not isinstance(issue_doc, dict):
+        raise ValueError("Engine artifacts are incomplete; run the engine before exporting facts")
+    units = inventory.units()
+    if not units:
+        raise ValueError("Drawing inventory has no units")
+
+    conversion_issues: list[str] = []
+    used_ids: set[str] = set()
+    evidence_rows: list[dict] = []
+    evidence_by_id: dict[str, dict] = {}
+    evidence_index: dict[tuple, str] = {}
+    unit_evidence: dict[str, str] = {}
+
+    def claim(desired, fallback):
+        base = desired.strip() if isinstance(desired, str) and desired.strip() else fallback
+        candidate = base
+        index = 1
+        while candidate in used_ids:
+            index += 1
+            candidate = f"{base}#{index}"
+        used_ids.add(candidate)
+        return candidate
+
+    def add_evidence(unit, box, seqnos, handles, observation):
+        key = (unit, tuple(box), tuple(seqnos or ()), tuple(handles or ()), observation)
+        current = evidence_index.get(key)
+        if current:
+            return current
+        identifier = claim(f"EV{len(evidence_rows) + 1}", "EV")
+        row = {"id": identifier, "unit_id": unit, "bbox": list(box), "observation": observation}
+        if seqnos:
+            row["seqnos"] = seqnos
+        if handles:
+            row["entity_handles"] = handles
+        evidence_rows.append(row)
+        evidence_by_id[identifier] = row
+        evidence_index[key] = identifier
+        return identifier
+
+    for unit_id in sorted(units):
+        frame = _box(units[unit_id].get("bbox")) or [0.0, 0.0, 1.0, 1.0]
+        unit_evidence[unit_id] = add_evidence(unit_id, frame, None, None, "原图页面或布局")
+
+    positions = {name: index for index, name in enumerate(task.get("sources") or {})}
+    engine_units = {}
+    locator_index = {}
+    for unit_id, row in units.items():
+        source_id = row.get("source_id")
+        prefix = "" if source_id == "main" else f"ref{positions[source_id]}-"
+        unit = "P" + str(row["page"]) if "page" in row else row["unit_id"].split("-")[-1]
+        engine_units[prefix + unit] = unit_id
+        if "page" in row:
+            locator_index[(source_id, "page", row["page"])] = unit_id
+        else:
+            locator_index[(source_id, "layout", row["layout"])] = unit_id
+
+    def resolve_unit(ref):
+        if not isinstance(ref, dict):
+            return None
+        key = ref.get("unit_id")
+        if key in engine_units:
+            return engine_units[key]
+        if key in units:
+            return key
+        source_id = ref.get("source_id")
+        if "page" in ref:
+            return locator_index.get((source_id, "page", ref["page"]))
+        if "layout" in ref:
+            return locator_index.get((source_id, "layout", ref["layout"]))
+        return None
+
+    pdf_cache: dict[str, Any] = {}
+    pdf_shapes: dict[tuple, dict] = {}
+    dxf_entities: dict[tuple, dict] = {}
+
+    def normalize_primitives(unit, frame, box, seqnos, handles):
+        unit_row = units[unit]
+        if handles and "layout" in unit_row:
+            from ezdxf import bbox as ezbbox
+            from pv_topology.extract.sources import load_dxf_document
+
+            source_id = unit_row["source_id"]
+            key = (source_id, unit_row["layout"])
+            if key not in dxf_entities:
+                document, _ = load_dxf_document(inventory.layouts[source_id])
+                dxf_entities[key] = {obj.dxf.handle: obj for obj in document.layout(unit_row["layout"])}
+            entities = dxf_entities[key]
+            kept = []
+            for handle in handles:
+                entity = entities.get(handle)
+                if entity is None:
+                    continue
+                extent = ezbbox.extents([entity], fast=True)
+                if not extent.has_data:
+                    continue
+                bounds = [extent.extmin.x, extent.extmin.y, extent.extmax.x, extent.extmax.y]
+                if not _contains(frame, bounds):
+                    continue
+                kept.append(handle)
+                box = [min(box[0], bounds[0]), min(box[1], bounds[1]),
+                       max(box[2], bounds[2]), max(box[3], bounds[3])]
+            handles = sorted(set(kept)) or None
+        elif seqnos and "page" in unit_row:
+            import pymupdf
+
+            source_id = unit_row["source_id"]
+            if source_id not in pdf_cache:
+                pdf_cache[source_id] = pymupdf.open(stream=inventory.originals[source_id], filetype="pdf")
+            shape_key = (source_id, unit_row["page"])
+            if shape_key not in pdf_shapes:
+                page = pdf_cache[source_id][unit_row["page"] - 1]
+                rotation = page.rotation_matrix
+                pdf_shapes[shape_key] = {row["seqno"]: row["rect"] * rotation for row in page.get_drawings()}
+            shapes = pdf_shapes[shape_key]
+            kept = []
+            for seqno in seqnos:
+                rect = shapes.get(seqno)
+                if rect is None:
+                    continue
+                bounds = [rect.x0, rect.y0, rect.x1, rect.y1]
+                if not _contains(frame, bounds):
+                    continue
+                kept.append(seqno)
+                box = [min(box[0], bounds[0]), min(box[1], bounds[1]),
+                       max(box[2], bounds[2]), max(box[3], bounds[3])]
+            seqnos = sorted(set(kept)) or None
+        return box, seqnos, handles
+
+    def add_ref(ref, observation, fallback_unit=None):
+        if not isinstance(ref, dict):
+            return None
+        unit = resolve_unit(ref) or fallback_unit
+        if unit is None:
+            return None
+        frame = _box(units[unit].get("bbox")) or [0.0, 0.0, 1.0, 1.0]
+        box = _clip(_box(ref.get("bbox")), frame)
+        seqnos = None
+        handles = None
+        raw_seqnos = ref.get("seqnos")
+        if isinstance(raw_seqnos, list) and "layout" not in units[unit]:
+            seqnos = sorted({int(v) for v in raw_seqnos if isinstance(v, int) and not isinstance(v, bool) and v >= 0})
+            seqnos = seqnos or None
+        raw_handles = ref.get("entity_handles")
+        if isinstance(raw_handles, list) and "page" not in units[unit]:
+            handles = sorted({str(v) for v in raw_handles if isinstance(v, str) and v.strip()})
+            handles = handles or None
+        box, seqnos, handles = normalize_primitives(unit, frame, box, seqnos, handles)
+        text = observation.strip() if isinstance(observation, str) and observation.strip() else "引擎提取产物"
+        return add_evidence(unit, box, seqnos, handles, text)
+
+    def refs_from(row, observation, fallback_unit=None):
+        raw = []
+        if isinstance(row, dict):
+            source_refs = row.get("source_refs")
+            if isinstance(source_refs, list):
+                raw.extend(source_refs)
+            single = row.get("source_ref")
+            if isinstance(single, dict):
+                raw.append(single)
+        refs = []
+        for ref in raw:
+            identifier = add_ref(ref, observation, fallback_unit)
+            if identifier and identifier not in refs:
+                refs.append(identifier)
+        if refs:
+            return refs
+        unit = fallback_unit
+        if not unit and isinstance(row, dict):
+            unit = resolve_unit(row.get("source_ref"))
+        unit = unit or sorted(units)[0]
+        return [unit_evidence[unit]]
+
+    def ensure_polygon_ref(refs, polygon, unit):
+        bounds = _bounds(polygon)
+        if any(_contains(evidence_by_id[ref]["bbox"], bounds) for ref in refs):
+            return refs
+        identifier = unit_evidence.get(unit or sorted(units)[0], unit_evidence[sorted(units)[0]])
+        if identifier not in refs:
+            refs.append(identifier)
+        return refs
+
+    issue_rows = [row for row in (issue_doc.get("issues") or []) if isinstance(row, dict)]
+
+    def issue_reason(*, string_id=None, module_id=None, fields=(), fallback):
+        for row in issue_rows:
+            if string_id is not None and row.get("string_id") != string_id:
+                continue
+            if module_id is not None and row.get("module_id") != module_id:
+                continue
+            text = row.get("resolution") or row.get("description") or row.get("question")
+            if not isinstance(text, str) or not text.strip():
+                continue
+            kind = str(row.get("type") or "")
+            field = str(row.get("field") or "")
+            if fields and not any(name in kind or name == field for name in fields):
+                continue
+            return text.strip()
+        return fallback
+
+    survey = []
+    for unit_id in sorted(units):
+        engine_unit = next((engine for engine, unit in engine_units.items() if unit == unit_id), unit_id)
+        decision = decisions.get(engine_unit) or decisions.get(unit_id)
+        if not isinstance(decision, dict):
+            decision = {}
+            conversion_issues.append(f"{unit_id} 缺少引擎分类决定，按 reference 导出")
+        roles = [role for role in (decision.get("roles") or []) if role in UNIT_ROLES]
+        if not roles:
+            roles = ["drawing"]
+        value = decision.get("decision")
+        if value not in UNIT_DECISIONS:
+            value = "reference"
+        basis = decision.get("reason") or decision.get("basis") or "引擎分类"
+        if not isinstance(basis, str) or not basis.strip():
+            basis = "引擎分类"
+        survey.append({"unit_id": unit_id, "roles": roles, "decision": value, "basis": basis,
+                       "refs": [unit_evidence[unit_id]]})
+
+    access_units = [row["unit_id"] for row in survey if "access" in row["roles"] and row["decision"] != "ignore"]
+    if access_units:
+        claims = [{"field": "access_diagram", "value": "present",
+                   "refs": [unit_evidence[unit_id] for unit_id in access_units],
+                   "basis": "引擎分类包含接入图纸单元"}]
+    else:
+        claims = [{"field": "access_diagram", "value": "absent",
+                   "refs": [unit_evidence[survey[0]["unit_id"]]],
+                   "basis": "引擎分类未包含接入图纸单元"}]
+
+    topology_source: dict = _mapping(topology.get("source"))
+    regions_by_id: dict = {}
+    regions_by_unit = defaultdict(list)
+    for row in topology_source.get("regions") or []:
+        if not isinstance(row, dict):
+            continue
+        if row.get("region_id"):
+            regions_by_id[row["region_id"]] = row
+        if row.get("unit_id"):
+            regions_by_unit[row["unit_id"]].append(row)
+    regions_by_inventory_unit = defaultdict(list)
+    for engine_unit, unit in engine_units.items():
+        regions_by_inventory_unit[unit].extend(regions_by_unit.get(engine_unit, []))
+
+    def module_outline(row, source_ref, unit):
+        points = _points(row.get("polygon"))
+        if points is None:
+            return None
+        if source_ref.get("coordinate_frame") == "pdf_display_pt":
+            region: dict = _mapping(regions_by_id.get(source_ref.get("region_id")))
+            if not region:
+                candidates = regions_by_inventory_unit.get(unit) or []
+                region = _mapping(candidates[0]) if candidates else {}
+            frame = _box((units.get(unit) or {}).get("bbox"))
+            page_height = region.get("page_height_pt", frame[3] if frame else None)
+            if _number(page_height):
+                offset = region.get("offset_x_pt", 0)
+                offset = float(offset) if _number(offset) else 0.0
+                points = [[x - offset, float(page_height) - y] for x, y in points]
+        return points
+
+    object_rows = []
+    module_uid_to_local = {}
+    module_id_to_local = {}
+    module_raw = {}
+    modules = topology.get("modules") or {}
+    module_items = list(modules.values()) if isinstance(modules, dict) else modules if isinstance(modules, list) else []
+    module_items = [row for row in module_items if isinstance(row, dict)]
+    module_items.sort(key=lambda row: str(row.get("module_id") or row.get("module_uid") or ""))
+    for row in module_items:
+        raw_id = row.get("module_id") or row.get("module_uid")
+        source_ref = row.get("source_ref") if isinstance(row.get("source_ref"), dict) else {}
+        unit = resolve_unit(source_ref)
+        polygon = module_outline(row, source_ref, unit)
+        if polygon is None:
+            conversion_issues.append(f"组件 {raw_id} 缺少有效多边形，未导出")
+            continue
+        original = row.get("original_code")
+        observation = "光伏组件轮廓" + (f"，原图编号 {original}" if isinstance(original, str) and original else "")
+        refs = refs_from(row, observation, unit)
+        ensure_polygon_ref(refs, polygon, unit)
+        local = claim(str(raw_id) if raw_id else "module", "module")
+        obj = {"id": local, "kind": "module", "refs": refs, "polygon": polygon}
+        if isinstance(original, str) and original.strip():
+            obj["original_code"] = original
+        object_rows.append(obj)
+        if row.get("module_uid"):
+            module_uid_to_local[row["module_uid"]] = local
+        if row.get("module_id"):
+            module_id_to_local[row["module_id"]] = local
+        module_raw[local] = raw_id
+
+    strings = topology.get("strings") or []
+    strings = [row for row in strings if isinstance(row, dict)]
+    strings.sort(key=lambda row: str(row.get("string_id") or ""))
+    string_metadata = []
+    string_id_to_local = {}
+    for row in strings:
+        raw_id = row.get("string_id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            conversion_issues.append("引擎组串缺少 string_id，未导出")
+            continue
+        source_ref = row.get("source_ref") if isinstance(row.get("source_ref"), dict) else {}
+        unit = resolve_unit(source_ref)
+        inferred = row.get("label_status") == "inferred"
+        observation = row.get("label_evidence") or row.get("label_text") or "组串走线与标注"
+        refs = refs_from(row, str(observation), unit)
+        local = claim(raw_id, "string")
+        obj = {"id": local, "kind": "string", "refs": refs}
+        if inferred:
+            inferred_code = raw_id.split("@", 1)[0]
+            original = row.get("original_code")
+            if isinstance(original, str) and original.strip():
+                obj["original_code"] = original
+            basis = row.get("label_evidence") or row.get("order_basis") or "引擎根据原图走线与接入关系推断"
+            obj.update(label_status="inferred", inferred_code=inferred_code, label_basis=str(basis))
+        else:
+            original = row.get("original_code")
+            if not isinstance(original, str) or not original.strip():
+                original = raw_id if row.get("label_text") else None
+            if original:
+                obj["original_code"] = original
+            if row.get("label_status") == "observed":
+                obj["label_status"] = "observed"
+        count = row.get("declared_module_count")
+        if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+            obj["declared_module_count"] = count
+        elif count is not None:
+            conversion_issues.append(f"组串 {raw_id} 的声明块数 {count!r} 不是正整数，未导出")
+        object_rows.append(obj)
+        string_id_to_local[raw_id] = local
+        string_metadata.append((row, local))
+
+    devices_doc: dict = _mapping(topology.get("devices"))
+    device_rows = []
+    for list_key, kind in (("inverters", "inverter"), ("mppts", "mppt"), ("terminals", "terminal")):
+        items = devices_doc.get(list_key) or []
+        if isinstance(items, list):
+            for device in sorted((d for d in items if isinstance(d, dict)), key=lambda d: str(d.get("uid") or "")):
+                if isinstance(device.get("uid"), str) and device["uid"].strip():
+                    device_rows.append((kind, device))
+    device_code = {device["uid"]: device.get("original_code") or device.get("code")
+                   for _, device in device_rows}
+    engine_relations: dict = _mapping(topology.get("relations"))
+    parent_uid: dict = {}
+    for name in ("mppt_inverters", "terminal_mppts"):
+        for link in engine_relations.get(name) or []:
+            if not isinstance(link, dict):
+                continue
+            target = _mapping(link.get("target"))
+            if isinstance(link.get("source_uid"), str) and isinstance(target.get("target_uid"), str):
+                parent_uid[link["source_uid"]] = target["target_uid"]
+
+    manifest_source: dict = _mapping(manifest.get("source"))
+    access_rows: list = _list(manifest.get("access_rows"))
+
+    def equipment_refs(kind, device, code, parent_code, grandparent_code):
+        codes = {str(value) for value in (device.get("original_code"), device.get("code"), code)
+                 if isinstance(value, str) and value.strip()}
+        raw = []
+        if kind == "inverter":
+            for row in manifest_source.get("device_inventory") or []:
+                if isinstance(row, dict) and row.get("kind") == "inverter" and (
+                        str(row.get("original_code")) in codes or str(row.get("key")) in codes):
+                    raw.append(row.get("source_ref"))
+            for row in manifest_source.get("inverter_groups") or []:
+                if isinstance(row, dict) and str(row.get("inverter_id")) in codes:
+                    raw.append(row.get("source_ref"))
+            for row in manifest_source.get("system_inverters") or []:
+                if isinstance(row, dict) and str(row.get("inverter_id")) in codes:
+                    raw.extend(row.get("source_refs") or [])
+            for row in access_rows:
+                if isinstance(row, dict) and str(row.get("inverter_id")) in codes:
+                    raw.extend([row.get("source_ref"), row.get("inverter_source_ref"), row.get("block_source_ref")])
+            for row in manifest_source.get("mppt_inventory") or []:
+                if isinstance(row, dict) and str(row.get("inverter_id")) in codes:
+                    raw.append(row.get("source_ref"))
+        elif kind == "mppt":
+            for row in manifest_source.get("device_inventory") or []:
+                if isinstance(row, dict) and row.get("kind") == "mppt" and str(row.get("original_code")) in codes:
+                    if parent_code is None or parent_code in str(row.get("parent_key") or ""):
+                        raw.append(row.get("source_ref"))
+            for row in manifest_source.get("mppt_inventory") or []:
+                if isinstance(row, dict) and str(row.get("mppt")) in codes and (
+                        parent_code is None or str(row.get("inverter_id")) == parent_code):
+                    raw.append(row.get("source_ref"))
+            for row in access_rows:
+                if isinstance(row, dict) and str(row.get("mppt")) in codes and (
+                        parent_code is None or str(row.get("inverter_id")) == parent_code):
+                    raw.extend([row.get("mppt_source_ref"), row.get("block_source_ref"), row.get("source_ref")])
+        else:
+            for row in manifest_source.get("device_inventory") or []:
+                if isinstance(row, dict) and row.get("kind") == "terminal" and str(row.get("original_code")) in codes:
+                    parent_key = str(row.get("parent_key") or "")
+                    if parent_code is None or parent_key == parent_code or parent_key.endswith(parent_code):
+                        raw.append(row.get("source_ref"))
+            for row in manifest_source.get("terminal_inventory") or []:
+                if isinstance(row, dict) and str(row.get("terminal")) in codes and (
+                        parent_code is None or str(row.get("mppt")) == parent_code) and (
+                        grandparent_code is None or str(row.get("inverter_id")) == grandparent_code):
+                    raw.append(row.get("source_ref"))
+            for row in access_rows:
+                if isinstance(row, dict) and str(row.get("terminal")) in codes and (
+                        parent_code is None or str(row.get("mppt")) == parent_code) and (
+                        grandparent_code is None or str(row.get("inverter_id")) == grandparent_code):
+                    raw.extend([row.get("terminal_source_ref"), row.get("usage_source_ref"),
+                                row.get("label_source_ref"), row.get("source_ref")])
+        observation = f"{kind} {code or ''}".strip()
+        refs = []
+        for ref in raw:
+            identifier = add_ref(ref, observation)
+            if identifier and identifier not in refs:
+                refs.append(identifier)
+        return refs
+
+    device_local = {}
+    device_meta = {}
+    code_local = defaultdict(list)
+    for kind, device in device_rows:
+        uid = device["uid"]
+        code = device.get("original_code") or device.get("code")
+        parent_code = None
+        grandparent_code = None
+        parent = parent_uid.get(uid)
+        if kind == "mppt":
+            parent_code = device_code.get(parent)
+        elif kind == "terminal":
+            parent_code = device_code.get(parent)
+            grandparent_code = device_code.get(parent_uid.get(parent)) if parent else None
+        refs = equipment_refs(kind, device, code, parent_code, grandparent_code)
+        if not refs:
+            unit = sorted(units)[0]
+            refs = [unit_evidence[unit]]
+            conversion_issues.append(f"{kind} {code or uid} 缺少原图定位证据，已引用整页")
+        local = claim(uid, kind)
+        obj = {"id": local, "kind": kind, "refs": refs}
+        if (device.get("code_source") != "generated" and isinstance(device.get("original_code"), str)
+                and device["original_code"].strip()):
+            obj["original_code"] = device["original_code"]
+        if kind == "inverter":
+            for field in ("name", "model"):
+                value = device.get(field)
+                if isinstance(value, str) and value.strip():
+                    obj[field] = value
+        usage = device.get("usage_status")
+        if usage in {"used", "unused", "unknown"}:
+            obj["usage_status"] = usage
+        geometry = device.get("geometry")
+        if isinstance(geometry, dict) and geometry.get("polygon") is not None:
+            polygon = _points(geometry["polygon"])
+            if polygon is None:
+                conversion_issues.append(f"{kind} {code or uid} 的几何多边形无效，未导出")
+            else:
+                unit = evidence_by_id[refs[0]]["unit_id"]
+                refs = [ref for ref in refs if evidence_by_id[ref]["unit_id"] == unit] or [refs[0]]
+                ensure_polygon_ref(refs, polygon, unit)
+                obj["refs"] = refs
+                obj["polygon"] = polygon
+        object_rows.append(obj)
+        device_local[uid] = local
+        device_meta[uid] = (kind, device, local)
+        if isinstance(code, str) and code.strip():
+            code_local[kind, code].append(local)
+
+    object_refs = {row["id"]: row["refs"] for row in object_rows}
+    relation_rows: list[dict] = []
+    gap_rows = []
+    gap_keys = set()
+
+    def add_gap(target, field, refs, candidates, attempts, reason):
+        key = (target, field)
+        if key in gap_keys:
+            return
+        gap_keys.add(key)
+        gap_rows.append({"target": target, "field": field, "refs": list(refs), "candidates": list(candidates),
+                         "attempts": list(attempts), "reason": reason})
+
+    def evidence_union(*groups):
+        result = []
+        for refs in groups:
+            for ref in refs or []:
+                if ref not in result:
+                    result.append(ref)
+        return result or [unit_evidence[sorted(units)[0]]]
+
+    series_by_uid: dict[Any, dict] = {link.get("string_uid"): link for link in engine_relations.get("series") or []
+                                      if isinstance(link, dict)}
+    connection_by_uid: dict[Any, dict] = {
+        link.get("string_uid"): link for link in engine_relations.get("string_connections") or []
+        if isinstance(link, dict)}
+    connection_rows: dict[Any, dict] = {
+        row.get("string_id"): row for row in topology.get("connection_observations") or [] if isinstance(row, dict)}
+
+    for row, local in string_metadata:
+        raw_id = row["string_id"]
+        string_refs = object_refs[local]
+        member_ids = [module_id_to_local[mid] for mid in row.get("member_ids") or [] if mid in module_id_to_local]
+        members = sorted(set(member_ids))
+        relation = series_by_uid.get(row.get("string_uid")) or {}
+        membership = _mapping(relation.get("membership"))
+        membership_ok = membership.get("status") == "confirmed" and bool(members)
+        member_refs = evidence_union(string_refs, *(object_refs[module] for module in members))
+        member_basis = membership.get("basis") or "引擎组串成员"
+        series_id = claim(f"series:{local}", "series")
+        if membership_ok:
+            membership_row = _judgment(members, "confirmed", _method(membership.get("method"), "computed"),
+                                       member_basis, member_refs)
+        else:
+            membership_basis = issue_reason(string_id=raw_id, fields=("member", "route"), fallback=member_basis)
+            membership_row = _judgment(None, "unresolved", _method(membership.get("method"), "computed"),
+                                       membership_basis, member_refs)
+            add_gap(series_id, "membership", member_refs, members,
+                    ["引擎提取与反向走线核验"], membership_basis)
+        ordered = [module_id_to_local[mid] for mid in row.get("ordered_module_ids") or []
+                   if mid in module_id_to_local]
+        order = _mapping(relation.get("order"))
+        order_ok = (order.get("status") == "confirmed" and ordered
+                    and set(ordered) == set(members) and len(ordered) == len(members))
+        edges = []
+        if membership_ok:
+            for pair in row.get("edges") or []:
+                if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                    continue
+                start, end = module_id_to_local.get(pair[0]), module_id_to_local.get(pair[1])
+                if start is None or end is None:
+                    continue
+                edges.append({"from": start, "to": end,
+                              "refs": evidence_union(string_refs, object_refs[start], object_refs[end])})
+        if order_ok and sorted((edge["from"], edge["to"]) for edge in edges) != sorted(zip(ordered, ordered[1:])):
+            order_ok = False
+        if order_ok:
+            order_row = _judgment(ordered, "confirmed", _method(order.get("method"), "computed"),
+                                  order.get("basis") or "引擎组串走线顺序", member_refs)
+        else:
+            order_basis = issue_reason(string_id=raw_id, fields=("order", "sequence", "route"),
+                                       fallback=order.get("basis") or "引擎未能确认完整串联顺序")
+            order_row = _judgment(None, "unresolved", _method(order.get("method"), "reasoned"),
+                                  order_basis, member_refs)
+            add_gap(series_id, "order", member_refs, ordered or members,
+                    ["引擎提取与反向走线核验"], order_basis)
+        relation_rows.append({"id": series_id, "kind": "series", "subject": local,
+                              "membership": membership_row, "order": order_row, "edges": edges})
+
+        link = connection_by_uid.get(row.get("string_uid")) or {}
+        connection_row = connection_rows.get(raw_id, {})
+        conn_id = claim(f"connection:{local}", "connection")
+        judgments = {}
+        for level, target_kind in (("inverter", "inverter"), ("mppt", "mppt"), ("terminal", "terminal")):
+            source = _mapping(link.get(level)) or None
+            basis = "引擎接入关系"
+            method = "computed"
+            confirmed_target: str | None = None
+            candidates = []
+            if source is not None:
+                basis = source.get("basis") or basis
+                method = _method(source.get("method"), "observed" if basis.startswith("access_table") else "computed")
+                uid = source.get("target_uid")
+                if source.get("status") == "confirmed" and isinstance(uid, str) and uid in device_meta:
+                    kind, _, local_target = device_meta[uid]
+                    if kind == target_kind:
+                        confirmed_target = local_target
+                for candidate in source.get("candidates") or []:
+                    if isinstance(candidate, str) and candidate in device_meta:
+                        kind, _, local_candidate = device_meta[candidate]
+                        if kind == target_kind and local_candidate not in candidates:
+                            candidates.append(local_candidate)
+            else:
+                code = connection_row.get(f"{level}_id")
+                basis = connection_row.get(f"{level}_basis") or basis
+                method = _method(None, "observed" if basis.startswith("access_table") else "reasoned")
+                status = connection_row.get(f"{level}_status")
+                if status == "confirmed" and isinstance(code, str):
+                    matches = code_local.get((target_kind, code), [])
+                    if len(matches) == 1:
+                        confirmed_target = matches[0]
+                if isinstance(code, str):
+                    candidates = list(code_local.get((target_kind, code), []))
+            if confirmed_target is not None:
+                judgment = _judgment(confirmed_target, "confirmed", method, basis,
+                                     evidence_union(string_refs, object_refs.get(confirmed_target, [])))
+                candidates = []
+            else:
+                reason = issue_reason(string_id=raw_id, fields=(level,), fallback=basis)
+                judgment = _judgment(None, "unresolved", method, reason, evidence_union(string_refs))
+            judgments[level] = judgment
+            if judgment["status"] == "unresolved":
+                add_gap(conn_id, level, judgment["refs"], candidates,
+                        ["引擎提取与接入表核对"], judgment["basis"])
+        connection_payload = {"id": conn_id, "kind": "string_connections", "subject": local, **judgments}
+        position = _mapping(link.get("connection_order")) or None
+        if position is not None:
+            pos_basis = position.get("basis") or "原图接入端读序"
+            pos_method = _method(position.get("method"), "computed")
+            pos_value = position.get("value") if position.get("status") == "confirmed" else None
+            if (isinstance(pos_value, int) and not isinstance(pos_value, bool) and pos_value > 0
+                    and judgments["inverter"]["status"] == "confirmed"):
+                connection_payload["connection_order"] = {
+                    "value": pos_value, "status": "confirmed", "method": pos_method, "basis": pos_basis,
+                    "refs": evidence_union(string_refs), "direction": "按原图接入端读序"}
+            else:
+                reason = issue_reason(string_id=raw_id, fields=("connection_order", "access"), fallback=pos_basis)
+                connection_payload["connection_order"] = {
+                    "value": None, "status": "unresolved", "method": pos_method, "basis": reason,
+                    "refs": evidence_union(string_refs), "direction": "按原图接入端读序"}
+                add_gap(conn_id, "connection_order", connection_payload["connection_order"]["refs"], [],
+                        ["引擎提取与接入表核对"], reason)
+        relation_rows.append(connection_payload)
+
+    parent_links: dict[tuple[str, str], dict] = {}
+    for name in ("mppt_inverters", "terminal_mppts"):
+        for link in engine_relations.get(name) or []:
+            if isinstance(link, dict) and isinstance(link.get("source_uid"), str):
+                parent_links[name, link["source_uid"]] = link
+    for uid, (kind, _device, local) in sorted(device_meta.items()):
+        if kind not in {"mppt", "terminal"}:
+            continue
+        relation_kind = "mppt_inverters" if kind == "mppt" else "terminal_mppts"
+        target_kind = "inverter" if kind == "mppt" else "mppt"
+        link = parent_links.get((relation_kind, uid)) or {}
+        target = _mapping(link.get("target"))
+        relation_id = claim(f"{relation_kind}:{local}", relation_kind)
+        subject_refs = object_refs[local]
+        value = None
+        uid_target = target.get("target_uid")
+        if target.get("status") == "confirmed" and isinstance(uid_target, str) and uid_target in device_meta:
+            kind_target, _, local_target = device_meta[uid_target]
+            if kind_target == target_kind:
+                value = local_target
+        candidates = []
+        for candidate in target.get("candidates") or []:
+            if isinstance(candidate, str) and candidate in device_meta:
+                kind_candidate, _, local_candidate = device_meta[candidate]
+                if kind_candidate == target_kind and local_candidate not in candidates:
+                    candidates.append(local_candidate)
+        basis = target.get("basis") or ("引擎确认上级设备" if value else "引擎未确认上级设备")
+        method = _method(target.get("method"), "computed" if value else "reasoned")
+        if value is None:
+            basis = issue_reason(fields=(target_kind, "parent"), fallback=basis)
+        target_judgment = _judgment(value, "confirmed" if value is not None else "unresolved", method, basis,
+                                    evidence_union(subject_refs, object_refs.get(value, []) if value else []))
+        relation_rows.append({"id": relation_id, "kind": relation_kind, "subject": local,
+                              "target": target_judgment})
+        if value is None:
+            add_gap(relation_id, "target", target_judgment["refs"], candidates,
+                    ["引擎提取与原图上级核对"], basis)
+
+    owned: set[str] = set()
+    member_strings = defaultdict(list)
+    for row, local in string_metadata:
+        for module_id in row.get("member_ids") or []:
+            if module_id in module_id_to_local:
+                member_strings[module_id_to_local[module_id]].append(local)
+    for relation in relation_rows:
+        if relation["kind"] == "series" and relation["membership"]["status"] == "confirmed":
+            owned.update(relation["membership"]["value"] or [])
+    for local, raw in sorted(module_raw.items(), key=lambda item: item[0]):
+        if local in owned:
+            continue
+        candidates = []
+        for string_local in member_strings.get(local, []):
+            if string_local not in candidates:
+                candidates.append(string_local)
+        reason = issue_reason(module_id=raw, fallback="引擎未将组件归入组串") if isinstance(raw, str) else "引擎未将组件归入组串"
+        add_gap(local, "membership", object_refs[local], candidates, ["引擎提取与组件归属核对"], reason)
+
+    facts = {"schema": "drawing-facts/1", "inventory_id": inventory.inventory_id, "parent": None,
+             "survey": survey, "evidence": evidence_rows, "objects": object_rows,
+             "relations": relation_rows, "claims": claims, "gaps": gap_rows,
+             "computations": []}
+    summary = {
+        "modules": sum(1 for row in object_rows if row["kind"] == "module"),
+        "strings": sum(1 for row in object_rows if row["kind"] == "string"),
+        "inverters": sum(1 for row in object_rows if row["kind"] == "inverter"),
+        "mppts": sum(1 for row in object_rows if row["kind"] == "mppt"),
+        "terminals": sum(1 for row in object_rows if row["kind"] == "terminal"),
+        "evidence": len(evidence_rows),
+    }
+    return {"facts": facts, "summary": summary, "unresolved": len(gap_rows),
+            "conversion_issues": conversion_issues}

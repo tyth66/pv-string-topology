@@ -57,7 +57,7 @@ flowchart LR
 | `schema`、`inventory_id`、`parent` | 协议、服务端冻结输入的标识、父事实版本或 null。任务与访问范围取自调用上下文 |
 | `survey[]` | 每个单元仅一条。记录 `unit_id, roles, decision, basis, refs`。沿用[用途及处理值](pv_topology/contracts/units.py)，`extract` 表示提供电气事实，不要求执行名为 extract 的工具。重复页另指向主单元 |
 | `evidence[]` | 局部证据 ID、单元、原图坐标框、可选 PDF 图元序号或 CAD 实体定位、观察内容。每条引用可追到唯一原图和坐标系。截图、叠加图和 OCR 文本只作辅助 |
-| `objects[]` | `id, kind, refs`，类型为 module、string、inverter、mppt、terminal。有原始标注时记录 `original_code`，无标注时省略。组件须有唯一的来源单元和该坐标系下的 `polygon`，图面声明数量单独记录 |
+| `objects[]` | `id, kind, refs`，类型为 module、string、inverter、mppt、terminal。有原始标注时记录 `original_code`，无标注时省略。组串可另记 `inferred_code`, `label_status`, `label_basis`；逆变器可记 `name`, `model`, `usage_status`；组件与设备均可带唯一来源单元和该坐标系下的 `polygon`。图面声明数量单独记录 |
 | `relations[]` | 每条关系有 `id, kind, subject` 和下表规定的字段。每个判断绑定值、证据和依据，成员关系与相邻边可分别复核 |
 | `claims[]` | 有证据的额外声明，例如全册预期串数、接入图调查状态、推断标号。注明目标、字段、值、依据和引用。外部预期由服务端持有，修订不能覆盖原值 |
 | `gaps[]` | 未决的对象或关系字段、具体缺口、候选及互斥条件、已查范围、尝试、证据与停止原因。未查项不能登记为已查未决 |
@@ -73,7 +73,7 @@ flowchart LR
 | `mppt_inverters`、`terminal_mppts` | 图纸 MPPT 或端子 | `target` 只能指向正确类型的父对象。缺失层级保留未知 |
 | `cross_file_registrations` | 跨图纸对象或单元对 | 保存两端来源、匹配或非匹配判断及依据。空间变换另交控制点和检验点，电气同一性不自动授权坐标投影 |
 
-判断采用 `{value, status, refs, basis}`。沿用 [confirmed、inferred、unresolved](pv_topology/contracts/evidence.py)，这里表达 Agent 的主张。服务端检查证据后才能采纳。推断须指出依赖的事实和推理依据。未决值为 null，候选进入对应缺口。原始观察、推断编号和设备业务编号各自保留。两个相互排斥的假设可以分别试验，不能作为两个已确认目标同时提交。
+判断采用 `{value, status, method, refs, basis}`：`status` 为 `confirmed` 或 `unresolved`，`method` 为 `observed`、`computed` 或 `reasoned`。`unresolved` 的值为 null，候选进入对应缺口；`inferred` 编号由组串的 `inferred_code`, `label_status`, `label_basis` 保留，不把推断升级为直接观察。服务端检查证据后才能采纳。原始观察、推断编号和设备业务编号各自保留。两个相互排斥的假设可以分别试验，不能作为两个已确认目标同时提交。
 
 每条串都必须有成员、顺序和接入判断。已知部分成员但完整集合未明时，在缺口中分别列已证实成员和待判候选。完整顺序不明时仅提交已查实的边。若 A–B 和 C–D 可见而 B–C 被遮挡，输出两段，禁止连接中间的空白。串内组件顺序、图纸组串号、逆变器接入顺序是三个独立字段。
 
@@ -213,6 +213,7 @@ Pi 可用 `{"action":"validate","previous":"old.json"}` 重新验算工作区旧
 | `coverage` | 无需 `facts.json`。查询本任务已返回的可引用原图，`next_views` 最多列出 32 个补查请求，可直接逐条传给 `drawing_facts`。补查后可重新查询。只有全册覆盖时才返回 `coverage_id` |
 | `review` | 用 `coverage_id` 选择当前全部可引用视图，或用 `view_ids` 显式选取。新增可引用视图后须重新查询覆盖编号。提供验算返回的 `facts_digest` 和本次原图判断 `basis`。可带本次 `replay_id`。通过后生成 `review_id`。数量改判另需 `difference_basis` 和 `independent_review_id` |
 | `submit` | 提供 `review_id`，有采纳的程序计算时还须提供 `replay_id`。始终读取完整 `facts.json`，禁止指定 `scope`。通过时返回 `accepted` 版本，发布仍由 Worker 完成 |
+| `from_engine` | 仅传可选的 `candidate_id`。读取当前引擎工作稿或已验证候选，导出独立 `drafts/engine-*.json`（`drawing-facts/1`），返回 `file`、`summary`、`unresolved` 与 `conversion_issues`；不覆盖 `facts.json`、不确认关系、不发布。Python 入口为 [export_engine_facts](pv_topology/workflow/engine_facts.py) |
 
 每一页或布局均需原图覆盖。可以提交整页或用多张相邻裁图覆盖。PDF 在渲染前按像素边界控制在 400 万像素内。Pi 保留原图工具返回的 PNG，不再二次缩放。实际比例小于每 pt 1 像素的缩略图只用于定位，返回可补查的裁图参数。视图不足时按实际漏查区域和证据框返回 `INCOMPLETE_PAGE_VIEW`、`EVIDENCE_NOT_VIEWED`。工作进程在沙箱外保存视图及观察记录。冻结和恢复时重读原件，按同一裁图参数重新渲染，核对图像摘要、任务、事实版本和计数记录，再把观察记录存入收据。记录可证明工具返回过哪些图像，图中符号的含义仍由 Agent 判读。
 

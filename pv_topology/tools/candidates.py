@@ -419,3 +419,16 @@ def commit_candidate(store: TaskStore, task_id: str, candidate_id: str, *, ratio
             return _with_invalidations(
                 publish(store, plan, artifacts, staging, selection=selection, clear_selection=clear_selection),
                 plan)
+
+
+def candidate_artifacts(store: TaskStore, task_id: str, candidate_id: str) -> dict:
+    """Return verified validated artifacts and the candidate's unit decisions."""
+    with store.lock(task_id):
+        root, plan, _ = _candidate_state(store, task_id, candidate_id)
+        if not (root / "validated.json").exists():
+            raise ValueError("Candidate must be validated before exporting facts")
+        return {
+            "artifacts": _stage(root, "validated"),
+            "decisions": deepcopy(plan.ledger.get("decisions") or {}),
+            "pending": deepcopy(plan.pending),
+        }
