@@ -225,6 +225,46 @@ def triangle_strips(paths, *, footprints=None):
         yield seq, fill, ends, width, outline.area
 
 
+def filled_chains(segments):
+    # Quantized triangle corners can overlap even when their axes miss by a fraction of the ink width.
+    def joinable(i, j):
+        a, w, ink = segments[i // 2]
+        b, v, other = segments[j // 2]
+        return (dist(a[i % 2], b[j % 2]) <= min(w, v) / 4 and ink.intersects(other))
+
+    axes, widths, _ = zip(*segments)
+    for chain, indices in endpoint_chains(axes, max(widths) / 4, joinable=joinable):
+        parts = [axes[i] for i in indices]
+        low, high = min(widths[i] for i in indices), max(widths[i] for i in indices)
+        points = join_strips(parts, high / 4) if chain and high <= 1.3 * low else None
+        if points and (line := LineString(points)).is_simple:
+            yield line, indices
+        else:
+            yield None, indices
+
+
+def filled_cables(paths):
+    """Recover open chains from pairs of adjacent, equally coloured triangle fills."""
+    layers = {p["seqno"]: p.get("layer") for p in paths if p["type"] == "f"}
+    footprints: dict[int, Polygon] = {}
+    groups = defaultdict(list)
+    used = set()
+    for seq, fill, ends, width, area in triangle_strips(paths, footprints=footprints):
+        length = dist(*ends)
+        if seq in used or layers[seq] != layers[seq + 1] or length <= 3 * width or width * length > 1.55 * area:
+            continue
+        used.add(seq + 1)
+        groups[fill, layers[seq]].append((seq, (ends, width, footprints[seq])))
+    for rows in groups.values():
+        for line, indices in filled_chains([part for _, part in rows]):
+            if line is None or line.is_closed:
+                continue
+            ids = [rows[i][0] for i in indices]
+            bounds = MultiLineString([footprints[seq].exterior for seq in ids]).bounds
+            yield dict(seqnos=[n for seq in ids for n in (seq, seq + 1)],
+                       points=[list(p) for p in line.coords], bbox=list(bounds))
+
+
 def triangle_paths(paths, args):
     yield from triangle_chains(triangle_strips(paths), args.width_range, args.min_span, args.join_tolerance)
 

@@ -103,6 +103,25 @@ def _validate_parameter_contracts(config, regions, task):
                 f"{list(required)}. Pass {{\"parameters\": {{}}}} to reuse automatic measurement.")
 
 
+def validate_observations(ledger, regions, observations):
+    wiring = {r["region_id"]: r for r in regions if r["role"] == "wiring"}
+    if not isinstance(observations, dict) or not observations or observations.keys() != wiring.keys():
+        raise ValueError("wiring_observations must cover every planned wiring region exactly once")
+    for key, item in observations.items():
+        if item == "automatic":
+            continue
+        if not isinstance(item, dict) or set(item) != {"source_ref", "basis", "strings"}:
+            raise ValueError(f"{key}: expected source_ref, basis and strings")
+        if not isinstance(item["basis"], str) or not item["basis"].strip():
+            raise ValueError(f"{key}: missing wiring basis")
+        if not isinstance(item["strings"], list) or not item["strings"]:
+            raise ValueError(f"{key}: expected nonempty strings")
+        ref = item["source_ref"]
+        if (not isinstance(ref, dict) or ref.get("unit_id") != wiring[key]["unit_id"]
+                or ref.get("source_id") != wiring[key]["source_id"] or not _nonoverlay_view_matches(ledger, ref)):
+            raise ValueError(f"{key}: expected a viewed non-overlay source_ref for this unit")
+
+
 def _review_outlines(directory, regions, reviews):
     active = {region["region_id"]: region for region in regions if region["role"] == "wiring"}
     resolved = {}
@@ -293,6 +312,8 @@ def _prepare_plan(store, task_id, config, region_ids, excluded_repair_ids=None):
         validate_glyph_chars({"glyph_chars": config["glyph_chars"]})
     if mode == "manual_pdf":
         regions = [region for region in regions if region["role"] == "access"]
+    if "wiring_observations" in config:
+        validate_observations(ledger, regions, config["wiring_observations"])
     if region_ids is not None:
         regions = [region for region in regions if region["region_id"] in region_ids]
         if {region["region_id"] for region in regions} != region_ids:

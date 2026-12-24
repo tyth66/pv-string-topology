@@ -22,10 +22,12 @@ def register_tools(server, store: tools.TaskStore, tool_errors, glyph_reply):
 
     @server.tool()
     @tool_errors
-    def query_primitives(task_id: str, unit_id: str, kind: Literal["text", "geometry"],
+    def query_primitives(task_id: str, unit_id: str, kind: Literal["text", "geometry", "rectangles", "filled_cables"],
                          bounds: list[float] | None = None, layers: list[str] | None = None,
                          offset: int = 0, limit: int = 50, fragment: int = 0) -> dict:
         """Inspect original PDF words/paths or CAD entities, optionally by bounds and CAD layers.
+        PDF rectangles returns {seqnos,bbox} selectors for split outlines. filled_cables returns triangle-pair seqnos and centerline points.
+        CAD text detail includes the insertion anchor and estimated text_bbox in drawing XY when available.
         Use display points or drawing XY. Follow next_offset, or concatenate json_fragment using next_fragment.
         No classification or recorded view is required. This does not record a view.
         """

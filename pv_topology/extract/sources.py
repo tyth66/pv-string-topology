@@ -72,8 +72,10 @@ def pdf_page(page, detailed, *, drawings=None):
 
     import pymupdf
 
+    identity = rotation == pymupdf.Identity
+
     def display_point(point):
-        return list(point * rotation)
+        return list(point if identity else point * rotation)
 
     def display_item(item):
         op, *args = item
@@ -94,6 +96,7 @@ def pdf_page(page, detailed, *, drawings=None):
     result["paths"] = [
         {
             "seqno": path["seqno"],
+            **({"layer": path["layer"]} if path.get("layer") else {}),
             "type": path["type"],
             "bbox_pt": list(path["rect"] * rotation),
             "stroke": path.get("color"),

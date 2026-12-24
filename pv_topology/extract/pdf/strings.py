@@ -841,6 +841,26 @@ def _terminal_members(region, matched):
     return extensions
 
 
+def apply_plan_claims(label, path, issues, count, mppt):
+    """Keep printed values as evidence even when the traced membership differs."""
+    raw, ref = label.get("label_text"), label["source_ref"]
+    if count is not None:
+        traced = len(path["ordered_module_ids"])
+        label["count_claims"] = [{"count": count, "label_text": raw, "source_ref": ref}]
+        if traced == count:
+            label["expected_count"] = count
+        else:
+            issues.append({"description": "PDF plan count differs from the traced component count.",
+                           "reason": "pdf_plan_count", "string_id": label["string_id"],
+                           "declared_count": count, "traced_count": traced,
+                           "source_ref": ref, "route_source_ref": path["source_ref"]})
+    if mppt:
+        label["electrical_assignment"] = {
+            "status": "confirmed", "mppt": mppt, "terminal": None,
+            "claims": [{"mppt": mppt, "label_text": raw, "source_ref": ref}],
+        }
+
+
 def build_manifest(prepared, glyph_map):
     issues: list[Any] = []
     linked: list[Any] = []
@@ -924,23 +944,8 @@ def build_manifest(prepared, glyph_map):
             label["label_text"] = raw
             if reading is not None and sid != reading["parsed_id"]:
                 label["original_string_id"] = reading["parsed_id"]
-        if reading is not None and ("plan_count" in reading or "plan_mppt" in reading):
-            claimed = reading.get("plan_count")
-            if claimed is not None:
-                traced = len(path["ordered_module_ids"])
-                label["count_claims"] = [{"count": claimed, "label_text": raw, "source_ref": ref}]
-                if traced == claimed:
-                    label["expected_count"] = claimed
-                else:
-                    issues.append({"description": "PDF plan count differs from the traced component count.",
-                                   "reason": "pdf_plan_count",
-                                   "string_id": sid, "declared_count": claimed, "traced_count": traced,
-                                   "source_ref": ref, "route_source_ref": path["source_ref"]})
-            if reading.get("plan_mppt"):
-                label["electrical_assignment"] = {
-                    "status": "confirmed", "mppt": reading["plan_mppt"], "terminal": None,
-                    "claims": [{"mppt": reading["plan_mppt"], "label_text": raw, "source_ref": ref}],
-                }
+        if reading is not None:
+            apply_plan_claims(label, path, issues, reading.get("plan_count"), reading.get("plan_mppt"))
         labels.append(label)
         if ambiguous := path.get("ambiguous_crossings"):
             issues.append({"description": "PDF route has multiple equally close interior crossings of a component.",

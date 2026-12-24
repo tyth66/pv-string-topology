@@ -468,8 +468,14 @@ def locate_objects(manifest, region):
             {key: reference.get(key) for key in ("seqnos", "path_items")}))
         if route:
             entry["route_id"] = route["route_id"]
+            if entry.get("reason") == "pdf_plan_count":
+                entry["route_source_ref"] = route["source_ref"]
             if "bbox" in route["source_ref"]:
                 reference.setdefault("bbox", route["source_ref"]["bbox"])
+        for claims in (entry.get("count_claims", []), (entry.get("electrical_assignment") or {}).get("claims", [])):
+            for claim in claims:
+                if entry.get("source_ref") and claim.get("source_ref") == entry["source_ref"]:
+                    claim["source_ref"] = reference
         entry["source_ref"] = reference
         entry["region_id"] = region["region_id"]
         # CAD can return the route itself as evidence. Freeze its locator before station edits.
@@ -569,6 +575,11 @@ def _select(drawing, region, settings, directory, *, drawing_digest=None, prepar
         return result
 
 
+def wiring_observation(config, region_id):
+    item = config.get("wiring_observations", {}).get(region_id)
+    return None if item == "automatic" else item
+
+
 def region_settings(drawing, region, config, digest, *, drawing_digest=None):
     """Derive a shared cache identity for the same measurement in any workspace."""
     settings: dict[str, Any] = {}
@@ -586,6 +597,8 @@ def region_settings(drawing, region, config, digest, *, drawing_digest=None):
             glyph_chars = config.get("glyph_chars")
             if isinstance(glyph_chars, dict) and region["region_id"] in glyph_chars:
                 settings["glyph_chars"] = {region["region_id"]: glyph_chars[region["region_id"]]}
+    if (observation := wiring_observation(config, region["region_id"])) is not None:
+        settings["observation"] = observation
     geometry = {key: value for key, value in region.items() if key not in ("physical_id", "transform", "reason")}
     if region["role"] == "access" and "page" not in region:
         cache_scope = "access-table-source-v6"
@@ -744,6 +757,14 @@ def extract_region(directory, drawing, region, config, digest, document_cache=No
     key, settings = region_settings(drawing, region, config, digest, drawing_digest=drawing_digest)
     relative = Path("regions") / region["region_id"]
     target = Path(directory) / relative
+    if "observation" in settings:
+        from .observations import observed_wiring
+
+        record = observed_wiring(drawing, region, settings["observation"])
+        locate_objects(record["manifest"], region)
+        record.update(key=key, region=region, reused=False, observation_digest=fingerprint(settings["observation"]))
+        write_json(target / "extraction.json", record)
+        return record
     prepared_dirs = ()
     if use_cache:
         primary = Path(cache_root) if cache_root is not None else Path(directory)

@@ -78,21 +78,24 @@ def _entities(drawing, layout, kind, bounds, layers):
             continue
         if (entity_type in ("TEXT", "MTEXT")) != (kind == "text"):
             continue
-        if bounds:
+        box = None
+        if bounds or kind == "text":
             extent = bbox.extents([entity], fast=True)
-            if not extent.has_data:
+            if extent.has_data:
+                box = [extent.extmin.x, extent.extmin.y, extent.extmax.x, extent.extmax.y]
+            if bounds and (box is None or not _intersects(box, bounds)):
                 continue
-            box = [extent.extmin.x, extent.extmin.y, extent.extmax.x, extent.extmax.y]
-            if not _intersects(box, bounds):
-                continue
-        yield cad_entity(entity)
+        record = cad_entity(entity)
+        if kind == "text" and box is not None:
+            record["text_bbox"] = box
+        yield record
 
 
 def query_primitives(store: TaskStore, task_id: str, unit_id: str, kind: str, bounds=None,
                      layers=None, offset=0, limit=50, fragment=0) -> dict:
-    """Read raw text or geometry in display points or drawing XY, without adding a view."""
-    if kind not in ("text", "geometry"):
-        raise ValueError("Use kind=text or geometry.")
+    """Read original primitives. CAD text_bbox estimates the text extent in drawing XY, separate from anchor."""
+    if kind not in ("text", "geometry", "rectangles", "filled_cables"):
+        raise ValueError("Use kind=text, geometry, rectangles or filled_cables.")
     bounds = _bounds(bounds, unit_id)
     with store.lock(task_id):
         unit, drawing = _original(store, task_id, unit_id)
@@ -101,9 +104,18 @@ def query_primitives(store: TaskStore, task_id: str, unit_id: str, kind: str, bo
             if layers:
                 raise ValueError("Layer filters apply to CAD layouts.")
             page = _load_pdf_page_readonly(drawing, ref["page"])
-            items = page["words" if kind == "text" else "paths"]
-            records = (deepcopy(item) for item in items
-                       if not bounds or _intersects(item["bbox_pt"], bounds))
+            if kind == "rectangles":
+                from pv_topology.extract.pdf.split_shapes import rectangle_locators
+                items = rectangle_locators(page)
+            elif kind == "filled_cables":
+                from pv_topology.extract.pdf.linework import filled_cables
+                items = filled_cables(page["paths"])
+            else:
+                items = page["words" if kind == "text" else "paths"]
+            field = "bbox_pt" if kind in ("text", "geometry") else "bbox"
+            records = (deepcopy(item) for item in items if not bounds or _intersects(item[field], bounds))
+        elif kind in ("rectangles", "filled_cables"):
+            raise ValueError(f"{kind} requires a PDF page")
         else:
             records = _entities(drawing, ref["layout"], kind, bounds, layers)
         return {"source_ref": ref, "kind": kind, **record_page(records, offset, limit, fragment)}

@@ -4,9 +4,10 @@ import re
 from pathlib import Path
 from uuid import uuid4
 
+from pv_topology.contracts.artifacts import fingerprint
 from pv_topology.extract.region_extraction import (
     _drawing_sha256, _load_prepared_artifact, _load_prepared_file, _pdf_prepare_config,
-    _pdf_preprocess_input, region_settings, source_ref,
+    _pdf_preprocess_input, region_settings, source_ref, wiring_observation,
 )
 from pv_topology.extract.sources import source_info
 from pv_topology.workflow.glyph_evidence import (
@@ -60,29 +61,47 @@ def trial_regions(store: TaskStore, task_id: str, region_ids: list[str], config:
         require_originals(plan.task)
         if len(plan.regions) != len(region_ids):
             raise ValueError("Use distinct region ids from plan_regions with the same config.")
-        trial_id = uuid4().hex
-        task_directory = store.task_directory(task_id)
-        root = task_directory / "trials" / trial_id
-        root.mkdir(parents=True)
-        roots = task_cache_roots(task_directory) if use_cache else ()
-        _, _, results, problems, refs = run_regions(root, plan.task, plan.ledger, plan.regions, plan.config,
-                                                    cache_roots=roots, use_cache=use_cache)
-        digests = {}
-        for region_id, result in results.items():
-            path = root / "regions" / region_id / "extraction.json"
-            if path.is_file():
-                digests[region_id] = source_info(path)["sha256"]
-            result["source_ref"] = refs[region_id]
-        store.write_json(root / "digests.json", digests)
-        reviews = {region_id: result["glyph_review"] for region_id, result in results.items()
-                   if result.get("glyph_review")}
-        public_results = {region_id: {key: value for key, value in result.items() if key != "glyph_review"}
-                          for region_id, result in results.items()}
-        payload = {"trial_id": trial_id, "region_results": public_results, "problems": problems}
-        review = glyph_review_summary(reviews, trial_id=trial_id)
-        if review:
-            payload["glyph_review"] = review
-        return payload
+        return measure_trial(store, plan, use_cache=use_cache)
+
+
+def measure_trial(store, plan, *, use_cache=True):
+    """Measure the chosen regions of a verified plan while holding the task lock."""
+    trial_id = uuid4().hex
+    task_directory = store.task_directory(plan.task_id)
+    root = task_directory / "trials" / trial_id
+    root.mkdir(parents=True)
+    roots = task_cache_roots(task_directory) if use_cache else ()
+    _, _, results, problems, refs = run_regions(root, plan.task, plan.ledger, plan.regions, plan.config,
+                                                cache_roots=roots, use_cache=use_cache)
+    digests = {}
+    for region_id, result in results.items():
+        path = root / "regions" / region_id / "extraction.json"
+        if path.is_file():
+            digests[region_id] = source_info(path)["sha256"]
+            if wiring_observation(plan.config, region_id) is not None:
+                routes = read_json(path)["manifest"]["routes"]
+                result["route_ids"] = [row["route_id"] for row in routes]
+        result["source_ref"] = refs[region_id]
+    store.write_json(root / "digests.json", digests)
+    reviews = {region_id: result["glyph_review"] for region_id, result in results.items()
+               if result.get("glyph_review")}
+    public_results = {region_id: {key: value for key, value in result.items() if key != "glyph_review"}
+                      for region_id, result in results.items()}
+    payload = {"trial_id": trial_id, "region_results": public_results, "problems": problems}
+    review = glyph_review_summary(reviews, trial_id=trial_id)
+    if review:
+        payload["glyph_review"] = review
+    return payload
+
+
+def bind_trial_electrical(trial, changes):
+    for change in changes:
+        region = trial["region_results"].get(change["region_id"])
+        index = change.get("row_index")
+        if (change["type"] != "electrical" or not region or type(index) is not int
+                or not 0 <= index < len(region.get("route_ids", []))):
+            raise ValueError("An inline electrical observation must identify a measured wiring row.")
+        change["route_id"] = region["route_ids"][change.pop("row_index")]
 
 
 def read_trial(store: TaskStore, task_id: str, trial_id: str, region_id: str, section: str,
@@ -147,7 +166,10 @@ def selected_observations(directory, plan, selections):
                 if record["region"].get(field) != measured.get(field):
                     raise ValueError(f"{region_id}: registration changed. Repeat the trial.")
         if region["role"] == "wiring":
-            if drawing.suffix.lower() != ".pdf":
+            if "observation" in settings:
+                if record.get("observation_digest") != fingerprint(settings["observation"]):
+                    raise ValueError(f"{region_id}: mismatched wiring observation")
+            elif drawing.suffix.lower() != ".pdf":
                 if "glyph_review" not in record:
                     record = {**record, "glyph_review": None}
             else:
@@ -187,7 +209,9 @@ def evidence_snapshot(directory: Path, plan, selections: dict[str, str]) -> dict
             files[name] = source_info(path)["sha256"] if path.is_file() else None
         snapshot = {"trial_id": trial_id, "files": files}
         drawing = Path(plan.task["sources"][region["source_id"]]["drawing"])
-        if region["role"] == "wiring" and drawing.suffix.lower() == ".pdf":
+        if (observation := wiring_observation(plan.config, region_id)) is not None:
+            snapshot["observation_digest"] = fingerprint(observation)
+        elif region["role"] == "wiring" and drawing.suffix.lower() == ".pdf":
             loaded = _load_prepared_file(region_dir, region_id)
             if loaded is None:
                 raise ValueError(
@@ -235,6 +259,10 @@ def verify_evidence(directory: Path, selections: dict[str, str], evidence: dict)
             if actual != expected:
                 raise ValueError(f"{region_id}: stale candidate. Trial evidence changed since the candidate was built.")
         extraction = read_json(region_dir / "extraction.json")
+        if "observation_digest" in record_evidence:
+            if extraction.get("observation_digest") != record_evidence["observation_digest"]:
+                raise ValueError(f"{region_id}: changed wiring observation")
+            continue
         if not _pdf_wiring_record(extraction):
             continue
         products = record_evidence.get("products")

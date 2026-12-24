@@ -181,6 +181,10 @@ def test_gateway_cad_text_summary_preserves_locator_fields_and_fragments(tmp_pat
             }))
             assert exact == raw
             assert "alignment_end" in exact["records"][0]
+            first = exact["records"][0]
+            left, bottom, right, top = first["text_bbox"]
+            assert left < right and bottom < top
+            assert (left + right) / 2 != first["anchor"][0]
 
             fragment = {
                 "source_ref": raw["source_ref"], "kind": "text", "offset": 0, "fragment": 0,

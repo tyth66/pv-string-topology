@@ -36,6 +36,20 @@ class SourceCacheTests(unittest.TestCase):
         inspect_source._pdf_page_cached.cache_clear()
         inspect_source._source_info_cached.cache_clear()
 
+    def test_pdf_paths_use_display_coordinates_for_each_page_rotation(self):
+        with pymupdf.open() as document:
+            page = document.new_page(width=200, height=150)
+            page.draw_line((10, 20), (35, 78))
+            page.draw_bezier((1, 3), (50, 13), (50, 55), (0, 130))
+            for rotation in (0, 90, 180, 270):
+                with self.subTest(rotation=rotation):
+                    page.set_rotation(rotation)
+                    drawing = inspect_source.pdf_page(page, detailed=True)
+                    items = [path["items"][0] for path in drawing["paths"]]
+                    expected = [[op, *(list(point * page.rotation_matrix) for point in points)]
+                                for path in page.get_drawings() for op, *points in path["items"]]
+                    self.assertEqual(items, expected)
+
     def test_pdf_page_cache_reuses_result_and_returns_isolated_copy(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "page.pdf"

@@ -16,7 +16,7 @@ def rectangle_outlines(paths, bounds, size_bands=None, *, strokes=()):
                                and all(abs(a - b) <= .002 for a, b in zip(path["stroke"], stroke))
                                for stroke in strokes):
             continue
-        color = tuple(round(v, 3) for v in path["stroke"])
+        color = path.get("layer"), tuple(round(v, 3) for v in path["stroke"])
         seq = path["seqno"]
         for op, *items in path["items"]:
             if op == "l":
@@ -57,3 +57,9 @@ def covering_edges(spans, low, high):
             reached = b
             support.update(seqs)
     return support if reached == high else set()
+
+
+def rectangle_locators(page):
+    """A single set of drawing sequences may outline several adjacent rectangles."""
+    for bounds, seqnos in rectangle_outlines(page["paths"], page["display_bbox_pt"]):
+        yield dict(seqnos=seqnos, bbox=list(bounds))

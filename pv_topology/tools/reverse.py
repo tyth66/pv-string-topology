@@ -3,7 +3,6 @@ from typing import Any
 
 from collections import Counter, defaultdict
 from functools import cache as memoize
-from math import dist
 from pathlib import Path
 
 from shapely import STRtree
@@ -14,7 +13,7 @@ from pv_topology.contracts.drawing import module_polygon
 from pv_topology.extract.linework_chains import endpoint_chains
 from pv_topology.extract.pdf.hatched import hatched_symbols
 from pv_topology.extract.pdf.inverter_symbols import inverter_symbols
-from pv_topology.extract.pdf.linework import join_strips, ribbon_axes, triangle_strips
+from pv_topology.extract.pdf.linework import filled_chains, join_strips, ribbon_axes, triangle_strips
 from pv_topology.extract.discovery import cad_rectangles, module_size_like
 from pv_topology.extract.glyph.recognition import COUNTED_LABEL, original_labels
 from pv_topology.extract.semantics import resolve_profile
@@ -78,24 +77,6 @@ def _polyline_joints(turns, strokes, rectangles, *, restrict=None):
         if sum(all(not cells.geometries[i].covers(end) for end in ends) for i in candidates) == 1:
             joints.add(point)
     return joints
-
-
-def _filled_chains(segments):
-    # Quantized triangle corners can overlap even when their axes miss by a fraction of the ink width.
-    def joinable(i, j):
-        a, w, ink = segments[i // 2]
-        b, v, other = segments[j // 2]
-        return (dist(a[i % 2], b[j % 2]) <= min(w, v) / 4 and ink.intersects(other))
-
-    axes, widths, _ = zip(*segments)
-    for chain, indices in endpoint_chains(axes, max(widths) / 4, joinable=joinable):
-        parts = [axes[i] for i in indices]
-        low, high = min(widths[i] for i in indices), max(widths[i] for i in indices)
-        points = join_strips(parts, high / 4) if chain and high <= 1.3 * low else None
-        if points and (line := LineString(points)).is_simple:
-            yield line
-        else:
-            yield from map(LineString, parts)
 
 
 def _ribbon_lines(paths, matrix):
@@ -219,7 +200,11 @@ def _pdf_shapes(page, paths, *, bands=None, symbol_ink=()):
         packed_ends -= {pt for pt in shared if stroke_layers[pt] is not None}
     lines.extend(_chains(axes, blocked=packed_ends))
     for segments in fills.values():
-        lines.extend(_filled_chains(segments))
+        for line, indices in filled_chains(segments):
+            if line is None:
+                lines.extend(LineString(segments[i][0]) for i in indices)
+            else:
+                lines.append(line)
     lines.extend(_ribbon_lines(paths, matrix))
     for strokes in borders.values():
         stroke_segments = sorted({tuple((round(x, 2), round(y, 2)) for x, y in pair) for pair in strokes})

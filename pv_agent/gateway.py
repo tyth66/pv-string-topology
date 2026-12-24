@@ -676,6 +676,9 @@ class Gateway:
             raise ValueError("config must be an object")
         if isinstance(config, dict) and (config.get("mode") == "manual_pdf" or "manifest" in config):
             raise ValueError("Use measured regions and evidence-backed corrections")
+        if isinstance(config, dict) and "wiring_observations" in config and not (
+                automatic and name in {"trial_regions", "merge_regions"}):
+            raise ValueError("Submit wiring_observations through a replayed proposal")
         if name in _FROZEN_WRITE_TOOLS and self._task_frozen():
             raise ValueError("Task is frozen; modifications are not allowed")
         if (name in ANALYSIS or name == "select_candidate") and units != self.units:
