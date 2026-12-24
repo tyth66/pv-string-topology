@@ -62,11 +62,14 @@ async def replay_facts(settings, workspace, context, raw, *, task_id, output, bu
 async def replay_archive(settings, context, raw, *, task_id, folder, budget):
     """Recheck the trusted archive after workspace cleanup, including its original runtime."""
     replay, scripts = await asyncio.to_thread(load_replay, folder)
-    report = await asyncio.to_thread(validate, raw, context=context, task_id=task_id, replay=replay)
+    engine_proofs = load_engine_proofs(folder, raw)
+    report = await asyncio.to_thread(validate, raw, context=context, task_id=task_id, replay=replay,
+                                     engine_proofs=engine_proofs)
     if report.blocking:
         return asdict(report)
     budget.reserve_tool_call("lead")
-    return await _execute(settings, context, raw, report, scripts, task_id, budget, archived=replay)
+    return await _execute(settings, context, raw, report, scripts, task_id, budget, archived=replay,
+                          engine_proofs=engine_proofs)
 
 
 async def _execute(settings, context, raw, report, scripts, task_id, budget, *, output=None, archived=None,
@@ -74,7 +77,8 @@ async def _execute(settings, context, raw, report, scripts, task_id, budget, *, 
     results = {}
     environment = archived.environment if archived else {}
     doc = parse_facts(raw)
-    for index, job in enumerate(doc["computations"]):
+    jobs = [job for job in doc["computations"] if (job.get("source") or "program") == "program"]
+    for index, job in enumerate(jobs):
         if index:
             budget.reserve_tool_call("lead")
         record: dict = {}
@@ -100,8 +104,7 @@ async def _execute(settings, context, raw, report, scripts, task_id, budget, *, 
                 return _failure(report, job["id"], "REPLAY_OUTPUT_INVALID", str(exc))
 
     all_bindings = fact_bindings(doc)
-    paths = {path for job in doc["computations"]
-             if (job.get("source") or "program") == "program" for path in job["fact_paths"]}
+    paths = {path for job in jobs for path in job["fact_paths"]}
     bindings = {path: all_bindings[path] for path in paths}
     replay = ReplayRecord(task_id, context.inventory_id, report.facts_digest, report.rules,
                           sha256(scripts).hexdigest(), environment, results, bindings)

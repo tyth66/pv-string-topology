@@ -139,6 +139,78 @@ def test_computed_order_without_declared_source_is_rejected(tmp_path):
     assert not accepted.blocking
 
 
+def test_engine_only_facts_reject_unrelated_program_replay(tmp_path):
+    _, task, _, doc, context, proofs = _engine_export(tmp_path)
+    replay = _replay(task, context, doc, {"order-calc": {}})
+    report = validate(json.dumps(doc), context=context, task_id=task, replay=replay, engine_proofs=proofs)
+    assert report.blocking == ["REPLAY_BINDING"]
+
+
+def test_mixed_engine_and_program_replay_and_archive(tmp_path, monkeypatch):
+    from contextlib import asynccontextmanager
+    import shutil
+    from pv_agent import fact_replay
+    from pv_agent.settings import AgentSettings
+    from pv_topology.workspace.fact_replay import load_replay
+
+    store, task, exported, doc, context, _proofs = _engine_export(tmp_path)
+    targets = fact_targets(doc)
+    order_path = next(path for path in targets if path.endswith("/order"))
+    edges_path = next(path for path in targets if path.endswith("/edges"))
+    engine_job = doc["computations"][0]
+    engine_job["fact_paths"].remove(order_path)
+    engine_job["fact_paths"].remove(edges_path)
+    doc["computations"].append({
+        "id": "order-calc", "archive": "scripts", "argv": ["python", "order.py"], "lock": "sandbox",
+        "inputs": ["drawing.pdf"], "outputs": ["order.json"], "fact_paths": [order_path, edges_path],
+    })
+    doc["scripts"] = ["order.py"]
+    _reverse_series_order(doc)
+    revised = fact_targets(doc)
+    commands = []
+
+    @asynccontextmanager
+    async def clean(settings, data, source, record):
+        record.update(engine_sha256="engine")
+        sandbox = AsyncMock()
+        sandbox.command.side_effect = [(0, "python 3.14 linux\npackages"), (0, "")]
+        sandbox.read.return_value = json.dumps({order_path: revised[order_path],
+                                                edges_path: revised[edges_path]}).encode()
+        commands.append(sandbox)
+        yield sandbox
+
+    monkeypatch.setattr(fact_replay, "drawing_sandbox", clean)
+    workspace = AsyncMock()
+
+    async def read(path):
+        assert path == "order.py"
+        return b"import json; print('order')"
+
+    workspace.read.side_effect = read
+    settings = AgentSettings(_env_file=None, sandbox_image="test-image")
+    budget = Mock()
+    output = store.root / "facts"
+    result = asyncio.run(fact_replay.replay_facts(settings, workspace, context, json.dumps(doc), task_id=task,
+                                                  output=output, budget=budget))
+    assert "replay_id" in result
+    assert not [issue for issue in result["issues"] if issue["severity"] == "blocking"]
+    assert len(commands) == 1
+    assert commands[0].command.await_args_list[1].args == ("python order.py",)
+    workspace.suspend.assert_awaited_once()
+    saved = output / "fact-replays" / result["replay_id"]
+    replay, _scripts = load_replay(saved)
+    assert replay.results.keys() == {"order-calc"}
+    archived = tmp_path / "archive" / result["replay_id"]
+    shutil.copytree(saved, archived)
+    proof_path = output / "engine-proofs" / f"{exported['proof_id']}.json"
+    shutil.copy(proof_path, archived / f"engine-{exported['proof_id']}.json")
+    replayed = asyncio.run(fact_replay.replay_archive(settings, context, json.dumps(doc), task_id=task,
+                                                      folder=archived, budget=budget))
+    assert replayed["replay_id"] == result["replay_id"]
+    assert not [issue for issue in replayed["issues"] if issue["severity"] == "blocking"]
+    assert len(commands) == 2
+
+
 def test_engine_proof_rejects_changed_engine_version(tmp_path, monkeypatch):
     import pv_topology.workflow.fact_replay as replay_module
 
@@ -190,6 +262,34 @@ def test_engine_proof_state_detects_changed_artifacts(tmp_path):
     topology["summary"]["string_count"] = 99
     store.write_artifact(task, "topology", topology)
     assert verify_engine_proof_state(store, task, proof) == "Engine artifacts changed"
+
+
+def test_reexported_tampered_engine_artifacts_fail_independent_replay(tmp_path):
+    from pv_agent.fact_baseline import fact_delivery
+    from pv_topology.workspace.fact_sources import observe_drawing, review_sources
+    from test_agent_gateway import _settings
+
+    store, task, _, _doc, context, proofs = _engine_export(tmp_path)
+    original = next(iter(proofs.values()))
+    topology = store.read_artifact(task, "topology")
+    row = topology["strings"][0]
+    row["ordered_module_ids"].reverse()
+    row["edges"][0].reverse()
+    store.write_artifact(task, "topology", topology)
+    assert verify_engine_proof_state(store, task, original) == "Engine artifacts changed"
+    fresh = export_engine_facts(store, task)
+    proof = next(iter(load_engine_proofs(store.root / "facts", fresh["facts"]).values()))
+    assert verify_engine_proof_state(store, task, proof) == "Independent engine recomputation differs"
+    raw = json.dumps(fresh["facts"])
+    report = validate(raw, context=context, task_id=task, engine_proofs={proof_id: proof
+                       for proof_id, proof in load_engine_proofs(store.root / "facts", fresh["facts"]).items()})
+    views = [observe_drawing(store.root / "facts", context, task, unit)[0]["view_id"]
+             for unit in context.units()]
+    review = review_sources(store.root / "facts", context, raw, task_id=task, view_ids=views,
+                            basis="核对原图", facts_digest=report.facts_digest)
+    assert "review_id" in review
+    with pytest.raises(ValueError, match="ENGINE_PROOF_STALE: Independent engine recomputation differs"):
+        fact_delivery(store, task, None, raw, review["review_id"], None, settings=_settings())
 
 
 def test_revision_copy_cannot_reuse_parent_engine_proof(tmp_path):

@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from copy import deepcopy
 from math import isfinite
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, TypeGuard
 
 from pv_topology.contracts.artifacts import fingerprint
@@ -40,9 +43,14 @@ def export_engine_facts(store, task_id: str, candidate_id: str | None = None) ->
     fields = fact_targets(result["facts"])
     all_bindings = fact_bindings(result["facts"])
     bindings = {path: all_bindings[path] for path in fields}
+    snapshot = None
+    if candidate_id is not None:
+        from pv_topology.workspace.io import read_json
+
+        snapshot = read_json(store.task_directory(task_id) / "candidates" / candidate_id / "inputs.json")["snapshot"]
     proof_id, proof = build_engine_proof(task_id=task_id, context=inventory, candidate_id=candidate_id,
                                          artifacts=artifacts, decisions=decisions, fields=fields,
-                                         bindings=bindings)
+                                         bindings=bindings, candidate_snapshot=deepcopy(snapshot))
     save_engine_proof(store.root / "facts", proof)
     result["facts"]["computations"] = [{
         "id": "engine",
@@ -75,7 +83,95 @@ def verify_engine_proof_state(store, task_id: str, proof: dict) -> str | None:
     current_bindings = fact_bindings(current["facts"])
     if proof.get("bindings") != {path: current_bindings[path] for path in current_fields}:
         return "Engine fact identity differs"
+    try:
+        fields, bindings = _independent_engine_facts(store, task_id, proof.get("candidate_id"), inventory,
+                                                     proof.get("candidate_snapshot"))
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+        return f"Independent engine replay failed: {str(exc)[:200]}"
+    if fields != proof.get("fields"):
+        return "Independent engine recomputation differs"
+    if bindings != proof.get("bindings"):
+        return "Independent engine fact identity differs"
     return None
+
+
+def _copy_task_inputs(store, task_id: str, target: Path):
+    from pv_topology.workspace.store import TaskStore
+
+    temp_store = TaskStore(target)
+    directory = temp_store.task_directory(task_id, create=True)
+    source = store.task_directory(task_id)
+    task = deepcopy(store.read_task(task_id))
+    task.pop("recorded_sources", None)
+    copied: dict[str, str] = {}
+
+    def local(path_value):
+        path = Path(path_value).resolve()
+        if str(path) not in copied:
+            destination = target / "originals" / f"{len(copied)}{path.suffix}"
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(path.read_bytes())
+            copied[str(path)] = str(destination)
+        return copied[str(path)]
+
+    for info in task["sources"].values():
+        for field in ("source", "drawing"):
+            info[field] = local(info[field])
+    for field in ("source", "drawing"):
+        if isinstance(task.get(field), str):
+            task[field] = local(task[field])
+    temp_store.write_artifact(task_id, "task", task)
+    for name in ("units.json", "settings.json", "corrections.json", "discovery.json"):
+        path = source / name
+        if path.is_file():
+            (directory / name).write_bytes(path.read_bytes())
+    station = store.root / ".station-inputs.json"
+    if station.is_file():
+        (target / ".station-inputs.json").write_bytes(station.read_bytes())
+    return temp_store, task
+
+
+def _independent_engine_facts(store, task_id: str, candidate_id, inventory, snapshot=None):
+    from pv_topology.tools.candidates import _plan_from_snapshot
+    from pv_topology.tools.extraction import extract
+    from pv_topology.tools.regions import run_regions
+    from pv_topology.tools.station import compile_topology, match_access, merge_wiring
+    from pv_topology.tools.validation import validate_station
+    from pv_topology.workspace.io import read_json
+    from .fact_replay import fact_bindings, fact_targets
+
+    with TemporaryDirectory(prefix="pv-engine-replay-") as work_value:
+        work = Path(work_value)
+        temp_store, task = _copy_task_inputs(store, task_id, work)
+        directory = temp_store.task_directory(task_id)
+        if candidate_id is None:
+            extract(temp_store, task_id, use_cache=False)
+            artifacts = {role: temp_store.read_artifact(task_id, role)
+                         for role in ("topology", "manifest", "issues", "result")}
+            decisions = dict(temp_store.read_artifact(task_id, "units").get("decisions") or {})
+        else:
+            if snapshot is None:
+                snapshot = read_json(store.task_directory(task_id) / "candidates" / candidate_id
+                                     / "inputs.json")["snapshot"]
+            if not isinstance(snapshot, dict):
+                raise ValueError("Candidate snapshot is invalid")
+            ledger = temp_store.read_artifact(task_id, "units")
+            station_inputs = temp_store.station_inputs(task_id, task)
+            plan = _plan_from_snapshot(directory, task_id, task, ledger, snapshot, station_inputs)
+            trial_root = work / "trial"
+            trial_root.mkdir()
+            observations = run_regions(trial_root, plan.task, plan.ledger, plan.regions, plan.config,
+                                       use_cache=False)
+            merged = merge_wiring(plan, observations)
+            connected = match_access(plan, merged)
+            topology = compile_topology(connected["manifest"])
+            artifacts = validate_station(plan, connected, topology)
+            decisions = dict(plan.ledger.get("decisions") or {})
+        facts = build_engine_facts(task=task, artifacts=artifacts, decisions=decisions,
+                                   inventory=inventory)["facts"]
+        fields = fact_targets(facts)
+        all_bindings = fact_bindings(facts)
+        return fields, {path: all_bindings[path] for path in fields}
 
 
 def _number(value) -> TypeGuard[int | float]:

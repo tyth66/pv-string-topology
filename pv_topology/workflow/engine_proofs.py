@@ -25,7 +25,8 @@ def engine_source_sha256() -> str:
 
 
 def build_engine_proof(*, task_id: str, context, candidate_id: str | None, artifacts: dict,
-                       decisions: dict, fields: dict, bindings: dict) -> tuple[str, dict]:
+                       decisions: dict, fields: dict, bindings: dict,
+                       candidate_snapshot: dict | None = None) -> tuple[str, dict]:
     proof = {
         "schema": PROOF_SCHEMA,
         "task_id": task_id,
@@ -38,4 +39,6 @@ def build_engine_proof(*, task_id: str, context, candidate_id: str | None, artif
         "fields": fields,
         "bindings": bindings,
     }
+    if candidate_snapshot is not None:
+        proof["candidate_snapshot"] = candidate_snapshot
     return fingerprint(proof), proof

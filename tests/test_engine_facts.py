@@ -181,6 +181,9 @@ def test_engine_facts_export_reads_a_validated_candidate(tmp_path):
     report = validate(json.dumps(exported["facts"]), context=task_inventory(store.read_task(task)),
                       task_id=task, engine_proofs=proofs)
     assert not report.blocking
+    from pv_topology.workflow.engine_facts import verify_engine_proof_state
+
+    assert verify_engine_proof_state(store, task, next(iter(proofs.values()))) is None
     with pytest.raises(ValueError, match="candidate"):
         export_engine_facts(store, task, candidate_id="missing")
 
