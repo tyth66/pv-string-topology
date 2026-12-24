@@ -301,9 +301,9 @@ def raster_page_access(drawing, page, source_id, region_id=None, unit_id=None):
 def read_page_access(drawing, spec, source_id=None, region_id=None, bounds=None, *, semantics=None, unit_id=None):
     import pymupdf
 
-    from pv_topology.extract.sources import _load_pdf_page_readonly
+    from pv_topology.extract.sources import _load_pdf_page_readonly, evidence_path
 
-    source = {"file": str(drawing), "source_id": source_id, "region_id": region_id}
+    source = {"file": evidence_path(drawing), "source_id": source_id, "region_id": region_id}
     with pymupdf.open(drawing) as document:
         number = spec["page"]
         if not 1 <= number <= len(document):

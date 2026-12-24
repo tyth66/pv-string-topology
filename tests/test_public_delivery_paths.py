@@ -272,6 +272,22 @@ def test_real_preview_publish_restore_and_retry_keep_workspace_private(tmp_path:
     assert storage.result(job_id, index, page=1, page_size=1) == page
     assert storage.download_preview(job_id, preview_index) == preview_download
 
+    # The next worker cannot access any local file or process cache from the first.
+    shutil.rmtree(root)
+    moved = tmp_path / "another-worker" / job_id
+    storage.restore(job_id, hashes, moved, recovery_digest=points[-1])
+    moved_store = tools.TaskStore(moved)
+    assert not root.exists()
+    for name in ("main", "ref1"):
+        info = moved_store.read_task(task_id)["sources"][name]
+        assert Path(info["drawing"]) == moved / f"{name}.pdf"
+    assert storage.save_work(job_id, moved, preview_task_id=task_id, recovery_writer=points.append) == preview_index
+    replay = inspect_delivery(moved_store, task_id, 1, "accepted path regression", {
+        "tool": "extract", "model": "test", "rules": 1,
+    }, use_verified_cache=False)
+    assert not replay.problems and replay.delivery.version == delivery.version
+    assert storage.publish(job_id, replay.delivery) == index
+
     evidence_key = index["object_key"].replace("manifest.json", "evidence.json")
     storage._minio.remove_object(storage._bucket, evidence_key)
     with pytest.raises(FileNotFoundError):
@@ -279,3 +295,70 @@ def test_real_preview_publish_restore_and_retry_keep_workspace_private(tmp_path:
     storage._minio.put_object(storage._bucket, evidence_key, io.BytesIO(b"{}"), 2)
     with pytest.raises(StorageIntegrityError):
         storage.result(job_id, index, page=1, page_size=1)
+
+
+def test_move_preserves_selected_trial_and_rejects_tampered_evidence(tmp_path):
+    from test_candidate_versions import WIRING, _build_candidate, _correction
+    from test_service_storage import register_inputs
+    from test_minimal_pipeline import wiring_pdf
+    from pv_topology.tools import candidate_versions
+
+    job = "candidate-move"
+    root = tmp_path / "first" / job
+    root.mkdir(parents=True)
+    storage = _memory_storage()
+    wiring_pdf(root / "main.pdf")
+    hashes = register_inputs(storage, job, {"main.pdf": (root / "main.pdf").read_bytes()})
+    storage.restore(job, hashes, root)
+    store = tools.TaskStore(root)
+    task = tools.discover(store, "main.pdf")["task_id"]
+    _, meta = tools.view_unit(store, task, "P1")
+    ref = meta["source_ref"]
+    tools.classify_units(store, task, {"P1": WIRING})
+    config = wiring_config()
+    trial = tools.trial_regions(store, task, ["P1-R1"], config)["trial_id"]
+    route = tools.read_trial(store, task, trial, "P1-R1", "routes")["records"][0]["route_id"]
+    config["corrections"] = [_correction(route, ref, "MPPT1", "PV1")]
+    chosen = _build_candidate(store, task, config, trial)
+    tools.commit_candidate(store, task, chosen, rationale="verified device", evidence_refs=[ref])
+    selection = candidate_versions.require_candidate_selection(store, task, chosen, require_published=True)
+    points = []
+    for worker in ("second", "third"):
+        storage.save_work(job, root, recovery_writer=points.append)
+        shutil.rmtree(root)
+        root = tmp_path / worker / job
+        storage.restore(job, hashes, root, recovery_digest=points[-1])
+        store = tools.TaskStore(root)
+        assert candidate_versions.require_candidate_selection(
+            store, task, chosen, require_published=True) == selection
+        assert Path(store.read_task(task)["sources"]["main"]["drawing"]) == root / "main.pdf"
+    evidence = store.task_directory(task) / "trials" / trial / "regions" / "P1-R1" / "extraction.json"
+    evidence.write_bytes(evidence.read_bytes() + b" ")
+    with pytest.raises(ValueError, match="Trial evidence changed"):
+        candidate_versions.require_candidate_selection(store, task, chosen, require_published=True)
+
+
+def test_reclassify_after_move_checks_overview_against_local_drawing(tmp_path):
+    from test_minimal_pipeline import view_and_classify
+    from test_service_storage import register_inputs
+
+    job = "overview-move"
+    storage = _memory_storage()
+    with pymupdf.open() as document:
+        for count in (24, 12, 12):
+            page = document.new_page(width=680, height=100)
+            for x in range(20, 20 + count * 26, 26):
+                page.draw_rect((x, 40, x + 20, 50), color=(.4, .4, .4), width=.4)
+        hashes = register_inputs(storage, job, {"main.pdf": document.tobytes()})
+    root = tmp_path / "first" / job
+    storage.restore(job, hashes, root)
+    task = tools.discover(tools.TaskStore(root), "main.pdf")["task_id"]
+    points = []
+    storage.save_work(job, root, recovery_writer=points.append)
+    shutil.rmtree(root)
+    moved = tmp_path / "second" / job
+    storage.restore(job, hashes, moved, recovery_digest=points[-1])
+    summary = view_and_classify(tools.TaskStore(moved), task, {
+        key: {"decision": "extract", "roles": ["wiring"]} for key in ("P1", "P2", "P3")
+    })
+    assert summary["overlap_review"] == {"overview": "P1", "outline_counts": {"P1": 24, "P2": 12, "P3": 12}}

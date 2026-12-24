@@ -8,7 +8,7 @@ from typing import NamedTuple
 
 import pv_topology.extract.region_extraction as _region_extraction
 from pv_topology.extract.region_extraction import extract_region, region_settings, source_ref
-from pv_topology.extract.sources import source_info
+from pv_topology.extract.sources import recorded_drawing, source_info
 from pv_topology.workflow.glyph_evidence import GlyphBindingError
 from pv_topology.workflow.units import _safe_region_id
 
@@ -143,9 +143,11 @@ def run_regions(directory, task, ledger, regions, config, *,
                 extracted = deepcopy(previous)
                 extracted["reused"] = True
             else:
-                extracted = extract_region(directory, drawing, region, config, info["sha256"],
-                                           cache_root=cache_root, cache_roots=cache_roots, use_cache=use_cache,
-                                           drawing_digest=info.get("drawing_sha256"))
+                recorded = task.get("recorded_sources", task["sources"])[name]["drawing"]
+                with recorded_drawing(drawing, recorded):
+                    extracted = extract_region(directory, drawing, region, config, info["sha256"],
+                                               cache_root=cache_root, cache_roots=cache_roots, use_cache=use_cache,
+                                               drawing_digest=info.get("drawing_sha256"))
         except GlyphBindingError:
             raise
         except (OSError, ValueError, KeyError, TypeError, re.error) as error:

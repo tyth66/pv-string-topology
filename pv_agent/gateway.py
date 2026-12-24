@@ -465,13 +465,14 @@ class Gateway:
             raise ValueError(f"{label} is missing from the task directory")
         return relative, path
 
-    @staticmethod
-    def _booklet_source(booklet, root):
+    def _booklet_source(self, booklet, task_id):
         source = booklet.get("source")
         if not isinstance(source, str) or not source:
             raise ValueError("Saved booklet has no source")
         path = Path(source)
-        return (root / path).resolve() if not path.is_absolute() else path.resolve()
+        if path.is_absolute():
+            path = path.relative_to(self.store.recorded_root(task_id))
+        return (self.root / path).resolve()
 
     def _discovery_deadline(self):
         timeout = float(self.settings.task_timeout_seconds)
@@ -508,8 +509,6 @@ class Gateway:
                 booklet = read_json(path)
                 if not isinstance(booklet, dict):
                     raise ValueError("Saved booklet is invalid")
-                if self._booklet_source(booklet, self.root) != source_path:
-                    raise ValueError("Saved booklet belongs to a different source")
                 inventory = booklet.get("inventory") or {}
                 source_ids = inventory.get("source_ids") if isinstance(inventory, dict) else None
                 if isinstance(source_ids, list) and set(source_ids) != {"main", *names}:
@@ -534,6 +533,8 @@ class Gateway:
             if not isinstance(task_id, str) or not _TASK_ID.fullmatch(task_id):
                 raise ValueError("Invalid booklet task identity")
             self.store.task_directory(task_id)
+            if not created and self._booklet_source(booklet, task_id) != source_path:
+                raise ValueError("Saved booklet belongs to a different source")
             entries = booklet.get("units")
             if not isinstance(entries, list) or any(
                     not isinstance(entry, dict) or not isinstance(entry.get("unit_id"), str) for entry in entries):

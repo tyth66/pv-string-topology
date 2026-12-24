@@ -1000,6 +1000,8 @@ def public_delivery_data(
                 value = info.get(field)
                 if isinstance(value, str) and value:
                     bindings[value] = public_name
+                    if task is not None and "recorded_sources" in task:
+                        bindings[task["recorded_sources"][source_id][field]] = public_name
 
     def walk(value: Any, context: str | None = None) -> Any:
         if isinstance(value, Mapping):

@@ -77,6 +77,7 @@ DRAWING_MEDIA = {".pdf": "application/pdf", ".dwg": "image/vnd.dwg", ".dxf": "im
 
 
 _STATION_INPUTS = ".station-inputs.json"
+SOURCE_ROOT = "source-root.json"
 
 
 def station_inputs(job_id, inputs):
@@ -159,8 +160,26 @@ class TaskStore:
         self.write_json(path, payload)
         return payload
 
+    def recorded_root(self, task_id: str) -> Path:
+        marker = self.task_directory(task_id) / SOURCE_ROOT
+        return Path(read_json(marker)["root"]) if marker.is_file() else self.root
+
     def read_task(self, task_id: str) -> dict[str, Any]:
-        return self.read_artifact(task_id, "task")
+        task = self.read_artifact(task_id, "task")
+        recorded = self.recorded_root(task_id)
+        if recorded != self.root:
+            # Keep the recorded paths in evidence and resolve only the files opened by this worker.
+            task["recorded_sources"] = task["sources"]
+            task["sources"] = {}
+            for name, info in task["recorded_sources"].items():
+                local = dict(info)
+                for field in ("source", "drawing"):
+                    relative = Path(info[field]).relative_to(recorded)
+                    if ".." in relative.parts:
+                        raise ValueError("Drawing path escapes the recorded workspace")
+                    local[field] = str(self.root / relative)
+                task["sources"][name] = local
+        return task
 
     @contextmanager
     def lock(self, task_id: str) -> Iterator[None]:

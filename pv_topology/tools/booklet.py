@@ -245,7 +245,7 @@ def _classify_units(task_id, decisions, store):
         if len(pages) == 2 and len(references) == 1:
             pages.update(references)
         if len(pages) >= 3:
-            review = pdf_overlap_review(store.read_task(task_id)["drawing"], pages)
+            review = pdf_overlap_review(store.read_task(task_id)["sources"]["main"]["drawing"], pages)
             if review:
                 summary["overlap_review"] = review
     return summary

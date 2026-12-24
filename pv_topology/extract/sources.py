@@ -2,6 +2,8 @@
 """Inspect one PDF or DXF and export coordinates without classifying PV entities."""
 import argparse
 from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from functools import lru_cache
 import hashlib
@@ -13,6 +15,24 @@ from unicodedata import normalize
 
 
 CAD_TYPES = ("LINE", "LWPOLYLINE", "POLYLINE", "ARC", "CIRCLE", "TEXT", "MTEXT", "INSERT")
+
+
+_EVIDENCE_PATH: ContextVar[tuple[str, str] | None] = ContextVar("evidence_path", default=None)
+
+
+@contextmanager
+def recorded_drawing(local, recorded):
+    """Read local bytes while keeping the original locator in reproduced evidence."""
+    token = _EVIDENCE_PATH.set((str(local), recorded))
+    try:
+        yield
+    finally:
+        _EVIDENCE_PATH.reset(token)
+
+
+def evidence_path(path):
+    binding = _EVIDENCE_PATH.get()
+    return binding[1] if binding and binding[0] == str(path) else str(path)
 
 
 def _file_identity(stat):
@@ -31,7 +51,7 @@ def _source_info_cached(resolved, identity, display):
 def source_info(path):
     path = Path(path)
     stat = path.stat()
-    return dict(_source_info_cached(str(path.resolve()), _file_identity(stat), str(path)))
+    return dict(_source_info_cached(str(path.resolve()), _file_identity(stat), evidence_path(path)))
 
 
 def pdf_page(page, detailed, *, drawings=None):

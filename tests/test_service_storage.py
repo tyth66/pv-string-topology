@@ -263,7 +263,7 @@ def test_inputs_workspace_snapshot_and_same_root_restore(services: dict[str, Any
         assert (root / "runs" / task_id / "result" / "topology.json").read_bytes() == json.dumps(large_topology).encode()
 
         other_root = root.parent / f"{root.name}-other"
-        with pytest.raises(ValueError, match="same absolute root"):
+        with pytest.raises(ValueError, match="same job directory"):
             restored.restore(job_id, hashes, other_root, recovery_digest=points[-1])
         assert not other_root.exists()
 

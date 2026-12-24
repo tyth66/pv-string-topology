@@ -155,7 +155,7 @@ def _candidate_state(store, task_id, candidate_id):
     station_inputs = store.station_inputs(task_id, task)
     if (not isinstance(baseline, dict)
             or inputs.get("revision") != fingerprint(baseline)
-            or baseline.get("task") != fingerprint(task)
+            or baseline.get("task") != fingerprint(store.read_artifact(task_id, "task"))
             or baseline.get("station") != fingerprint(station_inputs)):
         raise ValueError("Stale candidate. Merge the selected trials against the current task.")
     snapshot = inputs.get("snapshot")
@@ -210,7 +210,7 @@ def merge_regions(store: TaskStore, task_id: str, selections: dict[str, str], co
         snapshot = _plan_snapshot(plan)
         raw_ledger = read_json(directory / "units.json")
         baseline_ledger = {key: value for key, value in raw_ledger.items() if key != "views"}
-        baseline = {"task": fingerprint(plan.task), "ledger": fingerprint(baseline_ledger)}
+        baseline = {"task": fingerprint(store.read_artifact(task_id, "task")), "ledger": fingerprint(baseline_ledger)}
         baseline["station"] = fingerprint(plan.inputs)
         inputs = {
             "schema_version": _CANDIDATE_SCHEMA,

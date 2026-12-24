@@ -42,8 +42,8 @@ from pv_agent.delivery import AcceptedStation, public_delivery_data
 from pv_topology.contracts.station_job import booklet_inputs, joint_booklet
 
 from .errors import error_category
-from pv_topology.workspace.io import link_drawing
-from pv_topology.workspace.store import bind_station
+from pv_topology.workspace.io import link_drawing, write_json_atomic
+from pv_topology.workspace.store import SOURCE_ROOT, bind_station
 
 if TYPE_CHECKING:
     from .settings import ServiceSettings
@@ -714,7 +714,11 @@ class Storage:
                 booklet = joint_booklet(booklets, booklet)
             inputs = booklet_inputs(inputs, booklet)
             inputs["booklet_id"] = booklet_id
-        public = public_delivery_data(data, task=task, root=root / prefix)
+        origin = f"{prefix}runs/{task_id}/{SOURCE_ROOT}"
+        source_root = root / prefix
+        if origin in snapshot_files:
+            source_root = Path(self._snapshot_json(root, snapshot_files, origin)["root"])
+        public = public_delivery_data(data, task=task, root=source_root)
         index = self._save_bundle(job_id, public, inputs, preview=True)
         if booklet_id is not None:
             index["booklet_id"] = booklet_id
@@ -854,7 +858,7 @@ class Storage:
     def restore(
         self, job_id: str, inputs: dict[str, str], root: Path, *, recovery_digest: str | None = None
     ) -> dict[str, Any]:
-        """Restore inputs and the saved workspace to the same absolute task root after verification."""
+        """Restore verified inputs and evidence under the receiving worker task root."""
         self._ensure_open()
         job_id = _validate_identifier(job_id, "job_id")
         if not isinstance(inputs, Mapping) or not inputs:
@@ -883,8 +887,9 @@ class Storage:
         else:
             work = None
         if work is not None:
-            if work.get("root") != str(target):
-                raise ValueError("Workspace must be restored to the same absolute root")
+            origin = Path(work["root"])
+            if origin != target and (origin.name != job_id or target.name != job_id):
+                raise ValueError("Workspace must be restored to the same job directory")
             if work["inputs"] != stored_inputs:
                 raise StorageIntegrityError("Saved workspace is bound to different inputs")
 
@@ -942,6 +947,15 @@ class Storage:
                 else:
                     self._download_to(row["object_key"], row["sha256"], row["size"], destination)
                     downloaded[row["sha256"], row["size"]] = destination
+            if work is not None and origin != target:
+                # A task may move more than once. Keep the directory used to produce its signed-off evidence.
+                for relative in files:
+                    path = PurePosixPath(relative)
+                    if not path.match("runs/*/task.json"):
+                        continue
+                    marker = staging_path / path.with_name(SOURCE_ROOT)
+                    if not marker.exists():
+                        write_json_atomic(marker, {"root": str(origin / path.parents[2])})
             bind_station(staging_path, job_id, input_document)
             identities = {
                 _file_identity((staging_path / relative).lstat()): row["sha256"]
