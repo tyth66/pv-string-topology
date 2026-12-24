@@ -9,9 +9,7 @@ from typing import Any
 
 import pytest
 
-pytest.importorskip("deepagents")
 pytest.importorskip("langchain_core")
-pytest.importorskip("langgraph")
 pytest.importorskip("opentelemetry")
 pytest.importorskip("pydantic_settings")
 
@@ -21,6 +19,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field, ValidationError
 
+import pi_script
 from pv_agent import runtime
 from pv_agent.budget import TaskBudget, TaskBudgetExceeded, format_budget_note
 from pv_agent.delivery import DeliveryReceipt
@@ -99,6 +98,8 @@ class _AsyncClient:
 class FakeGateway:
     def __init__(self, root: Any, client: Any, settings: Any, expected: Any, progress: Any) -> None:
         self.root = Path(root)
+        self.settings, self.expected = settings, expected
+        self.receipt = self.root / "selection.json"
         self.task = "a" * 32
         self.units = {"P1"}
         self.booklet = {
@@ -109,8 +110,18 @@ class FakeGateway:
         self.gaps: list[dict[str, Any]] = []
         self.lead_tools: list[Any] = []
 
-    async def bind(self, source: str, references: dict[str, str]) -> dict[str, Any]:
+    def enable_model_confirmation(self):
+        self.require_model_confirmation = True
+
+    async def bind(self, source: str, references: dict[str, str], *, inventory_only: bool) -> dict[str, Any]:
         return self.booklet
+
+    def review_session(self):
+        from contextlib import nullcontext
+        return nullcontext()
+
+    def _bound_task(self):
+        return self.task
 
     def available(self, role: str, scope: Any = None) -> list[Any]:
         if role == "lead":
@@ -327,34 +338,7 @@ def test_task_budget_parses_only_record_string_count_results(tmp_path: Path, mon
     assert budget.snapshot()["expected_string_count"] == 12
 
 
-def test_budget_note_is_appended_to_tail_without_changing_system_prompt():
-    from langchain_core.messages import HumanMessage, SystemMessage
-
-    class Request:
-        def __init__(self, messages):
-            self.messages = messages
-
-        def override(self, *, messages):
-            return Request(messages)
-
-    request = Request([SystemMessage(content="STABLE_SYSTEM"), HumanMessage(content="TASK")])
-    updated = runtime._with_budget_note(request, "【任务预算与进展】NOTE")
-    assert updated.messages[0].content == "STABLE_SYSTEM"
-    assert updated.messages[-1].content == "TASK\n\n【任务预算与进展】NOTE"
-    assert len(updated.messages) == 2
-
-    tool_tail = Request([
-        SystemMessage(content="STABLE_SYSTEM"),
-        ToolMessage(content="{} ", tool_call_id="tool-1"),
-    ])
-    appended = runtime._with_budget_note(tool_tail, "NOTE")
-    assert appended.messages[0].content == "STABLE_SYSTEM"
-    assert appended.messages[1].content == "{} "
-    assert len(appended.messages) == 3
-    assert appended.messages[-1].content == "NOTE"
-
-
-def test_budget_middleware_offloads_reservation_from_event_loop(tmp_path: Path, monkeypatch) -> None:
+def test_pi_rpc_offloads_reservation_from_event_loop(tmp_path: Path, monkeypatch) -> None:
     budget = TaskBudget(tmp_path, _settings(model_retries=0, task_timeout_seconds=30.0))
     seen: list[int] = []
     original = budget.begin_model_call
@@ -365,18 +349,27 @@ def test_budget_middleware_offloads_reservation_from_event_loop(tmp_path: Path, 
         return original(role)
 
     monkeypatch.setattr(budget, "begin_model_call", slow_begin)
-    middleware = runtime._TaskBudgetMiddleware(budget, agent_kind="main", agent_role="lead")
-
-    async def handler(request):
-        return "ok"
+    from test_pi_runtime import drive_conversation
+    from types import SimpleNamespace
 
     async def exercise() -> None:
-        task = asyncio.create_task(middleware.awrap_model_call(object(), handler))
+        events = [
+            dict(type="extension_ui_request", method="input", title="pv-sandbox", id="call",
+                 placeholder=json.dumps({"op": "model"})),
+            dict(type="message_end", message=dict(role="assistant", stopReason="stop",
+                                                   content=[{"type": "text", "text": "ok"}])),
+            dict(type="agent_settled", aborted=False),
+        ]
+        report = {"model_calls": 0, "tools": []}
+        task = asyncio.create_task(drive_conversation(
+            budget.settings, events, report, budget=budget, gateway=SimpleNamespace(delivery=None)))
         ticks = 0
         while not task.done():
             ticks += 1
             await asyncio.sleep(0.01)
-        assert await task == "ok"
+        _, sent = await task
+        assert report["conclusion"] == "ok"
+        assert "【任务预算与进展】" in json.loads(sent[-1]["value"])["note"]
         assert seen and seen[0] != threading.get_ident()
         assert ticks >= 5
 
@@ -583,12 +576,7 @@ def test_run_booklet_real_entry_executes_budget_context_and_audits_roles(
     _install_fake_runtime(monkeypatch, gateways)
     model = ScriptedChatModel(responses=[
         _tool_call(
-            "task",
-            {
-                "description": "inspect the assigned original view",
-                "subagent_type": "general-purpose",
-                "unit_ids": ["P1"],
-            },
+            "independent_review", {"unit_ids": ["P1"]},
             "task-1",
         ),
         "SUBAGENT_OBSERVED",
@@ -596,14 +584,13 @@ def test_run_booklet_real_entry_executes_budget_context_and_audits_roles(
     ])
     settings = _settings(task_timeout_seconds=60.0, max_model_calls=20, max_tool_calls=50)
 
-    review = asyncio.run(runtime.run_booklet(
+    review = asyncio.run(pi_script.booklet(
         tmp_path,
         "book.pdf",
         {},
         settings,
         None,
         "thread-budget-main-sub",
-        None,
         lambda status, data: None,
         model=model,
     ))
@@ -624,10 +611,12 @@ def test_run_booklet_real_entry_executes_budget_context_and_audits_roles(
     assert "【任务预算与进展】" not in _messages_text(model.calls[1]["messages"])
     assert "【任务预算与进展】" in _messages_text(model.calls[2]["messages"])
 
+    delegated = [item for item in _actions(tmp_path) if item["tool"] == "delegation_started"]
+    assert [(event["agent_role"], event["runtime"]) for event in delegated] == [("reviewer", "pi")]
     model_actions = [item for item in _actions(tmp_path) if item.get("tool") == "model_call"]
     assert [(item.get("agent_kind"), item.get("agent_role")) for item in model_actions] == [
         ("main", "lead"),
-        ("subagent", "general-purpose"),
+        ("subagent", "reviewer"),
         ("main", "lead"),
     ]
 
@@ -691,17 +680,17 @@ def test_run_booklet_real_entry_monitors_record_string_count_revisions(
             "count-2",
         ),
         "COUNT_RECORDED",
+        "NEEDS_ORIGINAL_CONFIRMATION",
     ])
     settings = _settings(task_timeout_seconds=60.0, max_model_calls=20, max_tool_calls=50)
 
-    review = asyncio.run(runtime.run_booklet(
+    review = asyncio.run(pi_script.booklet(
         tmp_path,
         "book.pdf",
         {},
         settings,
         10,
         "thread-budget-count",
-        None,
         lambda status, data: None,
         model=model,
     ))
@@ -711,6 +700,7 @@ def test_run_booklet_real_entry_monitors_record_string_count_revisions(
     assert state["expected_string_count"] == 11
     assert state["string_count_revision"] == 2
     assert state["string_count_changes"] == 1
+    assert "尚未申请交付" in _messages_text(model.calls[3]["messages"])
     assert "已记录预期组串数 10（修订 1）" in _messages_text(model.calls[1]["messages"])
     assert "已记录预期组串数 11（修订 2）" in _messages_text(model.calls[2]["messages"])
 
@@ -728,12 +718,7 @@ def test_run_booklet_timeout_interrupts_subtask_and_preserves_budget_for_recover
         first_model = ScriptedChatModel(
             responses=[
                 _tool_call(
-                    "task",
-                    {
-                        "description": "blocked investigation",
-                        "subagent_type": "general-purpose",
-                        "unit_ids": ["P1"],
-                    },
+                    "independent_review", {"unit_ids": ["P1"]},
                     "task-timeout",
                 ),
                 "NEVER_REACHED",
@@ -749,14 +734,13 @@ def test_run_booklet_timeout_interrupts_subtask_and_preserves_budget_for_recover
             max_tool_calls=10,
         )
 
-        first = await runtime.run_booklet(
+        first = await pi_script.booklet(
             tmp_path,
             "book.pdf",
             {},
             settings,
             None,
             "thread-budget-timeout",
-            None,
             lambda status, data: None,
             model=first_model,
         )
@@ -777,14 +761,13 @@ def test_run_booklet_timeout_interrupts_subtask_and_preserves_budget_for_recover
 
         recovery_settings = settings.model_copy(update={"task_timeout_seconds": 30.0})
         recovery_model = ScriptedChatModel(responses=["RECOVERED"])
-        recovered = await runtime.run_booklet(
+        recovered = await pi_script.booklet(
             tmp_path,
             "book.pdf",
             {},
             recovery_settings,
             None,
             "thread-budget-timeout",
-            None,
             lambda status, data: None,
             model=recovery_model,
         )
@@ -808,14 +791,13 @@ def test_run_booklet_expired_budget_does_not_reuse_accepted_delivery(
     model = ScriptedChatModel(responses=["SHOULD_NOT_RUN"])
     settings = _settings(task_timeout_seconds=1.0, job_started_at=time.time() - 5.0)
 
-    review = asyncio.run(runtime.run_booklet(
+    review = asyncio.run(pi_script.booklet(
         tmp_path,
         "book.pdf",
         {},
         settings,
         None,
         "thread-budget-expired",
-        None,
         lambda status, data: None,
         model=model,
     ))
@@ -842,14 +824,13 @@ def test_run_booklet_does_not_swallow_external_cancellation(
             block_seconds=10.0,
             started_event=started,
         )
-        task = asyncio.create_task(runtime.run_booklet(
+        task = asyncio.create_task(pi_script.booklet(
             tmp_path,
             "book.pdf",
             {},
             _settings(task_timeout_seconds=30.0),
             None,
             "thread-budget-cancel",
-            None,
             lambda status, data: None,
             model=model,
         ))
@@ -862,48 +843,6 @@ def test_run_booklet_does_not_swallow_external_cancellation(
         assert all(item.get("type") != "task_timeout" for item in _actions(tmp_path))
 
     asyncio.run(exercise())
-
-
-def test_run_booklet_closes_telemetry_client_after_nested_execute(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    (tmp_path / "book.pdf").write_bytes(b"source")
-    gateways: list[FakeGateway] = []
-    _install_fake_runtime(monkeypatch, gateways)
-
-    class TelemetryClient:
-        def __init__(self) -> None:
-            self.calls: list[str] = []
-
-        def flush(self) -> None:
-            self.calls.append("flush")
-
-        def shutdown(self) -> None:
-            self.calls.append("shutdown")
-
-    client = TelemetryClient()
-    original_telemetry = runtime._telemetry
-    monkeypatch.setattr(
-        runtime,
-        "_telemetry",
-        lambda settings, audit: (original_telemetry(settings, audit)[0], client),
-    )
-
-    review = asyncio.run(runtime.run_booklet(
-        tmp_path,
-        "book.pdf",
-        {},
-        _settings(task_timeout_seconds=30.0),
-        None,
-        "thread-telemetry-close",
-        None,
-        lambda status, data: None,
-        model=ScriptedChatModel(responses=["DONE"]),
-    ))
-
-    assert review.delivery is None
-    assert client.calls == ["flush", "shutdown"]
 
 
 def test_task_budget_counts_only_effective_revision_advances(tmp_path: Path) -> None:
@@ -1183,7 +1122,7 @@ def test_station_shared_budget_carries_sql_totals_across_twelve_booklets(tmp_pat
 
     from pv_agent.budget import CALL_LEDGER
     from pv_agent.delivery import Review
-    from pv_agent.station_runtime import run_station
+    from pv_agent.station_runtime import run_booklet_pipeline
     from pv_service.database import Repository
 
     station_root = tmp_path / "station"
@@ -1206,7 +1145,7 @@ def test_station_shared_budget_carries_sql_totals_across_twelve_booklets(tmp_pat
     calls = []
 
     async def booklet_runtime(
-        booklet_root, source, references, settings, expected, thread_id, checkpointer, progress, **kwargs
+        booklet_root, source, references, settings, expected, thread_id, progress, **kwargs
     ):
         calls.append(booklet_root.name)
         budget = TaskBudget(booklet_root, settings)
@@ -1225,13 +1164,12 @@ def test_station_shared_budget_carries_sql_totals_across_twelve_booklets(tmp_pat
         )
     )
     try:
-        result = asyncio.run(run_station(
+        result = asyncio.run(run_booklet_pipeline(
             station_root,
             station_job,
             settings,
             None,
             "station-budget",
-            None,
             lambda status, data: None,
             booklet_runtime=booklet_runtime,
         ))

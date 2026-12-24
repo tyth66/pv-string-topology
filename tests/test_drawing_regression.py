@@ -1,7 +1,7 @@
 """Drawing-only regression metrics keep the two electrical orders separate."""
 import pytest
+pytest.importorskip("opensandbox")
 
-pytest.importorskip("deepagents")
 from pv_agent.drawing_regression import measure
 
 

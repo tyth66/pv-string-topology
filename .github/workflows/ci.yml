@@ -44,6 +44,16 @@ jobs:
       - name: Check service entry point from source
         if: matrix.extra == 'service'
         run: .venv/bin/python -B -c "from pv_service.api import app; assert {'/jobs', '/jobs/{job_id}'} <= {getattr(route, 'path', '') for route in app.routes}"
+      - uses: actions/setup-node@v4
+        if: matrix.extra == 'service'
+        with:
+          node-version: "24"
+      - name: Install Pi for local model HTTP tests
+        if: matrix.extra == 'service'
+        run: |
+          npm install --prefix .local/pi --no-audit --no-fund --ignore-scripts @earendil-works/pi-coding-agent@1.11.0
+          .local/pi/node_modules/.bin/pi --version
+          echo "$PWD/.local/pi/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Run tests
         run: .venv/bin/python -B -m pytest -q
 

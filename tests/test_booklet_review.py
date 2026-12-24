@@ -1,12 +1,10 @@
 import asyncio
 import json
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 pytest.importorskip("langchain_core")
-pytest.importorskip("litellm")
 
 from pv_agent.booklet_review import BookletReview, _batches, _note_bounds, _pack, _read_json, _survey_basis
 from pv_topology.contracts.artifacts import fingerprint
@@ -24,7 +22,7 @@ def test_reference_findings_preserve_per_page_basis():
 
 @pytest.mark.parametrize("answer", [["PV02"], ["PV01"], [], ["PV02", "PV02"]])
 def test_access_counts_printed_port_without_assuming_disputed_device(answer):
-    reviewer = BookletReview(Mock(), Mock(), [], Mock())
+    reviewer = BookletReview(Mock(), Mock(), Mock())
     ref = dict(unit_id="T", bbox=[10, 12, 18, 30])
     rows = [dict(terminal="PV01", source_ref=ref, usage_source_ref=ref, usage_status="unused", usage_marker="blank"),
             dict(terminal="PV02", source_ref=ref, usage_source_ref=ref, usage_status="unknown", usage_marker="B ZC01")]
@@ -75,7 +73,7 @@ def test_completed_reviews_survive_another_batch_timing_out(transient):
     gateway = Mock()
     gateway.confirm_booklet = AsyncMock(return_value={})
     gateway.request_delivery = AsyncMock()
-    reviewer = BookletReview(gateway, Mock(), [], Mock())
+    reviewer = BookletReview(gateway, Mock(), Mock())
     systems, devices, parents = [], [], []
     for name in ("A", "B", "C", "D"):
         systems.append(dict(inverter_id=name, source_refs=[{"unit_id": name}]))
@@ -115,7 +113,7 @@ def _verified(rows):
 @pytest.mark.parametrize("case", ["contradiction", "missing", "duplicate", "wrong_value", "uncertain",
                                   "unknown_row", "extra_reason", "boolean", "wrong_batch"])
 def test_batch_never_accepts_unverified_objects(case):
-    reviewer = BookletReview(Mock(), Mock(), [], Mock())
+    reviewer = BookletReview(Mock(), Mock(), Mock())
     rows = [["MPPT1", "I"], ["MPPT2", "I"]]
     answer = _verified([row.copy() for row in rows])
     items = answer["decisions"]
@@ -149,11 +147,11 @@ def test_gateway_failure_splits_before_repeating_the_same_request(size, monkeypa
     model, gateway = Mock(), Mock()
     gateway.settings.model_retries = 2
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
-    reviewer = BookletReview(gateway, model, [], Mock())
+    reviewer = BookletReview(gateway, lambda blocks: model.ainvoke(blocks), Mock())
     rows = [[f"MPPT{i}", "INV1"] for i in range(size)]
     error = httpx.HTTPStatusError("gateway", request=httpx.Request("POST", "https://test.invalid"),
                                   response=httpx.Response(502))
-    answers = [SimpleNamespace(text=json.dumps(_verified(part))) for part in (rows[:size//2], rows[size//2:])]
+    answers = [json.dumps(_verified(part)) for part in (rows[:size//2], rows[size//2:])]
     model.ainvoke = AsyncMock(side_effect=[error, *answers])
     records = [(row, [({}, "target")]) for row in rows]
     result = asyncio.run(reviewer.review_batch("W", records, [], {"W": []}))
@@ -163,7 +161,7 @@ def test_gateway_failure_splits_before_repeating_the_same_request(size, monkeypa
 
 @pytest.mark.parametrize("last_accepts", [True, False])
 def test_dispute_is_carried_to_smaller_batches_and_requires_both_answers(last_accepts):
-    reviewer = BookletReview(Mock(), Mock(), [], Mock())
+    reviewer = BookletReview(Mock(), Mock(), Mock())
     rows = [[f"MPPT{i}", "INV1"] for i in range(1, 9)]
     records = [(row, [({}, "target")]) for row in rows]
     first, second = _verified(rows[:4]), _verified(rows[4:])
@@ -187,8 +185,8 @@ def test_temporary_gateway_failure_retries_only_current_batch_and_charges_budget
     model, gateway, budget = Mock(), Mock(), Mock()
     gateway.settings.model_retries = 1
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
-    reviewer = BookletReview(gateway, model, [], budget)
-    model.ainvoke = AsyncMock(side_effect=[httpx.ReadTimeout("timeout"), SimpleNamespace(text='{"accepted":true}')])
+    reviewer = BookletReview(gateway, lambda blocks: model.ainvoke(blocks), budget)
+    model.ainvoke = AsyncMock(side_effect=[httpx.ReadTimeout("timeout"), '{"accepted":true}'])
     assert asyncio.run(reviewer.ask("prompt", ["P1"])) == {"accepted": True}
     assert budget.begin_model_call.call_count == 2
     model.ainvoke = AsyncMock(side_effect=ValueError("wrong input"))
@@ -198,7 +196,7 @@ def test_temporary_gateway_failure_retries_only_current_batch_and_charges_budget
 
 
 def test_partial_issue_answer_requires_separate_observations():
-    reviewer = BookletReview(Mock(), Mock(), [], Mock())
+    reviewer = BookletReview(Mock(), Mock(), Mock())
     reviewer.ask = AsyncMock(side_effect=[
         {"defer": {"Q1": reason}, "fix": []} for reason in ("不完整", "无穿越", "无共同点")
     ])
@@ -209,7 +207,7 @@ def test_partial_issue_answer_requires_separate_observations():
 
 @pytest.mark.parametrize("decision", [True, None, False])
 def test_registration_requires_explicit_negative_and_basis_to_defer(decision):
-    reviewer = BookletReview(Mock(), Mock(), [], Mock())
+    reviewer = BookletReview(Mock(), Mock(), Mock())
     reviewer.ask = AsyncMock(return_value={"can_register": decision, "basis": "仅有局部间距"})
     groups = {("P9", "registration_unresolved"): [dict(issue_id="reg", description="配准控制点")]}
     answers = asyncio.run(reviewer.review_issues("P9", groups))
@@ -218,7 +216,7 @@ def test_registration_requires_explicit_negative_and_basis_to_defer(decision):
 
 @pytest.mark.parametrize("key", ["Q1", "cable_axis"])
 def test_issue_replies_are_bound_to_question_numbers(key):
-    reviewer = BookletReview(Mock(), Mock(), [], Mock())
+    reviewer = BookletReview(Mock(), Mock(), Mock())
     reviewer.ask = AsyncMock(return_value={"defer": {key: "原图没有接入标记"}, "fix": []})
     groups = {("P7", "unresolved"): [dict(description="unidentified axis", issue_id="u")]}
     answers = asyncio.run(reviewer.review_issues("P7", groups))
@@ -229,7 +227,6 @@ def test_issue_replies_are_bound_to_question_numbers(key):
 
 
 def test_tool_decision_preserves_explicit_views_and_rejects_boolean_order():
-    pytest.importorskip("deepagents")
     from pv_agent.runtime import ConfirmationDecisionInput
 
     fields = dict(target_object="relation", field="connection_order", status="confirmed",
@@ -283,8 +280,8 @@ def test_model_must_read_actual_order_then_explicitly_accept_current_batch(reply
                             observed=[] if reply == "no_reason" else ["S04", "INV02", None, None, 1, [[8, 8]]])]},
     ]
     model = Mock()
-    model.ainvoke = AsyncMock(side_effect=[SimpleNamespace(text=json.dumps(r)) for r in responses])
-    asyncio.run(BookletReview(gateway, model, [], Mock()).review())
+    model.ainvoke = AsyncMock(side_effect=[json.dumps(r) for r in responses])
+    asyncio.run(BookletReview(gateway, lambda blocks: model.ainvoke(blocks), Mock()).review())
     if reply != "accepted":
         gateway.confirm_booklet.assert_not_awaited()
         gateway.request_delivery.assert_not_awaited()
@@ -313,7 +310,7 @@ def test_same_mppt_number_on_two_inverters_preserves_both_physical_targets():
 
 
 def test_original_review_limits_ambiguity_to_the_investigated_path():
-    reviewer = BookletReview(Mock(), Mock(), [], Mock())
+    reviewer = BookletReview(Mock(), Mock(), Mock())
     issues = [dict(string_id="S01@A", source_ref=dict(unit_id="W"), resolution="两台设备可互换"),
               dict(source_ref=dict(unit_id="W"), resolution="跨页配准未决"),
               dict(string_id="S01@A", source_ref=dict(unit_id="X"), resolution="其他页问题")]
@@ -346,7 +343,7 @@ def test_split_persists_each_accepted_half_and_never_delivers_partial(failure):
     gateway = Mock()
     gateway.confirm_booklet = AsyncMock(return_value={})
     gateway.request_delivery = AsyncMock()
-    reviewer = BookletReview(gateway, Mock(), [], Mock())
+    reviewer = BookletReview(gateway, Mock(), Mock())
     devices = [dict(uid="inv", original_code="I")]
     parents = []
     half = 1 if failure == "pair_gateway" else 4
@@ -374,7 +371,7 @@ def test_split_persists_each_accepted_half_and_never_delivers_partial(failure):
 
 
 def test_compressed_overview_is_replaced_with_recorded_detail_tiles():
-    reviewer = BookletReview(Mock(), Mock(), [], Mock())
+    reviewer = BookletReview(Mock(), Mock(), Mock())
 
     async def view(name, args):
         bbox = args["bbox"]
@@ -389,7 +386,7 @@ def test_compressed_overview_is_replaced_with_recorded_detail_tiles():
 
 def test_access_inventory_is_reviewed_while_disputed_strings_remain_blocking():
     gateway = Mock()
-    reviewer = BookletReview(gateway, Mock(), [], Mock())
+    reviewer = BookletReview(gateway, Mock(), Mock())
     devices = [dict(uid=name, original_code=name) for name in ("I", "M", "T")]
     row = dict(source_ref=dict(unit_id="table"), inverter_id="I", mppt="M")
     top = dict(
@@ -423,7 +420,7 @@ def test_access_inventory_is_reviewed_while_disputed_strings_remain_blocking():
 def test_open_issue_blocks_inferred_string_by_uid_not_display_label():
     async def run(issues):
         gateway = Mock()
-        reviewer = BookletReview(gateway, Mock(), [], Mock())
+        reviewer = BookletReview(gateway, Mock(), Mock())
         devices = [dict(uid=name, original_code=name) for name in ("I", "M", "T")]
         row = dict(source_ref=dict(unit_id="table"), inverter_id="I", mppt="M")
         top = dict(
@@ -489,7 +486,7 @@ def test_open_issue_blocks_inferred_string_by_uid_not_display_label():
 
 
 def test_issue_review_cites_each_original_and_excludes_unrelated_pages():
-    reviewer = BookletReview(Mock(), Mock(), [], Mock())
+    reviewer = BookletReview(Mock(), Mock(), Mock())
     for name in ("A", "B", "C"):
         reviewer.views[name].append({"type": "image_url"})
         reviewer.refs[name].append(dict(unit_id=name, bbox=[0, 0, 200, 200]))
@@ -503,7 +500,7 @@ def test_issue_review_cites_each_original_and_excludes_unrelated_pages():
 
 
 def test_fix_does_not_stop_investigation_or_auto_defer_an_incorrect_path():
-    reviewer = BookletReview(Mock(), Mock(), [], Mock())
+    reviewer = BookletReview(Mock(), Mock(), Mock())
     groups = {(key, "axis"): [dict(description="走线", issue_id=key)] for key in "ABCD"}
     reviewer.ask = AsyncMock(side_effect=[
         {"fix": [{"question": "Q1", "basis": "可定位到 S02"}], "defer": {}},
@@ -516,7 +513,7 @@ def test_fix_does_not_stop_investigation_or_auto_defer_an_incorrect_path():
 
 
 def test_no_series_proof_requires_the_actual_member_sequence():
-    reviewer = BookletReview(Mock(), Mock(), [], Mock())
+    reviewer = BookletReview(Mock(), Mock(), Mock())
     row = ["S01", [0, 0, 10, 10], "I", "MPPT1", "PV1", 1, [[5, 3], [8, 3]]]
     records = [(row, [({}, "membership")])]
     answer = _verified([row])
@@ -537,7 +534,7 @@ def test_resume_table_review_reuses_bound_fields_and_rechecks_remaining_pages(
     gateway.units = {"W", "T", "index"}
     gateway.receipt = tmp_path / "receipt.json"
     gateway.receipt.write_text(json.dumps({"string_count_digest": digest}))
-    reviewer = BookletReview(gateway, Mock(), [], Mock())
+    reviewer = BookletReview(gateway, Mock(), Mock())
     ledger = dict(units=[dict(unit_id=name, kind="page") for name in gateway.units])
     top = dict(system_inverters=[dict(inverter_id="A")])
     artifacts = dict(topology=top, units=ledger, result=dict(
@@ -573,7 +570,7 @@ def test_resume_table_review_reuses_bound_fields_and_rechecks_remaining_pages(
 
 
 def test_issue_with_table_count_and_drawing_path_reviews_both():
-    reviewer = BookletReview(Mock(), Mock(), [], Mock())
+    reviewer = BookletReview(Mock(), Mock(), Mock())
     reviewer.string_refs["S02"] = dict(unit_id="W", bbox=[2, 3, 7, 8])
     issue = dict(description="表18，走线15", issue_id="count", string_id="S02",
                  source_ref=dict(unit_id="T", bbox=[10, 20, 15, 30]))
@@ -588,7 +585,7 @@ def test_issue_with_table_count_and_drawing_path_reviews_both():
 
 @pytest.mark.parametrize("pages", [["P1", "P2"], ["P1"], ["P1", "P1"], ["P1", "P3"]])
 def test_survey_normalizes_one_observation_per_requested_page(pages):
-    reviewer = BookletReview(Mock(), Mock(), [], Mock())
+    reviewer = BookletReview(Mock(), Mock(), Mock())
     reviewer.ask = AsyncMock(return_value=dict(
         missed_wiring=[], basis=[dict(page=page, purpose="图纸目录") for page in pages]))
     result = asyncio.run(reviewer.survey(["P1", "P2"], {}, [], {"units": []}))
@@ -601,7 +598,7 @@ def test_survey_normalizes_one_observation_per_requested_page(pages):
 @pytest.mark.parametrize("transient", [True, False])
 def test_page_transport_error_preserves_peer_observations_without_auto_deferral(transient):
     import httpx
-    reviewer = BookletReview(Mock(), Mock(), [], Mock())
+    reviewer = BookletReview(Mock(), Mock(), Mock())
     groups = {(uid, "axis"): [dict(description="线", issue_id=uid)] for uid in "ABCD"}
     answer = {"fix": [], "defer": {"Q1": "无唯一接入位置"}}
     error = httpx.ReadTimeout("timeout") if transient else ValueError("bad data")
@@ -624,7 +621,7 @@ def test_delivery_resumes_pending_fields_once_per_selected_drawing(tmp_path, mon
     gateway.request_delivery = AsyncMock(return_value={"count": 1, "problems": []})
     gateway.store.task_directory.return_value = tmp_path
     (tmp_path / "confirmations.json").write_text("{}")
-    reviewer = BookletReview(gateway, Mock(), [], Mock())
+    reviewer = BookletReview(gateway, Mock(), Mock())
     reviewer.partial_access = True
     reviewer.resume = AsyncMock(return_value=None)
     current = {"open_issues": 3}
@@ -662,7 +659,7 @@ def test_transient_review_failure_is_retried_after_same_selection(tmp_path, monk
     gateway.record = Mock()
     gateway.confirm_booklet = AsyncMock(return_value={})
     gateway.request_delivery = AsyncMock(return_value={"accepted": "v1"})
-    reviewer = BookletReview(gateway, Mock(), [], Mock())
+    reviewer = BookletReview(gateway, Mock(), Mock())
     reviewer.partial_access = True
     top = {"system_inverters": [{"inverter_id": "A"}], "strings": [], "relations": {}, "source": {}, "devices": {}}
     ledger = {"units": [], "regions": []}
@@ -709,7 +706,7 @@ def test_visual_observation_checks_printed_label_for_inferred_string():
 
 
 def test_disputed_single_string_reopens_exact_label_and_binds_it_to_the_answer():
-    reviewer = BookletReview(Mock(), Mock(), [], Mock())
+    reviewer = BookletReview(Mock(), Mock(), Mock())
     reviewer.bounds = {"W": [0, 0, 500, 300]}
     facts = ["N05ZC03", [100, 200, 180, 216], "N05", "MPPT3", "PV06", 3, 18]
     reviewer.local_views = AsyncMock(return_value=(["W", "T"], [dict(type="image_url")]))
@@ -738,7 +735,7 @@ def test_disputed_single_string_reopens_exact_label_and_binds_it_to_the_answer()
     {"fix": ["修改走线"], "defer": {}},
 ])
 def test_unwrapped_answer_gets_one_original_review_and_never_implies_a_decision(second):
-    reviewer = BookletReview(Mock(), Mock(), [], Mock())
+    reviewer = BookletReview(Mock(), Mock(), Mock())
     reviewer.refs["P7"] = [dict(unit_id="P7", bbox=[10, 10, 40, 40])]
     reviewer.ask = AsyncMock(side_effect=[{"Q1": "疑似桥架"}, second])
     groups = {("P7", "unexplained_wiring"): [dict(issue_id="a", description="核查重复轮廓")]}

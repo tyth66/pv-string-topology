@@ -1,3 +1,6 @@
+FROM node:24-bookworm-slim AS pi-runtime
+RUN npm install --prefix /opt/pi --no-audit --no-fund --ignore-scripts @earendil-works/pi-coding-agent@1.11.0
+
 FROM python:3.12-slim-bookworm AS libredwg-builder
 
 ARG LIBREDWG_VERSION=0.15
@@ -31,14 +34,18 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
     PYTHONPATH="/app" \
-    PATH="/app/.venv/bin:${PATH}"
+    PATH="/app/.venv/bin:/opt/pi/node_modules/.bin:${PATH}"
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libglib2.0-0 tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim \
+    && apt-get install -y --no-install-recommends libstdc++6 libglib2.0-0 tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim \
     && rm -rf /var/lib/apt/lists/* \
     && pip install --no-cache-dir uv==0.12.17
 
 COPY --from=libredwg-builder /usr/local/bin/dwg2dxf /usr/local/bin/dwg2dxf
+
+COPY --from=pi-runtime /usr/local/bin/node /usr/local/bin/node
+COPY --from=pi-runtime /opt/pi /opt/pi
+RUN pi --version
 
 WORKDIR /app
 

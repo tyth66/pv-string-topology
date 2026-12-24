@@ -3,21 +3,17 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-pytest.importorskip("deepagents")
 pytest.importorskip("langchain_core")
-pytest.importorskip("langgraph")
 pytest.importorskip("opentelemetry")
 pytest.importorskip("pydantic_settings")
 pytest.importorskip("pymupdf")
 pytest.importorskip("ezdxf")
 
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from langgraph.checkpoint.memory import InMemorySaver
+from langchain_core.messages import AIMessage, ToolMessage
 
 from pv_agent import coverage, gateway as gateway_module, runtime
 from pv_agent import delivery as delivery_module
@@ -37,7 +33,7 @@ from test_agent_continuation import (
     _text,
     _tool_call,
 )
-from test_agent_delivery import _bulk_booklet, _complete_pdf
+from test_agent_delivery import _bulk_booklet, _complete_pdf, _confirm_pdf
 
 
 def _write_selection(root: Path, store: tools.TaskStore, task: str) -> dict[str, Any]:
@@ -215,89 +211,6 @@ def test_changed_count_acceptance_failure_reaches_model_without_checkpoint(
     assert any(item.get("type") == "string_coverage" for item in review.problems)
 
 
-def test_pending_resume_new_selection_does_not_fallback_old_accepted(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    store, task, _, _ = _complete_pdf(tmp_path)
-    settings = _settings()
-    receipt = _write_selection(tmp_path, store, task)
-    _current_delivery(tmp_path, store, task, 1, settings, receipt)
-    (tmp_path / "workspace_revision.json").write_text(json.dumps({"revision": 1}), encoding="utf-8")
-
-    class PendingAgent:
-        async def aget_state(self, config: Any) -> SimpleNamespace:
-            return SimpleNamespace(
-                values={"messages": [HumanMessage(content="resume")], "workspace_revision": 1},
-                next=("resume",),
-            )
-
-        async def ainvoke(self, value: Any, config: Any) -> dict[str, Any]:
-            (tmp_path / "selection.json").write_text(
-                json.dumps({"tool": "extract", "candidate": "c" * 32}),
-                encoding="utf-8",
-            )
-            return {"messages": [AIMessage(content="SELECTED_NEW_CANDIDATE")]}
-
-    _install_runtime(monkeypatch, task_id=task)
-    monkeypatch.setattr(runtime, "build_booklet_agent", lambda *args, **kwargs: PendingAgent())
-    model = ScriptedModel(responses=[])
-
-    review = _run(
-        tmp_path,
-        model,
-        settings,
-        thread_id="thread-pending-selection",
-        source="array.pdf",
-        expected=1,
-        checkpointer=object(),
-    )
-
-    assert review.delivery is None
-    assert model.index == 0
-    assert review.problems == [{
-        "type": "incomplete",
-        "reason": "delivery_not_requested",
-        "detail": "SELECTED_NEW_CANDIDATE",
-    }]
-
-
-class _PersistingGateway(FakeGateway):
-    def __init__(self, root: Path, task: str, settings: AgentSettings, expected: int | None) -> None:
-        super().__init__(root, task_id=task)
-        self.settings = settings
-        self.expected = expected
-        self.store = tools.TaskStore(root)
-
-    async def request_delivery(self, decision: str) -> dict[str, Any]:
-        receipt = json.loads((self.root / "selection.json").read_text(encoding="utf-8"))
-        review = await asyncio.to_thread(
-            delivery_module.inspect_delivery,
-            self.store,
-            self.task,
-            self.expected,
-            decision,
-            {
-                **receipt,
-                "model": self.settings.vlm_model,
-                "rules": delivery_module.DELIVERY_RULES_VERSION,
-            },
-        )
-        self.gaps = review.problems
-        if review.delivery is None:
-            return {"count": len(self.gaps), "problems": self.gaps[:20]}
-        (self.root / "accepted.json").write_text(
-            review.delivery.model_dump_json(), encoding="utf-8"
-        )
-        revision_path = self.root / "workspace_revision.json"
-        revision = 0
-        if revision_path.is_file():
-            revision = int(json.loads(revision_path.read_text(encoding="utf-8"))["revision"])
-        revision_path.write_text(json.dumps({"revision": revision + 1}), encoding="utf-8")
-        self.delivery = review.delivery
-        return {"accepted": review.delivery.version}
-
-
 class _CorrectingGateway(FakeGateway):
     def __init__(self, root: Path) -> None:
         super().__init__(root)
@@ -316,66 +229,12 @@ class _FailingGateway(FakeGateway):
         raise WorkspacePersistenceError("simulated accepted save failure")
 
 
-class _CountingAgent:
-    def __init__(self, agent: Any, calls: list[Any]) -> None:
-        self.agent = agent
-        self.calls = calls
-
-    async def aget_state(self, config: Any) -> Any:
-        return await self.agent.aget_state(config)
-
-    async def ainvoke(self, value: Any, config: Any, **kwargs: Any) -> Any:
-        self.calls.append(value)
-        return await self.agent.ainvoke(value, config, **kwargs)
-
-
 def _install_gateway(monkeypatch: pytest.MonkeyPatch, gateway: FakeGateway) -> None:
     monkeypatch.setattr(runtime, "client_for", lambda root: _AsyncClient())
-    monkeypatch.setattr(runtime, "Gateway", lambda *args, **kwargs: gateway)
-
-
-def _count_agent_invokes(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
-    real_build = runtime.build_booklet_agent
-    calls: list[Any] = []
-    monkeypatch.setattr(
-        runtime,
-        "build_booklet_agent",
-        lambda *args, **kwargs: _CountingAgent(real_build(*args, **kwargs), calls),
-    )
-    return calls
-
-
-def _interrupt_after_accepted(
-    root: Path,
-    task: str,
-    settings: AgentSettings,
-) -> tuple[InMemorySaver, Any, dict[str, Any]]:
-    store = tools.TaskStore(root)
-    receipt = _write_selection(root, store, task)
-    gateway = _PersistingGateway(root, task, settings, 1)
-    saver = InMemorySaver()
-    model = ScriptedModel(responses=[_result(
-        _tool_call("request_delivery", {"decision": "selected checked station"}, "delivery-1"),
-        finish_reason="tool_calls",
-    )])
-    agent = runtime.build_booklet_agent(root, gateway, settings, saver, model=model)
-    config = {
-        "configurable": {"thread_id": "thread-pending-accepted"},
-        "recursion_limit": 60,
-    }
-
-    async def interrupt() -> Any:
-        async for update in agent.astream({"messages": []}, config, stream_mode="updates"):
-            if "tools" in update:
-                break
-        return await agent.aget_state(config)
-
-    snapshot = asyncio.run(interrupt())
-    assert snapshot.next == ("_WorkspaceRevisionMiddleware.before_model",)
-    assert snapshot.values["workspace_revision"] == 0
-    assert json.loads((root / "workspace_revision.json").read_text(encoding="utf-8"))["revision"] == 1
-    assert isinstance(snapshot.values["messages"][-1], ToolMessage)
-    return saver, snapshot, receipt
+    def build(root, client, settings, expected, progress):
+        gateway.settings, gateway.expected = settings, expected
+        return gateway
+    monkeypatch.setattr(runtime, "Gateway", build)
 
 
 def test_final_model_and_tool_call_budget_can_deliver(
@@ -446,165 +305,27 @@ def test_rejected_delivery_continues_model_for_correction(
     } == {"drawing_step", "request_delivery"}
 
 
-def test_parallel_tools_with_accepted_delivery_preserve_checkpoint(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    gateways = _install_runtime(
-        monkeypatch, lead_tools=[_drawing_tool(tmp_path, write=True)]
-    )
-    parallel = AIMessage(content="", tool_calls=[
-        {"name": "drawing_step", "args": {"unit_id": "P1"}, "id": "step-1", "type": "tool_call"},
-        {
-            "name": "request_delivery",
-            "args": {"decision": "ready"},
-            "id": "delivery-1",
-            "type": "tool_call",
-        },
-    ])
-    model = ScriptedModel(responses=[_result(parallel, finish_reason="tool_calls")])
+@pytest.mark.parametrize("problem", [None, "stale_selection", "model_confirmation_required"])
+def test_pi_interruption_after_receipt_rechecks_bound_selection(monkeypatch, tmp_path, problem):
+    store, task, _, meta = _complete_pdf(tmp_path)
     settings = _settings()
-    saver = InMemorySaver()
-
-    review = _run(
-        tmp_path,
-        model,
-        settings,
-        thread_id="parallel-delivery",
-        checkpointer=saver,
-    )
-
-    assert review.delivery is not None
-    assert review.problems == []
-    assert model.index == 1
-    checker = runtime.build_booklet_agent(tmp_path, gateways[0], settings, saver, model=model)
-    state = asyncio.run(checker.aget_state({"configurable": {"thread_id": "parallel-delivery"}}))
-    assert state.next == ()
-    assert state.values["workspace_revision"] == 1
-    tool_messages = [item for item in state.values["messages"] if isinstance(item, ToolMessage)]
-    assert {item.name for item in tool_messages} == {"drawing_step", "request_delivery"}
-    assert {item.tool_call_id for item in tool_messages} == {"step-1", "delivery-1"}
-
-
-def test_interrupted_accepted_delivery_resumes_without_model_call(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    store, task, _, _ = _complete_pdf(tmp_path)
-    settings = _settings()
-    saver, _, _ = _interrupt_after_accepted(tmp_path, task, settings)
-    accepted = json.loads((tmp_path / "accepted.json").read_text(encoding="utf-8"))
-    resume_gateway = _PersistingGateway(tmp_path, task, settings, 1)
-    _install_gateway(monkeypatch, resume_gateway)
-    invokes = _count_agent_invokes(monkeypatch)
-    model = ScriptedModel(responses=[])
-
-    review = _run(
-        tmp_path,
-        model,
-        settings,
-        thread_id="thread-pending-accepted",
-        source="array.pdf",
-        expected=1,
-        checkpointer=saver,
-    )
-
-    assert review.delivery is not None
-    assert review.problems == []
-    assert review.delivery.version == accepted["version"]
-    assert model.index == 0
-    assert invokes == [None]
-    checker = runtime.build_booklet_agent(tmp_path, resume_gateway, settings, saver, model=model)
-    state = asyncio.run(checker.aget_state({"configurable": {"thread_id": "thread-pending-accepted"}}))
-    assert state.next == ()
-    assert state.values["workspace_revision"] == 1
-    tool_messages = [item for item in state.values["messages"] if isinstance(item, ToolMessage)]
-    assert len(tool_messages) == 1
-    assert tool_messages[0].name == "request_delivery"
-    assert json.loads(tool_messages[0].content) == {"accepted": accepted["version"]}
-
-
-def test_pending_accepted_delivery_respects_changed_selection(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    store, task, _, _ = _complete_pdf(tmp_path)
-    settings = _settings()
-    saver, _, receipt = _interrupt_after_accepted(tmp_path, task, settings)
-    (tmp_path / "selection.json").write_text(
-        json.dumps({**receipt, "candidate": "b" * 32}), encoding="utf-8"
-    )
-    resume_gateway = _PersistingGateway(tmp_path, task, settings, 1)
-    _install_gateway(monkeypatch, resume_gateway)
-    model = ScriptedModel(responses=[
-        _result(AIMessage(content="NO_DELIVERY")),
-        _result(AIMessage(content="STILL_NO_DELIVERY")),
-    ])
-
-    review = _run(
-        tmp_path,
-        model,
-        settings,
-        thread_id="thread-pending-accepted",
-        source="array.pdf",
-        expected=1,
-        checkpointer=saver,
-    )
-
-    assert review.delivery is None
-    assert model.index == 2
-    assert any(item.get("type") == "stale_selection" for item in review.problems)
-    assert "stale_selection" in _text(model.calls[1])
-
-
-def test_pending_recovery_delivery_skips_second_invoke(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    gateways = _install_runtime(monkeypatch)
-    settings = _settings()
-    saver = InMemorySaver()
-    first_gateway = runtime.Gateway(tmp_path, _AsyncClient(), settings, None, lambda *args: None)
-    first_model = ScriptedModel(responses=[_result(
-        _tool_call("request_delivery", {"decision": "ready"}, "delivery-1"),
-        finish_reason="tool_calls",
-    )])
-    agent = runtime.build_booklet_agent(tmp_path, first_gateway, settings, saver, model=first_model)
-    config = {
-        "configurable": {"thread_id": "thread-recovery-delivery"},
-        "recursion_limit": 60,
-    }
-
-    async def stop_before_tools() -> Any:
-        async for update in agent.astream({"messages": []}, config, stream_mode="updates"):
-            if "model" in update:
-                break
-        return await agent.aget_state(config)
-
-    snapshot = asyncio.run(stop_before_tools())
-    assert snapshot.next == ("tools",)
-    assert first_gateway.delivery is None
-    (tmp_path / "workspace_revision.json").write_text(
-        json.dumps({"revision": 5}), encoding="utf-8"
-    )
-    invokes = _count_agent_invokes(monkeypatch)
-    model = ScriptedModel(responses=[])
-
-    review = _run(
-        tmp_path,
-        model,
-        settings,
-        thread_id="thread-recovery-delivery",
-        source="book.pdf",
-        checkpointer=saver,
-    )
-
-    assert review.delivery is not None
-    assert review.problems == []
-    assert model.index == 0
-    assert invokes == [None]
-    assert len(gateways) == 2
-    assert gateways[1].delivery == review.delivery
+    receipt = _write_selection(tmp_path, store, task)
+    evidence = _confirm_pdf(store, task, meta, settings.vlm_model)
+    provenance = receipt if problem == "model_confirmation_required" else {**receipt, **evidence}
+    _current_delivery(tmp_path, store, task, 1, settings, provenance)
+    if problem == "stale_selection":
+        (tmp_path / "selection.json").write_text(json.dumps({**receipt, "candidate": "b" * 32}))
+    _install_runtime(monkeypatch, task_id=task)
+    model = ScriptedModel(responses=["NO_DELIVERY"] if problem else [])
+    review = _run(tmp_path, model, settings, source="array.pdf", expected=1)
+    if problem:
+        assert review.delivery is None and model.index == 1
+        assert any(item["type"] == problem for item in review.problems)
+        assert problem in _text(model.calls[0])
+    else:
+        assert model.index == 0 and not review.problems
+        accepted = json.loads((tmp_path / "accepted.json").read_text())
+        assert review.delivery.version == accepted["version"]
 
 
 def test_gateway_persistence_failure_does_not_publish_delivery(
@@ -679,76 +400,6 @@ def test_run_booklet_propagates_workspace_persistence_failure(
         _run(tmp_path, model, _settings())
 
     assert model.index == 1
-
-
-def test_recursion_limit_at_delivery_finishes_without_extra_model_call(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    gateways = _install_runtime(
-        monkeypatch, lead_tools=[_drawing_tool(tmp_path, write=True)]
-    )
-    settings = _settings(recursion_limit=10)
-    saver = InMemorySaver()
-    model = ScriptedModel(responses=[
-        _result(
-            _tool_call("drawing_step", {"unit_id": "P1"}, "step-1"),
-            finish_reason="tool_calls",
-        ),
-        _result(
-            _tool_call("request_delivery", {"decision": "ready"}, "delivery-1"),
-            finish_reason="tool_calls",
-        ),
-    ])
-
-    review = _run(
-        tmp_path,
-        model,
-        settings,
-        thread_id="recursion-delivery",
-        checkpointer=saver,
-    )
-
-    assert review.delivery is not None
-    assert review.problems == []
-    assert model.index == 2
-    checker = runtime.build_booklet_agent(tmp_path, gateways[0], settings, saver, model=model)
-    state = asyncio.run(checker.aget_state({"configurable": {"thread_id": "recursion-delivery"}}))
-    assert state.next == ()
-
-
-def test_recursion_limit_before_delivery_returns_problem(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    _install_runtime(monkeypatch, lead_tools=[_drawing_tool(tmp_path, write=True)])
-    settings = _settings(recursion_limit=10)
-    model = ScriptedModel(responses=[
-        _result(
-            _tool_call("drawing_step", {"unit_id": "P1"}, "step-1"),
-            finish_reason="tool_calls",
-        ),
-        _result(
-            _tool_call("drawing_step", {"unit_id": "P1"}, "step-2"),
-            finish_reason="tool_calls",
-        ),
-    ])
-
-    review = _run(
-        tmp_path,
-        model,
-        settings,
-        thread_id="recursion-failure",
-        checkpointer=InMemorySaver(),
-    )
-
-    assert review.delivery is None
-    assert review.problems == [{
-        "type": "budget_exceeded",
-        "reason": "recursion_limit",
-        "limit": 10,
-    }]
-    assert model.index == 2
 
 
 def test_bound_delivery_rebuilds_from_receipt_and_rejects_changed_version(tmp_path):

@@ -20,7 +20,9 @@ from opentelemetry import trace
 
 from pv_topology import tools
 from pv_topology.tools.survey import initialize_survey, investigation
-from pv_topology.tools.booklet import _discovery_budget
+from pv_topology.tools.booklet import _discovery_budget, discover_registered, register_drawings
+from pv_topology.contracts.station_job import drawing_inputs
+from pv_topology.workspace.fact_sources import task_inventory
 from pv_topology.workflow.evidence import _reference_unit
 from pv_topology.tools.review import measured_access_disputes
 from pv_topology.workflow.review import build_review_groups
@@ -29,7 +31,6 @@ from pv_topology.workspace.io import read_json, write_json_atomic
 from . import confirmations, coverage, review_context
 from .budget import workspace_revisions
 from .delivery import DELIVERY_RULES_VERSION, inspect_delivery, recover_delivery
-from .sandbox import analyze
 
 
 ORIGINAL = {"view_unit", "query_primitives", "calibrate_region"}
@@ -39,7 +40,6 @@ ANALYSIS = ORIGINAL | {"plan_regions", "trial_regions", "read_trial", "trial_gly
 LEAD = ANALYSIS | {"classify_units", "extract", "commit_candidate", "select_candidate", "read_artifact",
                     "review_evidence"}
 ROLE_TOOLS = {"lead": LEAD, "analyst": ANALYSIS, "reviewer": ORIGINAL}
-AGENT_TOOLS = LEAD | {"task", "run_python", "record_string_count", "confirm_booklet", "independent_review", "request_delivery"}
 WRITE_TOOLS = frozenset({
     "view_unit",
     "classify_units",
@@ -103,7 +103,6 @@ STRING_COUNT_SCHEMA = {
 }
 ARTIFACTS = {"station", "first_trial", "units", "discovery", "manifest", "topology", "issues", "labels", "result", "corrections",
              "glyphs", "skill", "review_groups"}
-ANALYSIS_ARTIFACTS = {"topology", "manifest", "issues"}
 CONFIG_TOOLS = {"plan_regions", "trial_regions", "merge_regions", "extract"}
 TEXT_SUMMARY_DETAIL = (
     "Compact text summary; *_approx locators are rounded to 0.1. Use offset=record_offset, "
@@ -112,9 +111,8 @@ TEXT_SUMMARY_DETAIL = (
 _SELECTION_TOOLS = frozenset({"extract", "commit_candidate"})
 _FROZEN_WRITE_TOOLS = WRITE_TOOLS | {STRING_COUNT_TOOL}
 _PROGRESS_DETAIL_KEYS = ("coverage", "open_issues", "topology_summary", "region_results")
-# ToolErrorMiddleware shows these exception types to the model as retryable tool errors.
-# Workspace persistence failures must instead abort the execution attempt.
-_MODEL_TOOL_ERRORS = (ValueError, TypeError, TimeoutError, ConnectionError, OSError)
+# Persistence failures must abort the attempt, even when Pi can correct invalid tool arguments.
+_PERSISTENCE_ERRORS = (ValueError, TypeError, OSError)
 TRACER = trace.get_tracer(__name__)
 _REVIEW_SESSION: ContextVar[str | None] = ContextVar("pv_independent_review_session", default=None)
 
@@ -277,6 +275,7 @@ class Gateway:
         self._view_keys: set[Any] | None = None
         self._review_view_keys: dict[str, set[Any]] = {}
         self.require_model_confirmation = False
+        self._deferred_engine = False
 
     def enable_model_confirmation(self):
         self.require_model_confirmation = True
@@ -289,7 +288,7 @@ class Gateway:
     def _progress(self, status, data):
         try:
             self.progress(status, data)
-        except _MODEL_TOOL_ERRORS as exc:
+        except _PERSISTENCE_ERRORS as exc:
             raise WorkspacePersistenceError("Workspace progress save failed") from exc
 
     async def _aprog(self, status, data):
@@ -303,7 +302,7 @@ class Gateway:
             stored["effective_revision"] = effective_revision
         try:
             write_json_atomic(self.revision_path, stored)
-        except _MODEL_TOOL_ERRORS as exc:
+        except _PERSISTENCE_ERRORS as exc:
             raise WorkspacePersistenceError("Workspace revision save failed") from exc
         self.revision = revision
         self.effective_revision = effective_revision
@@ -325,7 +324,7 @@ class Gateway:
             elif name == "classify_units" and isinstance(data, dict) and data.get("result_invalidated"):
                 self.receipt.unlink(missing_ok=True)
                 detail["preview_invalidated"] = True
-        except _MODEL_TOOL_ERRORS as exc:
+        except _PERSISTENCE_ERRORS as exc:
             raise WorkspacePersistenceError("Workspace receipt save failed") from exc
         if name in _SELECTION_TOOLS and isinstance(data, dict):
             detail.update({key: data[key] for key in _PROGRESS_DETAIL_KEYS if key in data})
@@ -485,7 +484,48 @@ class Gateway:
             return monotonic() + timeout
         return monotonic() + float(started_at) + timeout - time()
 
-    async def bind(self, source, references, *, start_survey=True):
+    def _station_inventory(self, task_id):
+        task = self.store.read_task(task_id)
+        from .fact_baseline import revision_inventory
+
+        context = revision_inventory(task_inventory(task), self.settings)
+        inputs = drawing_inputs(self.store.station_inputs(task_id, task))
+        files = {}
+        for name, meta in inputs["files"].items():
+            alias = Path(name).stem
+            files[alias] = dict(filename=meta.get("filename", name), path="/inputs/" + context.filenames[alias],
+                                **{k: meta[k] for k in ("booklet_id", "source_role") if k in meta})
+        positions = {name: index for index, name in enumerate(task["sources"])}
+        units = []
+        for row in context.units().values():
+            key = row["source_id"]
+            prefix = "" if key == "main" else f"ref{positions[key]}-"
+            unit = "P" + str(row["page"]) if "page" in row else row["unit_id"].split("-")[-1]
+            units.append(dict(row, engine_unit_id=prefix + unit))
+        return dict(task_id=task_id, source=task["source"], units=units,
+                    inventory=dict(source_ids=list(files), files=files, inventory_id=context.inventory_id))
+
+    async def prepare_engine(self, *, measure=False):
+        """Build the engine ledger only on an explicit engineering tool request."""
+        task_id = self._bound_task()
+        if self._deferred_engine:
+            if not self.store.artifact_path(task_id, "units").exists():
+                await self.client.run(discover_registered, self.store, task_id, self.settings.label_pattern)
+                await self.client.run(initialize_survey, self.store, task_id)
+            ledger = self.store.read_artifact(task_id, "units")
+            if {u["unit_id"] for u in ledger["units"]} != self.units:
+                raise ValueError("Engine units differ from registered drawing inventory")
+            scope, groups = investigation(ledger)
+            assert self.booklet is not None
+            self.booklet.update(investigation=scope, observation_groups=groups)
+            self.client.start_survey(task_id, measure=measure)
+            if not scope["pending"]:
+                self.client.freeze_scope(task_id, coverage.load_record(self.store, task_id))
+            self._deferred_engine = False
+        elif measure:
+            self.client.start_survey(task_id)
+
+    async def bind(self, source, references, *, start_survey=True, inventory_only=False):
         async with self.lock:
             source_name, source_path = self._input_file(source, "source")
             if references is None:
@@ -514,6 +554,10 @@ class Gateway:
                 source_ids = inventory.get("source_ids") if isinstance(inventory, dict) else None
                 if isinstance(source_ids, list) and set(source_ids) != {"main", *names}:
                     raise ValueError("Saved booklet references do not match the task inputs")
+            elif inventory_only and isinstance(self.client, LocalTools):
+                with _discovery_budget(self._discovery_deadline()):
+                    task_id = await self.client.run(register_drawings, self.store, source_name, references)
+                booklet = await self.client.run(self._station_inventory, task_id)
             else:
                 arguments = {
                     **({"label_pattern": self.settings.label_pattern} if self.settings.label_pattern else {}),
@@ -536,15 +580,25 @@ class Gateway:
             self.store.task_directory(task_id)
             if not created and self._booklet_source(booklet, task_id) != source_path:
                 raise ValueError("Saved booklet belongs to a different source")
+            if inventory_only and not created and isinstance(self.client, LocalTools):
+                task = self.store.read_task(task_id)
+                if any(Path(task["sources"][key]["source"]) != (self.root / value).resolve()
+                       for key, value in references.items()):
+                    raise ValueError("Saved references belong to different files")
+                booklet = await self.client.run(self._station_inventory, task_id)
             entries = booklet.get("units")
             if not isinstance(entries, list) or any(
                     not isinstance(entry, dict) or not isinstance(entry.get("unit_id"), str) for entry in entries):
                 raise ValueError("Saved booklet has invalid unit records")
             self.booklet = booklet
             self.task = task_id
-            self.units = {entry["unit_id"] for entry in entries}
+            self.units = {entry.get("engine_unit_id", entry["unit_id"]) for entry in entries}
             self._view_keys = None
-            if isinstance(self.client, LocalTools):
+            if isinstance(self.client, LocalTools) and "files" in booklet["inventory"]:
+                self._deferred_engine = True
+                if not inventory_only or self.receipt.exists():
+                    await self.prepare_engine(measure=not inventory_only and start_survey)
+            elif isinstance(self.client, LocalTools):
                 if created:
                     await self.client.run(initialize_survey, self.store, task_id)
                 ledger = self.store.read_artifact(task_id, "units")
@@ -787,6 +841,8 @@ class Gateway:
                         raise ValueError("detail must be a boolean")
                     detail = args["detail"]
                     call_args = {key: value for key, value in args.items() if key != "detail"}
+                if self._deferred_engine:
+                    await self.prepare_engine()
                 units = self._authorize(role, name, call_args, scope, automatic=automatic)
                 if name == STRING_COUNT_TOOL:
                     Draft202012Validator(STRING_COUNT_SCHEMA).validate(args)
@@ -813,6 +869,8 @@ class Gateway:
                     self._view_keys = self._ledger_view_keys()
                 comparison = None
                 if isinstance(self.client, LocalTools) and self.client.scope.exists():
+                    if name == "extract" or (name == "read_artifact" and args.get("role") == "first_trial"):
+                        self.client.start_survey(self._bound_task())
                     if name == "read_artifact" and args.get("role") == "first_trial":
                         comparison = await self.client.compare(wait=True)
                     elif name == "extract" and not self.client.report.exists():
@@ -860,11 +918,15 @@ class Gateway:
                 else:
                     effective_progress = True
                 if name == "classify_units" and isinstance(self.client, LocalTools):
+                    assert self.booklet is not None
+                    ledger = self.store.read_artifact(self._bound_task(), "units")
+                    self.booklet["investigation"], self.booklet["observation_groups"] = investigation(ledger)
                     if data["pending"]:
                         data["next"] = "Only resolve pending_review before extraction"
                     else:
                         self.client.freeze_scope(self.task, coverage.load_record(self.store, self.task))
-                        data["first_trial"] = await self.client.compare()
+                        if self.client.trial is not None or self.client.report.exists():
+                            data["first_trial"] = await self.client.compare()
                 await self._record_tool_commit(name, args, data, effective_progress=effective_progress)
             self.record(actor, name, args=args, seconds=monotonic() - start)
             if automatic:
@@ -1002,48 +1064,6 @@ class Gateway:
             available.append(self._string_count_tool(units))
         return available
 
-    @boundary_adapter
-    async def run_python(self, code: str, data: dict, artifacts: list[str] | None = None) -> dict:
-        """Execute Python in OpenSandbox. Read /tmp/input.json with data and optional topology/manifest/issues."""
-        async with self.lock:
-            if self._task_frozen():
-                self.record("lead", "run_python", error="ValueError")
-                return {"error": "Task is frozen; modifications are not allowed"}
-            if not isinstance(code, str) or not code.strip():
-                self.record("lead", "run_python", error="ValueError")
-                return {"error": "code must be non-empty text"}
-            if not isinstance(data, dict):
-                self.record("lead", "run_python", error="TypeError")
-                return {"error": "data must be an object"}
-            if artifacts is not None and (not isinstance(artifacts, list)
-                                          or not all(isinstance(role, str) for role in artifacts)):
-                self.record("lead", "run_python", error="TypeError")
-                return {"error": "artifacts must be a list of artifact names"}
-            if artifacts and isinstance(self.client, LocalTools) and not self.client.scope.exists():
-                return {"error": "Classify all units before reading working artifacts"}
-            inputs = {"data": data}
-            await self._aprog("running", {})
-            try:
-                with self.store.lock(self._bound_task()):
-                    for role in artifacts or []:
-                        if role not in ANALYSIS_ARTIFACTS:
-                            raise ValueError("Unsupported artifact")
-                        inputs[role] = self.store.read_artifact(self._bound_task(), role)
-            except (ValueError, OSError) as exc:
-                self.record("lead", "run_python", error=type(exc).__name__)
-                return {"error": str(exc)[:500]}
-        try:
-            result = await analyze(self.root, self.settings, code, inputs)
-        except Exception as exc:
-            result = {"error": type(exc).__name__}
-        async with self.lock:
-            if isinstance(result, dict) and result.get("experiment"):
-                await self._commit_workspace(status="running")
-            audit = {key: result.get(key) for key in ("experiment", "exit_code", "inputs", "script", "error")
-                     if result.get(key) is not None}
-            self.record("lead", "run_python", **audit)
-        return result
-
     def _access_review(self, reverse):
         trial = read_json(self.client.report)
         topology = self.store.read_artifact(self._bound_task(), "topology")
@@ -1141,6 +1161,8 @@ class Gateway:
                 return {"error": "Task is not bound"}
             if self.delivery:
                 return {"accepted": self.delivery.version}
+            if self.settings._fact_parent:
+                return {"count": 1, "problems": [{"type": "revision_requires_drawing_facts"}]}
             evidence = {}
             if self.require_model_confirmation:
                 try:
@@ -1157,7 +1179,8 @@ class Gateway:
                     return {"count": 1, "problems": self.gaps[:20]}
             if self._task_frozen():
                 accepted, problems = await asyncio.to_thread(
-                    recover_delivery, self.root, self.task, self.expected, self.settings
+                    recover_delivery, self.root, self.task, self.expected, self.settings,
+                    require_model_confirmation=self.require_model_confirmation,
                 )
                 if accepted is None:
                     return {"error": "Task is frozen; accepted delivery is unavailable", "problems": problems}
@@ -1222,13 +1245,26 @@ class Gateway:
                 self.gaps = [{"type": "validation_error", "detail": str(exc)[:1000]}]
             self.record(actor, "request_delivery", decision=decision, problems=len(self.gaps))
             if delivery is not None:
-                try:
-                    write_json_atomic(self.root / "accepted.json", delivery.model_dump(mode="json"))
-                except _MODEL_TOOL_ERRORS as exc:
-                    raise WorkspacePersistenceError("Accepted delivery save failed") from exc
-                publication = {"task_id": self.task, "version": delivery.version, "accepted_at": time()}
-                await self._commit_workspace(status="validating", detail={"publication": publication})
-                self.delivery = delivery
-                return {"accepted": delivery.version}
+                return await self._accept(delivery)
             await self._aprog("correcting", {"gaps": self.gaps[:20]})
             return {"count": len(self.gaps), "problems": self.gaps[:20]}
+
+    async def _accept(self, delivery):
+        try:
+            write_json_atomic(self.root / "accepted.json", delivery.model_dump(mode="json"))
+        except _PERSISTENCE_ERRORS as exc:
+            raise WorkspacePersistenceError("Accepted delivery save failed") from exc
+        publication = {"task_id": self.task, "version": delivery.version, "accepted_at": time()}
+        await self._commit_workspace(status="validating", detail={"publication": publication})
+        self.delivery = delivery
+        return {"accepted": delivery.version}
+
+    async def submit_facts(self, raw, review_id, replay_id):
+        from .fact_baseline import fact_delivery
+
+        async with self.lock:
+            if self.delivery:
+                return {"accepted": self.delivery.version}
+            delivery = await asyncio.to_thread(fact_delivery, self.store, self._bound_task(), self.expected,
+                                               raw, review_id, replay_id, settings=self.settings)
+            return await self._accept(delivery)

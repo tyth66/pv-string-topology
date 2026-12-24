@@ -1,10 +1,8 @@
 import asyncio
-from datetime import timedelta
 import json
 import sys
 import threading
 import time
-from types import SimpleNamespace
 
 import pytest
 
@@ -19,8 +17,6 @@ SecretStr = pytest.importorskip("pydantic").SecretStr
 
 from pv_agent.gateway import Gateway, WorkspacePersistenceError, client_for
 from pv_agent.settings import AgentSettings
-import pv_agent.sandbox as sandbox_module
-from pv_topology.extract.region_extraction import fingerprint
 from pv_topology.interfaces import operations
 
 
@@ -447,10 +443,8 @@ def test_record_string_count_uses_actual_view_ref_revisions_and_freezes_delivery
             blocked_classify = await gateway.invoke("lead", "classify_units", {"units": {
                 "P1": {"decision": "extract", "roles": ["wiring"], "reason": "late change"},
             }}, gateway.units)
-            blocked_python = await gateway.run_python("print('late')", {})
             assert "frozen" in blocked_record["error"]
             assert "frozen" in blocked_classify["error"]
-            assert "frozen" in blocked_python["error"]
             assert record_path.read_bytes() == frozen_record
             assert (tmp_path / "accepted.json").read_bytes() == frozen_accepted
             assert json.loads((tmp_path / "workspace_revision.json").read_text(encoding="utf-8")) == frozen_revision
@@ -585,7 +579,6 @@ def test_count_revision_invalidates_selection_until_reselected(tmp_path):
 
 def test_independent_review_count_requires_complete_structured_reply(tmp_path, monkeypatch):
     runtime = pytest.importorskip("pv_agent.runtime")
-    AIMessage = pytest.importorskip("langchain_core.messages").AIMessage
     _wiring_pdf(tmp_path / "book.pdf")
 
     payload = {
@@ -612,29 +605,21 @@ def test_independent_review_count_requires_complete_structured_reply(tmp_path, m
         (exact_json, False),
     ])
 
-    class FakeReviewer:
-        def __init__(self, gateway, text, should_view):
-            self.gateway = gateway
-            self.text = text
-            self.should_view = should_view
-
-        async def ainvoke(self, state, config=None):
-            if self.should_view:
-                await self.gateway.invoke("reviewer", "view_unit", {"unit_id": "P1"}, {"P1"})
-            return {"messages": [AIMessage(content=self.text)]}
-
-    def fake_build_reviewer_agent(gateway, *args, **kwargs):
+    async def review_originals(settings, prompt, *, tools, **kwargs):
         text, should_view = next(replies)
-        return FakeReviewer(gateway, text, should_view)
+        assert set(tools.tools) == {"view_unit", "query_primitives", "calibrate_region"}
+        if should_view:
+            await tools.invoke("view_unit", {"unit_id": "P1"}, None)
+        return text
 
-    monkeypatch.setattr(runtime, "build_reviewer_agent", fake_build_reviewer_agent)
+    monkeypatch.setattr(runtime, "review_originals", review_originals)
 
     async def exercise():
         gateway = Gateway(tmp_path, client_for(tmp_path), _settings(), 1, lambda status, data: None)
         async with gateway.client:
             await gateway.bind("book.pdf", {})
             review = runtime._independent_review_tool(
-                gateway, gateway.settings, object(), object(), {}, []
+                gateway, gateway.settings, None, None
             )
             for text in (prose_json, prose_fenced, invalid_count):
                 response = json.loads(await review.ainvoke({"unit_ids": ["P1"]}))
@@ -719,15 +704,11 @@ def test_write_tool_persistence_failure_propagates_as_execution_failure(tmp_path
 
 
 def test_workspace_persistence_failure_aborts_agent_execution(tmp_path):
-    pytest.importorskip("deepagents")
-    pytest.importorskip("langchain_litellm")
-    pytest.importorskip("langgraph")
     from langchain_core.language_models import BaseChatModel
-    from langchain_core.messages import AIMessage, HumanMessage
+    from langchain_core.messages import AIMessage
     from langchain_core.outputs import ChatGeneration, ChatResult
     from pydantic import Field
 
-    from pv_agent import runtime
 
     class ScriptedModel(BaseChatModel):
         responses: list[AIMessage]
@@ -764,12 +745,16 @@ def test_workspace_persistence_failure_aborts_agent_execution(tmp_path):
                 }]),
                 AIMessage(content="The tool error was swallowed and I continued"),
             ])
-            agent = runtime.build_booklet_agent(tmp_path, gateway, settings, model=model, skill_files={})
+            from pi_script import script
+            from pv_agent.pi_booklet import BookletTools
+            from pv_agent.budget import TaskBudget
+
+            budget = TaskBudget(tmp_path, settings)
+            tools = BookletTools(gateway, budget, [], tmp_path / "book.pdf", tmp_path, None)
             with pytest.raises(WorkspacePersistenceError) as caught:
-                await agent.ainvoke(
-                    {"messages": [HumanMessage(content="inspect the page")]},
-                    config={"recursion_limit": 20},
-                )
+                await script(model)("pi", settings, object(), "inspect", tmp_path,
+                                    {"model_calls": 0, "tools": []}, None, tools=tools,
+                                    gateway=gateway, budget=budget)
 
         assert isinstance(caught.value.__cause__, OSError)
         assert model.calls == [1]
@@ -841,53 +826,6 @@ def test_analyst_scope_limits_trials_and_candidates(tmp_path):
     asyncio.run(exercise())
 
 
-def test_gateway_python_analysis_reads_only_allowed_artifacts(tmp_path, monkeypatch):
-    _wiring_pdf(tmp_path / "book.pdf")
-    captured = {}
-
-    async def fake_analyze(root, settings, code, inputs):
-        captured.update(root=root, settings=settings, code=code, inputs=inputs)
-        return {
-            "experiment": "experiment-1",
-            "exit_code": 0,
-            "inputs": "input-digest",
-            "script": "script-digest",
-            "stdout": "analysis result",
-        }
-
-    monkeypatch.setattr("pv_agent.gateway.analyze", fake_analyze)
-
-    async def exercise():
-        gateway = Gateway(tmp_path, client_for(tmp_path), _settings(), None, lambda status, data: None)
-        async with gateway.client:
-            await gateway.bind("book.pdf", {})
-            await gateway.invoke("lead", "view_unit", {"unit_id": "P1"}, gateway.units)
-            await gateway.invoke("lead", "classify_units", {"units": {
-                "P1": {"decision": "extract", "roles": ["wiring"], "reason": "visible modules and cable"},
-            }}, gateway.units)
-            await gateway.invoke("lead", "extract", {}, gateway.units)
-
-            result = await gateway.run_python("print('analysis')", {"x": 1}, ["topology", "manifest"])
-            assert result["exit_code"] == 0
-            assert captured["root"] == tmp_path.resolve()
-            assert captured["code"] == "print('analysis')"
-            assert captured["inputs"]["data"] == {"x": 1}
-            assert "strings" in captured["inputs"]["topology"]
-            assert "routes" in captured["inputs"]["manifest"]
-
-            denied = await gateway.run_python("print('escape')", {}, ["result"])
-            assert "Unsupported artifact" in denied["error"]
-            assert captured["code"] == "print('analysis')"
-
-            actions = [json.loads(line) for line in (tmp_path / "actions.jsonl").read_text().splitlines()]
-            python_audit = [item for item in actions if item["tool"] == "run_python"]
-            assert python_audit[0]["inputs"] == "input-digest"
-            assert python_audit[0]["script"] == "script-digest"
-            assert "print('analysis')" not in (tmp_path / "actions.jsonl").read_text()
-
-    asyncio.run(exercise())
-
-
 def test_skill_doc_prefers_source_then_installed_share(tmp_path, monkeypatch):
     source = tmp_path / "source" / "SKILL.md"
     share = tmp_path / "prefix" / "share" / "pv-string-topology" / "SKILL.md"
@@ -906,124 +844,6 @@ def test_skill_doc_prefers_source_then_installed_share(tmp_path, monkeypatch):
     share.unlink()
     with pytest.raises(ValueError, match="unavailable"):
         operations._skill_doc_path()
-
-
-def _install_fake_sandbox(monkeypatch, *, kill_error=None, run_error=None, exit_code=0):
-    calls = {"events": [], "files": {}, "create": None, "command": None, "opts": None}
-
-    class FakeFiles:
-        async def write_file(self, path, content, mode=None):
-            calls["events"].append(("write", path))
-            calls["files"][path] = (content, mode)
-
-    class FakeCommands:
-        async def run(self, command, opts=None):
-            calls["events"].append(("run", command))
-            calls["command"] = command
-            calls["opts"] = opts
-            if run_error is not None:
-                raise run_error
-            return SimpleNamespace(
-                exit_code=exit_code,
-                logs=SimpleNamespace(stdout=[SimpleNamespace(text="ok\n")],
-                                     stderr=[SimpleNamespace(text="warn\n")]),
-                error=None,
-            )
-
-    class FakeSandbox:
-        id = "sandbox-test"
-
-        def __init__(self):
-            self.files = FakeFiles()
-            self.commands = FakeCommands()
-
-        @classmethod
-        async def create(cls, *args, **kwargs):
-            calls["events"].append("create")
-            calls["create"] = (args, kwargs)
-            return cls()
-
-        async def kill(self):
-            calls["events"].append("kill")
-            if kill_error is not None:
-                raise kill_error
-
-        async def close(self):
-            calls["events"].append("close")
-
-    monkeypatch.setattr(sandbox_module, "Sandbox", FakeSandbox)
-    return calls
-
-
-def test_sandbox_has_no_host_fallback_and_cleans_up_isolated_run(tmp_path, monkeypatch):
-    class NoCreate:
-        @classmethod
-        async def create(cls, *args, **kwargs):
-            raise AssertionError("Sandbox must not be created without a configured domain")
-
-    monkeypatch.setattr(sandbox_module, "Sandbox", NoCreate)
-    unavailable = asyncio.run(sandbox_module.analyze(
-        tmp_path, _settings(sandbox_domain=None), "print('no')", {"data": {"x": 1}}))
-    assert "OpenSandbox is unavailable" in unavailable["error"]
-    assert not (tmp_path / "experiments").exists()
-
-    calls = _install_fake_sandbox(monkeypatch)
-    settings = _settings(
-        sandbox_domain="sandbox.invalid",
-        sandbox_key=SecretStr("unit-test-sandbox-secret"),
-        sandbox_image="python:3.12-slim",
-        sandbox_timeout=12,
-    )
-    inputs = {"data": {"value": 3}}
-    code = "print('analysis')"
-    report = asyncio.run(sandbox_module.analyze(tmp_path, settings, code, inputs))
-
-    assert report["exit_code"] == 0
-    assert report["stdout"] == "ok\n"
-    assert report["stderr"] == "warn\n"
-    assert report["cleanup"] == {"killed": True, "closed": True}
-    assert report["inputs"] == fingerprint(inputs)
-    assert report["script"] == fingerprint(code)
-    assert report["timeout_seconds"] == 12
-    assert report["network"] == "deny"
-    assert "unit-test-sandbox-secret" not in json.dumps(report)
-
-    args, kwargs = calls["create"]
-    assert args == ("python:3.12-slim",)
-    assert kwargs["network_policy"].default_action == "deny"
-    assert kwargs["resource"] == {"cpu": "1", "memory": "1Gi"}
-    assert kwargs["timeout"] == timedelta(seconds=102)
-    assert "volumes" not in kwargs and "env" not in kwargs
-    assert calls["files"]["/tmp/input.json"][1] == 444
-    assert calls["files"]["/tmp/analysis.py"][1] == 444
-    assert calls["command"] == "python -I /tmp/analysis.py"
-    assert calls["opts"].timeout == timedelta(seconds=12)
-    assert calls["events"] == [
-        "create", ("write", "/tmp/input.json"), ("write", "/tmp/analysis.py"),
-        ("run", "python -I /tmp/analysis.py"), "kill", "close",
-    ]
-
-    experiment = tmp_path / "experiments" / report["experiment"]
-    assert json.loads((experiment / "input.json").read_text()) == inputs
-    assert (experiment / "analysis.py").read_text() == code
-    assert json.loads((experiment / "report.json").read_text()) == report
-    assert str(tmp_path) not in calls["files"]["/tmp/input.json"][0]
-
-
-def test_sandbox_cleanup_failure_still_closes_and_persists_report(tmp_path, monkeypatch):
-    calls = _install_fake_sandbox(monkeypatch, kill_error=RuntimeError("kill failed"),
-                                  run_error=TimeoutError("wall timeout"))
-    settings = _settings(sandbox_domain="sandbox.invalid", sandbox_timeout=5)
-    report = asyncio.run(sandbox_module.analyze(tmp_path, settings, "print('slow')", {"data": {}}))
-
-    assert report["error"] == "TimeoutError"
-    assert report["cleanup"] == {
-        "killed": False, "closed": True,
-        "kill_error": "RuntimeError",
-    }
-    assert calls["events"][-2:] == ["kill", "close"]
-    report_path = tmp_path / "experiments" / report["experiment"] / "report.json"
-    assert json.loads(report_path.read_text()) == report
 
 
 def test_review_focus_is_lazy_and_agent_can_recover_full_evidence(tmp_path):

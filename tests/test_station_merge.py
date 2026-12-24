@@ -13,9 +13,10 @@ from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from pydantic import Field
 
+import pi_script
 from pv_agent.delivery import AcceptedStation, Review
 from pv_agent.settings import AgentSettings
-from pv_agent.station_runtime import run_station
+from pv_agent.station_runtime import run_booklet_pipeline
 from pv_topology.contracts.integrity import validate_references
 from pv_topology.contracts.snapshot import StationSnapshot
 
@@ -252,7 +253,7 @@ def test_station_runtime_runs_each_booklet_and_returns_one_delivery(tmp_path: Pa
     }
     calls = []
 
-    async def booklet_runtime(booklet_root, source, references, settings, expected, thread_id, checkpointer, progress, **kwargs):
+    async def booklet_runtime(booklet_root, source, references, settings, expected, thread_id, progress, **kwargs):
         calls.append((booklet_root, source, thread_id))
         name = Path(source).stem
         delivery = AcceptedStation(
@@ -267,13 +268,12 @@ def test_station_runtime_runs_each_booklet_and_returns_one_delivery(tmp_path: Pa
         )
         return Review([], delivery)
 
-    result = asyncio.run(run_station(
+    result = asyncio.run(pi_script.station(
         root,
         station_job,
         AgentSettings(_env_file=None, otel_enabled=False, model_retries=0),
         None,
         "job-1",
-        None,
         lambda status, detail: None,
         booklet_runtime=booklet_runtime,
         model=_StationReviewModel(),
@@ -317,26 +317,7 @@ def test_station_runtime_reviews_originals_compiles_registration_and_reuses_conf
         ],
     }
     booklet_calls = []
-    review_configs = []
-
-    from pv_agent.runtime import AgentFactory
-
-    original_build = AgentFactory.build
-
-    def capture_review_config(self, *args, **kwargs):
-        agent = original_build(self, *args, **kwargs)
-        original_invoke = agent.ainvoke
-
-        async def invoke(inputs, config=None, **invoke_kwargs):
-            review_configs.append(config)
-            return await original_invoke(inputs, config=config, **invoke_kwargs)
-
-        agent.ainvoke = invoke
-        return agent
-
-    monkeypatch.setattr(AgentFactory, "build", capture_review_config)
-
-    async def booklet_runtime(booklet_root, source, references, settings, expected, thread_id, checkpointer, progress, **kwargs):
+    async def booklet_runtime(booklet_root, source, references, settings, expected, thread_id, progress, **kwargs):
         booklet_calls.append(Path(source).stem)
         return Review([], AcceptedStation(
             inputs_digest="digest",
@@ -351,8 +332,8 @@ def test_station_runtime_reviews_originals_compiles_registration_and_reuses_conf
 
     settings = AgentSettings(_env_file=None, otel_enabled=False, model_retries=0)
     model = _StationReviewModel()
-    first = asyncio.run(run_station(
-        root, station_job, settings, None, "job-1", None, lambda status, detail: None,
+    first = asyncio.run(pi_script.station(
+        root, station_job, settings, None, "job-1", lambda status, detail: None,
         booklet_runtime=booklet_runtime, model=model,
     ))
 
@@ -370,10 +351,10 @@ def test_station_runtime_reviews_originals_compiles_registration_and_reuses_conf
     saved_confirmation = confirmation_path.read_bytes()
     assert len(json.loads(saved_confirmation)["batches"]) == 1
     assert booklet_calls == ["dc", "ac"]
-    assert model.index == 3
+    assert model.index == 2  # A confirmed batch ends without a trailing model call.
 
-    second = asyncio.run(run_station(
-        root, station_job, settings, None, "job-1", None, lambda status, detail: None,
+    second = asyncio.run(pi_script.station(
+        root, station_job, settings, None, "job-1", lambda status, detail: None,
         booklet_runtime=booklet_runtime, model=_UnexpectedStationReviewCall(),
     ))
 
@@ -382,8 +363,9 @@ def test_station_runtime_reviews_originals_compiles_registration_and_reuses_conf
     assert second.delivery.version == first.delivery.version
     assert confirmation_path.read_bytes() == saved_confirmation
     assert booklet_calls == ["dc", "ac", "dc", "ac"]
-    assert review_configs[0]["configurable"]["thread_id"] == "job-1:station-review"
-    assert review_configs[0]["metadata"]["pv_agent_role"] == "station-reviewer"
+    events = [json.loads(line) for line in (root / "station-review/actions.jsonl").read_text().splitlines()]
+    starts = [event for event in events if event["tool"] == "run_start"]
+    assert [(e["thread_id"], e["agent_role"]) for e in starts] == [("job-1:station-review", "station-reviewer")]
 
 
 def test_station_runtime_recovers_completed_booklet_after_later_booklet_failure(tmp_path: Path, monkeypatch):
@@ -417,7 +399,7 @@ def test_station_runtime_recovers_completed_booklet_after_later_booklet_failure(
     calls = []
     accepted = {}
 
-    async def booklet_runtime(booklet_root, source, references, settings, expected, thread_id, checkpointer, progress, **kwargs):
+    async def booklet_runtime(booklet_root, source, references, settings, expected, thread_id, progress, **kwargs):
         booklet_id = Path(source).stem
         calls.append(booklet_id)
         if booklet_id == "ac" and calls.count("ac") == 1:
@@ -437,24 +419,25 @@ def test_station_runtime_recovers_completed_booklet_after_later_booklet_failure(
         (booklet_root / "accepted.json").write_text("persisted", encoding="utf-8")
         return Review([], delivery)
 
-    def recover_delivery(booklet_root, task_id, expected, settings):
+    def recover_delivery(booklet_root, task_id, expected, settings, *, require_model_confirmation):
+        assert require_model_confirmation
         booklet_id = booklet_root.name
         if (booklet_root / "accepted.json").is_file() and booklet_id in accepted:
             return accepted[booklet_id], []
         return None, []
 
     monkeypatch.setattr("pv_agent.delivery.recover_delivery", recover_delivery)
-    first = asyncio.run(run_station(
-        root, station_job, object(), None, "job-1", None, lambda status, detail: None,
+    first = asyncio.run(run_booklet_pipeline(
+        root, station_job, object(), None, "job-1", lambda status, detail: None,
         booklet_runtime=booklet_runtime,
     ))
     assert first.delivery is None
     assert first.problems[0]["type"] == "synthetic_booklet_failure"
     assert calls == ["dc", "ac"]
 
-    second = asyncio.run(run_station(
+    second = asyncio.run(pi_script.station(
         root, station_job, AgentSettings(_env_file=None, otel_enabled=False, model_retries=0),
-        None, "job-1", None, lambda status, detail: None,
+        None, "job-1", lambda status, detail: None,
         booklet_runtime=booklet_runtime, model=_StationReviewModel(),
     ))
 
@@ -493,7 +476,7 @@ def test_station_combines_separate_access_and_wiring_drawings(tmp_path, matched)
     settings = AgentSettings(_env_file=None, otel_enabled=False, model_retries=0)
     calls = []
 
-    async def extract(root, source, references, settings, expected, thread, checkpointer, progress, **kwargs):
+    async def extract(root, source, references, settings, expected, thread, progress, **kwargs):
         calls.append(source)
         assert source == "dc.pdf" and references == {"ref1": "table.pdf"}
         async with client_for(root) as client:
@@ -516,7 +499,7 @@ def test_station_combines_separate_access_and_wiring_drawings(tmp_path, matched)
             return Review([], gateway.delivery)
 
     def run(model):
-        return asyncio.run(run_station(tmp_path, job, settings, 2, "split", None, lambda *_: None,
+        return asyncio.run(pi_script.station(tmp_path, job, settings, 2, "split", lambda *_: None,
                                        booklet_runtime=extract, model=model))
 
     result = run(_StationReviewModel(judgment="matched" if matched else "not_matched"))

@@ -3,6 +3,7 @@
 import asyncio
 import base64
 from copy import deepcopy
+from functools import cached_property
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -10,13 +11,21 @@ from uuid import uuid4
 
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
+from pv_topology.contracts.facts import DrawingFacts
 from pv_topology.tools.trials import bind_trial_electrical
+from pv_topology.workflow.fact_replay import compare_outputs, workspace_file
+from pv_topology.workflow.fact_validation import DrawingInventory, diagnose
+from pv_topology.workflow.pdf_views import bisect_crop
+from pv_topology.workspace.fact_sources import observe_drawing, review_sources, source_coverage, task_inventory
 from pv_topology.workspace.io import write_json_atomic
 from pv_topology.workflow.evidence import _nonoverlay_view_matches, _validate_evidence
 
 from .acceptance import booklet_acceptance
 from .confirmations import review_requirements
+from .coverage import fact_count_evidence
+from .fact_replay import replay_facts
 from .gateway import Gateway
+from .pi_review import _content
 from .pi_runtime import _run_pi, pi_executable, replay_scripts, run_experiment
 from .pi_sandbox import drawing_sandbox
 from .pi_workspace import Checkpoint, Workspace
@@ -110,19 +119,6 @@ async def propose_candidate(gateway: Gateway, proposal: dict) -> dict:
     return await call("validate_topology", candidate_id=candidate_id)
 
 
-def _content(result):
-    if not isinstance(result, list):
-        return [{"type": "text", "text": result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)}]
-    blocks = []
-    for item in result:
-        if item["type"] == "image_url":
-            mime, encoded = item["image_url"]["url"].split(";base64,", 1)
-            blocks.append({"type": "image", "mimeType": mime.removeprefix("data:"), "data": encoded})
-        else:
-            blocks.append(item)
-    return blocks
-
-
 def _view_metadata(meta, batch):
     if "source_ref" not in meta:
         return meta
@@ -134,25 +130,51 @@ def _view_metadata(meta, batch):
     if batch:
         meta["next_views"] = [request]
     else:
-        x, y, r, b = meta["bbox"]
-        if r - x >= b - y:
-            boxes = [[x, y, (x+r)/2, b], [(x+r)/2, y, r, b]]
-        else:
-            boxes = [[x, y, r, (y+b)/2], [x, (y+b)/2, r, b]]
-        meta["next_views"] = [dict(request, bbox=box) for box in boxes]
+        meta["next_views"] = [dict(request, bbox=crop) for crop in bisect_crop(meta["bbox"])]
     return meta
 
 
 class BookletTools:
-    def __init__(self, gateway, budget, extra_tools, drawing, output, audit, *, references=None):
+    def __init__(self, gateway, budget, extra_tools, drawing, output, audit, *, references=None, fact_root=None):
         self.gateway = gateway
         self.budget = budget
         self.drawing = drawing
         self.output = output
+        self.fact_root = fact_root or output
         self.audit = audit
         self.references = references
         self.tools = {tool.name: tool for tool in [*gateway.available("lead"), *extra_tools]}
         self.schemas = [convert_to_openai_tool(tool)["function"] for tool in self.tools.values()]
+        if drawing and drawing.suffix.lower() in {".pdf", ".dxf", ".dwg"}:
+            self.schemas.append({
+                "name": "drawing_facts",
+                "description": "全册图纸独立验算。inventory 返回原图清单，schema 返回 drawing-facts/1 格式，"
+                               "validate 检查 /workspace/facts.json，可用 scope 指定组串或关系 ID，按问题 next_views 回看原图。"
+                               "可选 previous 传工作区旧版事实 JSON 相对路径，delta 按 issue_id 列出新增、持续、未再出现的问题。"
+                               "view 按 unit_id 和可选 bbox、scale 返回原图和 view_id。"
+                               "coverage 查询全册未查看区域，next_views 可逐条用于 view，has_more 时补查后重查。"
+                               "review 用 coverage_id 或 view_ids、facts_digest、basis 确认原图，可带 replay_id。改判组串总数须 difference_basis 和 independent_review_id。"
+                               "compare 用 left、right 比较两份计算输出 JSON 的事实路径和值，文件名相对工作区。"
+                               "replay 按 facts.json 的 scripts 源码清单在干净沙箱复跑 computations，省略清单时带入全部 .py。用 submit 提交 review_id 和可选 replay_id 正式验收 facts.json。",
+                "parameters": {"type": "object", "properties": {
+                    "action": {"enum": ["inventory", "schema", "validate", "view", "coverage", "review", "compare", "replay", "submit"], "type": "string"},
+                    "previous": {"type": "string"},
+                    "left": {"type": "string"},
+                    "right": {"type": "string"},
+                    "scope": {"type": "string", "minLength": 1},
+                    "unit_id": {"type": "string"},
+                    "bbox": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+                    "scale": {"type": "number", "exclusiveMinimum": 0},
+                    "coverage_id": {"type": "string"},
+                    "view_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": True},
+                    "facts_digest": {"type": "string"},
+                    "review_id": {"type": "string"},
+                    "replay_id": {"type": "string"},
+                    "basis": {"type": "string"},
+                    "difference_basis": {"type": "string"},
+                    "independent_review_id": {"type": "string"},
+                }, "required": ["action"], "additionalProperties": False},
+            })
         self.schemas.extend([
             {"name": "confirmation_requirements",
              "description": "查阅工作稿关系和原图位置。summary 和 unconfirmed_units 始终覆盖整册。pending_only=true 仅列未确认或改稿后失效的关系。missing_views 可直接传给 view_unit 补看原图，仍需另行确认。",
@@ -186,6 +208,46 @@ class BookletTools:
              ]}},
                             "required": ["prompt"], "additionalProperties": False}},
         ])
+
+    @cached_property
+    def _inventory(self):
+        from .fact_baseline import revision_inventory
+
+        if self.drawing.suffix.lower() == ".pdf" and not self.references:
+            context = DrawingInventory.from_bytes(self.drawing.read_bytes())
+        else:
+            context = task_inventory(self.gateway.store.read_task(self.gateway._bound_task()))
+        return revision_inventory(context, self.gateway.settings)
+
+    def _drawing_facts(self, action, raw, scope, previous):
+        if action == "schema":
+            return DrawingFacts.model_json_schema()
+        inventory = self._inventory
+        if action == "inventory":
+            return inventory.manifest()
+        if action == "validate":
+            return diagnose(raw, context=inventory, scope=scope, previous=previous)
+        raise ValueError("Unknown drawing_facts action")
+
+    def _source_review(self, args, raw):
+        context = self._inventory
+        task = self.gateway._bound_task()
+        if args["action"] == "coverage":
+            if set(args) != {"action"}:
+                raise ValueError("Coverage reads all recorded station views")
+            return source_coverage(self.fact_root, context, task)
+        if args["action"] == "view":
+            view, image = observe_drawing(self.fact_root, context, task, args["unit_id"],
+                                      bbox=args.get("bbox"), scale=args.get("scale", 2))
+            return [*_content(view), dict(type="image", mimeType="image/png", data=base64.b64encode(image).decode())]
+        expected, independent, record = fact_count_evidence(
+            self.gateway.store, task, context, self.gateway.expected, args.get("independent_review_id")
+        )
+        return review_sources(self.fact_root, context, raw, task_id=task, view_ids=args.get("view_ids"),
+                              coverage_id=args.get("coverage_id"),
+                              facts_digest=args["facts_digest"], basis=args["basis"], expected_count=expected,
+                              independent=independent, difference_basis=args.get("difference_basis", ""),
+                              replay_id=args.get("replay_id"), count_record=record)
 
     async def _propose(self, sandbox):
         raw = await sandbox.read("candidate.json")
@@ -279,6 +341,37 @@ class BookletTools:
                 if not self.gateway.receipt.exists():
                     return {"error": "Select a working station first"}
                 result = await asyncio.to_thread(review_requirements, store, task, **args)
+            elif name == "drawing_facts" and args["action"] in ("view", "coverage", "review"):
+                if "scope" in args:
+                    raise ValueError("Source evidence requires the entire submission")
+                raw = await sandbox.read("facts.json") if args["action"] == "review" else None
+                result = await asyncio.to_thread(self._source_review, args, raw)
+            elif name == "drawing_facts" and args["action"] == "submit":
+                if set(args) - {"action", "review_id", "replay_id"}:
+                    raise ValueError("Submit requires the entire drawing")
+                result = await self.gateway.submit_facts(await sandbox.read("facts.json"), args["review_id"],
+                                                         args.get("replay_id"))
+            elif name == "drawing_facts" and args["action"] == "compare":
+                if set(args) != {"action", "left", "right"} or not all(
+                    workspace_file(args[key], "json") for key in ("left", "right")
+                ):
+                    raise ValueError("Compare requires left and right workspace JSON paths")
+                result = await asyncio.to_thread(compare_outputs, await sandbox.read(args["left"]),
+                                                 await sandbox.read(args["right"]))
+            elif name == "drawing_facts" and args["action"] == "replay":
+                if set(args) != {"action"}:
+                    raise ValueError("Replay reads computations and scripts from the complete facts.json")
+                result = await replay_facts(self.gateway.settings, sandbox, await asyncio.to_thread(lambda: self._inventory),
+                                            await sandbox.read("facts.json"), task_id=self.gateway._bound_task(),
+                                            output=self.fact_root, budget=self.budget)
+            elif name == "drawing_facts":
+                previous = None
+                if "previous" in args:
+                    if args["action"] != "validate" or not workspace_file(args["previous"], "json"):
+                        raise ValueError("Validate requires a relative workspace JSON path for previous")
+                    previous = await sandbox.read(args["previous"])
+                raw = await sandbox.read("facts.json") if args["action"] == "validate" else None
+                result = await asyncio.to_thread(self._drawing_facts, args["action"], raw, args.get("scope"), previous)
             elif name == "propose_candidate":
                 result = await self._propose(sandbox)
             elif name == "delegate_investigation":
@@ -313,6 +406,8 @@ class BookletTools:
                 exported = {"file": path, "bytes": len(data), "hint": "用 Python 按需读取完整工具结果"}
                 if name == "confirmation_requirements":
                     exported["summary"] = result["summary"]
+                elif name == "drawing_facts":
+                    exported.update({k: result[k] for k in ("review_id", "replay_id", "facts_digest", "summary") if k in result})
                 elif name == "propose_candidate":
                     fields = ("candidate_id", "base_candidate_id", "experiment_id", "status",
                               "open_issues", "unresolved_issues", "next_query")
@@ -323,7 +418,7 @@ class BookletTools:
         return {"content": blocks, "details": {}}
 
 
-async def investigate(gateway: Gateway, budget, source, references, automatic, extra_tools, audit):
+async def investigate(gateway: Gateway, budget, source, references, extra_tools, audit, *, instructions, skills, recovery_issues=()):
     settings = gateway.settings
     executable = pi_executable(settings)
     drawing = gateway.root / source
@@ -336,9 +431,14 @@ async def investigate(gateway: Gateway, budget, source, references, automatic, e
     output.mkdir(mode=0o700, parents=True)
     refs = {key: (f"/inputs/ref{index}{Path(name).suffix.lower()}", (gateway.root / name).read_bytes())
             for index, (key, name) in enumerate(sorted(references.items()))}
+    if parent := settings._fact_parent:
+        refs["parent"] = ("/inputs/parent.json", json.dumps(parent.facts, ensure_ascii=False).encode())
+    for index, (key, content) in enumerate(skills.items()):
+        refs["skill:" + key] = (f"/inputs/skill{index}.md", content.encode())
     checkpoint = Checkpoint(output, sha256(data).hexdigest(), path, settings.sandbox_image, refs)
     checkpoint.binding["task_id"] = gateway._bound_task()
-    bridge = BookletTools(gateway, budget, extra_tools, drawing, output, audit, references=refs)
+    bridge = BookletTools(gateway, budget, extra_tools, drawing, output, audit, references=refs,
+                          fact_root=gateway.root / "facts")
     report = {"status": "failed", "model": settings.vlm_model, "tools": [], "model_calls": 0, "sandboxes": []}
 
     def create(record):
@@ -350,17 +450,12 @@ async def investigate(gateway: Gateway, budget, source, references, automatic, e
             if previous:
                 report["restored"] = await checkpoint.restore(previous, sandbox)
             acceptance = await bridge.acceptance() if gateway.receipt.exists() else None
+            assert gateway.booklet is not None
             prompt = (
-                "自主调查整册图纸，核对全部页面、组件归属、串联顺序和电气接入。可自由编程或调用 "
-                "python -m pv_topology，源码在 /opt/pv。专业工具绑定服务任务，view_unit 只有 can_cite=true 的原图可引用。概览可按 next_views 参数逐项重读。"
-                "先看 view_unit 原图，核对当前工作稿可调用 confirmation_requirements。"
-                "其 relations 列出关系，needs_confirmation 标记待核实字段，full_views 和 crop_views 分别是已记录的整页和局部原图引用，不能用关系定位框代替原图引用。"
-                "大型工具结果保存为工作区文件。关系较多时用 Python 读取该文件，"
-                "核实各项依据后按 confirm_booklet 参数格式生成 confirmation.json，调用 confirm_from_file。"
-                "处理待分类单元与冲突，按原图调用 confirm_booklet 确认每个单元和关系，再用 request_delivery 申请验收。"
-                "根据校验反馈自行纠正，无法判定的关系按证据保留未决。\n"
-                + json.dumps({"inputs": inputs, "booklet": gateway.booklet, "automatic": automatic,
-                              "acceptance": acceptance,
+                instructions
+                + json.dumps({"inputs": inputs, "station": {k: gateway.booklet[k] for k in ("inventory", "units")
+                                                          if k in gateway.booklet},
+                              "acceptance": acceptance, "recovery_issues": recovery_issues,
                               "expected": gateway.expected, "revision": settings.revision_finding}, ensure_ascii=False))
             await _run_pi(executable, settings, sandbox, prompt, output, report, checkpoint,
                           gateway=gateway, tools=bridge, budget=budget, audit=audit)

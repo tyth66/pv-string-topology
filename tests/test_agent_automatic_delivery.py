@@ -9,10 +9,10 @@ from unittest.mock import AsyncMock
 import pymupdf
 import pytest
 
-pytest.importorskip("deepagents")
-from langgraph.checkpoint.memory import InMemorySaver
 
-from pv_agent import runtime
+pytest.importorskip("opensandbox")
+
+import pi_script
 from pv_agent.settings import AgentSettings
 from test_access_calibration import _table_section
 from test_agent_runtime import RecordingModel
@@ -32,17 +32,16 @@ def booklet(path, *, count=4):
         doc.save(path)
 
 
-def run(root, *, expected=None, model=None, saver=None):
+def run(root, *, expected=None, model=None):
     settings = AgentSettings(_env_file=None, vlm_api_key=None, otel_enabled=False, model_retries=0)
-    return asyncio.run(runtime.run_booklet(root, "book.pdf", {}, settings, expected, "book",
-                                           saver, lambda *_: None, model=model))
+    return asyncio.run(pi_script.booklet(root, "book.pdf", {}, settings, expected, "book",
+                                           lambda *_: None, model=model))
 
 
 def test_ordinary_booklet_requires_model_confirmation(tmp_path, monkeypatch):
     booklet(tmp_path / "book.pdf")
-    saver = InMemorySaver()
-    model = RecordingModel(responses=["需要先完成模型确认。"])
-    first = run(tmp_path, saver=saver, model=model)
+    model = RecordingModel(responses=[pi_script.run_engine(), "需要先完成模型确认。", "保留疑点。"])
+    first = run(tmp_path, model=model)
     assert first.delivery is None
     assert first.problems[0]["type"] == "incomplete"
     events = [json.loads(line) for line in (tmp_path / "actions.jsonl").read_text().splitlines()]
@@ -50,20 +49,22 @@ def test_ordinary_booklet_requires_model_confirmation(tmp_path, monkeypatch):
     assert actions.count("extract") == 1
     assert "request_delivery" not in actions
     assert "confirm_booklet" in model.calls[0]["tool_names"]
-    assert json.loads((tmp_path / "task_budget.json").read_text())["used"]["model_calls"] == 1
+    assert json.loads((tmp_path / "task_budget.json").read_text())["used"]["model_calls"] == 3
 
 
 @pytest.mark.parametrize("count,expected", [(5, None), (4, 3)])
-def test_automatic_conflict_hands_existing_result_to_agent(tmp_path, count, expected):
+def test_requested_engine_reports_conflict_to_agent(tmp_path, count, expected):
     booklet(tmp_path / "book.pdf", count=count)
-    model = RecordingModel(responses=["证据不足，保留疑点。"])
+    model = RecordingModel(responses=[pi_script.run_engine(), "证据不足。", "保留疑点。"])
     result = run(tmp_path, model=model, expected=expected)
     assert result.delivery is None and not (tmp_path / "accepted.json").exists()
     assert model.calls
     prompt = str(model.calls[0]["messages"])
-    assert "程序已完成提取" in prompt and "直接调用 extract" not in prompt
+    assert "程序已完成提取" not in prompt
+    report = json.loads(model.calls[1]["messages"][2].content)
+    assert report["strings"] == 2 and not report["investigation"]["pending"]
     if count == 5:
-        assert '"focus":' in prompt and '"groups_ready":' not in prompt
+        assert "focus" in report["review"] and "groups_ready" not in report["review"]
         assert "review_evidence" in prompt
     assert (tmp_path / "selection.json").exists()
 
@@ -121,7 +122,7 @@ def test_partial_draft_survives_model_timeout_and_reuses_measurements(tmp_path, 
             _draw_wiring_page(doc.new_page(width=140, height=90), "Q2-01(2)")
             doc.saveIncr()
     pending = "P2" if heading else "P3"
-    model = RecordingModel(responses=[httpx.ReadTimeout("model timeout")])
+    model = RecordingModel(responses=[pi_script.run_engine(), httpx.ReadTimeout("model timeout")])
     review = run(tmp_path, model=model)
     assert not review.delivery and review.problems[0]["type"] == "model_timeout"
     assert not (tmp_path / "accepted.json").exists()
@@ -141,7 +142,8 @@ def test_partial_draft_survives_model_timeout_and_reuses_measurements(tmp_path, 
     assert pending not in ledger["decisions"] and not ledger.get("views")
     assert not (task / "initial_scope.json").exists() and not (task / "first_trial.json").exists()
     prompt = str(model.calls[0]["messages"])
-    assert "局部工作稿" in prompt and pending in prompt and "全册已自动分类" not in prompt
+    assert "局部工作稿" not in prompt and "全册已自动分类" not in prompt
+    assert pending in json.loads(model.calls[1]["messages"][2].content)["investigation"]["pending"]
     assert "Q1-40" not in prompt and "membership_supported" not in prompt
 
     retry = RecordingModel(responses=[httpx.ReadTimeout("model timeout")])

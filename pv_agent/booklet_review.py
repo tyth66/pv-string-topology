@@ -7,7 +7,6 @@ from collections import defaultdict
 import json
 from math import ceil
 
-from langchain_core.messages import HumanMessage
 
 from pv_topology.contracts.artifacts import fingerprint
 from pv_topology.contracts.confirmations import (
@@ -152,10 +151,9 @@ async def _read_group(requests):
 
 
 class BookletReview:
-    def __init__(self, gateway, model, callbacks, budget):
+    def __init__(self, gateway, read, budget):
         self.gateway = gateway
-        self.model = model
-        self.callbacks = callbacks
+        self.read = read
         self.budget = budget
         self.views = defaultdict(list)
         self.refs = defaultdict(list)
@@ -191,7 +189,7 @@ class BookletReview:
         while True:
             self.budget.begin_model_call("lead")
             try:
-                message = await self.model.ainvoke([HumanMessage(content=blocks)], config={"callbacks": self.callbacks})
+                message = await self.read(blocks)
                 break
             except Exception as exc:
                 failure = classify_model_error(exc)
@@ -200,8 +198,8 @@ class BookletReview:
                     raise
                 retries += 1
                 await asyncio.sleep(min(2 ** (retries - 1), 10))
-        answer = _read_json(message.text)
-        self.gateway.record("lead", "review_originals", unit_ids=units, observation=message.text[:2500])
+        answer = _read_json(message)
+        self.gateway.record("lead", "review_originals", unit_ids=units, observation=message[:2500])
         return answer
 
     async def originals(self, units):

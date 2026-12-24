@@ -4,7 +4,6 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-pytest.importorskip("deepagents")
 pytest.importorskip("opensandbox")
 
 from pv_agent.gateway import Gateway, client_for
@@ -57,6 +56,9 @@ def test_service_pi_uses_shared_confirmation_and_delivery_gate(tmp_path, monkeyp
 
     async def investigate(gateway, *args, **kwargs):
         assert gateway.require_model_confirmation
+        assert not gateway.receipt.exists()
+        engine = next(tool for tool in args[3] if tool.name == "run_engine")
+        assert (await engine.ainvoke({}))["strings"] == 2
         assert gateway.receipt.exists()
         denied = await gateway.request_delivery("text alone")
         assert "accepted" not in denied
@@ -64,8 +66,8 @@ def test_service_pi_uses_shared_confirmation_and_delivery_gate(tmp_path, monkeyp
 
     dispatched = AsyncMock(side_effect=investigate)
     monkeypatch.setattr(pi_booklet, "investigate", dispatched)
-    result = asyncio.run(runtime.run_booklet(tmp_path, "book.pdf", {}, settings, None, "test",
-                                            None, lambda *_: None))
+    result = asyncio.run(runtime.run_station_agent(tmp_path, "book.pdf", {}, settings, None, "test",
+                                            lambda *_: None))
     dispatched.assert_awaited_once()
     assert result.delivery is None
     assert not (tmp_path / "accepted.json").exists()
@@ -736,3 +738,60 @@ def test_pi_remeasures_only_replaced_wiring_and_matches_full_recompute(tmp_path)
             assert gateway.store.read_artifact(gateway.task, "result")["status"] == "completed"
 
     asyncio.run(run())
+
+
+def test_pi_diagnoses_pdf_facts_without_creating_candidate(tmp_path):
+    from pv_agent.pi_booklet import BookletTools
+    from test_drawing_facts import read_drawing
+
+    path = tmp_path / "book.pdf"
+    wiring_pdf(path)
+    gateway = Mock(delivery=None, settings=AgentSettings(_env_file=None))
+    gateway.available.return_value = []
+    tools = BookletTools(gateway, Mock(), [], path, tmp_path, None)
+    assert "drawing_facts" in {schema["name"] for schema in tools.schemas}
+    sandbox = AsyncMock()
+
+    def request(action, **kwargs):
+        result = asyncio.run(tools.invoke("drawing_facts", dict(action=action, **kwargs), sandbox))
+        return json.loads(result["content"][0]["text"])
+
+    inventory = request("inventory")
+    assert inventory["units"][0]["unit_id"] == "U1"
+    assert "relations" in request("schema")["required"]
+    doc = read_drawing(path, inventory["inventory_id"])
+    sandbox.read.return_value = json.dumps(doc).encode()
+    assert not request("validate", scope="R1")["issues"]
+    assert "MISSING_STRING_CONNECTIONS" in {i["code"] for i in request("validate")["issues"]}
+    sandbox.read.assert_called_with("facts.json")
+    assert not gateway.delivery and list(tmp_path.iterdir()) == [path]
+
+
+def test_pi_compares_workspace_facts_without_trusting_reports(tmp_path):
+    from pv_agent.pi_booklet import BookletTools
+    from test_drawing_facts import read_drawing
+
+    path = tmp_path / "book.pdf"
+    wiring_pdf(path)
+    gateway = Mock(delivery=None, settings=AgentSettings(_env_file=None))
+    gateway.available.return_value = []
+    tools = BookletTools(gateway, Mock(), [], path, tmp_path, None)
+    sandbox = AsyncMock()
+
+    def request(**kwargs):
+        return asyncio.run(tools.invoke("drawing_facts", dict(action="validate", scope="R1", **kwargs), sandbox))
+
+    for previous in ("../old.json", "/inputs/parent.json", "temp.py"):
+        assert "error" in request(previous=previous)
+    sandbox.read.assert_not_awaited()
+    doc = read_drawing(path, tools._inventory.inventory_id)
+    files = {"facts.json": json.dumps(doc).encode()}
+    doc["relations"][0]["edges"] = []
+    files["trial/old.json"] = json.dumps(doc).encode()
+    sandbox.read.side_effect = files.__getitem__
+    result = json.loads(request(previous="trial/old.json")["content"][0]["text"])
+    assert len(result["delta"]["absent"]) == 1
+    assert result["issues"] == [] and "station_coverage" in result["not_checked"]
+    files["trial/old.json"] = json.dumps(result).encode()
+    assert json.loads(request(previous="trial/old.json")["content"][0]["text"])["delta"]["unavailable"]
+    assert not gateway.delivery and list(tmp_path.iterdir()) == [path]

@@ -59,6 +59,20 @@ class AcceptedStation(DeliveryReceipt):
         return bundle
 
 
+class AcceptedFacts(AcceptedStation):
+    archive: dict[str, bytes] = Field(exclude=True)
+
+    def acceptance(self):
+        from pv_topology.contracts.fact_snapshot import relation_statuses
+
+        counts = relation_statuses(self.snapshot.topology)
+        total = sum(counts.values())
+        return dict(required_fields=total, reviewed_fields=total,
+                    confirmed_fields=counts["confirmed"], unresolved_fields=counts["unresolved"],
+                    inferred_fields=0, missing_fields=0, review_complete=True, affected_strings=0,
+                    open_issues=0, missing=[], missing_group_count=0)
+
+
 @dataclass(frozen=True)
 class Review:
     problems: list[dict]
@@ -1273,6 +1287,8 @@ def recover_delivery(
     task_id: str,
     expected: int | None,
     settings: AgentSettings,
+    *,
+    require_model_confirmation: bool = False,
 ) -> tuple[AcceptedStation | None, list[dict[str, Any]]]:
     path = root / "accepted.json"
     if not path.is_file():
@@ -1287,6 +1303,16 @@ def recover_delivery(
 
     store = tools.TaskStore(root)
     try:
+        if "baseline" in delivery.provenance:
+            from .fact_baseline import fact_delivery
+
+            baseline = json.loads((root / "facts" / "baseline.json").read_bytes())
+            restored = fact_delivery(store, task_id, expected, json.dumps(baseline["facts"]),
+                                     delivery.provenance["review_id"], delivery.provenance["replay_id"],
+                                     settings=settings, recovering=True)
+            if restored.model_dump() != delivery.model_dump():
+                raise ValueError("Frozen drawing differs from the accepted version")
+            return restored, []
         task = store.read_task(task_id)
         sources = task["sources"]
         if not isinstance(sources, dict):
@@ -1351,6 +1377,11 @@ def recover_delivery(
                 or review.delivery.inputs_digest != delivery.inputs_digest
                 or review.delivery.status != delivery.status):
             return None, [{"type": "stale_accepted", "detail": "Rebuilt station differs from the accepted version"}]
+        if require_model_confirmation and "model_confirmation_record" not in review.delivery.provenance:
+            return None, [{
+                "type": "model_confirmation_required",
+                "detail": "The accepted delivery lacks original drawing confirmations.",
+            }]
         return review.delivery, []
     return None, review.problems or [{
         "type": "stale_accepted",

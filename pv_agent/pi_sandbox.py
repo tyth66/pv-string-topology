@@ -1,6 +1,8 @@
 """A drawing experiment runs as an unprivileged user, including all Pi file operations."""
 
+import asyncio
 import base64
+from typing import Any
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from functools import lru_cache
@@ -16,12 +18,45 @@ from opensandbox.config.connection import ConnectionConfig
 from opensandbox.models.execd import RunCommandOpts
 from opensandbox.models.sandboxes import NetworkPolicy
 
-from .sandbox import _cleanup, _log_text
+from pv_topology.contracts.boundary import boundary_adapter
 from .settings import AgentSettings
 
 WORKSPACE = "/workspace"
 MAX_FILE = 4 * 1024 * 1024
 MAX_WORKSPACE = 64 * 1024 * 1024
+
+
+CLEANUP_TIMEOUT = 15
+
+
+def _log_text(entries, limit):
+    return "".join(getattr(entry, "text", str(entry)) for entry in entries or [])[:limit]
+
+
+@boundary_adapter
+async def _cleanup(sandbox, report):
+    """Always attempt close, even if kill fails or is cancelled."""
+    cleanup: dict[str, Any] = {"killed": False, "closed": False}
+    cancellation = None
+    try:
+        await asyncio.wait_for(sandbox.kill(), timeout=CLEANUP_TIMEOUT)
+        cleanup["killed"] = True
+    except asyncio.CancelledError as exc:
+        cancellation = exc
+        cleanup["kill_error"] = "CancelledError"
+    except Exception as exc:
+        cleanup["kill_error"] = type(exc).__name__
+    try:
+        await asyncio.wait_for(sandbox.close(), timeout=CLEANUP_TIMEOUT)
+        cleanup["closed"] = True
+    except asyncio.CancelledError as exc:
+        if cancellation is None:
+            cancellation = exc
+        cleanup["close_error"] = "CancelledError"
+    except Exception as exc:
+        cleanup["close_error"] = type(exc).__name__
+    report["cleanup"] = cleanup
+    return cancellation
 
 
 @lru_cache(maxsize=1)

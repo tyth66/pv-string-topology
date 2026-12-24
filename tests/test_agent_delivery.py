@@ -75,6 +75,18 @@ def _complete_pdf(root):
     return store, task, config, meta
 
 
+def _confirm_pdf(store, task, meta, model):
+    from pv_agent import confirmations
+    rows = confirmations.review_requirements(store, task)["relations"]
+    confirmations.record_batch(
+        store, task, unit_ids=["P1"], region_ids=[], source_refs=[meta["source_ref"]],
+        observation="Reviewed P1 original", model=model,
+        decisions=[dict(target_object=r["target_object"], field=r["field"], status="confirmed",
+                        evidence_class="direct", reason="fixture") for r in rows],
+    )
+    return confirmations.delivery_evidence(store, task)
+
+
 def _bulk_dxf(path, count):
     document = ezdxf.new()
     model = document.modelspace()

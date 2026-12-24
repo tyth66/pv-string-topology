@@ -1,4 +1,4 @@
-"""Run one isolated local booklet through the service agent and delivery contract."""
+"""Run one isolated local station through the service agent and delivery contract."""
 from typing import Any
 from pv_topology.contracts.boundary import boundary_adapter
 
@@ -17,7 +17,7 @@ from pv_topology.workspace.store import DRAWING_MEDIA, bind_station
 from pv_topology.workspace.io import read_json, write_json_atomic
 from pv_topology.extract.sources import source_info
 from .budget import BUDGET_FILE
-from .runtime import run_booklet
+from .runtime import run_station_agent
 from .settings import AgentSettings
 
 
@@ -51,7 +51,7 @@ def run_local(source, references, *, workspace, budget_seconds, expected=None, l
                                          sha256=source_info(target)["sha256"], size=target.stat().st_size)
         bind_station(root, job, inputs)
         settings = AgentSettings(task_timeout_seconds=budget_seconds, label_pattern=label_pattern)
-        review = asyncio.run(run_booklet(root, names.pop("main"), names, settings, expected, job, None,
+        review = asyncio.run(run_station_agent(root, names.pop("main"), names, settings, expected, job,
                                          lambda phase, data: report.update(phase=phase)))
         if review.delivery is None:
             report.update(status="incomplete", problems=review.problems)

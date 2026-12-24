@@ -10,8 +10,8 @@ from io import StringIO
 from unittest.mock import patch
 
 import pytest
+pytest.importorskip("opensandbox")
 
-pytest.importorskip("deepagents")
 from pv_agent.delivery import inspect_delivery
 from pv_topology.contracts.bundle import read_delivery_directory
 from pv_topology.evaluation.topology_eval import main as score
@@ -21,7 +21,7 @@ from test_minimal_pipeline import wiring_config
 from test_structural_issue_gates import PROVENANCE
 
 
-async def reviewed_booklet(root, source, references, settings, expected, thread, checkpointer, progress):
+async def reviewed_booklet(root, source, references, settings, expected, thread, progress):
     store = tools.TaskStore(root)
     task = tools.discover(store, source, references)["task_id"]
     _, view = tools.view_unit(store, task, "P1")
@@ -59,7 +59,7 @@ class BenchmarkTests(unittest.TestCase):
         ]}
         (self.root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
         entries = load_manifest(self.root / "manifest.json")
-        with patch("pv_agent.cli.run_booklet", reviewed_booklet):
+        with patch("pv_agent.cli.run_station_agent", reviewed_booklet):
             summary = run_benchmark(entries, manifest_dir=self.root, budget_seconds=60)
         self.assertEqual(summary["booklets"], 1)
         self.assertEqual(summary["finished"], 1, summary)
@@ -112,7 +112,9 @@ def test_local_agent_without_delivery_keeps_consumption_and_no_package(tmp_path,
     source = tmp_path / "book.pdf"
     wiring_labeled_pdf(source)
     model = RecordingModel(responses=["尚未交付"] * 5)
-    monkeypatch.setattr("pv_agent.runtime.build_model", lambda settings: model)
+    from pi_script import script
+    monkeypatch.setattr("pv_agent.pi_booklet.pi_executable", lambda settings: "pi")
+    monkeypatch.setattr("pv_agent.pi_booklet._run_pi", script(model))
     result = run_local(source, {}, workspace=tmp_path / "runs", budget_seconds=60)
     assert result["status"] == "incomplete", result
     assert result["vlm_calls"] == len(model.calls) > 0

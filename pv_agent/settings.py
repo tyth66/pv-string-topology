@@ -1,31 +1,32 @@
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import Field, PrivateAttr, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing_extensions import Self
 
 
+if TYPE_CHECKING:
+    from pv_topology.contracts.fact_revision import FactParent
+
+
 class AgentSettings(BaseSettings):
+    # Assigned from the worker's verified publication, never from environment settings.
+    _fact_parent: "FactParent | None" = PrivateAttr(default=None)
     model_config = SettingsConfigDict(env_prefix="PV_", env_file=".env", extra="ignore")
 
-    booklet_runtime: Literal["deepagents", "pi"] = "deepagents"
+    booklet_runtime: Literal["pi"] = "pi"
     vlm_base_url: str = "https://api.deepseek.com"
     vlm_model: str = "deepseek-flash"
     vlm_api_key: SecretStr | None = None
-    vlm_provider: str | None = None
     vlm_timeout: float = Field(default=120.0, gt=0)
     vlm_max_retries: int = Field(default=3, ge=0)
     vlm_max_tokens: int = Field(default=8192, ge=1)
-    vlm_temperature: float | None = Field(default=None, ge=0, le=2)
-    recursion_limit: int = Field(default=500, ge=10)
     max_model_calls: int = Field(default=200, ge=1)
     max_tool_calls: int = Field(default=500, ge=1)
     model_retries: int = Field(default=2, ge=0)
-    tool_retries: int = Field(default=2, ge=0)
     skill_max_bytes: int = Field(default=512 * 1024, ge=1)
     skill_max_count: int = Field(default=32, ge=1)
-    max_media_mb: int = Field(default=64, ge=1)
     review_max_units: int = Field(default=64, ge=1)
     sandbox_domain: str | None = None
     sandbox_key: SecretStr | None = None
@@ -40,9 +41,6 @@ class AgentSettings(BaseSettings):
     recovery_max_attempts: int = Field(default=1, ge=0, le=5)
     recovery_round: int = Field(default=0, ge=0)
     experience_dir: Path | None = None
-    langfuse_public_key: str | None = None
-    langfuse_secret_key: SecretStr | None = None
-    langfuse_host: str | None = None
     otel_enabled: bool = True
 
     @field_validator("revision_finding")

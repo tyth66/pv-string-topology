@@ -7,7 +7,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from pv_topology.contracts.association_drawing import drawing_discrepancy
-from pv_topology.tools.booklet import _bounded_pdf_scale, _convert_dwg
+from pv_topology.tools.booklet import _convert_dwg
+from pv_topology.workflow.pdf_views import render_pdf_page
 from pv_topology.workflow.units import render_layout
 
 from .review_json import parse_review
@@ -55,13 +56,15 @@ class DrawingRevision(ReviewIncomplete):
 
 
 def _original(data, filename, unit, boxes):
-    if unit["kind"] == "layout":
+    if unit["kind"] in {"layout", "cad_layout", "cad_model"}:
         with TemporaryDirectory() as directory:
             path = Path(directory) / ("drawing" + Path(filename).suffix.lower())
             path.write_bytes(data)
             if path.suffix == ".dwg":
                 path = _convert_dwg(path, Path(directory))
-            return render_layout(path, unit["layout"])[0]
+            x, y, right, top = zip(*boxes)
+            bounds = [min(x), min(y), max(right), max(top)]
+            return render_layout(path, unit["layout"], bounds)[0]
     import pymupdf
 
     with pymupdf.open(stream=data, filetype="pdf") as document:
@@ -70,8 +73,8 @@ def _original(data, filename, unit, boxes):
         area = pymupdf.Rect(min(x)-36, min(y)-36, max(right)+36, max(bottom)+36) & page.rect
         if area.is_empty:
             raise ReviewIncomplete("Original drawing locator is outside its page")
-        scale = _bounded_pdf_scale(area, min(3, 1750 / area.width, 1450 / area.height))
-        return page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=area).tobytes("png")
+        pixmap, _ = render_pdf_page(page, area, min(3, 1750 / area.width, 1450 / area.height))
+        return pixmap.tobytes("png")
 
 
 def _review_blocks(rows, units, sources, refs, originals, *, prompt, facts, evidence_aliases=None):
@@ -96,7 +99,7 @@ def _review_blocks(rows, units, sources, refs, originals, *, prompt, facts, evid
 
 
 def _parse_json(response):
-    text = getattr(response, "text", None)
+    text = response
     if not isinstance(text, str):
         raise ReviewIncomplete("Association review model returned no text")
     try:
@@ -772,19 +775,16 @@ class _ReviewSession:
             self.state["responses"][key] = result
             self.save(self.state)
 
-    def invoke(self, key, blocks, *, splittable=False):
-        from langchain_core.messages import HumanMessage
-
+    async def invoke(self, key, blocks, *, splittable=False):
         if key in self.state["responses"]:
             return self.state["responses"][key]
-        message = HumanMessage(content=blocks)
         for attempt in range(2):
             if self.state["model_calls"] >= self.max_calls:
                 raise ReviewIncomplete("Association review call budget exhausted")
             self.state["model_calls"] += 1
             self.save(self.state)
             try:
-                return _parse_json(self.model.invoke([message]))
+                return _parse_json(await self.model(blocks))
             except Exception as error:
                 if splittable and (_is_split_error(error) or isinstance(error.__cause__, json.JSONDecodeError)):
                     self.remember(key, None)
@@ -793,23 +793,23 @@ class _ReviewSession:
                     raise
 
 
-def _candidate_call(
+async def _candidate_call(
     session, batch, tasks, context, units, sources, refs, originals, *, followup=None,
 ):
-    def split():
+    async def split():
         midpoint = len(tasks) // 2
-        left_entries, left_incomplete = _candidate_call(
+        left_entries, left_incomplete = await _candidate_call(
             session, batch, tasks[:midpoint], context, units, sources, refs, originals,
             followup=followup,
         )
-        right_entries, right_incomplete = _candidate_call(
+        right_entries, right_incomplete = await _candidate_call(
             session, batch, tasks[midpoint:], context, units, sources, refs, originals,
             followup=followup,
         )
         return left_entries + right_entries, {**left_incomplete, **right_incomplete}
 
     if len(tasks) > 1 and sum(len(task["rows"]) for task in tasks) > 4:
-        return split()
+        return await split()
     if followup is None:
         prompt = _CANDIDATE_PROMPT
     else:
@@ -827,9 +827,9 @@ def _candidate_call(
     )
     task_ids = [task["task_id"] for task in tasks]
     request = sha256(json.dumps([task_ids, blocks]).encode()).hexdigest()
-    result = session.invoke(request, blocks, splittable=len(tasks) > 1)
+    result = await session.invoke(request, blocks, splittable=len(tasks) > 1)
     if result is None:
-        return split()
+        return await split()
     entries, incomplete = _candidate_review_entries(
         result, batch, context, allowed_task_ids=set(task_ids),
     )
@@ -838,7 +838,7 @@ def _candidate_call(
     return entries, incomplete
 
 
-def investigate(context, model, *, max_calls, model_identity=None):
+async def investigate(context, model, *, max_calls, model_identity=None):
     evidence = context.snapshot.evidence
     units = {unit["uid"]: unit for unit in evidence["units"]}
     sources = {source["uid"]: source for source in evidence["sources"]}
@@ -863,7 +863,7 @@ def investigate(context, model, *, max_calls, model_identity=None):
             evidence_aliases=aliases["evidence"][0],
         )
         request = sha256(json.dumps([key, blocks]).encode()).hexdigest()
-        result = session.invoke(request, blocks)
+        result = await session.invoke(request, blocks)
         before_orders = len(findings["orders"])
         before_labels = len(findings["labels"])
         unresolved = _apply_order_result(result, rows, findings, key, checked, context, aliases)
@@ -874,13 +874,13 @@ def investigate(context, model, *, max_calls, model_identity=None):
         ))
 
     for batch in _candidate_batches(context, refs):
-        entries, incomplete = _candidate_call(
+        entries, incomplete = await _candidate_call(
             session, batch, batch["tasks"], context, units, sources, refs, originals,
         )
         if incomplete:
             pending_ids = set(incomplete)
             pending_tasks = [task for task in batch["tasks"] if task["task_id"] in pending_ids]
-            followup_entries, still_incomplete = _candidate_call(
+            followup_entries, still_incomplete = await _candidate_call(
                 session, batch, pending_tasks, context, units, sources, refs, originals,
                 followup=incomplete,
             )

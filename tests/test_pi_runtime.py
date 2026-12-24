@@ -166,7 +166,7 @@ def test_sandbox_file_and_command_operations_share_unprivileged_user():
 def test_model_failure_after_tool_use_is_not_success(settings):
     events = read_events("file")
     events[-2]["message"].update(stopReason="error", errorMessage="provider failure")
-    with pytest.raises(RuntimeError, match="provider failure"):
+    with pytest.raises(RuntimeError, match="model_api_error"):
         conversation(settings, events)
 
 
@@ -366,3 +366,52 @@ def test_investigation_can_preview_without_ending_the_conversation_or_bypassing_
     review.assert_awaited_once()
     with pytest.raises(ValueError, match="inspect"):
         conversation(settings, [preview, *read_events("wrong-image")], tools=tools)
+
+
+@pytest.mark.parametrize("failed", [True, False])
+def test_pi_sandbox_isolated_inputs_and_cleanup(settings, monkeypatch, failed):
+    from pv_agent import pi_sandbox
+
+    sandbox = SimpleNamespace(id="one", files=SimpleNamespace(write_file=AsyncMock()),
+                              commands=SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(
+                                  exit_code=0, error=None, logs=SimpleNamespace(stdout=[], stderr=[])))),
+                              kill=AsyncMock(side_effect=RuntimeError("lost sandbox") if failed else None),
+                              close=AsyncMock())
+    create = AsyncMock(return_value=sandbox)
+    monkeypatch.setattr(pi_sandbox.Sandbox, "create", create)
+    record = {}
+
+    async def run():
+        async with pi_sandbox.drawing_sandbox(settings, b"pdf", "/inputs/drawing.pdf", record,
+                                              references={"ref": ("/inputs/ref.pdf", b"ref")}) as workspace:
+            await workspace.command("python analysis.py")
+
+    if failed:
+        with pytest.raises(RuntimeError, match="Sandbox cleanup failed"):
+            asyncio.run(run())
+    else:
+        asyncio.run(run())
+    assert create.await_args.kwargs["network_policy"].default_action == "deny"
+    uploads = sandbox.files.write_file.await_args_list
+    assert [call.args[0] for call in uploads] == ["/inputs/drawing.pdf", "/inputs/ref.pdf", "/inputs/engine.zip"]
+    assert all(call.kwargs["mode"] == 444 for call in uploads)
+    opts = sandbox.commands.run.await_args.kwargs["opts"]
+    assert opts.uid == opts.gid == 65534
+    assert opts.working_directory == "/workspace"
+    assert record["cleanup"]["killed"] == (not failed)
+    assert record["cleanup"]["closed"]
+    sandbox.close.assert_awaited_once()
+
+
+def test_station_tool_turn_commits_recovery_before_next_model_call(settings, tmp_path):
+    from pv_agent.gateway import Gateway, client_for
+
+    events = []
+    gateway = Gateway(tmp_path, client_for(tmp_path), settings, None, lambda s, d: events.append((s, d)))
+    checkpoint = SimpleNamespace(save=AsyncMock(return_value={"session_sha256": "digest"}))
+    turn = {"type": "turn_end", "message": {"stopReason": "toolUse"}}
+    with pytest.raises(RuntimeError, match="before agent_settled"):
+        conversation(settings, [turn], checkpoint=checkpoint, gateway=gateway, budget=SimpleNamespace(root=tmp_path))
+    checkpoint.save.assert_awaited_once()
+    assert events == [("running", {"workspace_revision": 1, "checkpoint": "pi_turn"})]
+    assert gateway.effective_revision == 0

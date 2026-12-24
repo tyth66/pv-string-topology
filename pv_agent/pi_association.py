@@ -15,8 +15,11 @@ from pv_topology.tools.comparison import association_findings, association_trial
 from pv_topology.tools.inverter_evidence import model_candidates, verify_models
 from pv_topology.tools.plan_evidence import plan_candidates
 
+from . import association_review
 from .association_review import ReviewIncomplete
 from .budget import TaskBudgetExceeded
+from .model_errors import PiModelError
+from .pi_review import read_blocks
 from .pi_runtime import run_experiment
 
 
@@ -274,6 +277,21 @@ class InvestigationProgress:
             except (TaskBudgetExceeded, ValueError) as exc:
                 raise ReviewIncomplete(f"Pi association experiment incomplete: {exc}") from exc
             return self.context.save_experiment(output), report["model_calls"]
+
+
+async def review(context, settings):
+    async def read(blocks):
+        return await read_blocks(settings, blocks, role="association-reviewer")
+
+    try:
+        if has_work(context):
+            return await investigate(context, settings)
+        return await association_review.investigate(
+            context, read, max_calls=settings.max_model_calls,
+            model_identity=("pi", settings.vlm_base_url, settings.vlm_model, settings.vlm_max_tokens),
+        )
+    except PiModelError as exc:
+        raise ReviewIncomplete(str(exc)) from exc
 
 
 async def investigate(context, settings):

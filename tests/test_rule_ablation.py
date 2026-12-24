@@ -75,7 +75,8 @@ def test_documented_real_ablation_artifact_matches_plan_and_has_metrics():
     artifact = json.loads(
         (Path(__file__).parents[1] / "docs" / "verification" / "rule-ablation-real-2026-12-22.json").read_text(encoding="utf-8")
     )
-    assert artifact["plan"] == rule_ablation.plan()
+    historical = Path(__file__).parents[1] / "docs" / "verification" / "rule-ablation-plan-2026-12-22.json"
+    assert artifact["plan"] == json.loads(historical.read_text(encoding="utf-8"))
     assert [entry["variant"] for entry in artifact["results"]] == [
         "baseline", "count-reextract", "bounded-output"
     ]

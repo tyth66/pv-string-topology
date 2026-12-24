@@ -350,7 +350,7 @@ def test_string_count_guidance_distinguishes_first_value_from_revisions():
 def test_runtime_guidance_distinguishes_first_value_from_revisions():
     runtime = pytest.importorskip("pv_agent.runtime")
 
-    line = next(line for line in runtime.LEAD_PROMPT.splitlines() if line.startswith("2. "))
+    line = next(line for line in runtime.LEAD_PROMPT.splitlines() if "首个自主值" in line)
     assert "首个自主值" in line and "record_string_count(count, unit_id, source_ref, basis)" in line
     assert "difference_basis" in line and "independent_review_id" in line
     assert "数量一致" in line
@@ -714,9 +714,10 @@ def test_rule_and_report_version_changes_require_fresh_review(tmp_path: Path, mo
         assert "SITE_SECRET" not in path.read_text(encoding="utf-8")
 
 
-def test_verified_path_is_discoverable_by_deepagents_first_level_scan(tmp_path: Path):
-    skills = pytest.importorskip("deepagents.middleware.skills")
-    protocol = pytest.importorskip("deepagents.backends.protocol")
+def test_verified_path_is_discoverable_by_pi(tmp_path: Path):
+    pytest.importorskip("opensandbox")
+    from pv_agent import runtime
+    from pv_agent.settings import AgentSettings
 
     store = tmp_path / "experience"
     candidate = import_candidate(store, {"method_id": "figure_first_evidence", "source_task_ids": ["a" * 32]})
@@ -727,27 +728,9 @@ def test_verified_path_is_discoverable_by_deepagents_first_level_scan(tmp_path: 
     files = load_verified_experience(store)
     skill_path, body = next(iter(files.items()))
 
-    class Backend:
-        def ls(self, path):
-            if path == "/skills/":
-                directory = PurePosixPath(skill_path).parent.as_posix() + "/"
-                return protocol.LsResult(entries=[{"path": directory, "is_dir": True}])
-            return protocol.LsResult(entries=[])
-
-        def download_files(self, paths):
-            return [
-                protocol.FileDownloadResponse(
-                    path=path,
-                    content=body.encode("utf-8") if path == skill_path else None,
-                    error=None if path == skill_path else "file_not_found",
-                )
-                for path in paths
-            ]
-
-    middleware = skills.SkillsMiddleware(backend=Backend(), sources=["/skills/"], system_prompt=None)
-    loaded = middleware.before_agent({}, None, {})
-    assert [item["name"] for item in loaded["skills_metadata"]] == ["experience-figure-first-evidence"]
-    assert loaded["skills_metadata"][0]["path"] == skill_path
+    loaded, warnings = runtime.load_skill_files(AgentSettings(_env_file=None, experience_dir=store))
+    assert not warnings
+    assert loaded[skill_path] == body
 
 
 def test_method_library_is_referenced_nonempty_and_deduplicated():

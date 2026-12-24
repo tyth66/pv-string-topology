@@ -10,8 +10,9 @@ import {
 export default function (pi: ExtensionAPI) {
     const cwd = "/workspace"
     // Pi's default prompt advertises the host install paths and host working directory.
+    const review = process.env.PV_REVIEW_ONLY === "1"
     pi.on("before_agent_start", () => ({
-        systemPrompt: `你是负责施工图调查的光伏电气工程师。所有工具都在隔离沙箱中操作，工作目录为 ${cwd}，原图位于 /inputs。`,
+        systemPrompt: review ? "你是光伏电气工程师。只根据本次提供的原图证据完成复核。" : `你是负责施工图调查的光伏电气工程师。所有工具都在隔离沙箱中操作，工作目录为 ${cwd}，原图位于 /inputs。`,
     }))
     pi.on("before_provider_request", async ({payload}, ctx) => {
         const reply = await ctx.ui.input("pv-sandbox", JSON.stringify({op: "model"}))
@@ -54,6 +55,8 @@ export default function (pi: ExtensionAPI) {
             })
         }
     }
+
+    if (review) return
 
     const files = {
         access: async (path: string) => { await request("access", {path}) },

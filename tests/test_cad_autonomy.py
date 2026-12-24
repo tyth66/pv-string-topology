@@ -43,18 +43,17 @@ def grid(doc, *, hidden=None, group="INV3"):
 
 
 def run_document(root, doc):
-    pytest.importorskip("deepagents")
-    from pv_agent import runtime
+    pytest.importorskip("opensandbox")
+    import pi_script
     from pv_agent.settings import AgentSettings
     from test_agent_runtime import RecordingModel
 
     sheet = list(doc.layouts)[1]
     sheet.add_viewport(center=(50, 50), size=(30, 20), view_center_point=(90, 40), view_height=100)
     doc.saveas(root / "main.dxf")
-    spy = RecordingModel(responses=[httpx.ReadTimeout("unexpected model request")])
+    spy = RecordingModel(responses=[pi_script.run_engine(), httpx.ReadTimeout("after engine request")])
     settings = AgentSettings(_env_file=None, vlm_api_key=None, otel_enabled=False, model_retries=0)
-    result = asyncio.run(runtime.run_booklet(root, "main.dxf", {}, settings, None, "cold", None,
-                                            lambda *_: None, model=spy))
+    result = asyncio.run(pi_script.booklet(root, "main.dxf", {}, settings, None, "cold", lambda *_: None, model=spy))
     return result, spy
 
 
@@ -87,7 +86,7 @@ def test_no_terminal_column_and_blank_mppt_retain_their_unknown_status(tmp_path)
 def test_extra_marks_or_column_hidden_on_another_layer_block_delivery(tmp_path, hidden):
     result, model = cad_run(tmp_path, hidden)
     assert not result.delivery and model.calls
-    ledger = json.loads((tmp_path / "booklet.json").read_text())
+    ledger = json.loads(model.calls[1]["messages"][2].content)
     if hidden == "slash":
         assert not ledger["investigation"]["pending"]
         issues = json.loads(next(tmp_path.glob("runs/*/result/issues.json")).read_text())

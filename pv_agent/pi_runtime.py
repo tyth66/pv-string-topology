@@ -9,10 +9,12 @@ import os
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
+from time import monotonic
 
 from pv_topology.workspace.io import write_json_atomic
 
-from .budget import TaskBudgetExceeded, format_budget_note
+from .budget import TaskBudgetExceeded, format_budget_note, workspace_revisions
+from .model_errors import PiModelError
 from .pi_sandbox import DrawingSandbox, drawing_sandbox
 from .pi_workspace import Checkpoint, Workspace
 from .settings import AgentSettings
@@ -31,8 +33,8 @@ def _rejection_key(check):
     return check["stage"], digest, check.get("script_sha256"), check["reason"]
 
 
-async def _conversation(process, sandbox: DrawingSandbox | Workspace, prompt: str, settings: AgentSettings, report: dict,
-                        checkpoint: Checkpoint | None = None, *, gateway=None, tools=None, budget=None, audit=None, review=None, deadline=None, progress=None):
+async def _conversation(process, sandbox: DrawingSandbox | Workspace | None, prompt: str, settings: AgentSettings, report: dict,
+                        checkpoint: Checkpoint | None = None, *, gateway=None, tools=None, budget=None, audit=None, review=None, deadline=None, progress=None, images=None):
     async def send(message):
         process.stdin.write(json.dumps(message, ensure_ascii=False).encode() + b"\n")
         await process.stdin.drain()
@@ -43,18 +45,27 @@ async def _conversation(process, sandbox: DrawingSandbox | Workspace, prompt: st
             progress.commit(checkpoint.root / "checkpoint.zip", report.get("checks", []),
                             trials=report.get("trials", []))
 
-    await send({"type": "prompt", "message": prompt})
+    command = {"type": "prompt", "message": prompt}
+    if images:
+        command["images"] = images
+    await send(command)
+    continuations = failures = 0
+    revision = workspace_revisions(budget.root)[1] if gateway else 0
     answer = None
     reads: dict[str, str] = {}
     evidence = None
     started = report.get("tool_calls", 0)
     rejected = {_rejection_key(check) for check in report.get("checks", []) if check["status"] == "rejected"}
-    role = "lead" if gateway else "analyst"
+    role = report.get("role", "lead" if gateway else "analyst")
+    if audit and not gateway:
+        audit.record("runtime", "delegation_started", agent_role=role, runtime="pi")
+    model_started = None
+    model_error = None
     async for line in process.stdout:
         event = json.loads(line)
         kind = event["type"]
         if kind == "response" and not event["success"]:
-            raise RuntimeError(event["error"])
+            raise RuntimeError("Pi rejected the RPC request")
         if kind == "extension_ui_request":
             if event["method"] != "input" or event.get("title") != "pv-sandbox":
                 raise RuntimeError("Unexpected Pi extension request")
@@ -71,7 +82,7 @@ async def _conversation(process, sandbox: DrawingSandbox | Workspace, prompt: st
                                              used=report["model_calls"], detail="Pi model budget exceeded")
                 result = {}
                 if budget:
-                    state, _ = budget.begin_model_call(role)
+                    state, _ = await asyncio.to_thread(budget.begin_model_call, role)
                     remaining = state["remaining_calls"]
                     result["note"] = format_budget_note(state) if gateway else (
                         f"与主任务共享预算，剩余模型调用 {remaining['model_calls']} 次、"
@@ -86,6 +97,9 @@ async def _conversation(process, sandbox: DrawingSandbox | Workspace, prompt: st
                     if "total_tokens" in report:
                         note += f"累计报告 {report['total_tokens']} tokens。"
                     result["note"] = note
+                model_started = monotonic()
+            elif sandbox is None:
+                raise ValueError("Only scoped review tools are available")
             else:
                 result = await sandbox.operation(request)
             if request["op"] == "read" and request["path"] == "/workspace/evidence.png" and "data" in result:
@@ -95,7 +109,7 @@ async def _conversation(process, sandbox: DrawingSandbox | Workspace, prompt: st
             if progress:
                 progress.reserve("tool_calls")
             if budget:
-                budget.reserve_tool_call(role)
+                await asyncio.to_thread(budget.reserve_tool_call, role)
             started += 1
             report["tool_calls"] = started
             if budget is None and started > settings.max_tool_calls:
@@ -107,8 +121,12 @@ async def _conversation(process, sandbox: DrawingSandbox | Workspace, prompt: st
                 evidence = reads[event["toolCallId"]]
             name = event["toolName"]
             report["tools"].append({"tool": name, "error": event["isError"], "image": image})
-            if audit and (not gateway or name not in tools.tools):
-                audit.record(role, name, failed=event["isError"])
+            if audit and (not tools or name not in tools.tools
+                          or name in {"independent_review", "review_batches", "confirm_station_registration"}):
+                audit.record(role, name, error="PiToolError" if event["isError"] else None)
+            if sandbox is None and tools and tools.complete:
+                report["conclusion"] = "confirmed"
+                return None
             if gateway and gateway.delivery:
                 report["conclusion"] = gateway.delivery.decision
                 return None
@@ -116,39 +134,70 @@ async def _conversation(process, sandbox: DrawingSandbox | Workspace, prompt: st
             report["model_calls"] += 1
             if budget is None and report["model_calls"] > settings.max_model_calls:
                 raise TaskBudgetExceeded("model_calls", limit=settings.max_model_calls,
-                                             used=report["model_calls"], detail="Pi model budget exceeded")
+                                         used=report["model_calls"], detail="Pi model budget exceeded")
         elif kind == "message_end" and event["message"]["role"] == "assistant":
             answer = event["message"]
             usage = answer.get("usage") or {}
             if usage.get("totalTokens"):
                 report["total_tokens"] = report.get("total_tokens", 0) + usage["totalTokens"]
+            reason = answer["stopReason"]
+            failures = failures + 1 if reason == "error" else 0
+            model_error = PiModelError(answer.get("errorMessage", ""), failures) if failures else None
             if audit:
-                counts = {}
+                counts: dict = {"tool_calls": sum(b["type"] == "toolCall" for b in answer.get("content", []))}
+                if model_started is not None:
+                    counts["seconds"] = round(monotonic() - model_started, 3)
                 if usage.get("totalTokens"):
-                    counts = dict(input_tokens=usage["input"] + usage["cacheRead"] + usage["cacheWrite"],
+                    counts.update(input_tokens=usage["input"] + usage["cacheRead"] + usage["cacheWrite"],
                                   output_tokens=usage["output"], total_tokens=usage["totalTokens"])
-                reason = answer["stopReason"]
+                if model_error:
+                    counts.update(failure_type=model_error.failure.type, status_code=model_error.status_code,
+                                  retryable=model_error.failure.retryable)
                 audit.record("runtime", "model_error" if reason in {"error", "aborted"} else "model_call",
                              model=settings.vlm_model, agent_role=role, agent_kind="main" if gateway else "subagent",
-                             finish_reason=reason, **counts)
+                             finish_reason=reason if reason in {"toolUse", "length", "stop", "error", "aborted"} else "other", **counts)
         elif kind == "turn_end" and checkpoint and event["message"]["stopReason"] == "toolUse":
             await save_turn(checkpoint)
             if gateway:
-                await gateway._commit_workspace(effective_progress=False)
+                await gateway._commit_workspace(detail={"checkpoint": "pi_turn"}, effective_progress=False)
         elif kind == "agent_settled":
-            if gateway and answer and answer["stopReason"] == "length" and not event["aborted"]:
-                report["conclusion"] = "Pi response reached its token limit before delivery"
-                gateway.gaps = [*gateway.gaps, {"type": "incomplete", "reason": "model_output_limit",
-                                                               "detail": report["conclusion"], "retryable": True}]
-                return None
+            if model_error:
+                raise model_error
+            if gateway and answer and not event["aborted"] and answer["stopReason"] in {"stop", "length"}:
+                current = workspace_revisions(budget.root)[1]
+                truncated = answer["stopReason"] == "length"
+                # A saved turn gives the worker a clean recovery point after truncation.
+                resume = truncated and ("checkpoint" in report or not tools)
+                if not resume and continuations < 3 and (current > revision or truncated and not continuations):
+                    continuations += 1
+                    revision = current
+                    if audit:
+                        audit.record("runtime", "continuation_requested", agent_kind="main", agent_role=role,
+                                     reason="length" if truncated else "stage",
+                                     output_tokens=(answer.get("usage") or {}).get("output"))
+                    await send({"type": "prompt", "message": (
+                        ("输出已达长度上限。" if truncated else "") +
+                        "尚未申请交付。请直接调用工具继续调查或修复缺口，完成后用对应的提交工具申请验收。")})
+                    answer = None
+                    continue
+                if continuations and audit:
+                    audit.record("runtime", "continuation_stopped", agent_kind="main", agent_role=role,
+                                 reason="limit" if continuations == 3 else "no_progress")
+                if truncated:
+                    report["conclusion"] = "Pi response reached its token limit before delivery"
+                    gateway.gaps = [*gateway.gaps, {"type": "incomplete", "reason": "model_output_limit",
+                                                   "detail": report["conclusion"], "retryable": True}]
+                    return None
+            if sandbox is None and answer and answer["stopReason"] == "length":
+                raise ValueError("Pi review reached its output token limit")
             if event["aborted"] or not answer or answer["stopReason"] != "stop":
-                raise RuntimeError((answer or {}).get("errorMessage", "Pi did not finish the investigation"))
+                raise RuntimeError("Pi did not finish the investigation")
             conclusion = "\n".join(b["text"] for b in answer["content"] if b["type"] == "text").strip()
             check = {"stage": "submission", "model_calls": report["model_calls"], "evidence_sha256": evidence}
             try:
-                if not gateway and not evidence:
+                if sandbox is not None and not gateway and not evidence:
                     raise ValueError("Pi did not inspect evidence.png")
-                if not conclusion:
+                if not conclusion and sandbox is not None:
                     raise ValueError("Pi returned no conclusion")
                 result = await review(evidence, check) if review else evidence
             except ValueError as exc:
@@ -181,13 +230,22 @@ async def _conversation(process, sandbox: DrawingSandbox | Workspace, prompt: st
 
 
 async def _run_pi(executable, settings, sandbox, prompt, output, report, checkpoint, *,
-                  gateway=None, tools=None, budget=None, audit=None, review=None, deadline=None, progress=None):
+                  gateway=None, tools=None, budget=None, audit=None, review=None, deadline=None, progress=None, images=None):
     with TemporaryDirectory(prefix="pv-pi-") as home:
         provider = {
             "baseUrl": settings.vlm_base_url, "api": "openai-completions", "apiKey": "$PV_VLM_API_KEY",
             "models": [{"id": settings.vlm_model, "input": ["text", "image"], "maxTokens": settings.vlm_max_tokens}],
         }
         write_json_atomic(Path(home) / "models.json", {"providers": {"pv": provider}})
+        retries = settings.model_retries if budget is not None else 0
+        write_json_atomic(Path(home) / "settings.json", {
+            # The drawing renderer already bounds evidence. Preserve its recorded pixels in Pi.
+            "images": {"autoResize": False},
+            "retry": {
+                "enabled": retries > 0, "maxRetries": retries,
+                "provider": {"maxRetries": 0, "timeoutMs": max(1, int(settings.vlm_timeout * 1000))},
+            },
+        })
         if tools:
             write_json_atomic(Path(home) / "tools.json", tools.schemas)
         process = await asyncio.create_subprocess_exec(
@@ -198,25 +256,39 @@ async def _run_pi(executable, settings, sandbox, prompt, output, report, checkpo
             "--agent-dir", home, "--session-dir", str(output / "sessions"), "--thinking", "off",
             "--provider", "pv", "--model", settings.vlm_model,
             cwd=home, env={"HOME": home, "PATH": os.environ["PATH"],
+                           **({"PV_REVIEW_ONLY": "1"} if sandbox is None else {}),
                            "PV_VLM_API_KEY": settings.vlm_api_key.get_secret_value()},
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=16 * 1024 * 1024,
         )
         try:
             return await _conversation(process, sandbox, prompt, settings, report, checkpoint,
-                                       gateway=gateway, tools=tools, budget=budget, audit=audit, review=review, deadline=deadline, progress=progress)
+                                       gateway=gateway, tools=tools, budget=budget, audit=audit, review=review, deadline=deadline, progress=progress, images=images)
         finally:
             if process.returncode is None:
                 process.kill()
             await process.communicate()
 
 
-def pi_executable(settings: AgentSettings) -> str:
-    if not settings.sandbox_domain or not settings.vlm_api_key or not settings.task_timeout_seconds:
-        raise ValueError("Pi requires PV_SANDBOX_DOMAIN, PV_VLM_API_KEY and a positive PV_TASK_TIMEOUT_SECONDS")
+def pi_executable(settings: AgentSettings, *, review_only=False) -> str:
+    if not review_only and not settings.sandbox_domain:
+        raise ValueError("Pi requires PV_SANDBOX_DOMAIN")
+    if not settings.vlm_api_key or not settings.task_timeout_seconds:
+        raise ValueError("Pi requires PV_VLM_API_KEY and a positive PV_TASK_TIMEOUT_SECONDS")
     executable = shutil.which("pi")
     if not executable:
         raise RuntimeError("Install Pi and add its bin directory to PATH")
     return str(Path(executable).absolute())
+
+
+async def review_originals(settings, prompt, *, role, tools=None, budget=None, audit=None, images=None):
+    """Start a fresh Pi without a filesystem, shell, previous session or publication authority."""
+    executable = pi_executable(settings, review_only=True)
+    report = {"role": role, "tools": [], "model_calls": 0}
+    with TemporaryDirectory(prefix="pv-review-") as directory:
+        async with asyncio.timeout(budget.remaining_seconds() if budget else settings.vlm_timeout):
+            await _run_pi(executable, settings, None, prompt, Path(directory), report, None,
+                          tools=tools, budget=budget, audit=audit, images=images)
+    return report["conclusion"]
 
 
 async def replay_scripts(settings, data, source, record, scripts, script, candidate, image=None, *, references=None):

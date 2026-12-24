@@ -14,9 +14,10 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMe
 from langchain_core.outputs import ChatGeneration, ChatResult
 from pydantic import Field
 
+import pi_script
 from pv_agent.delivery import AcceptedStation, Review
 from pv_agent.settings import AgentSettings
-from pv_agent.station_runtime import STATION_REVIEW_MAX_UNITS, run_station
+from pv_agent.station_runtime import STATION_REVIEW_MAX_UNITS, run_booklet_pipeline
 from pv_agent import station_runtime
 from pv_topology.contracts.snapshot import StationSnapshot
 
@@ -135,7 +136,7 @@ def _station_job(
 
 
 def _booklet_runtime(snapshots: dict[str, StationSnapshot]):
-    async def run(booklet_root, source, references, settings, expected, thread_id, checkpointer, progress, **kwargs):
+    async def run(booklet_root, source, references, settings, expected, thread_id, progress, **kwargs):
         booklet_id = Path(booklet_root).name
         return Review([], AcceptedStation(
             inputs_digest="digest",
@@ -180,7 +181,7 @@ class _BatchingReviewModel(BaseChatModel):
         return self
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
-        phase = self.call_count % 3
+        phase = self.call_count % 2
         self.call_count += 1
         if phase == 0:
             if self.stop_after_batches is not None and self.completed_batches >= self.stop_after_batches:
@@ -225,9 +226,7 @@ class _BatchingReviewModel(BaseChatModel):
                 "id": f"confirm-{self.call_count}",
                 "type": "tool_call",
             }])
-        else:
             self.completed_batches += 1
-            message = AIMessage(content="本批复核已完成。")
         return ChatResult(generations=[ChatGeneration(message=message)])
 
 
@@ -243,23 +242,17 @@ class _UnexpectedStationReviewModel(BaseChatModel):
         raise AssertionError("completed station confirmation should be reused")
 
 
-def _capture_review_configs(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
-    configs = []
-    original_build = station_runtime.AgentFactory.build
+def _capture_reviews(monkeypatch):
+    sessions = []
+    original = station_runtime.AgentAudit.record
 
-    def capture(self, *args, **kwargs):
-        agent = original_build(self, *args, **kwargs)
-        original_invoke = agent.ainvoke
+    def capture(self, role, name, **data):
+        if name == "run_start":
+            sessions.append(data["thread_id"])
+        return original(self, role, name, **data)
 
-        async def invoke(inputs, config=None, **invoke_kwargs):
-            configs.append(config)
-            return await original_invoke(inputs, config=config, **invoke_kwargs)
-
-        agent.ainvoke = invoke
-        return agent
-
-    monkeypatch.setattr(station_runtime.AgentFactory, "build", capture)
-    return configs
+    monkeypatch.setattr(station_runtime.AgentAudit, "record", capture)
+    return sessions
 
 
 def test_station_review_batches_aliases_evidence_revisions_and_reuses_record(
@@ -268,7 +261,7 @@ def test_station_review_batches_aliases_evidence_revisions_and_reuses_record(
     booklet_ids = ["接入 册", "main", "dc", "中文 二", "access"]
     station_job = _station_job(tmp_path, booklet_ids)
     snapshots = {booklet_id: _snapshot(f"b{index}") for index, booklet_id in enumerate(booklet_ids)}
-    review_configs = _capture_review_configs(monkeypatch)
+    review_configs = _capture_reviews(monkeypatch)
     progress_events: list[dict[str, Any]] = []
     review_root = tmp_path / "station-review"
     revision_path = review_root / "workspace_revision.json"
@@ -281,13 +274,12 @@ def test_station_review_batches_aliases_evidence_revisions_and_reuses_record(
 
     settings = AgentSettings(_env_file=None, otel_enabled=False, model_retries=0)
     model = _BatchingReviewModel()
-    first = asyncio.run(run_station(
+    first = asyncio.run(pi_script.station(
         tmp_path,
         station_job,
         settings,
         None,
         "job-batches",
-        None,
         progress,
         booklet_runtime=_booklet_runtime(snapshots),
         model=model,
@@ -303,7 +295,7 @@ def test_station_review_batches_aliases_evidence_revisions_and_reuses_record(
     submitted = [identifier for prompt in model.prompts for identifier in prompt["registration_ids"]]
     assert len(submitted) == len(set(submitted)) == 10
 
-    assert [config["configurable"]["thread_id"] for config in review_configs] == [
+    assert review_configs == [
         "job-batches:station-review",
         "job-batches:station-review:batch-2",
         "job-batches:station-review:batch-3",
@@ -343,13 +335,12 @@ def test_station_review_batches_aliases_evidence_revisions_and_reuses_record(
     assert all(set(row["evidence_uids"]) <= evidence_ids for row in registrations)
 
     saved_bytes = confirmation_path.read_bytes()
-    second = asyncio.run(run_station(
+    second = asyncio.run(pi_script.station(
         tmp_path,
         station_job,
         settings,
         None,
         "job-batches",
-        None,
         lambda status, data: None,
         booklet_runtime=_booklet_runtime(snapshots),
         model=_UnexpectedStationReviewModel(),
@@ -366,13 +357,12 @@ def test_station_review_batches_aliases_evidence_revisions_and_reuses_record(
         for index, booklet_id in enumerate(booklet_ids)
     }
     changed_model = _BatchingReviewModel()
-    third = asyncio.run(run_station(
+    third = asyncio.run(pi_script.station(
         tmp_path,
         station_job,
         settings,
         None,
         "job-batches",
-        None,
         lambda status, data: None,
         booklet_runtime=_booklet_runtime(changed_snapshots),
         model=changed_model,
@@ -389,17 +379,16 @@ def test_station_review_resume_limits_prompts_to_pending_candidates(
     booklet_ids = ["dc", "main", "ac", "中文 册", "access"]
     station_job = _station_job(tmp_path, booklet_ids, job_id="job-resume")
     snapshots = {booklet_id: _snapshot(f"r{index}") for index, booklet_id in enumerate(booklet_ids)}
-    review_configs = _capture_review_configs(monkeypatch)
+    review_configs = _capture_reviews(monkeypatch)
     settings = AgentSettings(_env_file=None, otel_enabled=False, model_retries=0)
     first_model = _BatchingReviewModel(stop_after_batches=1)
 
-    first = asyncio.run(run_station(
+    first = asyncio.run(pi_script.station(
         tmp_path,
         station_job,
         settings,
         None,
         "job-resume",
-        None,
         lambda status, data: None,
         booklet_runtime=_booklet_runtime(snapshots),
         model=first_model,
@@ -415,13 +404,12 @@ def test_station_review_resume_limits_prompts_to_pending_candidates(
 
     review_configs.clear()
     second_model = _BatchingReviewModel()
-    second = asyncio.run(run_station(
+    second = asyncio.run(pi_script.station(
         tmp_path,
         station_job,
         settings,
         None,
         "job-resume",
-        None,
         lambda status, data: None,
         booklet_runtime=_booklet_runtime(snapshots),
         model=second_model,
@@ -436,7 +424,7 @@ def test_station_review_resume_limits_prompts_to_pending_candidates(
     assert len(resumed_ids) == len(set(resumed_ids)) == 6
     assert not submitted_first.intersection(resumed_ids)
     assert [len(prompt["registration_ids"]) for prompt in second_model.prompts] == [4, 2]
-    assert [config["configurable"]["thread_id"] for config in review_configs] == [
+    assert review_configs == [
         "job-resume:station-review:batch-2",
         "job-resume:station-review:batch-3",
     ]
@@ -460,7 +448,7 @@ def test_station_runtime_does_not_copy_inputs_after_deadline(tmp_path: Path, mon
         clock[0] = 1101.0
         return await booklet_runtime(booklet_root, *args, **kwargs)
 
-    result = asyncio.run(run_station(
+    result = asyncio.run(run_booklet_pipeline(
         tmp_path,
         station_job,
         AgentSettings(
@@ -472,7 +460,6 @@ def test_station_runtime_does_not_copy_inputs_after_deadline(tmp_path: Path, mon
         ),
         None,
         "job-batches",
-        None,
         lambda status, data: None,
         booklet_runtime=stop_after_first,
     ))
@@ -493,7 +480,7 @@ def test_station_runtime_skips_copy_and_extraction_when_already_expired(tmp_path
         calls.append(Path(booklet_root).name)
         return await booklet_runtime(booklet_root, *args, **kwargs)
 
-    result = asyncio.run(run_station(
+    result = asyncio.run(run_booklet_pipeline(
         tmp_path,
         station_job,
         AgentSettings(
@@ -505,7 +492,6 @@ def test_station_runtime_skips_copy_and_extraction_when_already_expired(tmp_path
         ),
         None,
         "job-batches",
-        None,
         lambda status, data: None,
         booklet_runtime=record_call,
     ))

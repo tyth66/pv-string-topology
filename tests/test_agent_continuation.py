@@ -8,18 +8,17 @@ from typing import Any
 
 import pytest
 
-pytest.importorskip("deepagents")
 pytest.importorskip("langchain_core")
-pytest.importorskip("langgraph")
 pytest.importorskip("opentelemetry")
 pytest.importorskip("pydantic_settings")
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
-from langchain_core.outputs import ChatGeneration, ChatResult, LLMResult
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field
 
+import pi_script
 from pv_agent import runtime
 from pv_agent import delivery as delivery_module
 from pv_agent.delivery import DeliveryReceipt, inspect_delivery
@@ -94,6 +93,9 @@ class _AsyncClient:
 class FakeGateway:
     def __init__(self, root: Any, delivery_mode: str = "accept", task_id: str = "a" * 32) -> None:
         self.root = Path(root)
+        from pv_topology.tools import TaskStore
+        self.store = TaskStore(root)
+        self.receipt = self.root / "selection.json"
         self.task = task_id
         self.units = {"P1"}
         self.booklet = {
@@ -105,8 +107,14 @@ class FakeGateway:
         self.lead_tools: list[Any] = []
         self.delivery_mode = delivery_mode
 
-    async def bind(self, source: str, references: dict[str, str]) -> dict[str, Any]:
+    def enable_model_confirmation(self):
+        self.require_model_confirmation = True
+
+    async def bind(self, source: str, references: dict[str, str], *, inventory_only: bool) -> dict[str, Any]:
         return self.booklet
+
+    def _bound_task(self):
+        return self.task
 
     def available(self, role: str, scope: Any = None) -> list[Any]:
         return list(self.lead_tools) if role == "lead" else []
@@ -229,6 +237,7 @@ def _install_runtime(
 
     def gateway_factory(root: Any, client: Any, settings: Any, expected: Any, progress: Any) -> FakeGateway:
         gateway = FakeGateway(root, delivery_mode, task_id)
+        gateway.settings, gateway.expected = settings, expected
         gateway.lead_tools = list(lead_tools or [])
         gateways.append(gateway)
         return gateway
@@ -246,81 +255,22 @@ def _run(
     thread_id: str = "thread-continuation",
     source: str = "book.pdf",
     expected: int | None = None,
-    checkpointer: Any | None = None,
 ) -> Any:
     path = root / source
     if not path.exists():
         path.write_bytes(b"source")
     return asyncio.run(
-        runtime.run_booklet(
+        pi_script.booklet(
             root,
             source,
             {},
             settings,
             expected,
             thread_id,
-            checkpointer,
             lambda status, data: None,
             model=model,
         )
     )
-
-
-def test_model_audit_records_sanitized_finish_reason_and_tool_calls(tmp_path: Path) -> None:
-    audit = runtime.AgentAudit(tmp_path)
-    callback = runtime._ModelAuditCallback(audit, "test-model", otel_enabled=False)
-    callback._start("run-1", {"pv_agent_kind": "main", "pv_agent_role": "lead"})
-    callback._finish(
-        "run-1",
-        response=LLMResult(
-            generations=[
-                [
-                    ChatGeneration(
-                        message=AIMessage(
-                            content="",
-                            tool_calls=[
-                                {"name": "view_unit", "args": {"unit_id": "P1"}, "id": "call-1", "type": "tool_call"},
-                                {"name": "query_primitives", "args": {}, "id": "call-2", "type": "tool_call"},
-                            ],
-                        ),
-                        generation_info={"finish_reason": "length"},
-                    )
-                ]
-            ],
-            llm_output={"token_usage": {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12}},
-        ),
-    )
-    event = next(item for item in _actions(tmp_path) if item.get("tool") == "model_call")
-    assert event["agent_kind"] == "main"
-    assert event["agent_role"] == "lead"
-    assert event["finish_reason"] == "length"
-    assert event["tool_calls"] == 2
-    assert event["output_tokens"] == 7
-    assert callback.last_main_call == {"finish_reason": "length", "tool_calls": 2, "output_tokens": 7}
-    audit = runtime.AgentAudit(tmp_path).summary()
-    assert audit["model_requests"] == 1
-    assert audit["input_tokens"] == 5 and audit["output_tokens"] == 7 and audit["total_tokens"] == 12
-    assert audit["token_usage_complete"] is True
-
-    raw_reason = "provider-specific-unlisted-reason"
-    callback._start("run-2", {"pv_agent_kind": "main", "pv_agent_role": "lead"})
-    callback._finish(
-        "run-2",
-        response=LLMResult(
-            generations=[
-                [
-                    ChatGeneration(
-                        message=AIMessage(content=""),
-                        generation_info={"finish_reason": raw_reason},
-                    )
-                ]
-            ]
-        ),
-    )
-    actions_text = (tmp_path / "actions.jsonl").read_text(encoding="utf-8")
-    events = [item for item in _actions(tmp_path) if item.get("tool") == "model_call"]
-    assert events[-1]["finish_reason"] == "other"
-    assert raw_reason not in actions_text
 
 
 @pytest.mark.parametrize(
@@ -361,33 +311,6 @@ def test_truncated_reply_continues_and_delivers(
     _assert_main_continuations(root)
 
 
-def test_continuation_without_checkpointer_preserves_context_and_files(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    _install_runtime(monkeypatch)
-    model = ScriptedModel(
-        responses=[
-            _result(AIMessage(content="TRUNCATED_HISTORY_MARKER"), finish_reason="length"),
-            _result(
-                _tool_call("read_file", {"file_path": "/skills/pv-booklet/SKILL.md"}, "read-skill"),
-                finish_reason="tool_calls",
-            ),
-            _result(AIMessage(content="SKILL_VISIBLE")),
-        ]
-    )
-
-    review = _run(tmp_path, model, _settings())
-
-    assert review.delivery is None
-    assert model.index == 3
-    assert "TRUNCATED_HISTORY_MARKER" in _text(model.calls[1])
-    assert "长度上限" in _text(model.calls[1])
-    tool_messages = [message for message in model.calls[2] if isinstance(message, ToolMessage)]
-    assert tool_messages
-    assert "name: pv-booklet" in _text(tool_messages)
-
-
 def test_stage_stop_after_tool_progress_continues_structurally(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -406,7 +329,7 @@ def test_stage_stop_after_tool_progress_continues_structurally(
 
     assert review.delivery is not None
     assert model.index == 3
-    feedback = model.calls[2][-1]
+    feedback = model.calls[2][-2]
     assert isinstance(feedback, HumanMessage)
     assert "尚未申请交付" in feedback.content
     assert "直接调用工具" in feedback.content
@@ -455,7 +378,7 @@ def test_repeated_truncation_without_progress_supplements_once(
     review = _run(tmp_path, model, _settings())
 
     assert review.delivery is None
-    assert review.problems[0]["reason"] == "delivery_not_requested"
+    assert review.problems[0]["reason"] == "model_output_limit"
     assert model.index == 3
     requested = [item for item in _actions(tmp_path) if item.get("tool") == "continuation_requested"]
     stopped = [item for item in _actions(tmp_path) if item.get("tool") == "continuation_stopped"]
@@ -485,7 +408,7 @@ def test_validation_gaps_converge_without_forced_retry(
     assert review.delivery is None
     assert review.problems[0]["type"] == "validation_error"
     assert model.index == 3
-    feedback = model.calls[2][-1]
+    feedback = model.calls[2][-2]
     assert isinstance(feedback, HumanMessage)
     assert "缺口" in feedback.content
     assert "修复" in feedback.content
@@ -539,7 +462,7 @@ def test_no_work_stop_and_accepted_delivery_semantics_are_preserved(
     accepted_root = tmp_path / "accepted"
     accepted_root.mkdir()
     delivery_helpers = pytest.importorskip("test_agent_delivery")
-    store, task, _, _ = delivery_helpers._complete_pdf(accepted_root)
+    store, task, _, meta = delivery_helpers._complete_pdf(accepted_root)
     accepted_settings = _settings()
     receipt = {"tool": "extract", "candidate": None}
     (accepted_root / "selection.json").write_text(json.dumps(receipt), encoding="utf-8")
@@ -548,7 +471,8 @@ def test_no_work_stop_and_accepted_delivery_semantics_are_preserved(
         task,
         1,
         "selected the reviewed station",
-        {**receipt, "model": accepted_settings.vlm_model, "rules": delivery_module.DELIVERY_RULES_VERSION},
+        {**receipt, **delivery_helpers._confirm_pdf(store, task, meta, accepted_settings.vlm_model),
+         "model": accepted_settings.vlm_model, "rules": delivery_module.DELIVERY_RULES_VERSION},
     )
     assert reviewed.delivery is not None
     (accepted_root / "accepted.json").write_text(reviewed.delivery.model_dump_json(), encoding="utf-8")

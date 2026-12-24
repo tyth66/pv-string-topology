@@ -1,4 +1,4 @@
-"""Station-level orchestration over independently reviewed drawing booklets."""
+"""Explicit engineering pipeline for merging independently reviewed booklets."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import json
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from langchain_core.messages import HumanMessage
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -22,11 +21,12 @@ from pv_topology.workspace.io import link_drawing, read_json, write_json_atomic
 from pv_topology.workspace.store import bind_station, station_inputs
 
 from . import station_confirmations
-from .budget import TaskBudgetExceeded, station_shared_budget, task_timeout
-from .delivery import AcceptedStation, Review
+from .budget import TaskBudget, TaskBudgetExceeded, station_shared_budget, task_timeout
+from .delivery import AcceptedFacts, AcceptedStation, Review
 from .gateway import Gateway, client_for
-from .model import build_model
-from .runtime import AgentAudit, AgentFactory
+from .model_errors import PiModelError
+from .pi_review import ReviewTools, review_originals
+from .runtime import AgentAudit
 from .settings import AgentSettings
 from .station_state import StationReviewStateStore
 
@@ -339,9 +339,7 @@ async def _review_station_registrations(
     document,
     snapshot,
     settings,
-    model,
     progress,
-    checkpointer,
     station_thread_id,
     topology_digest,
 ):
@@ -403,14 +401,7 @@ async def _review_station_registrations(
 
         pending_registration_ids = set(expected_ids) - submitted_ids
         audit = AgentAudit(review_root)
-        factory = AgentFactory(
-            review_root,
-            gateway,
-            settings,
-            model,
-            checkpointer=checkpointer,
-            audit=audit,
-        )
+        budget = TaskBudget(review_root, settings, booklet=gateway.booklet)
         booklet_units = {
             row["unit_id"]: row
             for row in (gateway.booklet or {}).get("units") or []
@@ -495,30 +486,15 @@ async def _review_station_registrations(
                 "run_start",
                 agent_role="station-reviewer",
                 thread_id=thread_id,
-                checkpointer=type(checkpointer).__name__ if checkpointer is not None else None,
+                model=settings.vlm_model,
             )
-            agent = factory.build(
-                role="station-reviewer",
-                tools=[*gateway.available("reviewer"), confirm_tool],
-                system_prompt=(
-                    "你是站级跨册注册复核智能体。只根据本次任务的原图和候选关系判断，"
-                    "不得直接修改拓扑。完成本批关系判断后调用 confirm_station_registration。"
-                ),
-                name="pv-station-registration-reviewer",
-            )
+            bridge = ReviewTools(gateway, batch_unit_ids, confirmation=confirm_tool)
             try:
-                await agent.ainvoke(
-                    {"messages": [HumanMessage(content=prompt)]},
-                    config={
-                        "configurable": {"thread_id": thread_id},
-                        "recursion_limit": settings.recursion_limit,
-                        "metadata": {
-                            "pv_task_id": document["job_id"],
-                            "pv_agent_kind": "main",
-                            "pv_agent_role": "station-reviewer",
-                        },
-                    },
-                )
+                await budget.run_until_deadline(lambda: review_originals(
+                    settings, prompt, role="station-reviewer", tools=bridge, budget=budget, audit=audit,
+                ))
+            except PiModelError as exc:
+                return [], [], exc.problem
             except TaskBudgetExceeded as exc:
                 return [], [], exc.problem()
             previous_ids = set(submitted_ids)
@@ -590,33 +566,29 @@ def _booklet_problem(booklet_id: str, problem: Any) -> dict[str, Any]:
     return {"booklet_id": booklet_id, "type": "booklet_runtime", "detail": str(problem)}
 
 
-async def run_station(
+async def run_booklet_pipeline(
     root: Path,
     station_job: Mapping[str, Any],
     settings: Any,
     expected: int | None,
     thread_id: str,
-    checkpointer: Any | None,
     progress: Callable[[str, Mapping[str, Any]], Any],
     *,
-    booklet_runtime: Callable[..., Any] | None = None,
+    booklet_runtime: Callable[..., Any],
     freeze_after_delivery: bool = False,
-    model: Any | None = None,
 ) -> Review:
     """Run every booklet, then compile one station snapshot from accepted booklet snapshots."""
     with station_shared_budget(root):
         try:
-            return await _run_station(
+            return await _run_booklet_pipeline(
                 root,
                 station_job,
                 settings,
                 expected,
                 thread_id,
-                checkpointer,
                 progress,
                 booklet_runtime=booklet_runtime,
                 freeze_after_delivery=freeze_after_delivery,
-                model=model,
             )
         finally:
             from pv_topology.extract.sources import clear_source_caches
@@ -628,18 +600,16 @@ async def run_station(
                 clear_render_cache()
 
 
-async def _run_station(
+async def _run_booklet_pipeline(
     root: Path,
     station_job: Mapping[str, Any],
     settings: Any,
     expected: int | None,
     thread_id: str,
-    checkpointer: Any | None,
     progress: Callable[[str, Mapping[str, Any]], Any],
     *,
-    booklet_runtime: Callable[..., Any] | None = None,
+    booklet_runtime: Callable[..., Any],
     freeze_after_delivery: bool = False,
-    model: Any | None = None,
 ) -> Review:
     root = Path(root).resolve()
     document = validate_station_job(station_job)
@@ -660,16 +630,12 @@ async def _run_station(
         has_input_contract = False
     if document["job_id"] != thread_id and not thread_id.startswith(document["job_id"] + ":"):
         raise ValueError("station runtime thread_id does not belong to the station job")
-    if booklet_runtime is None:
-        from .runtime import run_booklet
-
-        booklet_runtime = run_booklet
-
     booklet_ids = [booklet["booklet_id"] for booklet in document["booklets"]]
     station_state = _load_station_progress(root, booklet_ids)
     StationReviewStateStore(root, booklet_ids).load()
     StationReviewStateStore(root, booklet_ids).transition(phase="booklet_processing")
     accepted: list[Any] = []
+    archives: dict[str, bytes] = {}
     problems: list[dict[str, Any]] = []
     booklet_expected = expected if len(document["booklets"]) == 1 else None
     groups = document["booklets"]
@@ -709,7 +675,7 @@ async def _run_station(
                 from .delivery import recover_delivery
 
                 delivery, recovery_problems = recover_delivery(
-                    booklet_root, saved_task_id, booklet_expected, settings
+                    booklet_root, saved_task_id, booklet_expected, settings, require_model_confirmation=True,
                 )
                 booklet_problems.extend(recovery_problems)
         except (OSError, TypeError, ValueError, KeyError):
@@ -723,9 +689,6 @@ async def _run_station(
                 await _record_progress(root, station_state, progress, "failed", problem_count=len(problems))
                 return Review(problems)
             await _record_progress(root, station_state, progress, "running", booklet_id)
-            kwargs = {"freeze_after_delivery": freeze_after_delivery}
-            if model is not None:
-                kwargs["model"] = model
             def booklet_progress(status, detail, current=booklet_id):
                 progress(status, {**detail, "booklet_id": current})
             try:
@@ -736,9 +699,8 @@ async def _run_station(
                     settings,
                     booklet_expected,
                     f"{thread_id}:{booklet_id}",
-                    checkpointer,
                     booklet_progress,
-                    **kwargs,
+                    freeze_after_delivery=freeze_after_delivery,
                 )
                 if inspect.isawaitable(result):
                     result = await result
@@ -761,7 +723,9 @@ async def _run_station(
                 return Review(problems)
             continue
         confirmation = delivery.snapshot.evidence.get("model_confirmation")
-        if not isinstance(confirmation, dict) or not isinstance(confirmation.get("batches"), list):
+        if isinstance(delivery, AcceptedFacts):
+            archives.update(delivery.archive)
+        elif not isinstance(confirmation, dict) or not isinstance(confirmation.get("batches"), list):
             problem = {
                 "booklet_id": booklet_id,
                 "type": "model_confirmation_required",
@@ -778,6 +742,8 @@ async def _run_station(
     if problems:
         await _record_progress(root, station_state, progress, "failed", problem_count=len(problems))
         return Review(problems)
+    if archives and any("reverse_check" in snap.report for _, snap in accepted):
+        return Review([dict(type="PROJECTION_LOSS", detail="混合图册不能将部分引擎反查标为全站反查")])
     await _record_progress(root, station_state, progress, "booklet_barrier")
     await _record_progress(root, station_state, progress, "candidate_generation")
     await _record_progress(root, station_state, progress, "merging")
@@ -787,11 +753,8 @@ async def _run_station(
     station_confirmation = None
     registration_evidence = []
     registrations = []
-    active_model = model
-    if active_model is None and isinstance(settings, AgentSettings):
-        active_model = build_model(settings)
     review_topology_digest = fingerprint(snapshot.topology)
-    if active_model is not None and snapshot.topology.get("cross_file_registrations"):
+    if isinstance(settings, AgentSettings) and snapshot.topology.get("cross_file_registrations"):
         timeout_problem = _station_timeout_problem(settings)
         if timeout_problem is not None:
             await _record_progress(root, station_state, progress, "failed", detail=timeout_problem)
@@ -803,9 +766,7 @@ async def _run_station(
             document,
             snapshot,
             settings,
-            active_model,
             progress,
-            checkpointer,
             station_thread_id,
             review_topology_digest,
         )
@@ -855,7 +816,9 @@ async def _run_station(
         confirmation_digest=(station_confirmation or {}).get("document", {}).get("digest", "none"),
         version=version,
     )
-    return Review([], AcceptedStation(
+    delivery_type = AcceptedFacts if archives else AcceptedStation
+    return Review([], delivery_type(
+        **({"archive": archives} if archives else {}),
         inputs_digest=fingerprint(normalized_inputs),
         version=version,
         status=snapshot.report["status"],
@@ -863,7 +826,7 @@ async def _run_station(
         result={"task_id": document["job_id"], "source": "station"},
         decision="已完成各册原图复核并合并站级快照，跨册未决关系已显式登记。",
         provenance={
-            "tool": "run_station",
+            "tool": "run_booklet_pipeline",
             "booklets": booklet_ids,
             "evidence_summary": snapshot.report["evidence_summary"],
             "station_confirmation": station_confirmation["summary"] if station_confirmation else None,

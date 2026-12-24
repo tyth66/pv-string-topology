@@ -4,6 +4,7 @@ from __future__ import annotations
 from pv_topology.contracts.boundary import boundary_adapter
 
 import argparse
+import asyncio
 from base64 import b64encode
 from io import BytesIO
 import json
@@ -26,16 +27,10 @@ def probe_image() -> bytes:
     return output.getvalue()
 
 
-def probe(client: Any) -> dict:
-    image = "data:image/png;base64," + b64encode(probe_image()).decode("ascii")
-    response = client.invoke([
-        {"role": "system", "content": SYSTEM},
-        {"role": "user", "content": [
-            {"type": "text", "text": PROMPT},
-            {"type": "image_url", "image_url": {"url": image}},
-        ]},
-    ], max_tokens=256)
-    result = json.loads(response.text)
+async def probe(read: Any) -> dict:
+    image = {"type": "image", "mimeType": "image/png", "data": b64encode(probe_image()).decode("ascii")}
+    response = await read(SYSTEM + "\n" + PROMPT, images=[image], role="vision-probe")
+    result = json.loads(response)
     if result.get("visible") is not True or result.get("text") != "PV-OK":
         raise ValueError("Vision model did not identify the probe text")
     return result
@@ -43,13 +38,14 @@ def probe(client: Any) -> dict:
 
 @boundary_adapter
 def main(argv: list[str] | None = None) -> int:
-    from pv_agent.model import build_model
+    from functools import partial
+    from pv_agent.pi_runtime import review_originals
     from pv_agent.settings import AgentSettings
 
     argparse.ArgumentParser(description="Check configured multimodal API connectivity").parse_args(argv)
     try:
-        client = build_model(AgentSettings())
-        result = probe(client)
+        settings = AgentSettings(vlm_max_tokens=256)
+        result = asyncio.run(probe(partial(review_originals, settings)))
     except Exception as error:
         print(f"check_vision_api: {type(error).__name__}")
         return 2

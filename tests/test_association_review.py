@@ -22,16 +22,20 @@ class _Response:
         self.text = text if text is not None else json.dumps(payload, ensure_ascii=False)
 
 
+def _investigate(*args, **kwargs):
+    import asyncio
+    return asyncio.run(review.investigate(*args, **kwargs))
+
+
 class _Model:
     def __init__(self, handler) -> None:
         pytest.importorskip("langchain_core")
         self.handler = handler
         self.calls: list[list[dict]] = []
 
-    def invoke(self, messages):
-        blocks = messages[0].content
+    async def __call__(self, blocks):
         self.calls.append(blocks)
-        return self.handler(blocks)
+        return self.handler(blocks).text
 
 
 def _json_objects(text: str, prefix: str) -> list:
@@ -254,6 +258,53 @@ def _single_candidate_context(*, with_idle: bool = True) -> SimpleNamespace:
     return _context([row], [device])
 
 
+def test_pi_candidate_review_reuses_only_accepted_responses(monkeypatch):
+    import asyncio
+    pytest.importorskip("opensandbox")
+    from pv_agent import pi_association
+    from pv_agent.settings import AgentSettings
+
+    context = _single_candidate_context()
+    context.mapping["inverters"] = {}
+    monkeypatch.setattr(pi_association, "access_tables", lambda snapshot: [])
+    context.save_review = lambda state: setattr(context, "review_checkpoint", state)
+    settings = AgentSettings(_env_file=None, max_model_calls=1)
+    calls = []
+
+    async def read(config, blocks, *, role):
+        assert config is settings and role == "association-reviewer"
+        assert any(block["type"] == "image_url" for block in blocks)
+        facts, _ = _candidate_facts(blocks)
+        calls.append(facts)
+        return json.dumps(_retain_reviews(facts))
+
+    monkeypatch.setattr(pi_association, "read_blocks", read)
+    first = asyncio.run(pi_association.review(context, settings))
+    assert first["reviews"][0]["candidate_device_strings"] == ["dev-s1", "dev-s2"]
+    assert asyncio.run(pi_association.review(context, settings)) == first
+    assert len(calls) == context.review_checkpoint["model_calls"] == 1
+
+
+def test_pi_association_model_failure_leaves_review_incomplete(monkeypatch):
+    import asyncio
+    pytest.importorskip("opensandbox")
+    from pv_agent import pi_association
+    from pv_agent.model_errors import PiModelError
+    from pv_agent.settings import AgentSettings
+
+    context = _single_candidate_context()
+    context.mapping["inverters"] = {}
+    monkeypatch.setattr(pi_association, "access_tables", lambda snapshot: [])
+
+    async def read(*args, **kwargs):
+        raise PiModelError("401: secret", 1)
+
+    monkeypatch.setattr(pi_association, "read_blocks", read)
+    with pytest.raises(review.ReviewIncomplete, match="model_authentication_failed") as error:
+        asyncio.run(pi_association.review(context, AgentSettings(_env_file=None)))
+    assert "secret" not in str(error.value)
+
+
 def test_candidate_retain_keeps_set_and_idle_string_is_only_context() -> None:
     device = _device_inverter("dev-inv-1", [
         ("dev-s1", 1, True, 16),
@@ -281,7 +332,7 @@ def test_candidate_retain_keeps_set_and_idle_string_is_only_context() -> None:
         facts, _ = _candidate_facts(blocks)
         return _Response(_retain_reviews(facts))
 
-    findings = review.investigate(context, _Model(handler), max_calls=5)
+    findings = _investigate(context, _Model(handler), max_calls=5)
     assert findings is not None
     assert len(findings["reviews"]) == 1
     entry = findings["reviews"][0]
@@ -340,7 +391,7 @@ def test_candidate_revision_returns_targeted_drawing_revision() -> None:
         }]})
 
     with pytest.raises(review.DrawingRevision) as caught:
-        review.investigate(context, _Model(handler), max_calls=5)
+        _investigate(context, _Model(handler), max_calls=5)
     finding = caught.value.finding
     assert finding["inverter_uid"] == "inv-1"
     assert finding["unit_uids"] == ["unit-1"]
@@ -391,7 +442,7 @@ def test_missing_answer_empty_evidence_and_blank_basis_trigger_targeted_followup
         ]})
 
     model = _Model(handler)
-    findings = review.investigate(context, model, max_calls=5)
+    findings = _investigate(context, model, max_calls=5)
     assert findings is not None and len(findings["reviews"]) == 3
     assert len(model.calls) == 2
     assert len(followups) == 1
@@ -413,7 +464,7 @@ def test_followup_still_incomplete_blocks_formal_delivery() -> None:
         return _Response({"reviews": []})
 
     with pytest.raises(review.ReviewIncomplete, match="Association review incomplete"):
-        review.investigate(context, _Model(handler), max_calls=5)
+        _investigate(context, _Model(handler), max_calls=5)
 
 
 @pytest.mark.parametrize("case", ["error", "invalid_json", "confirm", "bind", "idle"])
@@ -448,7 +499,7 @@ def test_model_errors_and_binding_attempts_are_never_confirmed(case: str) -> Non
         return _Response({"reviews": [item]})
 
     with pytest.raises(review.ReviewIncomplete) as caught:
-        review.investigate(context, _Model(handler), max_calls=5)
+        _investigate(context, _Model(handler), max_calls=5)
     assert not isinstance(caught.value, review.DrawingRevision)
 
 
@@ -474,7 +525,7 @@ def test_order_review_requires_specific_discrepancy_or_accounted_fields(invalid)
         return _Response(dict(revision=revision))
 
     with pytest.raises(review.ReviewIncomplete) as caught:
-        review.investigate(context, _Model(handler), max_calls=2)
+        _investigate(context, _Model(handler), max_calls=2)
     if invalid:
         assert not isinstance(caught.value, review.DrawingRevision)
     else:
@@ -521,7 +572,7 @@ def test_confirmed_inverter_missing_order_reviews_candidate_row() -> None:
         facts, _ = _candidate_facts(blocks)
         return _Response(_retain_reviews(facts))
 
-    findings = review.investigate(context, _Model(handler), max_calls=5)
+    findings = _investigate(context, _Model(handler), max_calls=5)
     assert findings is not None
     assert findings["orders"] == [{
         "string_uid": "s1",
@@ -566,7 +617,7 @@ def test_inverter_reason_only_counts_findings_added_in_that_call() -> None:
             })
         return _no_order(item)
 
-    findings = review.investigate(context, _Model(handler), max_calls=5)
+    findings = _investigate(context, _Model(handler), max_calls=5)
     assert findings is not None
     assert [item["reason"] for item in findings["reviews"]] == [
         "new_evidence",
@@ -592,7 +643,7 @@ def test_confirmed_position_context_row_keeps_only_code_and_order() -> None:
         seen.append(_order_facts(blocks))
         return _no_order(seen[-1][1])
 
-    findings = review.investigate(context, _Model(handler), max_calls=5)
+    findings = _investigate(context, _Model(handler), max_calls=5)
     assert findings is not None
     assert seen[0][0] == {"original_code": "S01", "connection_order": 1}
     assert seen[0][1]["requested_fields"] == ["order"]
@@ -678,7 +729,7 @@ def test_transport_or_truncated_json_splits_multi_task_candidate_batch(status_co
             raise GatewayError()
         return _Response(_retain_reviews(facts))
 
-    findings = review.investigate(context, _Model(handler), max_calls=10)
+    findings = _investigate(context, _Model(handler), max_calls=10)
     assert findings is not None and len(findings["reviews"]) == 4
     assert task_counts[0] == 4
     assert sum(task_counts[1:]) == 4
@@ -832,11 +883,11 @@ def test_ambiguous_printing_requires_a_new_answer_before_retaining_candidates(re
         return _Response(answer)
 
     model = _Model(handler)
-    result = review.investigate(context, model, max_calls=2)
+    result = _investigate(context, model, max_calls=2)
     assert len(model.calls) == 2
     assert result["reviews"][0]["decision"] == "retain"
     with pytest.raises(review.ReviewIncomplete):
-        review.investigate(context, _Model(handler), max_calls=1)
+        _investigate(context, _Model(handler), max_calls=1)
 
 
 @pytest.mark.parametrize("text", [
@@ -874,12 +925,12 @@ def test_cross_task_citation_requires_a_new_answer_for_only_the_affected_path(co
 
     model = _Model(handler)
     if correct:
-        findings = review.investigate(context, model, max_calls=2)
+        findings = _investigate(context, model, max_calls=2)
         assert len(findings["reviews"]) == 2
         assert all(len(row["evidence_uids"]) == 1 for row in findings["reviews"])
     else:
         with pytest.raises(review.ReviewIncomplete, match="evidence"):
-            review.investigate(context, model, max_calls=2)
+            _investigate(context, model, max_calls=2)
     assert len(model.calls) == 2
 
 
@@ -903,9 +954,9 @@ def test_gateway_error_on_last_single_task_preserves_first_half_and_budget(limit
 
     if limit == 3:
         with pytest.raises(review.ReviewIncomplete, match="budget"):
-            review.investigate(context, _Model(handler), max_calls=limit)
+            _investigate(context, _Model(handler), max_calls=limit)
     else:
-        result = review.investigate(context, _Model(handler), max_calls=limit)
+        result = _investigate(context, _Model(handler), max_calls=limit)
         assert len(result["reviews"]) == 2
     assert seen == [["T1", "T2"], ["T1"], ["T2"], ["T2"]][:limit]
 
@@ -930,19 +981,19 @@ def test_retry_resumes_only_validated_groups_and_charges_all_attempts():
         return _Response(_retain_reviews(facts))
 
     with pytest.raises(GatewayError):
-        review.investigate(context, _Model(handler), max_calls=5)
+        _investigate(context, _Model(handler), max_calls=5)
     context.review_checkpoint = states[-1]
     assert context.review_checkpoint["model_calls"] == 4
     assert "image_url" not in json.dumps(states)
-    actual = review.investigate(context, _Model(handler), max_calls=5)
+    actual = _investigate(context, _Model(handler), max_calls=5)
     assert seen == [["T1", "T2"], ["T1"], ["T2"], ["T2"], ["T2"]]
     assert len(actual["reviews"]) == 2
     context.review_checkpoint = states[-1]
-    assert review.investigate(context, _Model(handler), max_calls=5) == actual
+    assert _investigate(context, _Model(handler), max_calls=5) == actual
     assert len(seen) == 5
     context.mapping["device_version"] = "device-v2"
     with pytest.raises(review.ReviewIncomplete, match="budget"):
-        review.investigate(context, _Model(handler), max_calls=5)
+        _investigate(context, _Model(handler), max_calls=5)
 
 
 @pytest.mark.parametrize("changed", ["run", "drawing", "model", "prompt", "image", "evidence"])
@@ -951,7 +1002,7 @@ def test_checkpoint_matches_exact_review_and_rechecks_evidence(changed, monkeypa
     states = []
     context.save_review = lambda state: states.append(json.loads(json.dumps(state)))
     model = _Model(lambda blocks: _Response(_retain_reviews(_candidate_facts(blocks)[0])))
-    review.investigate(context, model, max_calls=3, model_identity="model-a")
+    _investigate(context, model, max_calls=3, model_identity="model-a")
     context.review_checkpoint = states[-1]
     if changed == "run":
         context.run_id = "another-run"
@@ -965,9 +1016,9 @@ def test_checkpoint_matches_exact_review_and_rechecks_evidence(changed, monkeypa
         response = next(iter(context.review_checkpoint["responses"].values()))
         response["reviews"][0]["evidence_uids"] = ["E9999"]
         with pytest.raises(review.ReviewIncomplete):
-            review.investigate(context, model, max_calls=3, model_identity="model-a")
+            _investigate(context, model, max_calls=3, model_identity="model-a")
         assert len(model.calls) == 1
         return
     identity = "model-b" if changed == "model" else "model-a"
-    review.investigate(context, model, max_calls=3, model_identity=identity)
+    _investigate(context, model, max_calls=3, model_identity=identity)
     assert len(model.calls) == 2

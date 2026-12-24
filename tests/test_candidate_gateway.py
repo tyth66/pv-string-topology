@@ -251,7 +251,7 @@ def test_reopened_frozen_gateway_rejects_writes_and_allows_reads(
             for name, args in blocked:
                 reply = await gateway.invoke("lead", name, args, gateway.units)
                 assert isinstance(reply, dict) and "frozen" in reply.get("error", ""), (name, reply)
-            assert "frozen" in (await gateway.run_python("print('late')", {}))["error"]
+            assert not hasattr(gateway, "run_python")
             with gateway.review_session(), pytest.raises(ValueError, match="frozen"):
                 await gateway.record_independent_observation(
                     ["P1"], 1, "late independent observation",
@@ -307,6 +307,8 @@ class _AsyncClient:
 class _FakeGateway:
     def __init__(self, root: Path, client: object, settings: AgentSettings, expected: int | None, progress) -> None:
         self.root = Path(root)
+        self.settings, self.expected = settings, expected
+        self.receipt = self.root / "selection.json"
         self.task = "b" * 32
         self.units = {"P1"}
         self.booklet = {"task_id": self.task, "units": [{"unit_id": "P1"}]}
@@ -314,21 +316,14 @@ class _FakeGateway:
         self.gaps: list[dict] = []
         self.progress = progress
 
-    async def bind(self, source: str, references: dict[str, str]) -> dict:
+    def enable_model_confirmation(self):
+        self.require_model_confirmation = True
+
+    async def bind(self, source: str, references: dict[str, str], *, inventory_only: bool) -> dict:
         return self.booklet
 
     def available(self, role: str, scope=None) -> list:
         return []
-
-
-class _FakeAgent:
-    def __init__(self, gateway: _FakeGateway, delivery: DeliveryReceipt) -> None:
-        self.gateway = gateway
-        self.delivery = delivery
-
-    async def ainvoke(self, value: object, config: object) -> dict:
-        self.gateway.delivery = self.delivery
-        return {"messages": []}
 
 
 def _delivery(candidate_id: str) -> DeliveryReceipt:
@@ -352,7 +347,10 @@ def test_local_delivery_freezes_only_when_enabled_and_failure_keeps_delivery(
     monkeypatch.setattr(runtime, "client_for", lambda root: _AsyncClient())
     monkeypatch.setattr(runtime, "Gateway", _FakeGateway)
     delivery = _delivery("c" * 32)
-    monkeypatch.setattr(runtime, "build_booklet_agent", lambda *args, **kwargs: _FakeAgent(args[1], delivery))
+    async def deliver(gateway, *args, **kwargs):
+        gateway.delivery = delivery
+
+    monkeypatch.setattr("pv_agent.pi_booklet.investigate", deliver)
     calls: list[tuple] = []
 
     def freeze(*args, **kwargs):
@@ -363,8 +361,8 @@ def test_local_delivery_freezes_only_when_enabled_and_failure_keeps_delivery(
     local_root = tmp_path / "local"
     local_root.mkdir()
     (local_root / "book.pdf").write_bytes(b"source")
-    review = asyncio.run(runtime.run_booklet(
-        local_root, "book.pdf", {}, _settings(), None, "thread-local", None, lambda *args: None,
+    review = asyncio.run(runtime.run_station_agent(
+        local_root, "book.pdf", {}, _settings(), None, "thread-local", lambda *args: None,
     ))
     assert review.delivery is delivery and review.problems == []
     assert len(calls) == 1
@@ -375,8 +373,8 @@ def test_local_delivery_freezes_only_when_enabled_and_failure_keeps_delivery(
     service_root = tmp_path / "service"
     service_root.mkdir()
     (service_root / "book.pdf").write_bytes(b"source")
-    review = asyncio.run(runtime.run_booklet(
-        service_root, "book.pdf", {}, _settings(), None, "thread-service", None, lambda *args: None,
+    review = asyncio.run(runtime.run_station_agent(
+        service_root, "book.pdf", {}, _settings(), None, "thread-service", lambda *args: None,
         freeze_after_delivery=False,
     ))
     assert review.delivery is delivery and calls == []
@@ -388,8 +386,8 @@ def test_local_delivery_freezes_only_when_enabled_and_failure_keeps_delivery(
     failure_root = tmp_path / "failure"
     failure_root.mkdir()
     (failure_root / "book.pdf").write_bytes(b"source")
-    review = asyncio.run(runtime.run_booklet(
-        failure_root, "book.pdf", {}, _settings(), None, "thread-failure", None, lambda *args: None,
+    review = asyncio.run(runtime.run_station_agent(
+        failure_root, "book.pdf", {}, _settings(), None, "thread-failure", lambda *args: None,
     ))
     assert review.delivery is delivery and review.problems == []
     actions = [json.loads(line) for line in (failure_root / "actions.jsonl").read_text().splitlines()]
