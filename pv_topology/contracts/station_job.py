@@ -117,3 +117,15 @@ def joint_booklet(booklets, primary):
         for row in booklets for name in (row["source"], *row["references"])
     }
     return {**primary, "references": references, "source_booklets": origins}
+
+
+def station_drawings(station_job):
+    """Assign stable file aliases in manifest order without inferring a wiring booklet."""
+    booklets = station_job["booklets"]
+    return joint_booklet(booklets, booklets[0])
+
+
+def drawing_inputs(inputs):
+    if "station_job" not in inputs:
+        return inputs
+    return booklet_inputs(inputs, station_drawings(inputs["station_job"]), expected=inputs["expected"])

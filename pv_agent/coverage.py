@@ -322,6 +322,33 @@ def selection_digest(store, task_id):
     return digest if isinstance(digest, str) and digest else fingerprint(record)
 
 
+def _saved_observation(store, task_id, ledger, observation_id):
+    document = _load_review_document(store, task_id)
+    matches = [item for item in document["observations"]
+               if isinstance(item, dict) and item.get("observation_id") == observation_id]
+    if len(matches) != 1:
+        raise ValueError("independent_review_id does not identify a saved independent observation")
+    return _validate_observation(ledger, matches[0], store=store, task_id=task_id)
+
+
+def fact_count_evidence(store, task_id, context, expected, observation_id):
+    """Bind independent counts to the same original drawings."""
+    with store.lock(task_id):
+        sources = store.read_task(task_id)["sources"]
+        if {key: item["sha256"] for key, item in sources.items()} != context.hashes:
+            raise ValueError("Sources differ from the reviewed task")
+        record = load_record(store, task_id)
+        if record is None and observation_id is None:
+            return expected, None, None
+        ledger = store.read_artifact(task_id, "units")
+        if record is not None:
+            expected = validate_record(ledger, record, expected, store=store, task_id=task_id)
+        if observation_id is None:
+            return expected, None, record
+        observation = _saved_observation(store, task_id, ledger, observation_id)
+        return expected, observation, record
+
+
 def record_count(store, task_id, *, count, unit_id, source_ref, basis, difference_basis=None,
                  external_expected=None, independent_review_id=None):
     """Append an evidence-backed whole-booklet count proposal or revision."""
@@ -353,16 +380,7 @@ def record_count(store, task_id, *, count, unit_id, source_ref, basis, differenc
             )
         independent_review = None
         if independent_review_id is not None:
-            document = _load_review_document(store, task_id)
-            matches = [
-                item for item in document["observations"]
-                if isinstance(item, dict) and item.get("observation_id") == independent_review_id
-            ]
-            if len(matches) != 1:
-                raise ValueError("independent_review_id does not identify a saved independent observation")
-            independent_review = _validate_observation(
-                ledger, matches[0], store=store, task_id=task_id
-            )
+            independent_review = _saved_observation(store, task_id, ledger, independent_review_id)
             if independent_review["count"] != count:
                 raise ValueError("independent review count does not match the requested string count")
 

@@ -10,7 +10,7 @@ from .drawing import Drawing, assessment, uid
 from .integrity import validate_references
 from .issues import MODULE_COUNT_FIELD, MODULE_COUNT_MISMATCH
 from .snapshot import StationSnapshot, delivery_quality, series_edges, topology_summary
-from .station_job import booklet_inputs
+from .station_job import drawing_inputs
 
 
 REVIEW_TYPES = {
@@ -355,9 +355,7 @@ def _counts(data, inputs, drawing, station, strings, modules, issues, claims, pr
 
 
 def compile_station(job_id, data, inputs, *, preview) -> StationSnapshot:
-    if "station_job" in inputs:
-        booklet, = inputs["station_job"]["booklets"]
-        inputs = booklet_inputs(inputs, booklet, expected=inputs["expected"])
+    inputs = drawing_inputs(inputs)
     if not preview:
         if data["input_hashes"] != {
             Path(k).stem: v["sha256"] for k, v in inputs["files"].items()

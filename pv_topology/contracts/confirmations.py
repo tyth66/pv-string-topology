@@ -876,6 +876,8 @@ def confirmation_digest(batches):
 
 def station_evidence_report(topology, evidence):
     counts = Counter(registration_metrics(topology["cross_file_registrations"]))
+    for proof in evidence.get("source_reviews", []):
+        counts.update(proof["relation_statuses"])
     for record in evidence.get("model_confirmation", {}).get("booklets", []):
         for batch in record["batches"]:
             counts.update(row["evidence_class"] for row in batch["decisions"])

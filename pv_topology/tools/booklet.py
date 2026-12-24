@@ -13,7 +13,7 @@ import shutil
 import signal
 import subprocess
 import threading
-from math import ceil, isfinite, sqrt
+from math import isfinite
 from pathlib import Path
 from time import monotonic
 
@@ -24,6 +24,7 @@ from pv_topology.extract.discovery import cad_candidates, pdf_candidates
 from pv_topology.extract.semantics import resolve_profile
 from pv_topology.extract.region_extraction import source_ref
 from pv_topology.extract.sources import source_info
+from pv_topology.workflow.pdf_views import PDF_RENDER_MAX_PIXELS as PDF_RENDER_MAX_PIXELS, render_pdf_page
 from pv_topology.workflow.units import (
     _resolved_unit_id, build_units, classify_units as classify_ledger,
     plan_regions, record_view, render_layout,
@@ -35,7 +36,6 @@ from pv_topology.workflow.evidence import _access_table_source_error
 
 
 DRAWINGS = {".pdf", ".dxf", ".dwg"}
-PDF_RENDER_MAX_PIXELS = 4_000_000
 _DWG_POLL_SECONDS = 0.05
 _DWG_STOP_GRACE_SECONDS = 1.0
 _RENDER_CACHE_ENTRIES = 16
@@ -138,15 +138,14 @@ def _convert_dwg(source, directory, *, timeout=None, cancel_event=None):
     return target
 
 
-def discover(store: TaskStore, source: str | Path, reference_sources: dict | None = None,
-             label_pattern: str | None = None, semantic_profile: dict | None = None) -> dict:
-    """Inventory all pages and layouts of the main source and named references."""
+def register_drawings(store, source, reference_sources, semantic_profile=None):
+    """Register originals and DWG conversions without running candidate detection."""
     references = {name: _source_path(store, value) for name, value in (reference_sources or {}).items()}
     if "main" in references or "" in references:
         raise ValueError("Use a non-empty reference name other than main.")
     task_id = store.new_task_id()
     directory = store.task_directory(task_id, create=True)
-    units, sources, inventories = [], {}, {}
+    sources = {}
     semantics = resolve_profile(semantic_profile)
     for index, (name, original) in enumerate({"main": _source_path(store, source), **references}.items()):
         output = directory if index == 0 else directory / f"ref{index}"
@@ -156,6 +155,21 @@ def discover(store: TaskStore, source: str | Path, reference_sources: dict | Non
         sources[name]["size"] = original.stat().st_size
         if drawing != original:
             sources[name]["drawing_sha256"] = source_info(drawing)["sha256"]
+    task = {"created_at": datetime.now(timezone.utc).isoformat(), **sources["main"],
+            "sources": sources, "references": {key: str(path) for key, path in references.items()},
+            "semantic_profile": semantics.as_dict()}
+    store.write_artifact(task_id, "task", task)
+    return task_id
+
+
+def discover_registered(store, task_id, label_pattern=None):
+    task = store.read_task(task_id)
+    semantics = resolve_profile(task["semantic_profile"])
+    units, inventories = [], {}
+    directory = store.task_directory(task_id)
+    for index, (name, row) in enumerate(task["sources"].items()):
+        drawing = Path(row["drawing"])
+        output = directory if index == 0 else directory / f"ref{index}"
         if drawing.suffix.lower() == ".pdf":
             inventory = pdf_candidates(drawing, output, semantics)
         else:
@@ -168,14 +182,17 @@ def discover(store: TaskStore, source: str | Path, reference_sources: dict | Non
                 unit["unit_id"] = f"ref{index}-{unit['unit_id']}"
             units.append(unit)
     inventory = {**inventories.pop("main"), "references": inventories}
-    task = {"created_at": datetime.now(timezone.utc).isoformat(), **sources["main"],
-            "sources": sources, "references": {key: str(path) for key, path in references.items()},
-            "semantic_profile": semantics.as_dict()}
-    store.write_artifact(task_id, "task", task)
     store.write_artifact(task_id, "discovery", inventory)
     store.write_artifact(task_id, "units", {"units": units, "decisions": {}})
     store.write_artifact(task_id, "corrections", {"corrections": []})
     return {"task_id": task_id, "source": task["source"], "inventory": inventory, "units": units}
+
+
+def discover(store: TaskStore, source: str | Path, reference_sources: dict | None = None,
+             label_pattern: str | None = None, semantic_profile: dict | None = None) -> dict:
+    """Inventory all pages and layouts of the main source and named references."""
+    task_id = register_drawings(store, source, reference_sources, semantic_profile)
+    return discover_registered(store, task_id, label_pattern)
 
 
 def _classification_state(ledger):
@@ -310,7 +327,6 @@ def render_unit(store: TaskStore, task_id: str, unit_id: str, bbox=None, scale=2
         rect = pymupdf.Rect(bbox) & page.rect if bbox is not None else page.rect
         if rect.is_empty:
             raise ValueError("Crop does not intersect the page.")
-        effective_scale = _bounded_pdf_scale(rect, scale)
         if shapes:
             shape = page.new_shape()
             for item in shapes:
@@ -321,8 +337,7 @@ def render_unit(store: TaskStore, task_id: str, unit_id: str, bbox=None, scale=2
                     shape.draw_rect(pymupdf.Rect(item["bbox"]) * page.derotation_matrix)
                     shape.finish(color=(0, .4, 1), width=.6)
             shape.commit(overlay=True)
-        pixmap = page.get_pixmap(matrix=pymupdf.Matrix(effective_scale, effective_scale),
-                                 clip=rect, colorspace=pymupdf.csRGB)
+        pixmap, effective_scale = render_pdf_page(page, rect, scale)
     reference = source_ref({**meta, "bounds": list(rect)})
     record = {"unit_id": unit_id, "data": pixmap.tobytes("png"),
               "source_ref": reference,
@@ -384,25 +399,6 @@ def clear_render_cache():
     with _RENDER_CACHE_LOCK:
         _RENDER_CACHE.clear()
         _RENDER_CACHE_SIZE = 0
-
-
-def _bounded_pdf_scale(rect, scale):
-    width, height = rect.width, rect.height
-    target = min(scale, sqrt(PDF_RENDER_MAX_PIXELS / (width * height)))
-
-    def pixels(candidate):
-        return max(1, ceil(width * candidate)) * max(1, ceil(height * candidate))
-
-    if pixels(target) <= PDF_RENDER_MAX_PIXELS:
-        return target
-    low, high = 0.0, target
-    for _ in range(48):
-        middle = (low + high) / 2
-        if pixels(middle) <= PDF_RENDER_MAX_PIXELS:
-            low = middle
-        else:
-            high = middle
-    return low
 
 
 def read_artifact(store: TaskStore, task_id: str, role: str):

@@ -290,6 +290,8 @@ def merge_station_snapshots(
         )
         claims.extend(_copy_claim(claim, snapshot, station_uid) for claim in snapshot.report.get("claims", []))
         reports.append(snapshot.report)
+        for proof in source_snapshot.evidence.get("source_reviews", []):
+            evidence.setdefault("source_reviews", []).append(dict(proof, booklet_ids=list(sources_by_booklet)))
         record = source_snapshot.evidence.get("model_confirmation")
         if isinstance(record, dict):
             confirmation = {"booklet_id": booklet_id, **deepcopy(record)}

@@ -110,6 +110,7 @@ class StationSnapshot:
         link = self._index["links"].get(key)
         members = [self._index["modules"][m] for m in path["ordered_module_uids"] or path["module_uids"]]
         targets = [link[k] for k in LEVELS] if link else []
+        positions = [link["connection_order"]] if link and link.get("connection_order") else []
         related = {key, path["uid"], *path["module_uids"], *(t["target_uid"] for t in targets)}
         if link:
             related.add(link["uid"])
@@ -120,7 +121,7 @@ class StationSnapshot:
         string = self._index["strings"][key]
         refs = {
             e
-            for obj in [string, *members, *issues, *targets, path["order"], path["membership"],
+            for obj in [string, *members, *issues, *targets, *positions, path["order"], path["membership"],
                         *path.get("edge_observations", []), *path.get("unresolved_edges", [])]
             for e in obj["evidence_uids"]
         }

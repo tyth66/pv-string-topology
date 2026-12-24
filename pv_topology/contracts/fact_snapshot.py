@@ -1,0 +1,152 @@
+"""Project validated drawing facts into the public station contract."""
+from collections import Counter
+
+from .confirmations import required_relation_decisions
+from .devices import LEVELS, entity, number
+from .drawing import Drawing, assessment, uid
+from .snapshot import StationSnapshot, delivery_quality, series_edges, topology_summary
+
+
+def _segments(edges):
+    following = {start: end for start, end in edges}
+    for start in sorted(following.keys() - set(following.values())):
+        path = [start]
+        while path[-1] in following:
+            path.append(following[path[-1]])
+        yield path
+
+
+def _relations(doc, identifiers, refs, gaps):
+    result: dict[str, list[dict]] = {key: [] for key in ("series", "string_connections", "mppt_inverters", "terminal_mppts")}
+
+    def decision(item):
+        return assessment(item["status"] == "confirmed", item["basis"], refs(item))
+
+    for row in sorted(doc["relations"], key=lambda r: r["id"]):
+        kind = row["kind"]
+        link = dict(uid=identifiers[row["id"]])
+        result[kind].append(link)
+        subject = identifiers[row["subject"]]
+        if kind == "series":
+            order = row["order"]["value"]
+            edges = {(identifiers[e["from"]], identifiers[e["to"]]): refs(e) for e in row["edges"]}
+            link.update(string_uid=subject, membership=decision(row["membership"]), order=decision(row["order"]),
+                        module_uids=sorted(identifiers[m] for m in row["membership"]["value"] or []),
+                        ordered_module_uids=[identifiers[m] for m in order] if order else None,
+                        confirmed_segments=[] if order else list(_segments(edges)))
+            link["edge_observations"] = [dict(module_uids=list(pair), evidence_uids=edges[pair])
+                                         for pair in series_edges(link)]
+            continue
+        if kind == "string_connections":
+            link["string_uid"] = subject
+            fields: tuple[str, ...] = LEVELS
+            if position := row.get("connection_order"):
+                link["connection_order"] = dict(decision(position), value=position["value"],
+                                                 direction=position["direction"])
+        else:
+            link["source_uid"] = subject
+            fields = ("target",)
+        for key in fields:
+            target = row[key]
+            candidates = gaps.get((row["id"], key), {}).get("candidates", [])
+            link[key] = dict(decision(target), target_uid=identifiers.get(target["value"]),
+                             candidates=sorted(identifiers[c] for c in candidates))
+    return result
+
+
+def relation_statuses(topology):
+    rows = {r["uid"]: r for group in topology["relations"].values() for r in group}
+    return Counter(rows[k][field]["status"] for k, field in required_relation_decisions(topology))
+
+
+def compile_facts(inputs, units, doc, receipt, *, namespace=None):
+    job = inputs["job_id"]
+    survey = {r["unit_id"]: r for r in doc["survey"]}
+    scope = dict(units=[dict(unit_id=k, source_ref=u, signals=dict(u, bounds=u["bbox"]))
+                        for k, u in units.items()],
+                 decisions={k: dict(r, reason=r["basis"]) for k, r in survey.items()})
+    drawing = Drawing(job, inputs["files"], scope, {"source": {}})
+    evidence = {e["id"]: e for e in doc["evidence"]}
+    observed = {k: drawing.observe(row, row["observation"]) for k, row in evidence.items()}
+
+    def refs(row):
+        return sorted({observed[r] for r in row["refs"]})
+
+    for key, unit in drawing.units.items():
+        unit.update(roles=sorted(survey[key]["roles"]), evidence_uids=refs(survey[key]))
+    identifiers = {r["id"]: uid(r["kind"], namespace or job, r["id"]) for r in doc["objects"] + doc["relations"]}
+    gaps = {(g["target"], g["field"]): g for g in doc["gaps"]}
+    relations = _relations(doc, identifiers, refs, gaps)
+    issues = []
+
+    def issue(kind, target, field, reason):
+        item = dict(uid=uid("issue", kind, target["uid"], field), type=kind, status="unresolved",
+                    target_uid=target["uid"], field=field, reason=reason, related_uids=[], candidate_uids=[],
+                    evidence_uids=target["evidence_uids"])
+        issues.append(item)
+        return item
+
+    for (target, field), gap in sorted(gaps.items()):
+        item = issue("drawing_gap", dict(uid=identifiers[target], evidence_uids=refs(gap)), field, gap["reason"])
+        item.update(attempts=gap["attempts"], candidate_uids=sorted(identifiers[c] for c in gap["candidates"]))
+
+    station = dict(uid=uid("station", job), code=None, name=inputs.get("project"), evidence_uids=[])
+    topology = dict(station=station, coordinate_frames=list(drawing.frames.values()), coordinate_transforms=[],
+                    relations=relations, modules=[], strings=[], inverters=[], mppts=[], terminals=[])
+    access, = doc["claims"]
+    used = {link[level]["target_uid"] for link in relations["string_connections"] for level in LEVELS}
+    for obj in sorted(doc["objects"], key=lambda r: r["id"]):
+        kind = obj["kind"]
+        item = entity(identifiers[obj["id"]], obj.get("original_code"), refs(obj))
+        topology[kind + "s"].append(item)
+        if kind == "module":
+            item["geometry"] = drawing.device_geometry(evidence[obj["refs"][0]], obj["polygon"])
+        elif kind == "string":
+            item["declared_module_count"] = obj.get("declared_module_count")
+        else:
+            item.update(geometry=None, usage_status="used" if item["uid"] in used else "unknown")
+            if kind == "inverter":
+                item.update(name=None, model=None, access_diagram=dict(
+                    status=access["value"], basis=access["basis"], evidence_uids=refs(access)))
+    number(topology["modules"], "MOD", issue)
+    number(topology["inverters"], "INV", issue)
+    owners = {c["string_uid"]: c["inverter"]["target_uid"] for c in relations["string_connections"]}
+    labels = Counter((owners[s["uid"]], s["code"]) for s in topology["strings"])
+    conflicts = {s["uid"] for s in topology["strings"]
+                 if not owners[s["uid"]] or labels[owners[s["uid"]], s["code"]] > 1}
+    number(topology["strings"], "STR", issue, conflicts=conflicts)
+    frames = {m["geometry"]["coordinate_frame_uid"] for m in topology["modules"]}
+    if len(frames) > 1:
+        for unit in drawing.units.values():
+            if unit["frame_uid"] in frames:
+                issue("registration_unresolved", dict(uid=unit["frame_uid"], evidence_uids=unit["evidence_uids"]),
+                      "registration_status", "缺少可靠跨页空间配准依据")
+    coverage = Counter(r["decision"] for r in survey.values())
+    review = receipt["review"]
+    claims = []
+    expected = inputs["expected"]
+    if expected is not None:
+        claims.append(dict(target_uid=station["uid"], field="string_count", source="external",
+                           value=expected, evidence_uids=[]))
+    counts = {}
+    for field in ("strings", "modules"):
+        actual = len(topology[field])
+        declared = None
+        if field == "strings" and (expected is not None or review["expected_count"] is not None):
+            declared = actual
+            if expected != actual:
+                claims.append(dict(target_uid=station["uid"], field="string_count", source="reasoned", value=actual,
+                                   evidence_uids=sorted({e for s in topology[field] for e in s["evidence_uids"]})))
+        diff = declared - actual if declared is not None else None
+        counts[field] = dict(declared=declared, extracted=actual, difference=diff, missing=diff, status="confirmed")
+    report = dict(**delivery_quality(issues), summary=topology_summary(topology), claims=claims, counts=counts,
+                  coverage=dict(total_units=len(units), classified_units=len(survey), extracted_units=coverage["extract"],
+                                reference_units=coverage["reference"], ignored_units=coverage["ignore"]),
+                  validation=dict(coverage_complete=True, references_valid=True, replay_consistent=True,
+                                  revisions_resolved=True))
+    proof = {k: receipt[k] for k in ("rules", "inventory_id", "facts_digest", "review_id", "replay_id") if k in receipt}
+    proof["relation_statuses"] = dict(relation_statuses(topology))
+    records = dict(sources=list(drawing.sources.values()), units=list(drawing.units.values()),
+                   evidence=sorted(drawing.evidence.values(), key=lambda r: r["uid"]),
+                   source_reviews=[dict(proof, basis=review["basis"])])
+    return StationSnapshot(topology, records, {"issues": issues}, report)
