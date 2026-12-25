@@ -98,7 +98,7 @@ print(facts.local_validate(after, previous=before))
 
 ## 1. 输入和交付分开
 
-旧确认与交付工具已从运行时和模型工具面删除。引擎工作稿通过 `drawing_facts` 的 `from_engine` 导出为事实草稿，和自主调查一样经 `validate / view / review / submit` 交付，正式快照统一由 [fact_snapshot.compile_facts](pv_topology/contracts/fact_snapshot.py) 编译。原引擎的 [Pi 候选入口](pv_agent/pi_booklet.py#L57) 仍生成可导出的工作稿，模型只能通过统一事实路径申请交付。
+旧确认与交付工具已从运行时和模型工具面删除。引擎工作稿通过 `drawing_facts` 的 `from_engine` 导出为事实草稿，和自主调查一样经 `validate / view / review / submit` 交付，正式快照统一由 [fact_snapshot.compile_facts](pv_topology/contracts/fact_snapshot.py) 编译。原引擎的 [Pi 候选入口](pv_agent/pi_booklet.py#L65) 仍生成可导出的工作稿，模型只能通过统一事实路径申请交付。
 
 | 备选边界 | 收益 | 代价与决定 |
 | --- | --- | --- |
@@ -328,16 +328,16 @@ Pi 可用 `{"action":"validate","previous":"old.json"}` 重新验算工作区旧
 
 基线收据绑定任务、输入摘要、规范化事实摘要、关联的证据与计算摘要、规则版本和父版本。相同提交重试返回同一收据。提交时重新核对当前任务所有权、父版本和输入，拒绝过期写入。服务保留可重建事实和证据的不可变副本，沙箱清理后仍可审计。图纸修订另存新版本，逐项标出依据及是否使用设备线索，设备更新可只重新计算映射。
 
-事实摘要在严格解析后计算。按稳定标识排列对象、关系和证据，成员集合及引用集合排序，保留串联顺序、方向、几何顶点和接入序号。规范化规则跟随协议版本。局部检查报告不能升级为收据，冻结和交付都要针对待提交的不可变内容执行相应的整站验证。
+事实摘要在严格解析后计算。按稳定标识排列对象、关系和证据，成员集合及引用集合排序，保留串联顺序、方向、几何顶点和接入序号。规范化规则由当前协议实现定义，摘要绑定于计算时的内容。局部检查报告不能升级为收据，冻结和交付都要针对待提交的不可变内容执行相应的整站验证。
 
-**正式投影只有一个出口。** 由服务将验收通过的图纸事实编译至 `StationSnapshot`，沿用 [五件包](pv_topology/contracts/bundle.py) 的 manifest、topology、evidence、issues、report。内部基线不挂到公开结果，也不新增第六份下载文件。
+**正式投影只有一个出口。** 由服务将验收通过的图纸事实编译至 `StationSnapshot`，沿用 [五件包](pv_topology/contracts/bundle.py) 的 manifest、topology、evidence、issues、report。`compile_facts` 在投影前核对收据的 `inventory_id`、规则版本和 `facts_digest`；完整验收收据仍由 Worker 的独立重验签发。内部基线不挂到公开结果，也不新增第六份下载文件。
 
 | 输入 | 输出规则 |
 | --- | --- |
 | 单元、证据、对象 | 服务端生成站内 UID、唯一展示码和原图引用，保留原始标注和局部坐标。跨册实体合并需可追溯依据，禁止只按同名合并 |
 | 成员、串联、相邻边 | 输出 `module_uids`、`ordered_module_uids` 或 `confirmed_segments`，反查覆盖及边证据从核验结果派生。未确认归属不得投影为真实设备组件 |
 | 接入与父级 | 沿用四类电气关系和[接入顺序约束](pv_topology/contracts/access_order.py)。关系目标的 2.0 状态只接受 confirmed 或 unresolved。推断若缺少足以唯一确认的依据，保留候选和未决，推断依据留在确认与事实记录。禁止通用地把 inferred 提升成 confirmed |
-| 判断与缺口 | 按真实的原图复核生成确认记录，未决绑定到具体对象、字段和证据。服务端重算数量、覆盖、反查、质量与版本。若投影会掩盖影响电气判断的差异，返回 `PROJECTION_LOSS`，不静默丢弃 |
+| 判断与缺口 | 按真实的原图复核生成确认记录，未决绑定到具体对象、字段和证据。服务端重算数量、覆盖、反查、质量与版本，保留原图事实与判断之间的差异 |
 | 设备差异 | 快照中保留图纸观察。设备优先级、有效排名、空闲排除、等价组和数量差异交给[关联契约](pv_topology/contracts/association.py)校验。只有原图重新调查能改变图纸值 |
 
 发布前重新读取生成的包，核对来源、关系、统计、未决和关联输入。恢复时只从冻结事实及可信记录重建并核对版本；旧模型确认批次与旧引擎验收状态机不再参与交付。

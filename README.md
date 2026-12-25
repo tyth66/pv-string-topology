@@ -11,7 +11,7 @@ uv sync --frozen --extra service --no-install-project
 .venv/bin/python -B -m uvicorn pv_service.api:app --host 0.0.0.0 --port 8000
 ```
 
-Worker 需先配置下方的 Pi 与沙箱。配置字段见 [pv_service/settings.py](pv_service/settings.py) 与 [pv_agent/settings.py](pv_agent/settings.py)，HTTP 路由见 [pv_service/api.py](pv_service/api.py)。
+Worker 需配置 Pi、沙箱与 `PV_DEVICE_DIR`（设备 JSON 目录）。配置字段见 [pv_service/settings.py](pv_service/settings.py) 与 [pv_agent/settings.py](pv_agent/settings.py)，HTTP 路由见 [pv_service/api.py](pv_service/api.py)。
 
 `POST /plants/{plant_id}/associations` 自动绑定电站。通过 `POST /jobs` 或 `POST /station-jobs` 上传时，后续要关联设备才需提供 `plant_id`。
 
@@ -49,7 +49,7 @@ export PATH="$PWD/.local/pi/node_modules/.bin:$PATH"
   --prompt '调查第 13 页重复的组串标注，给出原图坐标和局部截图'
 ```
 
-新目录可用 `--resume-from /tmp/pv-investigation` 恢复。整站由一个主 Pi 调查，可直接提交[图纸事实](ENGINEERING_FACTS.md)，或按需调用 [run_engine](ARCHITECTURE.md#pi-工作区与图元提交)。
+新目录可用 `--resume-from /tmp/pv-investigation` 恢复。该命令是单次实验；整站由 `pv-topology-runner` 或服务 Worker 运行主 Pi，提交[图纸事实](ENGINEERING_FACTS.md)或按需调用 [run_engine](ARCHITECTURE.md#pi-工作区与图元提交)。
 
 只读 Pi 模拟 HTTP 回归见 `tests/test_model_failure.py`，无需沙箱。
 
