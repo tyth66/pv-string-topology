@@ -1,5 +1,6 @@
 """Project validated drawing facts into the public station contract."""
 from collections import Counter
+from collections.abc import Mapping
 
 from .confirmations import required_relation_decisions
 from .devices import LEVELS, entity, number
@@ -115,7 +116,17 @@ def relation_statuses(topology):
 
 
 def compile_facts(inputs, units, doc, receipt, *, namespace=None):
+    from .facts import facts_digest
+
     job = inputs["job_id"]
+    if not isinstance(receipt, Mapping):
+        raise TypeError("Fact receipt must be a mapping")
+    if receipt.get("inventory_id") != doc.get("inventory_id"):
+        raise ValueError("RECEIPT_INVENTORY_MISMATCH")
+    if receipt.get("rules") != FACT_RULES:
+        raise ValueError("RECEIPT_RULES_MISMATCH")
+    if receipt.get("facts_digest") != facts_digest(doc):
+        raise ValueError("RECEIPT_FACTS_DIGEST_MISMATCH")
     survey = {r["unit_id"]: r for r in doc["survey"]}
     scope = dict(units=[dict(unit_id=k, source_ref=u, signals=dict(u, bounds=u["bbox"]))
                         for k, u in units.items()],
