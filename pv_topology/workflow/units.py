@@ -469,7 +469,7 @@ def _insert_intersects_bounds(insert, clip, matrix, block_bounds):
     return _intersects(points, clip)
 
 
-def render_layout(drawing, layout_name, bounds=None, module_layer=None, overlay=None):
+def render_layout(drawing, layout_name, bounds=None, module_layer=None, overlay=None, *, inventory_bounds=False):
     """Render one CAD layout to PNG, cropping to bounds when given and overlaying optional shapes."""
     import io
 
@@ -480,10 +480,14 @@ def render_layout(drawing, layout_name, bounds=None, module_layer=None, overlay=
     from ezdxf.colors import aci2rgb
     from matplotlib.collections import LineCollection
 
-    cropped = bounds is not None
     overlay_shapes = _overlay_shapes(overlay)
     document = _drawing_document(drawing)
     layout = document.layout(layout_name)
+    if bounds is None and inventory_bounds:
+        from .fact_inventory import layout_bounds
+
+        bounds = layout_bounds(layout)
+    cropped = bounds is not None
     segments: dict[Any, Any] = {}
     texts, inserts, block_refs = [], [], []
     for entity in layout:
@@ -573,6 +577,17 @@ def render_layout(drawing, layout_name, bounds=None, module_layer=None, overlay=
         font = _cjk_font()
         font_size = min(8, max(3, 180 / max(x1 - x0, y1 - y0)))
         visible_texts = _visible_texts(texts, bounds)
+        detail = {}
+        if len(visible_texts) > 1:
+            xs = [row[0] for row in visible_texts]
+            ys = [row[1] for row in visible_texts]
+            span = max(max(xs) - min(xs), max(ys) - min(ys))
+            pixels_per_unit = figure.dpi * min(12 / (x1 - x0), 8 / (y1 - y0))
+            if 0 < span * pixels_per_unit < 1:
+                pad = span * .1
+                detail["text_cluster_bbox"] = clamp_bbox(
+                    [min(xs)-pad, min(ys)-pad, max(xs)+pad, max(ys)+pad], bounds,
+                )
         rendered_texts = 0
         points_per_unit = 72 * min(12 / (x1 - x0), 8 / (y1 - y0))
         for x, y, text, entity in visible_texts:
@@ -606,7 +621,7 @@ def render_layout(drawing, layout_name, bounds=None, module_layer=None, overlay=
         data = buffer.getvalue()
     finally:
         plt.close(figure)
-    return data, {"layout": layout_name, "bounds": list(bounds),
+    return data, {"layout": layout_name, "bounds": list(bounds), **detail,
                   "layers": len({layer for layer, _ in segments}),
                   "viewports": len(viewports), "overlays": len(overlay_shapes),
                   "texts_visible": len(visible_texts), "texts_rendered": rendered_texts,

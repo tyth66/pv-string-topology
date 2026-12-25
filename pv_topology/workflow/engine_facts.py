@@ -36,6 +36,12 @@ def export_engine_facts(store, task_id: str, candidate_id: str | None = None) ->
     """Build a drawing-facts/1 draft with a worker-owned engine provenance proof."""
     from pv_topology.workspace.engine_proofs import save_engine_proof
 
+    result, proof = prepare_engine_facts(store, task_id, candidate_id)
+    save_engine_proof(store.root / "facts", proof)
+    return result
+
+
+def prepare_engine_facts(store, task_id: str, candidate_id: str | None = None) -> tuple[dict, dict]:
     task, artifacts, decisions, inventory = _load_engine_inputs(store, task_id, candidate_id)
     result = build_engine_facts(task=task, artifacts=artifacts, decisions=decisions, inventory=inventory)
     from .fact_replay import fact_bindings, fact_targets
@@ -51,7 +57,6 @@ def export_engine_facts(store, task_id: str, candidate_id: str | None = None) ->
     proof_id, proof = build_engine_proof(task_id=task_id, context=inventory, candidate_id=candidate_id,
                                          artifacts=artifacts, decisions=decisions, fields=fields,
                                          bindings=bindings, candidate_snapshot=deepcopy(snapshot))
-    save_engine_proof(store.root / "facts", proof)
     result["facts"]["computations"] = [{
         "id": "engine",
         "source": "engine",
@@ -59,7 +64,7 @@ def export_engine_facts(store, task_id: str, candidate_id: str | None = None) ->
         "fact_paths": sorted(fields),
     }]
     result["proof_id"] = proof_id
-    return result
+    return result, proof
 
 
 def verify_engine_proof_state(store, task_id: str, proof: dict) -> str | None:
@@ -523,6 +528,9 @@ def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
         original = row.get("original_code")
         observation = "光伏组件轮廓" + (f"，原图编号 {original}" if isinstance(original, str) and original else "")
         refs = refs_from(row, observation, unit)
+        # A detail view can corroborate a module, but its coordinates belong to a different frame.
+        unit = unit or evidence_by_id[refs[0]]["unit_id"]
+        refs = [ref for ref in refs if evidence_by_id[ref]["unit_id"] == unit]
         ensure_polygon_ref(refs, polygon, unit)
         local = claim(str(raw_id) if raw_id else "module", "module")
         obj = {"id": local, "kind": "module", "refs": refs, "polygon": polygon}
@@ -833,6 +841,8 @@ def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
                         ["引擎提取与接入表核对"], judgment["basis"])
         connection_payload = {"id": conn_id, "kind": "string_connections", "subject": local, **judgments}
         position = _mapping(link.get("connection_order")) or None
+        if position is None and access_units:
+            position = {"basis": "接入图未确定有效接入顺序", "method": "observed"}
         if position is not None:
             pos_basis = position.get("basis") or "原图接入端读序"
             pos_method = _method(position.get("method"), "computed")
@@ -841,12 +851,12 @@ def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
                     and judgments["inverter"]["status"] == "confirmed"):
                 connection_payload["connection_order"] = {
                     "value": pos_value, "status": "confirmed", "method": pos_method, "basis": pos_basis,
-                    "refs": evidence_union(string_refs), "direction": "按原图接入端读序"}
+                    "refs": evidence_union(string_refs, claims[0]["refs"]), "direction": "按原图接入端读序"}
             else:
                 reason = issue_reason(string_id=raw_id, fields=("connection_order", "access"), fallback=pos_basis)
                 connection_payload["connection_order"] = {
                     "value": None, "status": "unresolved", "method": pos_method, "basis": reason,
-                    "refs": evidence_union(string_refs), "direction": "按原图接入端读序"}
+                    "refs": evidence_union(string_refs, claims[0]["refs"])}
                 add_gap(conn_id, "connection_order", connection_payload["connection_order"]["refs"], [],
                         ["引擎提取与接入表核对"], reason)
         relation_rows.append(connection_payload)

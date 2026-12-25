@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 
 from pv_topology.contracts.artifacts import fingerprint
+from pv_topology.contracts.fact_snapshot import quality_summary
 from pv_topology.contracts.facts import parse_facts
 from pv_topology.workflow.fact_inventory import DrawingInventory
 from pv_topology.workflow.fact_sources import check_sources, coverage_gaps, render_original, view_requests
@@ -31,18 +32,30 @@ def task_inventory(task):
     return DrawingInventory.from_sources(sources)
 
 
-def observe_drawing(root: Path, context, task_id, unit_id, *, bbox=None, scale=2):
-    unit = context.units().get(unit_id)
-    if not unit:
+def persist_view(root: Path, context, task_id, view) -> dict:
+    units = context.units()
+    unit = units.get(view.get("unit_id")) if isinstance(view, dict) else None
+    if unit is None:
         raise ValueError("Unknown drawing unit")
-    view, image = render_original(context, unit, bbox=bbox, scale=scale)
+    if view.get("source_id") != unit["source_id"] or not isinstance(view.get("can_cite"), bool):
+        raise ValueError("SOURCE_VIEW_MISMATCH")
     record = dict(task_id=task_id, inventory_id=context.inventory_id, view=view)
     view_id = fingerprint(record)
     write_json_atomic(root / "fact-views" / f"{view_id}.json", record)
     result = dict(view, view_id=view_id)
     if not view["can_cite"] and "page" in view:
-        result.update(view_requests(context.units(), {unit_id: [view["bbox"]]}))
-    return result, image
+        result.update(view_requests(units, {view["unit_id"]: [view["bbox"]]}))
+    if "text_cluster_bbox" in view:
+        result.update(view_requests(units, {view["unit_id"]: [view["text_cluster_bbox"]]}))
+    return result
+
+
+def observe_drawing(root: Path, context, task_id, unit_id, *, bbox=None, scale=2):
+    unit = context.units().get(unit_id)
+    if not unit:
+        raise ValueError("Unknown drawing unit")
+    view, image = render_original(context, unit, bbox=bbox, scale=scale)
+    return persist_view(root, context, task_id, view), image
 
 
 def _load_view(root, view_id, task_id, inventory_id):
@@ -62,6 +75,15 @@ def _observations(root, context, task_id):
     return {key: view for key in ids if (view := _load_view(root, key, task_id, context.inventory_id))["can_cite"]}
 
 
+def next_missing_view(root: Path, context, task_id, unit_id):
+    views = _observations(root, context, task_id)
+    units = {unit_id: context.units()[unit_id]}
+    _, gaps = coverage_gaps(units, (v for v in views.values() if v["unit_id"] == unit_id))
+    if not gaps:
+        raise ValueError(f"{unit_id} has no uncovered area")
+    return view_requests(units, gaps)["next_views"][0]
+
+
 def source_coverage(root: Path, context, task_id):
     observations = _observations(root, context, task_id)
     units = context.units()
@@ -73,8 +95,24 @@ def source_coverage(root: Path, context, task_id):
     return result
 
 
+def _review_quality(report, *, reviewed):
+    return quality_summary(report.requirements, issues=report.issues, checked=report.checked,
+                           not_checked=report.not_checked, reviewed=reviewed)
+
+
+def persist_review(root: Path, pending) -> str:
+    record = pending.get("record") if isinstance(pending, dict) else None
+    review_id = pending.get("review_id") if isinstance(pending, dict) else None
+    if (not isinstance(record, dict) or not isinstance(review_id, str)
+            or not re.fullmatch("[a-f0-9]{64}", review_id) or fingerprint(record) != review_id):
+        raise ValueError("SOURCE_REVIEW_MISMATCH")
+    write_json_atomic(root / "fact-reviews" / f"{review_id}.json", record)
+    return review_id
+
+
 def review_sources(root: Path, context, raw, *, task_id, view_ids=None, coverage_id=None, facts_digest, basis,
-                   expected_count=None, independent=None, difference_basis="", replay_id=None, count_record=None):
+                   expected_count=None, independent=None, difference_basis="", replay_id=None, count_record=None,
+                   cache=None, persist=True):
     replay = None
     if replay_id is not None:
         if not re.fullmatch("[a-f0-9]{64}", replay_id):
@@ -84,9 +122,10 @@ def review_sources(root: Path, context, raw, *, task_id, view_ids=None, coverage
             raise ValueError("REPLAY_UNKNOWN")
         replay, _ = load_replay(folder)
     engine_proofs = load_engine_proofs(root, raw)
-    report = validate(raw, context=context, task_id=task_id, replay=replay, engine_proofs=engine_proofs)
-    if set(report.blocking) - {"REPLAY_REQUIRED"}:
-        return asdict(report)
+    report = validate(raw, context=context, task_id=task_id, replay=replay, engine_proofs=engine_proofs,
+                      cache=cache)
+    if report.blocking:
+        return dict(asdict(report), quality=_review_quality(report, reviewed=False))
     if facts_digest != report.facts_digest:
         raise ValueError("FACTS_CHANGED")
     if not isinstance(basis, str) or not basis.strip():
@@ -101,26 +140,31 @@ def review_sources(root: Path, context, raw, *, task_id, view_ids=None, coverage
     else:
         views = [_load_view(root, key, task_id, context.inventory_id) for key in sorted(set(view_ids))]
     review = dict(task_id=task_id, inventory_id=context.inventory_id, rules=RULES, facts_digest=facts_digest,
-                  views=views, basis=basis, expected_count=expected_count, independent=independent,
+                  views=views, basis=basis, replay_id=replay_id, verification=fingerprint(report.verification),
+                  expected_count=expected_count, independent=independent,
                   difference_basis=difference_basis, count_record=count_record)
-    check_sources(report, context, parse_facts(raw), review)
-    if set(report.blocking) - {"REPLAY_REQUIRED"}:
-        return asdict(report)
+    check_sources(report, context, parse_facts(raw), review, cache=cache)
+    if report.blocking:
+        return dict(asdict(report), quality=_review_quality(report, reviewed=True))
     review_id = fingerprint(review)
-    write_json_atomic(root / "fact-reviews" / f"{review_id}.json", review)
-    result = dict(asdict(report), review_id=review_id)
+    if persist:
+        write_json_atomic(root / "fact-reviews" / f"{review_id}.json", review)
+    result = dict(asdict(report), review_id=review_id, quality=_review_quality(report, reviewed=True))
+    if not persist:
+        result["pending_review"] = dict(review_id=review_id, record=review)
     if replay:
         result["replay_id"] = replay.replay_id
     return result
 
 
-def verify_review(path: Path, context, task_id, doc, report):
+def verify_review(path: Path, context, task_id, doc, report, *, replay_id=None, cache=None):
     review = read_json(path)
     if (fingerprint(review) != path.stem or review["task_id"] != task_id or review["rules"] != RULES
             or review["inventory_id"] != context.inventory_id or review["facts_digest"] != report.facts_digest
+            or review["replay_id"] != replay_id or review["verification"] != fingerprint(report.verification)
             or not review["basis"].strip()):
         raise ValueError("SOURCE_REVIEW_MISMATCH")
-    check_sources(report, context, doc, review)
+    check_sources(report, context, doc, review, cache=cache)
     if report.blocking:
         raise ValueError(", ".join(report.blocking))
     return review

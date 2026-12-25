@@ -21,6 +21,7 @@ from pv_topology.tools.survey import measure_batch, trial_plan, trial_summary, c
 from pv_topology.workspace.io import read_json, write_json_atomic
 from pv_topology.workspace import TaskStore
 from . import operations
+from .compute import calculate, calculate_with_store
 from .professional import register_tools
 
 
@@ -43,6 +44,18 @@ async def _wait_until_done(awaitable):
             if future.done() and future.cancelled():
                 raise
             interrupted = True
+
+
+def _operation(store, name, params):
+    token = operations.bound_store.set(store)
+    try:
+        if name == "extract":
+            return operations.extract(**params)
+        if name == "view_unit":
+            return operations.view_unit(**params)
+        raise ValueError("Unexpected isolated professional operation")
+    finally:
+        operations.bound_store.reset(token)
 
 
 class LocalTools:
@@ -104,10 +117,10 @@ class LocalTools:
         batch_size = 4
         for start in range(0, len(plan.regions), batch_size):
             regions = plan.regions[start:start + batch_size]
-            batches.append(await self.run(measure_batch, plan, Path(self.temp.name), regions))
+            batches.append(await calculate("trial_batch", measure_batch, plan, Path(self.temp.name), regions, local_run=self.run))
         if len(plan.regions) > 1 and (errors := await self.run(source_errors, plan.task)):
             raise ValueError(next(iter(errors.values())))
-        return await self.run(trial_summary, plan, batches, Path(self.temp.name))
+        return await calculate("trial_summary", trial_summary, plan, batches, Path(self.temp.name), local_run=self.run)
 
     def freeze_scope(self, task_id, count):
         if not self.scope.exists():
@@ -136,11 +149,14 @@ class LocalTools:
         return [ToolSpec(name, getdoc(fn) or "", TypeAdapter(fn).json_schema()) for name, fn in self.functions.items()]
 
     async def call_tool(self, name, params):
-        token = operations.bound_store.set(self.store)
-        try:
-            result = await self.run(self.functions[name], **params)
-        finally:
-            operations.bound_store.reset(token)
+        if name in {"view_unit", "extract"}:
+            result = await calculate_with_store(name, _operation, self.store, name, params)
+        else:
+            token = operations.bound_store.set(self.store)
+            try:
+                result = await self.run(self.functions[name], **params)
+            finally:
+                operations.bound_store.reset(token)
         if isinstance(result, dict):
             return SimpleNamespace(structured_content=result, content=[])
         return SimpleNamespace(structured_content=None, content=[

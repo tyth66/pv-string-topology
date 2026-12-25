@@ -1,0 +1,959 @@
+{
+  "schema": "drawing-facts/1",
+  "inventory_id": "ae6e715de5e06b5bde8b0cb2f88d11d0d2689c991467372ec05001544f8fc398",
+  "parent": null,
+  "survey": [
+    {
+      "refs": [
+        "E-R07",
+        "E-R08"
+      ],
+      "basis": "ROOF A DC wiring page: two six-module strings with red series routes and + / - marks",
+      "unit_id": "U1",
+      "roles": [
+        "wiring"
+      ],
+      "decision": "extract"
+    },
+    {
+      "refs": [
+        "E-T1"
+      ],
+      "basis": "INV3 inverter access table listing MPPT/terminal/string/count",
+      "unit_id": "U2",
+      "roles": [
+        "access"
+      ],
+      "decision": "extract"
+    }
+  ],
+  "evidence": [
+    {
+      "id": "E-L07",
+      "unit_id": "U1",
+      "bbox": [
+        10.0,
+        55.0,
+        70.0,
+        155.0
+      ],
+      "observation": "string label INV3-07(6) with + at left of upper row and - at left of lower row of the upper group"
+    },
+    {
+      "id": "E-L08",
+      "unit_id": "U1",
+      "bbox": [
+        340.0,
+        218.0,
+        392.0,
+        318.0
+      ],
+      "observation": "string label INV3-08(6) with + at right of upper row and - at right of lower row of the lower group"
+    },
+    {
+      "id": "E-R07",
+      "unit_id": "U1",
+      "bbox": [
+        76.0,
+        64.0,
+        340.0,
+        162.0
+      ],
+      "seqnos": [
+        13
+      ],
+      "observation": "red route seqno 13 starts at the + mark left of row y=82 (x=76), runs right across the upper row to x=340, drops to y=144 and returns left across the lower row to the - mark; title states string order + to -"
+    },
+    {
+      "id": "E-R08",
+      "unit_id": "U1",
+      "bbox": [
+        76.0,
+        226.0,
+        340.0,
+        324.0
+      ],
+      "seqnos": [
+        29
+      ],
+      "observation": "red route seqno 29 starts at the + mark right of row y=244 (x=340), runs left across the upper row to x=76, drops to y=306 and returns right across the lower row to the - mark; title states string order + to -"
+    },
+    {
+      "id": "E-T1",
+      "unit_id": "U2",
+      "bbox": [
+        0.0,
+        0.0,
+        280.0,
+        145.0
+      ],
+      "observation": "INV3 access table: MPPT1 terminal 1 -> string 08 with 6 blocks; MPPT2 terminal 2 -> string 07 with 6 blocks"
+    },
+    {
+      "id": "E-m01",
+      "unit_id": "U1",
+      "bbox": [
+        106.0,
+        64.0,
+        158.0,
+        100.0
+      ],
+      "seqnos": [
+        1
+      ],
+      "observation": "filled module rectangle seqno 1 at [106, 64, 158, 100] inside ROOF A DC wiring; crossed by the red series route"
+    },
+    {
+      "id": "E-m02",
+      "unit_id": "U1",
+      "bbox": [
+        182.0,
+        64.0,
+        234.0,
+        100.0
+      ],
+      "seqnos": [
+        3
+      ],
+      "observation": "filled module rectangle seqno 3 at [182, 64, 234, 100] inside ROOF A DC wiring; crossed by the red series route"
+    },
+    {
+      "id": "E-m03",
+      "unit_id": "U1",
+      "bbox": [
+        258.0,
+        64.0,
+        310.0,
+        100.0
+      ],
+      "seqnos": [
+        5
+      ],
+      "observation": "filled module rectangle seqno 5 at [258, 64, 310, 100] inside ROOF A DC wiring; crossed by the red series route"
+    },
+    {
+      "id": "E-m04",
+      "unit_id": "U1",
+      "bbox": [
+        258.0,
+        126.0,
+        310.0,
+        162.0
+      ],
+      "seqnos": [
+        7
+      ],
+      "observation": "filled module rectangle seqno 7 at [258, 126, 310, 162] inside ROOF A DC wiring; crossed by the red series route"
+    },
+    {
+      "id": "E-m05",
+      "unit_id": "U1",
+      "bbox": [
+        182.0,
+        126.0,
+        234.0,
+        162.0
+      ],
+      "seqnos": [
+        9
+      ],
+      "observation": "filled module rectangle seqno 9 at [182, 126, 234, 162] inside ROOF A DC wiring; crossed by the red series route"
+    },
+    {
+      "id": "E-m06",
+      "unit_id": "U1",
+      "bbox": [
+        106.0,
+        126.0,
+        158.0,
+        162.0
+      ],
+      "seqnos": [
+        11
+      ],
+      "observation": "filled module rectangle seqno 11 at [106, 126, 158, 162] inside ROOF A DC wiring; crossed by the red series route"
+    },
+    {
+      "id": "E-m07",
+      "unit_id": "U1",
+      "bbox": [
+        258.0,
+        226.0,
+        310.0,
+        262.0
+      ],
+      "seqnos": [
+        17
+      ],
+      "observation": "filled module rectangle seqno 17 at [258, 226, 310, 262] inside ROOF A DC wiring; crossed by the red series route"
+    },
+    {
+      "id": "E-m08",
+      "unit_id": "U1",
+      "bbox": [
+        182.0,
+        226.0,
+        234.0,
+        262.0
+      ],
+      "seqnos": [
+        19
+      ],
+      "observation": "filled module rectangle seqno 19 at [182, 226, 234, 262] inside ROOF A DC wiring; crossed by the red series route"
+    },
+    {
+      "id": "E-m09",
+      "unit_id": "U1",
+      "bbox": [
+        106.0,
+        226.0,
+        158.0,
+        262.0
+      ],
+      "seqnos": [
+        21
+      ],
+      "observation": "filled module rectangle seqno 21 at [106, 226, 158, 262] inside ROOF A DC wiring; crossed by the red series route"
+    },
+    {
+      "id": "E-m10",
+      "unit_id": "U1",
+      "bbox": [
+        106.0,
+        288.0,
+        158.0,
+        324.0
+      ],
+      "seqnos": [
+        23
+      ],
+      "observation": "filled module rectangle seqno 23 at [106, 288, 158, 324] inside ROOF A DC wiring; crossed by the red series route"
+    },
+    {
+      "id": "E-m11",
+      "unit_id": "U1",
+      "bbox": [
+        182.0,
+        288.0,
+        234.0,
+        324.0
+      ],
+      "seqnos": [
+        25
+      ],
+      "observation": "filled module rectangle seqno 25 at [182, 288, 234, 324] inside ROOF A DC wiring; crossed by the red series route"
+    },
+    {
+      "id": "E-m12",
+      "unit_id": "U1",
+      "bbox": [
+        258.0,
+        288.0,
+        310.0,
+        324.0
+      ],
+      "seqnos": [
+        27
+      ],
+      "observation": "filled module rectangle seqno 27 at [258, 288, 310, 324] inside ROOF A DC wiring; crossed by the red series route"
+    }
+  ],
+  "objects": [
+    {
+      "id": "INV3",
+      "refs": [
+        "E-T1"
+      ],
+      "original_code": "INV3",
+      "kind": "inverter",
+      "name": "INV3",
+      "usage_status": "used"
+    },
+    {
+      "id": "MPPT1",
+      "refs": [
+        "E-T1"
+      ],
+      "original_code": "MPPT1",
+      "kind": "mppt",
+      "usage_status": "used"
+    },
+    {
+      "id": "MPPT2",
+      "refs": [
+        "E-T1"
+      ],
+      "original_code": "MPPT2",
+      "kind": "mppt",
+      "usage_status": "used"
+    },
+    {
+      "id": "S07",
+      "refs": [
+        "E-L07",
+        "E-R07",
+        "E-T1"
+      ],
+      "original_code": "INV3-07",
+      "kind": "string",
+      "declared_module_count": 6
+    },
+    {
+      "id": "S08",
+      "refs": [
+        "E-L08",
+        "E-R08",
+        "E-T1"
+      ],
+      "original_code": "INV3-08",
+      "kind": "string",
+      "declared_module_count": 6
+    },
+    {
+      "id": "T1",
+      "refs": [
+        "E-T1"
+      ],
+      "original_code": "1",
+      "kind": "terminal",
+      "usage_status": "used"
+    },
+    {
+      "id": "T2",
+      "refs": [
+        "E-T1"
+      ],
+      "original_code": "2",
+      "kind": "terminal",
+      "usage_status": "used"
+    },
+    {
+      "id": "m01",
+      "refs": [
+        "E-m01"
+      ],
+      "original_code": null,
+      "kind": "module",
+      "polygon": [
+        [
+          106.0,
+          64.0
+        ],
+        [
+          158.0,
+          64.0
+        ],
+        [
+          158.0,
+          100.0
+        ],
+        [
+          106.0,
+          100.0
+        ]
+      ]
+    },
+    {
+      "id": "m02",
+      "refs": [
+        "E-m02"
+      ],
+      "original_code": null,
+      "kind": "module",
+      "polygon": [
+        [
+          182.0,
+          64.0
+        ],
+        [
+          234.0,
+          64.0
+        ],
+        [
+          234.0,
+          100.0
+        ],
+        [
+          182.0,
+          100.0
+        ]
+      ]
+    },
+    {
+      "id": "m03",
+      "refs": [
+        "E-m03"
+      ],
+      "original_code": null,
+      "kind": "module",
+      "polygon": [
+        [
+          258.0,
+          64.0
+        ],
+        [
+          310.0,
+          64.0
+        ],
+        [
+          310.0,
+          100.0
+        ],
+        [
+          258.0,
+          100.0
+        ]
+      ]
+    },
+    {
+      "id": "m04",
+      "refs": [
+        "E-m04"
+      ],
+      "original_code": null,
+      "kind": "module",
+      "polygon": [
+        [
+          258.0,
+          126.0
+        ],
+        [
+          310.0,
+          126.0
+        ],
+        [
+          310.0,
+          162.0
+        ],
+        [
+          258.0,
+          162.0
+        ]
+      ]
+    },
+    {
+      "id": "m05",
+      "refs": [
+        "E-m05"
+      ],
+      "original_code": null,
+      "kind": "module",
+      "polygon": [
+        [
+          182.0,
+          126.0
+        ],
+        [
+          234.0,
+          126.0
+        ],
+        [
+          234.0,
+          162.0
+        ],
+        [
+          182.0,
+          162.0
+        ]
+      ]
+    },
+    {
+      "id": "m06",
+      "refs": [
+        "E-m06"
+      ],
+      "original_code": null,
+      "kind": "module",
+      "polygon": [
+        [
+          106.0,
+          126.0
+        ],
+        [
+          158.0,
+          126.0
+        ],
+        [
+          158.0,
+          162.0
+        ],
+        [
+          106.0,
+          162.0
+        ]
+      ]
+    },
+    {
+      "id": "m07",
+      "refs": [
+        "E-m07"
+      ],
+      "original_code": null,
+      "kind": "module",
+      "polygon": [
+        [
+          258.0,
+          226.0
+        ],
+        [
+          310.0,
+          226.0
+        ],
+        [
+          310.0,
+          262.0
+        ],
+        [
+          258.0,
+          262.0
+        ]
+      ]
+    },
+    {
+      "id": "m08",
+      "refs": [
+        "E-m08"
+      ],
+      "original_code": null,
+      "kind": "module",
+      "polygon": [
+        [
+          182.0,
+          226.0
+        ],
+        [
+          234.0,
+          226.0
+        ],
+        [
+          234.0,
+          262.0
+        ],
+        [
+          182.0,
+          262.0
+        ]
+      ]
+    },
+    {
+      "id": "m09",
+      "refs": [
+        "E-m09"
+      ],
+      "original_code": null,
+      "kind": "module",
+      "polygon": [
+        [
+          106.0,
+          226.0
+        ],
+        [
+          158.0,
+          226.0
+        ],
+        [
+          158.0,
+          262.0
+        ],
+        [
+          106.0,
+          262.0
+        ]
+      ]
+    },
+    {
+      "id": "m10",
+      "refs": [
+        "E-m10"
+      ],
+      "original_code": null,
+      "kind": "module",
+      "polygon": [
+        [
+          106.0,
+          288.0
+        ],
+        [
+          158.0,
+          288.0
+        ],
+        [
+          158.0,
+          324.0
+        ],
+        [
+          106.0,
+          324.0
+        ]
+      ]
+    },
+    {
+      "id": "m11",
+      "refs": [
+        "E-m11"
+      ],
+      "original_code": null,
+      "kind": "module",
+      "polygon": [
+        [
+          182.0,
+          288.0
+        ],
+        [
+          234.0,
+          288.0
+        ],
+        [
+          234.0,
+          324.0
+        ],
+        [
+          182.0,
+          324.0
+        ]
+      ]
+    },
+    {
+      "id": "m12",
+      "refs": [
+        "E-m12"
+      ],
+      "original_code": null,
+      "kind": "module",
+      "polygon": [
+        [
+          258.0,
+          288.0
+        ],
+        [
+          310.0,
+          288.0
+        ],
+        [
+          310.0,
+          324.0
+        ],
+        [
+          258.0,
+          324.0
+        ]
+      ]
+    }
+  ],
+  "relations": [
+    {
+      "id": "C07",
+      "subject": "S07",
+      "kind": "string_connections",
+      "inverter": {
+        "refs": [
+          "E-T1"
+        ],
+        "basis": "access table row for string 07 under inverter header INV3",
+        "status": "confirmed",
+        "value": "INV3",
+        "method": "observed"
+      },
+      "mppt": {
+        "refs": [
+          "E-T1"
+        ],
+        "basis": "access table row 组串编号 07 sits in the MPPT2 column",
+        "status": "confirmed",
+        "value": "MPPT2",
+        "method": "observed"
+      },
+      "terminal": {
+        "refs": [
+          "E-T1"
+        ],
+        "basis": "access table row 组串编号 07 is in the column with MPPT端子编号 2",
+        "status": "confirmed",
+        "value": "T2",
+        "method": "observed"
+      },
+      "connection_order": null
+    },
+    {
+      "id": "C08",
+      "subject": "S08",
+      "kind": "string_connections",
+      "inverter": {
+        "refs": [
+          "E-T1"
+        ],
+        "basis": "access table row for string 08 under inverter header INV3",
+        "status": "confirmed",
+        "value": "INV3",
+        "method": "observed"
+      },
+      "mppt": {
+        "refs": [
+          "E-T1"
+        ],
+        "basis": "access table row 组串编号 08 sits in the MPPT1 column",
+        "status": "confirmed",
+        "value": "MPPT1",
+        "method": "observed"
+      },
+      "terminal": {
+        "refs": [
+          "E-T1"
+        ],
+        "basis": "access table row 组串编号 08 is in the column with MPPT端子编号 1",
+        "status": "confirmed",
+        "value": "T1",
+        "method": "observed"
+      },
+      "connection_order": null
+    },
+    {
+      "id": "P-M1",
+      "subject": "MPPT1",
+      "kind": "mppt_inverters",
+      "target": {
+        "refs": [
+          "E-T1"
+        ],
+        "basis": "MPPT1 column of the INV3 access table",
+        "status": "confirmed",
+        "value": "INV3",
+        "method": "observed"
+      }
+    },
+    {
+      "id": "P-M2",
+      "subject": "MPPT2",
+      "kind": "mppt_inverters",
+      "target": {
+        "refs": [
+          "E-T1"
+        ],
+        "basis": "MPPT2 column of the INV3 access table",
+        "status": "confirmed",
+        "value": "INV3",
+        "method": "observed"
+      }
+    },
+    {
+      "id": "P-T1",
+      "subject": "T1",
+      "kind": "terminal_mppts",
+      "target": {
+        "refs": [
+          "E-T1"
+        ],
+        "basis": "MPPT端子编号 1 is in the MPPT1 column",
+        "status": "confirmed",
+        "value": "MPPT1",
+        "method": "observed"
+      }
+    },
+    {
+      "id": "P-T2",
+      "subject": "T2",
+      "kind": "terminal_mppts",
+      "target": {
+        "refs": [
+          "E-T1"
+        ],
+        "basis": "MPPT端子编号 2 is in the MPPT2 column",
+        "status": "confirmed",
+        "value": "MPPT2",
+        "method": "observed"
+      }
+    },
+    {
+      "id": "Ser07",
+      "subject": "S07",
+      "kind": "series",
+      "membership": {
+        "refs": [
+          "E-L07",
+          "E-R07"
+        ],
+        "basis": "route seqno 13 crosses exactly the six module outlines of the upper group from + at (76,82) through rows y=82 and y=144 to - at (76,144)",
+        "status": "confirmed",
+        "value": [
+          "m01",
+          "m02",
+          "m03",
+          "m04",
+          "m05",
+          "m06"
+        ],
+        "method": "observed"
+      },
+      "order": {
+        "refs": [
+          "E-L07",
+          "E-R07"
+        ],
+        "basis": "title states string order + to -; travel order along route seqno 13: top-left, top-middle, top-right, bottom-right, bottom-middle, bottom-left",
+        "status": "confirmed",
+        "value": [
+          "m01",
+          "m02",
+          "m03",
+          "m04",
+          "m05",
+          "m06"
+        ],
+        "method": "observed"
+      },
+      "edges": [
+        {
+          "from": "m02",
+          "to": "m03",
+          "refs": [
+            "E-R07"
+          ]
+        },
+        {
+          "from": "m01",
+          "to": "m02",
+          "refs": [
+            "E-R07"
+          ]
+        },
+        {
+          "from": "m03",
+          "to": "m04",
+          "refs": [
+            "E-R07"
+          ]
+        },
+        {
+          "from": "m04",
+          "to": "m05",
+          "refs": [
+            "E-R07"
+          ]
+        },
+        {
+          "from": "m05",
+          "to": "m06",
+          "refs": [
+            "E-R07"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "Ser08",
+      "subject": "S08",
+      "kind": "series",
+      "membership": {
+        "refs": [
+          "E-L08",
+          "E-R08"
+        ],
+        "basis": "route seqno 29 crosses exactly the six module outlines of the lower group from + at (340,244) through rows y=244 and y=306 to - at (340,306)",
+        "status": "confirmed",
+        "value": [
+          "m07",
+          "m08",
+          "m09",
+          "m10",
+          "m11",
+          "m12"
+        ],
+        "method": "observed"
+      },
+      "order": {
+        "refs": [
+          "E-L08",
+          "E-R08"
+        ],
+        "basis": "title states string order + to -; travel order along route seqno 29: top-right, top-middle, top-left, bottom-left, bottom-middle, bottom-right",
+        "status": "confirmed",
+        "value": [
+          "m07",
+          "m08",
+          "m09",
+          "m10",
+          "m11",
+          "m12"
+        ],
+        "method": "observed"
+      },
+      "edges": [
+        {
+          "from": "m07",
+          "to": "m08",
+          "refs": [
+            "E-R08"
+          ]
+        },
+        {
+          "from": "m09",
+          "to": "m10",
+          "refs": [
+            "E-R08"
+          ]
+        },
+        {
+          "from": "m10",
+          "to": "m11",
+          "refs": [
+            "E-R08"
+          ]
+        },
+        {
+          "from": "m08",
+          "to": "m09",
+          "refs": [
+            "E-R08"
+          ]
+        },
+        {
+          "from": "m11",
+          "to": "m12",
+          "refs": [
+            "E-R08"
+          ]
+        }
+      ]
+    }
+  ],
+  "claims": [
+    {
+      "refs": [
+        "E-T1"
+      ],
+      "basis": "INV3 接入表格 on page 2 exists with two MPPT columns",
+      "field": "access_diagram",
+      "value": "present"
+    }
+  ],
+  "gaps": [],
+  "computations": [
+    {
+      "id": "C1",
+      "source": "program",
+      "archive": "scripts",
+      "argv": [
+        "python",
+        "analysis.py"
+      ],
+      "lock": "sandbox",
+      "inputs": [
+        "drawing.pdf"
+      ],
+      "outputs": [
+        "computed.json"
+      ],
+      "fact_paths": [
+        "/relations/Ser07/membership",
+        "/relations/Ser07/order",
+        "/relations/Ser07/edges",
+        "/relations/Ser08/membership",
+        "/relations/Ser08/order",
+        "/relations/Ser08/edges"
+      ]
+    }
+  ],
+  "scripts": [
+    "analysis.py"
+  ]
+}

@@ -315,7 +315,8 @@ def render_unit(store: TaskStore, task_id: str, unit_id: str, bbox=None, scale=2
     meta = {"unit_id": unit_id, "kind": unit["kind"], **unit["source_ref"], "overlay": overlay}
     if unit["kind"] == "layout":
         data, details = render_layout(
-            drawing, unit["source_ref"]["layout"], bbox, unit["signals"].get("module_layer"), overlay=shapes)
+            drawing, unit["source_ref"]["layout"], bbox, unit["signals"].get("module_layer") if overlay else None,
+            overlay=shapes, inventory_bounds=not overlay)
         reference = source_ref({**meta, **details})
         record = {"unit_id": unit_id, "data": data, "source_ref": reference,
                   "meta": {**meta, **details, "source_ref": reference}}

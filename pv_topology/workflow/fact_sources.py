@@ -1,5 +1,6 @@
 """Original drawing pixels and spatial coverage for an independent fact submission."""
 from collections import defaultdict
+from dataclasses import replace
 from hashlib import sha256
 from itertools import islice, pairwise
 from math import ceil, floor, isfinite
@@ -7,6 +8,8 @@ from math import ceil, floor, isfinite
 import pymupdf
 from shapely import box, get_coordinates, get_parts, union_all
 
+from pv_topology.contracts.artifacts import fingerprint
+from .source_cache import source_cache_key
 from pv_topology.contracts.geometry import as_bbox, clamp_bbox
 from .pdf_views import pdf_crops, render_pdf_page
 
@@ -23,20 +26,30 @@ def render_original(context, unit, *, bbox=None, scale=2):
         from .units import render_layout
 
         image, details = render_layout(context.layouts[key], unit["layout"], crop)
-        pix = pymupdf.Pixmap(image)
-        view = dict(unit_id=unit["unit_id"], source_id=key, layout=unit["layout"], bbox=crop,
-                    width=pix.width, height=pix.height, can_cite=not details["texts_omitted"],
-                    png_sha256=sha256(image).hexdigest())
-        return view, image
+        return layout_view(unit, crop, details, image), image
     rect = pymupdf.Rect(crop)
     if rect.is_empty:
         raise ValueError("Empty PDF crop")
     with pymupdf.open(stream=context.originals[key], filetype="pdf") as pdf:
         pix, effective = render_pdf_page(pdf[unit["page"] - 1], rect, scale)
     image = pix.tobytes("png")
-    return dict(unit_id=unit["unit_id"], source_id=key, page=unit["page"], bbox=crop, scale=float(scale),
-                effective_scale=effective, can_cite=effective >= 1, width=pix.width, height=pix.height,
-                png_sha256=sha256(image).hexdigest()), image
+    return pdf_view(unit, crop, scale, effective, pix, image), image
+
+
+def layout_view(unit, crop, details, image):
+    pix = pymupdf.Pixmap(image)
+    view = dict(unit_id=unit["unit_id"], source_id=unit["source_id"], layout=unit["layout"], bbox=crop,
+                width=pix.width, height=pix.height, can_cite=not details["texts_omitted"],
+                png_sha256=sha256(image).hexdigest())
+    if "text_cluster_bbox" in details:
+        view["text_cluster_bbox"] = details["text_cluster_bbox"]
+    return view
+
+
+def pdf_view(unit, crop, scale, effective, pix, image):
+    return dict(unit_id=unit["unit_id"], source_id=unit["source_id"], page=unit["page"], bbox=crop,
+                scale=float(scale), effective_scale=effective, can_cite=effective >= 1,
+                width=pix.width, height=pix.height, png_sha256=sha256(image).hexdigest())
 
 
 def _missing_rectangles(bounds, covered):
@@ -57,7 +70,10 @@ def coverage_gaps(units, views):
     areas = defaultdict(list)
     for view in views:
         if view["can_cite"]:
-            areas[view["unit_id"]].append(box(*view["bbox"]))
+            area = box(*view["bbox"])
+            if "text_cluster_bbox" in view:
+                area = area.difference(box(*view["text_cluster_bbox"]))
+            areas[view["unit_id"]].append(area)
     coverage = {unit: union_all(rects) for unit, rects in areas.items()}
     gaps = {}
     for key, page in units.items():
@@ -87,11 +103,22 @@ def view_requests(units, gaps):
     return dict(next_views=batch[:limit], has_more=len(batch) > limit)
 
 
-def check_sources(report, context, doc, review):
+def check_sources(report, context, doc, review, *, cache=None):
     units = context.units()
     for view in review["views"]:
-        unit = view["unit_id"]
-        actual, _ = render_original(context, units[unit], bbox=view["bbox"], scale=view.get("scale", 2))
+        unit = units[view["unit_id"]]
+        scale = view.get("scale", 2)
+        # Cache the worker's render metadata only. Recheck each submitted view and coverage.
+        actual = None
+        if cache is not None:
+            key = source_cache_key(context, unit, task_id=review["task_id"], rules=report.rules)
+            crop = fingerprint([key.location, unit["unit_id"], view["bbox"], scale])
+            key = replace(key, location=("image", crop), parser="render/1:" + key.parser)
+            actual = cache.get(key)
+        if actual is None:
+            actual, _ = render_original(context, unit, bbox=view["bbox"], scale=scale)
+            if cache is not None:
+                cache.put(key, actual)
         if view != actual:
             raise ValueError("SOURCE_REVIEW_IMAGE_MISMATCH")
     coverage, gaps = coverage_gaps(units, review["views"])

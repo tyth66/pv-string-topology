@@ -12,13 +12,15 @@ from pv_topology.tools.evidence import _nonoverlay_view_matches, _validate_evide
 from pv_topology.topology.compile import read_json, write_json
 
 
-def wiring_pdf(path):
+def wiring_pdf(path, *, code="Q1-01"):
     with pymupdf.open() as doc:
         page = doc.new_page(width=140, height=90)
         for x in (32, 60):
             page.draw_rect((x, 40, x + 20, 50), color=(.4, .4, .4), width=.4)
         page.draw_line((25, 45), (84, 45), color=(0, .5, 0), width=.65)
-        page.insert_text((34, 41), "Q1-01(2)", fontsize=8)
+        page.insert_text((34, 41), f"{code}(2)", fontsize=8)
+        page.insert_text((19, 47), "+", fontsize=8)
+        page.insert_text((86, 47), "-", fontsize=8)
         doc.save(path)
 
 
@@ -29,6 +31,8 @@ def two_page_pdf(path):
             page.draw_rect((x, 40, x + 20, 50), color=(.4, .4, .4), width=.4)
         page.draw_line((25, 45), (84, 45), color=(0, .5, 0), width=.65)
         page.insert_text((34, 41), "Q1-01(2)", fontsize=8)
+        page.insert_text((19, 47), "+", fontsize=8)
+        page.insert_text((86, 47), "-", fontsize=8)
         doc.new_page(width=140, height=90)
         doc.save(path)
 

@@ -1,7 +1,7 @@
 """Compare declared engineering values to clean-run outputs without executing user code."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 import re
 
 from pv_topology.contracts.artifacts import fingerprint
@@ -18,7 +18,6 @@ class ReplayRecord:
     scripts_sha256: str
     environment: dict
     results: dict[str, dict]
-    bindings: dict[str, dict] = field(default_factory=dict)
 
     @property
     def replay_id(self):
@@ -100,6 +99,28 @@ def fact_bindings(doc):
                 continue
             bindings[f"/evidence/{eid}/{name}"] = {"unit_id": row["unit_id"]}
     return bindings
+
+
+def output_value(result):
+    return result.get("value") if isinstance(result, dict) else result
+
+
+def check_program_identity(report, replay, path, identity):
+    """An optional location is emitted by the program, never supplied by the fact author."""
+    if replay is None:
+        return
+    for job, fields in replay.results.items():
+        if path not in fields:
+            continue
+        result = fields[path]
+        if identity is None:
+            report.issue("REPLAY_LOCATION_REQUIRED", job, fields=[path], identity=path)
+        elif isinstance(result, dict):
+            allowed = {"value", "identity"} | ({"hints"} if "hints" in result else set())
+            if (result.keys() != allowed or "identity" not in result
+                    or fingerprint(result["identity"]) != fingerprint(identity)):
+                report.issue("REPLAY_TARGET", job, fields=[path], identity=path,
+                             expected=identity, observed=result.get("identity"))
 
 
 def _invalid_fields(job, targets, filenames):
@@ -278,8 +299,9 @@ def check_replay(doc, report, task_id, replay: ReplayRecord | None, filenames, *
             report.issue("REPLAY_FIELDS", job["id"], expected=sorted(paths), observed=sorted(result))
             continue
         for path in sorted(paths):
-            if not _matches(path, targets[path], result[path]):
-                report.issue("REPLAY_MISMATCH", job["id"], identity=path, fields=[path], expected=targets[path], observed=result[path])
-            if replay.bindings.get(path) != bindings_current.get(path):
-                report.issue("REPLAY_TARGET", job["id"], identity=path, fields=[path],
-                             expected=replay.bindings.get(path), observed=bindings_current.get(path))
+            value = result[path]
+            if path.startswith("/relations/") and not path.endswith("/target"):
+                value = output_value(value)
+            if not _matches(path, targets[path], value):
+                report.issue("REPLAY_MISMATCH", job["id"], identity=path, fields=[path],
+                             expected=targets[path], observed=value)

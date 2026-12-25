@@ -10,6 +10,7 @@ from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import polygonize
 
 from pv_topology.contracts.drawing import module_polygon
+from pv_topology.engineering.geometry import match_route_outlines
 from pv_topology.extract.linework_chains import endpoint_chains
 from pv_topology.extract.pdf.hatched import hatched_symbols
 from pv_topology.extract.pdf.inverter_symbols import inverter_symbols
@@ -335,19 +336,7 @@ def _original_observations(plan, cache):
 
 
 def _match_paths(routes, objects):
-    shapes = [box(*bounds) for _, bounds in objects]
-    tree = STRtree(shapes)
-    matched = []
-    for route in routes:
-        sequence = []
-        for bounds in route["outlines"]:
-            shape = box(*bounds)
-            matches = {objects[i][0] for i in tree.query(shape.centroid, predicate="within")
-                       if shape.intersection(shapes[i]).area >= .9 * max(shape.area, shapes[i].area)}
-            sequence.append(next(iter(matches)) if len(matches) == 1 else None)
-        left, top, right, bottom = zip(*route["outlines"])
-        matched.append([sequence, [min(left), min(top), max(right), max(bottom)]])
-    return matched
+    return match_route_outlines(routes, objects)
 
 
 def _declared_terminal_overshoot(sequence, route, owners, strings):

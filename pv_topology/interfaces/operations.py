@@ -171,19 +171,24 @@ def _image_size(records):
 def _fit_views(task_id, unit_ids, bbox, scale, overlay):
     records = _render_views(task_id, unit_ids, bbox, scale, overlay)
     for _ in range(12):
-        size = _image_size(records)
-        rendered_scales = [record["meta"].get("scale", scale)
-                           for record in records if "data" in record]
-        if rendered_scales:
-            scale = min(scale, min(rendered_scales))
-        if size <= VIEW_IMAGE_BUDGET or scale <= VIEW_MIN_SCALE:
+        # DXF layouts use a fixed canvas. Only PDF views respond to a smaller scale.
+        pages = [i for i, row in enumerate(records) if "data" in row and row["meta"]["kind"] == "page"]
+        total = _image_size(records)
+        if total <= VIEW_IMAGE_BUDGET or not pages:
             break
-        next_scale = max(VIEW_MIN_SCALE, scale * (VIEW_IMAGE_BUDGET / size) ** .5)
+        scale = min(scale, *(records[i]["meta"]["scale"] for i in pages))
+        if scale <= VIEW_MIN_SCALE:
+            break
+        size = _image_size(records[i] for i in pages)
+        available = max(0, VIEW_IMAGE_BUDGET - (total - size))
+        next_scale = max(VIEW_MIN_SCALE, scale * (available / size) ** .5)
         next_scale = int(next_scale * 1000) / 1000
         if next_scale >= scale:
             next_scale = max(VIEW_MIN_SCALE, int(scale * 1000 - 1) / 1000)
         scale = next_scale
-        records = _render_views(task_id, unit_ids, bbox, scale, overlay)
+        resized = _render_views(task_id, [unit_ids[i] for i in pages], bbox, scale, overlay)
+        for i, row in zip(pages, resized, strict=True):
+            records[i] = row
     return records
 
 

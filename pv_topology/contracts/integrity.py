@@ -4,9 +4,42 @@ from collections import Counter
 
 from .confirmations import validate_confirmation_evidence
 from .devices import LEVELS
+from .fact_snapshot import FACT_RULES, relation_statuses, requirement_counts
 from .registration import validate_cross_file_registrations
 from .snapshot import series_edges
 from .station_registry import validate_station_entity_registry
+
+
+def _check_source_reviews(topology, evidence):
+    proofs = [p for p in evidence.get("source_reviews", [])
+              if p["rules"] in {"drawing-facts/station-2", "drawing-facts/station-3", "drawing-facts/station-4", FACT_RULES}]
+    rows = [r for group in topology["relations"].values() for r in group]
+    if not proofs:
+        if any("source_checks" in row for row in rows):
+            raise ValueError("Missing source review for verified fields")
+        return
+    checks = []
+    for row in rows:
+        states = row.get("source_checks")
+        fields = {k for k in ("membership", "order", "inverter", "mppt", "terminal", "connection_order", "target")
+                  if row.get(k)}
+        if not isinstance(states, dict) or set(states) != fields:
+            raise ValueError("Missing field verification")
+        for name, state in states.items():
+            allowed = ("unresolved",) if row[name]["status"] == "unresolved" else ("supported", "not_checked")
+            if state not in allowed:
+                raise ValueError("Source check disagrees with assessment")
+        if "membership" in states and ((states["membership"] == "supported")
+                                       != (row.get("membership_reverse_status") == "supported")):
+            raise ValueError("Membership source check disagrees with reverse status")
+        checks.append(states)
+    totals: Counter = Counter()
+    statuses: Counter = Counter()
+    for proof in proofs:
+        totals.update(proof.get("requirements", {}))
+        statuses.update(proof["relation_statuses"])
+    if totals != Counter(requirement_counts(checks)) or statuses != relation_statuses(topology):
+        raise ValueError("Source review differs from required fields")
 
 
 def validate_references(bodies):
@@ -16,6 +49,7 @@ def validate_references(bodies):
     station = topology["station"]
     issues = bodies["issues"]["issues"]
     validate_confirmation_evidence(topology, evidence, bodies["report"])
+    _check_source_reviews(topology, evidence)
     objects = [station, *issues]
     for name in ("booklets", "modules", "strings", "inverters", "mppts", "terminals", "coordinate_frames", "coordinate_transforms",
                  "cross_file_registrations"):

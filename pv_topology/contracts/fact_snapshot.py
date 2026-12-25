@@ -6,6 +6,8 @@ from .devices import LEVELS, entity, number
 from .drawing import Drawing, assessment, uid
 from .snapshot import StationSnapshot, delivery_quality, series_edges, topology_summary
 
+FACT_RULES = "drawing-facts/station-5"
+
 
 def _segments(edges):
     following = {start: end for start, end in edges}
@@ -16,7 +18,7 @@ def _segments(edges):
         yield path
 
 
-def _relations(doc, identifiers, refs, gaps):
+def _relations(doc, identifiers, refs, gaps, verification):
     result: dict[str, list[dict]] = {key: [] for key in ("series", "string_connections", "mppt_inverters", "terminal_mppts")}
 
     def decision(item):
@@ -26,9 +28,14 @@ def _relations(doc, identifiers, refs, gaps):
     for row in sorted(doc["relations"], key=lambda r: r["id"]):
         kind = row["kind"]
         link = dict(uid=identifiers[row["id"]])
+        if row["id"] in verification:
+            link["source_checks"] = verification[row["id"]]
         result[kind].append(link)
         subject = identifiers[row["subject"]]
         if kind == "series":
+            checked = link.get("source_checks", {}).get("membership")
+            if checked in ("supported", "unresolved"):
+                link["membership_reverse_status"] = "supported" if checked == "supported" else "insufficient"
             order = row["order"]["value"]
             edges = {(identifiers[e["from"]], identifiers[e["to"]]): refs(e) for e in row["edges"]}
             link.update(string_uid=subject, membership=decision(row["membership"]), order=decision(row["order"]),
@@ -43,7 +50,7 @@ def _relations(doc, identifiers, refs, gaps):
             fields: tuple[str, ...] = LEVELS
             if position := row.get("connection_order"):
                 link["connection_order"] = dict(decision(position), value=position["value"],
-                                                 direction=position["direction"])
+                                                 direction=position.get("direction"))
         else:
             link["source_uid"] = subject
             fields = ("target",)
@@ -53,6 +60,53 @@ def _relations(doc, identifiers, refs, gaps):
             link[key] = dict(decision(target), target_uid=identifiers.get(target["value"]),
                              candidates=sorted(identifiers[c] for c in candidates))
     return result
+
+
+def requirement_counts(checks, missing=0):
+    states = Counter(state for row in checks for state in row.values())
+    states["missing"] += missing
+    counts = dict(total=sum(states.values()), confirmed=states["supported"], unresolved=states["unresolved"],
+                  missing=states["missing"], contradicted=states["contradicted"])
+    for state in ("insufficient", "not_checked"):
+        if states[state]:
+            counts[state] = states[state]
+    return counts
+
+
+def quality_summary(requirements, *, issues=(), checked=(), not_checked=(), reviewed=False,
+                    delivery_status=None):
+    fields = {name: requirements.get(name, 0) for name in (
+        "total", "confirmed", "unresolved", "not_checked", "missing", "contradicted", "insufficient",
+    )}
+    issue_rows = list(issues)
+    blocking = [row for row in issue_rows if row.get("severity") == "blocking"]
+    unresolved = [row for row in issue_rows if row.get("severity") != "blocking"]
+    blocked = (bool(blocking) or fields["total"] <= 0 or fields["missing"] > 0
+               or fields["contradicted"] > 0)
+    delivery_ready = bool(reviewed and not blocked and fields["confirmed"] > 0)
+    delivered = delivery_status in {"completed", "completed_with_unresolved"}
+    effective = bool(delivered and delivery_ready and fields["confirmed"] > 0)
+    if blocked:
+        classification = "incomplete"
+    elif not reviewed:
+        classification = "local_work" if delivery_status is None else "incomplete"
+    elif delivery_status is None:
+        classification = "source_review"
+    elif not delivered or not delivery_ready:
+        classification = "incomplete"
+    elif (delivery_status == "completed_with_unresolved" or fields["unresolved"] > 0
+          or fields["not_checked"] > 0 or fields["insufficient"] > 0 or unresolved):
+        classification = "qualified_unresolved_delivery"
+    else:
+        classification = "complete_delivery"
+    return dict(
+        classification=classification,
+        delivery_ready=delivery_ready,
+        effective_delivery=effective,
+        fields=fields,
+        issues=dict(blocking=len(blocking), unresolved=len(unresolved)),
+        rules=dict(checked=list(checked), not_checked=list(not_checked)),
+    )
 
 
 def relation_statuses(topology):
@@ -77,7 +131,7 @@ def compile_facts(inputs, units, doc, receipt, *, namespace=None):
         unit.update(roles=sorted(survey[key]["roles"]), evidence_uids=refs(survey[key]))
     identifiers = {r["id"]: uid(r["kind"], namespace or job, r["id"]) for r in doc["objects"] + doc["relations"]}
     gaps = {(g["target"], g["field"]): g for g in doc["gaps"]}
-    relations = _relations(doc, identifiers, refs, gaps)
+    relations = _relations(doc, identifiers, refs, gaps, receipt.get("verification", {}))
     issues = []
 
     def issue(kind, target, field, reason):
@@ -94,7 +148,7 @@ def compile_facts(inputs, units, doc, receipt, *, namespace=None):
     station = dict(uid=uid("station", job), code=None, name=inputs.get("project"), evidence_uids=[])
     topology = dict(station=station, coordinate_frames=list(drawing.frames.values()), coordinate_transforms=[],
                     relations=relations, modules=[], strings=[], inverters=[], mppts=[], terminals=[])
-    access, = doc["claims"]
+    access_claims = {c.get("inverter_id"): c for c in doc["claims"]}
     used = {link[level]["target_uid"] for link in relations["string_connections"] for level in LEVELS}
     for obj in sorted(doc["objects"], key=lambda r: r["id"]):
         kind = obj["kind"]
@@ -115,6 +169,7 @@ def compile_facts(inputs, units, doc, receipt, *, namespace=None):
             item.update(geometry=geometry,
                         usage_status=obj.get("usage_status") or ("used" if item["uid"] in used else "unknown"))
             if kind == "inverter":
+                access = access_claims.get(obj["id"], access_claims[None])
                 item.update(name=obj.get("name"), model=obj.get("model"), access_diagram=dict(
                     status=access["value"], basis=access["basis"], evidence_uids=refs(access)))
     number(topology["modules"], "MOD", issue)
@@ -148,12 +203,19 @@ def compile_facts(inputs, units, doc, receipt, *, namespace=None):
                                    evidence_uids=sorted({e for s in topology[field] for e in s["evidence_uids"]})))
         diff = declared - actual if declared is not None else None
         counts[field] = dict(declared=declared, extracted=actual, difference=diff, missing=diff, status="confirmed")
-    report = dict(**delivery_quality(issues), summary=topology_summary(topology), claims=claims, counts=counts,
+    delivery = delivery_quality(issues)
+    report = dict(**delivery,
+                  quality=quality_summary(receipt.get("requirements", {}), issues=issues,
+                                          checked=receipt.get("checked", ()),
+                                          not_checked=receipt.get("not_checked", ()),
+                                          reviewed=True, delivery_status=delivery["status"]),
+                  summary=topology_summary(topology), claims=claims, counts=counts,
                   coverage=dict(total_units=len(units), classified_units=len(survey), extracted_units=coverage["extract"],
                                 reference_units=coverage["reference"], ignored_units=coverage["ignore"]),
                   validation=dict(coverage_complete=True, references_valid=True, replay_consistent=True,
                                   revisions_resolved=True))
-    proof = {k: receipt[k] for k in ("rules", "inventory_id", "facts_digest", "review_id", "replay_id") if k in receipt}
+    proof = {k: receipt[k] for k in ("rules", "inventory_id", "facts_digest", "review_id", "replay_id",
+                                    "requirements", "checked", "not_checked") if k in receipt}
     proof["relation_statuses"] = dict(relation_statuses(topology))
     records = dict(sources=list(drawing.sources.values()), units=list(drawing.units.values()),
                    evidence=sorted(drawing.evidence.values(), key=lambda r: r["uid"]),

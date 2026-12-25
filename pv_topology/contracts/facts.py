@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import Annotated, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from .artifacts import fingerprint
 from .units import UNIT_DECISIONS, UNIT_ROLES
+
 
 Text = Annotated[str, StringConstraints(min_length=1, pattern=r"\S")]
 Refs = Annotated[list[Text], Field(min_length=1)]
@@ -121,7 +123,13 @@ class Series(Relation):
 
 
 class Position(Judgment[Positive]):
-    direction: Text
+    direction: Text | None = None
+
+    @model_validator(mode="after")
+    def check_direction(self):
+        if self.status == "confirmed" and not self.direction:
+            raise ValueError("Confirmed connection order requires a direction")
+        return self
 
 
 class Connection(Relation):
@@ -138,6 +146,7 @@ class Parent(Relation):
 
 
 class AccessSurvey(Observation):
+    inverter_id: Text | None = Field(default=None, description="分逆变器调查，省略时为整站摘要")
     field: Literal["access_diagram"]
     value: Literal["present", "absent", "pending"]
 
@@ -183,7 +192,7 @@ class Computation(Record):
 
 
 class DrawingFacts(Record):
-    protocol: Literal["drawing-facts/1"] = Field(alias="schema")
+    protocol: Literal["drawing-facts/1", "drawing-facts/2"] = Field(alias="schema")
     inventory_id: Text
     parent: Text | None
     survey: list[Survey]
@@ -205,6 +214,13 @@ def _unique(pairs):
     return row
 
 
+def upgrade_facts(raw: str | bytes) -> dict:
+    """Migrate the envelope only. Source checks, missing ranks and gaps stay pending."""
+    doc = parse_facts(raw)
+    doc["schema"] = "drawing-facts/2"
+    return doc
+
+
 def parse_facts(raw: str | bytes) -> dict:
     value = json.loads(raw, object_pairs_hook=_unique)
     return DrawingFacts.model_validate(value).model_dump(by_alias=True, exclude_unset=True)
@@ -216,7 +232,111 @@ def parse_replay_output(raw: bytes) -> dict:
         raise ValueError("Expected a JSON object mapping fact paths to computed values")
     # Reject non-finite values before comparison or storage.
     json.dumps(values, allow_nan=False)
+    for value in values.values():
+        validate_replay_hints(value)
     return values
+
+
+def _replay_point(value, field):
+    if not isinstance(value, list) or len(value) != 2:
+        raise ValueError(f"REPLAY_HINT_INVALID: {field} must contain two coordinates")
+    if any(isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item)
+           for item in value):
+        raise ValueError(f"REPLAY_HINT_INVALID: {field} must contain finite numbers")
+
+
+def _replay_bbox(value):
+    if not isinstance(value, list) or len(value) != 4:
+        raise ValueError("REPLAY_HINT_INVALID: bbox must contain four coordinates")
+    if any(isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item)
+           for item in value):
+        raise ValueError("REPLAY_HINT_INVALID: bbox must contain finite numbers")
+    if value[0] >= value[2] or value[1] >= value[3]:
+        raise ValueError("REPLAY_HINT_INVALID: bbox must have positive width and height")
+
+
+def _replay_seqno(value):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError("REPLAY_HINT_INVALID: seqno must be a non-negative integer")
+
+
+def validate_replay_hints(result) -> None:
+    """Validate the optional, closed hint wrapper without consulting source drawings."""
+    if not isinstance(result, dict) or "hints" not in result:
+        return
+    if result.keys() != {"value", "identity", "hints"}:
+        raise ValueError("REPLAY_HINT_INVALID: hinted results require exactly value, identity and hints")
+    hints = result["hints"]
+    if not isinstance(hints, list) or not hints:
+        raise ValueError("REPLAY_HINT_INVALID: hints must be a non-empty list")
+    for hint in hints:
+        if not isinstance(hint, dict):
+            raise ValueError("REPLAY_HINT_INVALID: each hint must be an object")
+        kind = hint.get("kind")
+        if kind not in {"text", "segment", "curve", "outline", "junction", "terminal", "continuation"}:
+            raise ValueError(f"REPLAY_HINT_INVALID: unknown hint kind {kind!r}")
+        if kind == "continuation":
+            allowed = {"kind", "unit_ids", "points"}
+        elif kind == "junction":
+            allowed = {"kind", "unit_id", "point", "seqnos"}
+        else:
+            allowed = {
+                "text": {"kind", "unit_id", "bbox", "text"},
+                "segment": {"kind", "unit_id", "seqno", "points"},
+                "curve": {"kind", "unit_id", "seqno", "points"},
+                "outline": {"kind", "unit_id", "bbox", "module_id"},
+                "terminal": {"kind", "unit_id", "bbox", "text"},
+            }[kind]
+        if not set(hint) <= allowed:
+            raise ValueError(f"REPLAY_HINT_INVALID: unexpected fields for {kind} hint")
+        if kind == "continuation":
+            unit_ids = hint.get("unit_ids")
+            if (not isinstance(unit_ids, list) or len(unit_ids) != 2
+                    or any(not isinstance(item, str) or not item.strip() for item in unit_ids)
+                    or unit_ids[0] == unit_ids[1]):
+                raise ValueError("REPLAY_HINT_INVALID: continuation requires two distinct unit_ids")
+            points = hint.get("points")
+            if not isinstance(points, list) or len(points) != 2:
+                raise ValueError("REPLAY_HINT_INVALID: continuation requires two endpoint points")
+            for index, point in enumerate(points):
+                _replay_point(point, f"points[{index}]")
+            continue
+
+        unit_id = hint.get("unit_id")
+        if not isinstance(unit_id, str) or not unit_id.strip():
+            raise ValueError("REPLAY_HINT_INVALID: unit_id must be a non-empty string")
+        if kind in {"text", "outline", "terminal"}:
+            if "bbox" not in hint:
+                raise ValueError(f"REPLAY_HINT_INVALID: {kind} hint requires bbox")
+            _replay_bbox(hint["bbox"])
+        if kind in {"text", "terminal"} and "text" in hint:
+            if not isinstance(hint["text"], str) or not hint["text"].strip():
+                raise ValueError(f"REPLAY_HINT_INVALID: {kind} hint text must be non-empty")
+        if kind == "outline" and "module_id" in hint:
+            if not isinstance(hint["module_id"], str) or not hint["module_id"].strip():
+                raise ValueError("REPLAY_HINT_INVALID: module_id must be a non-empty string")
+        if kind in {"segment", "curve"}:
+            if "seqno" not in hint:
+                raise ValueError(f"REPLAY_HINT_INVALID: {kind} hint requires seqno")
+            _replay_seqno(hint["seqno"])
+            if "points" in hint:
+                points = hint["points"]
+                if not isinstance(points, list) or (kind == "segment" and len(points) != 2):
+                    raise ValueError(f"REPLAY_HINT_INVALID: {kind} points have the wrong length")
+                if kind == "curve" and len(points) < 2:
+                    raise ValueError("REPLAY_HINT_INVALID: curve points require at least two samples")
+                for index, point in enumerate(points):
+                    _replay_point(point, f"points[{index}]")
+        if kind == "junction":
+            if "point" not in hint:
+                raise ValueError("REPLAY_HINT_INVALID: junction hint requires point")
+            _replay_point(hint["point"], "point")
+            if "seqnos" in hint:
+                seqnos = hint["seqnos"]
+                if not isinstance(seqnos, list) or len(seqnos) != 2 or seqnos[0] == seqnos[1]:
+                    raise ValueError("REPLAY_HINT_INVALID: junction seqnos require two distinct paths")
+                for seqno in seqnos:
+                    _replay_seqno(seqno)
 
 
 def normalized_facts(doc: dict) -> dict:
