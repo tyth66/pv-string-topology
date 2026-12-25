@@ -31,16 +31,22 @@ def conversation(settings, events, **kwargs):
 
 
 async def drive_conversation(settings, events, report, **kwargs):
-    async def stream():
-        for event in events:
-            yield json.dumps(event).encode() + b"\n"
+    lines = iter(json.dumps(event).encode() + b"\n" for event in events)
+
+    async def readuntil():
+        line = next(lines, None)
+        if line is None:
+            raise asyncio.IncompleteReadError(b"", None)
+        return line
 
     sent = []
     process = SimpleNamespace(
         stdin=SimpleNamespace(write=lambda line: sent.append(json.loads(line)), drain=AsyncMock()),
-        stdout=stream(), wait=AsyncMock(return_value=0),
+        stdout=SimpleNamespace(readuntil=readuntil), wait=AsyncMock(return_value=0),
     )
     sandbox = SimpleNamespace(operation=AsyncMock(return_value={"data": base64.b64encode(PNG).decode()}))
+    if kwargs.pop("review_only", False):
+        sandbox = None
     result = await pi_runtime._conversation(process, sandbox, "test", settings, report, **kwargs)
     return result, sent
 
@@ -415,3 +421,56 @@ def test_station_tool_turn_commits_recovery_before_next_model_call(settings, tmp
     checkpoint.save.assert_awaited_once()
     assert events == [("running", {"workspace_revision": 1, "checkpoint": "pi_turn"})]
     assert gateway.effective_revision == 0
+
+
+def test_multimegabyte_draft_uses_staging_and_unprivileged_destination():
+    from hashlib import sha256
+    sandbox = AsyncMock()
+    sandbox.commands.run.return_value = SimpleNamespace(
+        exit_code=0, error=None, logs=SimpleNamespace(stdout=[], stderr=[]))
+    content = "组件'007" * 260000
+    path = "drafts/新版本 A.json"
+    reply = asyncio.run(DrawingSandbox(sandbox, 30).operation(dict(op="write", path=path, content=content)))
+    assert reply == {}
+    staged = "/inputs/write-" + sha256(content.encode()).hexdigest()
+    sandbox.files.write_file.assert_awaited_once_with(staged, content.encode(), mode=444)
+    call = sandbox.commands.run.await_args
+    assert call.args == (f"cat {staged} > '{path}'",)
+    assert call.kwargs["opts"].uid == 65534
+
+
+def test_pi_large_turn_and_agent_history_do_not_drop_checkpoint_or_next_event(settings):
+    async def run():
+        reader = asyncio.StreamReader(limit=16 * 1024 * 1024)
+        history = [{"type": "image", "data": "a" * (1024 * 1024)}] * 17
+        answer = {"role": "assistant", "stopReason": "toolUse"}
+        events = [
+            dict(type="message_end", message=answer),
+            dict(type="turn_end", message=answer, toolResults=history),
+            dict(type="agent_end", messages=history),
+            dict(type="message_end", message=dict(role="assistant", stopReason="stop",
+                                                 content=[dict(type="text", text="结束")])),
+            dict(type="agent_settled", aborted=False),
+        ]
+        for event in events:
+            reader.feed_data(json.dumps(event, separators=(",", ":")).encode() + b"\n")
+        reader.feed_eof()
+        process = SimpleNamespace(stdin=SimpleNamespace(write=lambda data: None, drain=AsyncMock()), stdout=reader)
+        checkpoint = SimpleNamespace(save=AsyncMock(return_value={}))
+        report = {"tools": [], "model_calls": 0}
+        await pi_runtime._conversation(process, None, "test", settings, report, checkpoint)
+        assert report["conclusion"] == "结束"
+        assert checkpoint.save.await_count == 2
+
+    asyncio.run(run())
+
+
+def test_review_output_limit_is_distinct_from_invalid_evidence(settings):
+    from pv_agent.review_json import ReviewTruncated
+
+    events = [
+        {"type": "message_end", "message": {"role": "assistant", "stopReason": "length"}},
+        {"type": "agent_settled", "aborted": False},
+    ]
+    with pytest.raises(ReviewTruncated):
+        conversation(settings, events, review_only=True)

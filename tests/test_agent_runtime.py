@@ -119,6 +119,8 @@ class FakeRuntimeGateway:
         self.settings, self.expected = settings, expected
         self.receipt = self.root / "selection.json"
         self.task = "a" * 32
+        from pv_topology.workflow.fact_inventory import DrawingInventory
+        self.drawing_inventory = DrawingInventory.from_bytes((self.root / "book.pdf").read_bytes())
         self.units = {"P1"}
         self.booklet: dict[str, Any] = {}
         self.delivery = None
@@ -151,7 +153,8 @@ def _settings(**kwargs: Any) -> AgentSettings:
 
 
 def test_run_booklet_writes_status_before_otel_span_ends(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    (tmp_path / "book.pdf").write_bytes(b"source")
+    from test_minimal_pipeline import wiring_pdf
+    wiring_pdf(tmp_path / "book.pdf")
     tracer = RecordingTracer()
     monkeypatch.setattr(runtime, "TRACER", tracer)
     monkeypatch.setattr(runtime, "client_for", lambda root: _AsyncClient())
@@ -177,7 +180,8 @@ def test_run_booklet_writes_status_before_otel_span_ends(monkeypatch: pytest.Mon
 
 
 def test_run_booklet_cancellation_marks_span_before_end(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    (tmp_path / "book.pdf").write_bytes(b"source")
+    from test_minimal_pipeline import wiring_pdf
+    wiring_pdf(tmp_path / "book.pdf")
     tracer = RecordingTracer()
     monkeypatch.setattr(runtime, "TRACER", tracer)
     monkeypatch.setattr(runtime, "client_for", lambda root: _AsyncClient())

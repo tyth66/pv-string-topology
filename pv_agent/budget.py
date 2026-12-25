@@ -14,8 +14,31 @@ from pathlib import Path
 from time import time
 from typing import Any, TypeGuard, TypeVar
 
+from pv_topology.contracts.fact_snapshot import FACT_RULES
+from pv_topology.contracts.facts import facts_digest, parse_facts
 from pv_topology.workspace.io import read_json, write_json_atomic
 
+from .fact_progress import (
+    advance_fact_progress,
+    ensure_fact_progress,
+    invalidate_facts_evidence,
+    observe_scripts as observe_fact_scripts,
+)
+from .investigation_continuity import (
+    MAX_BUDGET_NOTE_CHARS,
+    MAX_NOTE_CHARS,
+    REVIEWED_FACTS_PATH,
+    VALIDATED_FACTS_PATH,
+    add_timing_sample,
+    build_continuity_summary,
+    clean_checkpoint_metadata,
+    estimate_closing,
+    facts_metrics,
+    format_continuity_note,
+    normalize_timings,
+    restore_assessment,
+    summarize_timings,
+)
 from .settings import AgentSettings
 
 
@@ -268,6 +291,13 @@ def _tool_payload(result: Any) -> dict[str, Any] | None:
     return payload
 
 
+def _is_digest(value: Any) -> TypeGuard[str]:
+    return (
+        isinstance(value, str) and len(value) == 64
+        and all(char in "0123456789abcdef" for char in value)
+    )
+
+
 class TaskBudget:
     """Persistent task-level budget shared by the lead and all subagents."""
 
@@ -290,6 +320,9 @@ class TaskBudget:
         )
         self._fresh = not self.path.is_file()
         self._state = self._load_or_create(booklet)
+        self._state["facts"] = ensure_fact_progress(self._state.get("facts"))
+        self._normalize_aux_state()
+        self._pending_recovery: dict[str, bytes] = {}
         self._ledger = CALL_LEDGER.get()
         if self._ledger is not None:
             roles = self._ledger(self._state["role_calls"])
@@ -360,6 +393,10 @@ class TaskBudget:
             "string_count_changes": 0,
             "budget_adjustments": 0,
             "recovery_round": 0,
+            "timings": normalize_timings({}),
+            "presented": {},
+            "checkpoint": None,
+            "restore": None,
         }
         if self._shared_hard_limits:
             state["shared_hard_limits"] = True
@@ -434,6 +471,59 @@ class TaskBudget:
         })
         return clean
 
+    def _normalize_aux_state(self) -> None:
+        self._state["timings"] = normalize_timings(self._state.get("timings"))
+        checkpoint = self._state.get("checkpoint")
+        if isinstance(checkpoint, Mapping):
+            clean_checkpoint: dict[str, Any] = {}
+            identity = checkpoint.get("identity")
+            if isinstance(identity, Mapping):
+                clean_checkpoint["identity"] = {
+                    str(key): str(value) for key, value in identity.items()
+                    if isinstance(key, str) and isinstance(value, str)
+                }
+            for key in ("workspace_sha256", "session_sha256"):
+                value = checkpoint.get(key)
+                if isinstance(value, str) and 1 <= len(value) <= 128:
+                    clean_checkpoint[key] = value
+            progress = checkpoint.get("progress")
+            if isinstance(progress, Mapping):
+                clean_progress = {
+                    key: progress[key] for key in ("facts_digest", "scripts_sha256")
+                    if isinstance(progress.get(key), str)
+                }
+                for key in ("supported_claims", "receipts"):
+                    if _nonnegative_int(progress.get(key)):
+                        clean_progress[key] = int(progress[key])
+                clean_checkpoint["progress"] = clean_progress
+            self._state["checkpoint"] = clean_checkpoint or None
+        else:
+            self._state["checkpoint"] = None
+        restore = self._state.get("restore")
+        if isinstance(restore, Mapping):
+            mismatches = restore.get("mismatches")
+            lost = restore.get("lost")
+            self._state["restore"] = {
+                "compared": restore.get("compared") is True,
+                "identity_matches": restore.get("identity_matches") is not False,
+                "mismatches": [item for item in mismatches if isinstance(item, str)][:8]
+                if isinstance(mismatches, list) else [],
+                "lost": [item for item in lost if isinstance(item, str)][:8]
+                if isinstance(lost, list) else [],
+            }
+        else:
+            self._state["restore"] = None
+        presented = self._state.get("presented")
+        clean_presented: dict[str, Any] = {}
+        if isinstance(presented, Mapping):
+            for key in ("progress_events", "supported_claims", "workspace_revision"):
+                if _nonnegative_int(presented.get(key)):
+                    clean_presented[key] = int(presented[key])
+            for key in ("draft_digest", "scripts_sha256"):
+                if isinstance(presented.get(key), str):
+                    clean_presented[key] = presented[key]
+        self._state["presented"] = clean_presented
+
     def _save_locked(self) -> None:
         write_json_atomic(self.path, self._state)
 
@@ -455,9 +545,14 @@ class TaskBudget:
             self._state["last_progress_at"] = self._state["started_at"]
             for key in ("model_calls", "tool_calls"):
                 base = max(1, int(self._state["initial_limits"][key]))
-                used = int(self._state["used"][key])
-                self._state["limits"][key] = max(int(self._state["limits"][key]), used + base)
+                used = (self.settings._recovery_start_calls or self._state["used"])[key]
+                ceiling = self._round_ceiling(key, round_no)
+                self._state["limits"][key] = min(ceiling, max(int(self._state["limits"][key]), used + base))
             self._save_locked()
+
+    def _round_ceiling(self, key: str, round_no: int) -> int:
+        maximum = self.settings.max_model_calls if key == "model_calls" else self.settings.max_tool_calls
+        return maximum + round_no * self._state["initial_limits"][key]
 
     def _apply_shared_recovery_budget(self, round_no: int) -> None:
         state: dict[str, Any] = STATION_BUDGET.get() or {
@@ -473,10 +568,10 @@ class TaskBudget:
             return
         if round_no > shared_round or shared_limits is None:
             with self._lock:
-                used = self._state["used"]
+                used = self.settings._recovery_start_calls or self._state["used"]
                 base = self._state["initial_limits"]
                 shared_limits = {
-                    key: int(used[key]) + max(1, int(base[key]))
+                    key: min(self._round_ceiling(key, round_no), int(used[key]) + max(1, int(base[key])))
                     for key in ("model_calls", "tool_calls")
                 }
             state["recovery_round"] = round_no
@@ -505,6 +600,79 @@ class TaskBudget:
                 self._state["initial_limits"] = dict(limits)
                 self._state["limits"] = dict(limits)
             self._save_locked()
+
+    def _current_markers(self) -> dict[str, Any]:
+        metrics = facts_metrics(self._state["facts"])
+        return {
+            "progress_events": self._state["progress_events"],
+            "supported_claims": metrics["supported_claims"],
+            "workspace_revision": self._state["workspace_revision"],
+            "draft_digest": metrics["draft_digest"],
+            "scripts_sha256": metrics["scripts_sha256"],
+        }
+
+    def record_timing(self, kind: str, seconds: float) -> None:
+        with self._lock:
+            self._state["timings"] = add_timing_sample(self._state.get("timings"), kind, seconds)
+            self._save_locked()
+
+    def recovery_updates(self) -> dict[str, bytes]:
+        with self._lock:
+            return dict(self._pending_recovery)
+
+    def acknowledge_recovery(self, saved: Mapping[str, bytes]) -> None:
+        with self._lock:
+            for path, content in saved.items():
+                if self._pending_recovery.get(path) == content:
+                    del self._pending_recovery[path]
+
+    def observe_scripts(self, files: Mapping[str, str]) -> dict[str, Any]:
+        with self._lock:
+            outcome = observe_fact_scripts(self._state["facts"], files)
+            if outcome["changed"]:
+                self._save_locked()
+            return outcome
+
+    def record_checkpoint(
+        self,
+        metadata: Mapping[str, Any],
+        *,
+        binding: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        combined = {**(binding or {}), **metadata}
+        clean = clean_checkpoint_metadata(combined)
+        if clean is None:
+            raise ValueError("Checkpoint metadata must be a mapping")
+        with self._lock:
+            progress = facts_metrics(self._state["facts"])
+            clean["progress"] = {
+                "facts_digest": progress["draft_digest"],
+                "scripts_sha256": progress["scripts_sha256"],
+                "supported_claims": progress["supported_claims"],
+                "receipts": progress["receipts"],
+            }
+            self._state["checkpoint"] = clean
+            self._save_locked()
+            return clean
+
+    def observe_restore(
+        self,
+        restored: Mapping[str, Any],
+        binding: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        with self._lock:
+            assessment = restore_assessment(
+                self._state.get("checkpoint"), restored, binding, self._state["facts"]
+            )
+            if not assessment["identity_matches"]:
+                reason = assessment["mismatches"][0] if assessment["mismatches"] else "identity_mismatch"
+                clear_draft = any(item in assessment["mismatches"] for item in ("task_changed", "original_changed"))
+                invalidate_facts_evidence(self._state["facts"], reason, clear_draft=clear_draft)
+            elif "workspace" in assessment["lost"]:
+                invalidate_facts_evidence(self._state["facts"], "workspace_changed")
+            self._state["restore"] = assessment
+            self._save_locked()
+            return assessment
 
     def remaining_seconds(self) -> float:
         with self._lock:
@@ -545,8 +713,10 @@ class TaskBudget:
             events = self._observe_progress_locked(now)
             self._count_turn_locked()
             self._reserve_locked("model_calls", agent_role)
+            state = self._snapshot_locked(now, agent_role)
+            self._state["presented"] = self._current_markers()
             self._save_locked()
-            return self._snapshot_locked(now, agent_role), events
+            return state, events
 
     def reserve_tool_call(self, agent_role: str) -> list[dict[str, Any]]:
         with self._lock:
@@ -569,6 +739,16 @@ class TaskBudget:
             events = self._observe_progress_locked(now)
             payload = _tool_payload(result) if tool_name == "record_string_count" else None
             changed = bool(events) or self._state["progress_events"] != progress_before
+            if agent_role == "lead" and tool_name == "drawing_facts" and isinstance(result, Mapping):
+                outcome = advance_fact_progress(self._state["facts"], result)
+                changed |= outcome["changed"]
+                for event in outcome["events"]:
+                    events.append(event)
+                    if event["event"] == "verified_progress":
+                        adjustment = self._note_progress_locked(now)
+                        if adjustment:
+                            events.append(adjustment)
+                self._stage_recovery_locked(result)
             if payload is not None:
                 count = payload.get("count")
                 revision = payload.get("revision")
@@ -594,6 +774,88 @@ class TaskBudget:
             if changed:
                 self._save_locked()
             return events
+
+    def _stage_recovery_locked(self, payload: Mapping[str, Any]) -> None:
+        action = payload.get("action")
+        if action not in {"validate", "review"}:
+            return
+        if payload.get("error") or payload.get("fragment"):
+            return
+        if payload.get("scope") not in (None, "station") or payload.get("rules") != FACT_RULES:
+            return
+        checked = payload.get("checked")
+        if not isinstance(checked, list) or "contract" not in checked:
+            return
+        declared = payload.get("facts_digest")
+        if not _is_digest(declared):
+            return
+        raw = payload.get("raw")
+        if isinstance(raw, str):
+            content = raw.encode("utf-8")
+        elif isinstance(raw, (bytes, bytearray)):
+            content = bytes(raw)
+        else:
+            return
+        if not content:
+            return
+        try:
+            parsed = parse_facts(content)
+        except (TypeError, ValueError):
+            return
+        if facts_digest(parsed) != declared:
+            return
+        if action == "review":
+            review_id = payload.get("review_id")
+            issues = payload.get("issues")
+            if (
+                not _is_digest(review_id)
+                or "source_review" not in checked
+                or not isinstance(issues, list)
+                or any(isinstance(issue, Mapping) and issue.get("severity") == "blocking" for issue in issues)
+            ):
+                return
+            self._pending_recovery[VALIDATED_FACTS_PATH] = content
+            self._pending_recovery[REVIEWED_FACTS_PATH] = content
+            return
+        self._pending_recovery[VALIDATED_FACTS_PATH] = content
+
+    def request_resources(self, *, model_calls: int, tool_calls: int, progress: str, remaining: str,
+                          purpose: str, artifacts=()) -> dict[str, Any]:
+        """One bounded exploration window, then at most one window per new verified state."""
+        if (not all(_nonnegative_int(n) for n in (model_calls, tool_calls)) or not (model_calls or tool_calls)
+                or not all(isinstance(t, str) and t.strip() for t in (progress, remaining, purpose))
+                or not isinstance(artifacts, (list, tuple))
+                or any(not isinstance(t, str) or not t.strip() for t in artifacts)):
+            raise ValueError("Expected a positive request, progress, remaining work and purpose")
+        with self._lock:
+            now = self._now()
+            snapshot = self._snapshot_locked(now, "lead")
+            marker = snapshot["progress_events"]
+            requested = dict(model_calls=model_calls, tool_calls=tool_calls)
+            granted = dict(model_calls=0, tool_calls=0)
+            if not snapshot["remaining_seconds"]:
+                reason = "deadline"
+            elif self._state.get("last_request_progress") == marker:
+                reason = "no_new_progress"
+            else:
+                reason = "verified_progress" if marker else "exploration"
+                for key, count in requested.items():
+                    headroom = max(0, snapshot["hard_limits"][key] - snapshot["limits"][key])
+                    window = math.ceil(self._state["initial_limits"][key] / 4)
+                    granted[key] = min(count, window, headroom)
+                if any(granted.values()):
+                    self._state["last_request_progress"] = marker
+                    self._state["budget_adjustments"] += 1
+                    for key, amount in granted.items():
+                        self._state["limits"][key] += amount
+                    self._save_locked()
+                else:
+                    reason = "hard_limit"
+            current = self._snapshot_locked(now, "lead")
+            return dict(reason=reason, granted=granted, remaining=current["remaining_calls"],
+                        sequence=current["budget_adjustments"], hard_limits=current["hard_limits"],
+                        remaining_seconds=current["remaining_seconds"], closing=current["closing"],
+                        timings=current["timings"], closing_estimate=current["closing_estimate"])
 
     def _observe_progress_locked(self, now: float) -> list[dict[str, Any]]:
         revision, effective = workspace_revisions(self.root)
@@ -680,25 +942,61 @@ class TaskBudget:
         elapsed = max(0.0, now - self._state["started_at"])
         limits = self._state["limits"]
         used = self._state["used"]
-        return {
+        remaining_seconds = round(max(0.0, timeout - elapsed), 3)
+        remaining_calls = {
+            "model_calls": max(0, limits["model_calls"] - used["model_calls"]),
+            "tool_calls": max(0, limits["tool_calls"] - used["tool_calls"]),
+        }
+        timings = summarize_timings(self._state.get("timings"))
+        closing = self._state["facts"]["deliverable"]
+        closing_estimate = estimate_closing(closing, self._state.get("timings"))
+        steps = closing_estimate.get("steps") if isinstance(closing_estimate.get("steps"), list) else []
+        reserve = closing_estimate["reserve"]
+        closing_estimate["remaining_seconds"] = remaining_seconds
+        closing_estimate["fits"] = (
+            None if closing_estimate.get("seconds") is None or not steps
+            else float(closing_estimate["seconds"]) <= remaining_seconds
+        )
+        closing_estimate["calls_fit"] = (
+            None if not steps
+            else all(remaining_calls[key] >= reserve[key] for key in remaining_calls)
+        )
+        review_submit = closing_estimate.get("review_submit")
+        if isinstance(review_submit, dict):
+            review_steps = review_submit.get("steps") if isinstance(review_submit.get("steps"), list) else []
+            reserve_value = review_submit.get("reserve")
+            review_reserve: Mapping[str, Any] = reserve_value if isinstance(reserve_value, Mapping) else {}
+            review_submit["remaining_seconds"] = remaining_seconds
+            review_submit["fits"] = (
+                None if review_submit.get("seconds") is None or not review_steps
+                else float(review_submit["seconds"]) <= remaining_seconds
+            )
+            review_submit["calls_fit"] = (
+                None if not review_steps
+                else all(remaining_calls[key] >= review_reserve.get(key, 0) for key in remaining_calls)
+            )
+        checkpoint = self._state.get("checkpoint")
+        restore = self._state.get("restore")
+        core = {
             "started_at": self._state["started_at"],
             "deadline_at": self._state["started_at"] + timeout,
             "elapsed_seconds": round(elapsed, 3),
             "timeout_seconds": timeout,
-            "remaining_seconds": round(max(0.0, timeout - elapsed), 3),
+            "remaining_seconds": remaining_seconds,
             "soft_target_seconds": SOFT_TARGET_SECONDS,
             "soft_target_exceeded": elapsed >= SOFT_TARGET_SECONDS,
             "complexity": dict(self._state["complexity"]),
+            "initial_limits": dict(self._state["initial_limits"]),
+            "closing": dict(closing) if isinstance(closing, Mapping) else None,
+            "closing_estimate": closing_estimate,
+            "timings": timings,
             "limits": dict(limits),
             "hard_limits": {
                 "model_calls": self.settings.max_model_calls,
                 "tool_calls": self.settings.max_tool_calls,
             },
             "used": dict(used),
-            "remaining_calls": {
-                "model_calls": max(0, limits["model_calls"] - used["model_calls"]),
-                "tool_calls": max(0, limits["tool_calls"] - used["tool_calls"]),
-            },
+            "remaining_calls": remaining_calls,
             "role_calls": {
                 "lead": dict(self._state["role_calls"]["lead"]),
                 "subagent": dict(self._state["role_calls"]["subagent"]),
@@ -711,7 +1009,16 @@ class TaskBudget:
             "string_count_revision": self._state["string_count_revision"],
             "string_count_changes": self._state["string_count_changes"],
             "budget_adjustments": self._state["budget_adjustments"],
+            "checkpoint": dict(checkpoint) if isinstance(checkpoint, Mapping) else None,
+            "restore": dict(restore) if isinstance(restore, Mapping) else None,
+            "presented": dict(self._state.get("presented") or {}),
         }
+        core["continuity"] = build_continuity_summary(
+            self._state["facts"], core, timings, closing_estimate
+        )
+        snapshot = dict(core)
+        snapshot.pop("presented", None)
+        return snapshot
 
 
 def format_budget_note(snapshot: Mapping[str, Any]) -> str:
@@ -723,18 +1030,131 @@ def format_budget_note(snapshot: Mapping[str, Any]) -> str:
     if _nonnegative_int(expected):
         expected_text = f"已记录预期组串数 {expected}（修订 {snapshot['string_count_revision']}）"
     else:
-        expected_text = "尚未记录预期组串数（应基于原图并可用 record_string_count 修订）"
+        expected_text = "尚未记录预期组串数"
     soft_status = "已超过" if snapshot["soft_target_exceeded"] else "未超过"
     note = (
         "【任务预算与进展】"
         f"模型调用 {used['model_calls']}/{limits['model_calls']}（余 {remaining['model_calls']}），"
         f"工具调用 {used['tool_calls']}/{limits['tool_calls']}（余 {remaining['tool_calls']}）；"
-        f"已运行 {snapshot['elapsed_seconds']:.0f} 秒，硬截止余 {snapshot['remaining_seconds']:.0f} 秒，"
+        f"已运行 {snapshot['elapsed_seconds']:.0f} 秒，硬截止余时 {snapshot['remaining_seconds']:.0f} 秒，"
         f"30 分钟软目标{soft_status}；连续无进展回合 {snapshot['no_progress_turns']}，"
         f"距上次有效进展 {snapshot['seconds_since_progress']:.0f} 秒；{expected_text}。"
         "请结合余量、无进展反馈和当前预期数量，自主决定并行调查、调整策略或收敛交付；"
         "超过软目标后优先收敛，接近硬截止时完成关键核查并申请已具备条件的交付。"
     )
+    raw_timings = snapshot.get("timings")
+    timings: Mapping[str, Any] = raw_timings if isinstance(raw_timings, Mapping) else {}
+    total_samples = sum(
+        int(row.get("samples", 0)) for row in timings.values()
+        if isinstance(row, Mapping) and _nonnegative_int(row.get("samples"))
+    )
+    labels = {
+        "model_call": "模型调用",
+        "tool_call": "工具调用",
+        "facts_replay": "事实复跑",
+        "facts_review": "原图复核",
+        "facts_submit": "提交验收",
+        "checkpoint": "检查点",
+        "restore": "恢复",
+    }
+    measured: list[str] = []
+    if total_samples:
+        for kind, label in labels.items():
+            row = timings.get(kind)
+            if not isinstance(row, Mapping) or not row.get("samples"):
+                continue
+            average = row.get("average_seconds")
+            if _finite_number(average):
+                measured.append(f"{label}均{float(average):.1f}s/{int(row['samples'])}次")
+        note += "近期实测耗时：" + "，".join(measured) + "。"
+    else:
+        note += "近期实测耗时未知。"
+    raw_closing = snapshot.get("closing")
+    if isinstance(raw_closing, Mapping):
+        closing = raw_closing
+        reserve = closing["reserve"]
+        estimate = snapshot.get("closing_estimate")
+        estimate = estimate if isinstance(estimate, Mapping) else {}
+        steps = [item for item in closing.get("steps", []) if isinstance(item, str)]
+        prefix = "当前稿收尾："
+        note += (
+            f"{prefix}{'→'.join(steps) if steps else '已完成'}；"
+            f"预留模型 {reserve['model_calls']} 次、工具 {reserve['tool_calls']} 次。"
+        )
+        seconds = estimate.get("seconds")
+        if _finite_number(seconds):
+            note += f"按近期实测估算收尾约 {float(seconds):.1f} 秒。"
+        elif total_samples:
+            missing_label_map = {
+                "model_call": "模型调用",
+                "tool_call": "普通工具调用",
+                "facts_replay": "事实复跑",
+                "facts_review": "原图复核",
+                "facts_submit": "提交验收",
+            }
+            missing = estimate.get("missing")
+            missing_labels = [
+                missing_label_map.get(str(item), str(item)) for item in missing
+            ] if isinstance(missing, list) else []
+            known = estimate.get("known_seconds")
+            known_steps = estimate.get("known_steps")
+            details: list[str] = []
+            if missing_labels:
+                details.append("缺" + "/".join(missing_labels) + "样本")
+            if _finite_number(known) and isinstance(known_steps, list) and known_steps:
+                details.append(f"已知 {'→'.join(str(item) for item in known_steps)} 约 {float(known):.1f} 秒")
+            note += "收尾估算未知" + (f"（{'；'.join(details)}）" if details else "") + "。"
+        else:
+            note += "收尾估算未知。"
+        if estimate.get("fits") is False or estimate.get("calls_fit") is False:
+            note += (
+                "余量不足：先保存检查点并保留最近可用稿、有效收据和脚本，停止扩面；"
+                "按余时选择回滚/覆盖收尾，或仅申请硬上限内的调用预留。"
+            )
+        elif estimate.get("fits") is True and estimate.get("calls_fit") is True:
+            note += "余量足够按序收尾。"
+        elif any(remaining[k] <= n for k, n in reserve.items()):
+            note += "已进入收尾预留，仍可修复或提交。"
+        review_submit = estimate.get("review_submit")
+        if isinstance(review_submit, Mapping):
+            review_steps = [item for item in review_submit.get("steps", []) if isinstance(item, str)]
+            if review_steps:
+                if review_submit.get("fits") is False or review_submit.get("calls_fit") is False:
+                    note += "复核+提交余量不足，优先保留可验收稿、收据和检查点。"
+                elif review_submit.get("fits") is True and review_submit.get("calls_fit") is True:
+                    review_seconds = review_submit.get("seconds")
+                    seconds_text = (
+                        f"（约 {float(review_seconds):.1f} 秒）"
+                        if _finite_number(review_seconds) else ""
+                    )
+                    note += f"复核+提交余量足够{seconds_text}。"
+                else:
+                    review_seconds = review_submit.get("seconds")
+                    if _finite_number(review_seconds):
+                        note += f"复核+提交余量未知（按近期实测约 {float(review_seconds):.1f} 秒）。"
+                    else:
+                        missing = review_submit.get("missing")
+                        missing_text = "/".join(str(item) for item in missing) if isinstance(missing, list) else ""
+                        note += "复核+提交余量未知" + (f"（缺 {missing_text} 样本）" if missing_text else "") + "。"
+            elif closing.get("accepted") is True:
+                note += "复核+提交已完成。"
+    if any(limits[k] < snapshot["hard_limits"][k] for k in limits):
+        note += "可用 request_resources 在硬上限内申请调用增额，墙钟截止不变。"
     if snapshot["no_progress_turns"] >= 4:
         note += "连续多轮无进展，请主动改换策略或收敛。"
+    continuity = snapshot.get("continuity")
+    if isinstance(continuity, Mapping):
+        experiment = continuity.get("last_experiment")
+        if isinstance(experiment, Mapping) and experiment.get("duplicate"):
+            note += (
+                "同稿同失败指纹重复且无新增信息；无法消歧时保留已查范围、尝试、"
+                "相互竞争的完整解释和缺失证据，按现有标准提交合格未决。"
+            )
+        available = MAX_BUDGET_NOTE_CHARS - len(note) - 1
+        if available >= 64:
+            note += "\n" + format_continuity_note(
+                continuity, max_chars=min(MAX_NOTE_CHARS, available)
+            )
+    if len(note) > MAX_BUDGET_NOTE_CHARS:
+        return note[:MAX_BUDGET_NOTE_CHARS - 3] + "..."
     return note

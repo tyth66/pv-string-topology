@@ -13,6 +13,7 @@ import uuid
 from typing import Any
 
 from pv_topology.interfaces.local import LocalTools
+from pv_topology.interfaces.compute import calculate, calculate_with_store
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
 from langchain_core.tools import StructuredTool
@@ -102,6 +103,8 @@ STRING_COUNT_SCHEMA = {
 }
 ARTIFACTS = {"station", "first_trial", "units", "discovery", "manifest", "topology", "issues", "labels", "result", "corrections",
              "glyphs", "skill", "review_groups"}
+_UNIT_VALUE_KEYS = frozenset({"unit_id", "source_unit_id", "target_unit_id"})
+_UNIT_LIST_KEYS = frozenset({"unit_id", "unit_ids", "pending", "pending_units", "wiring_units"})
 CONFIG_TOOLS = {"plan_regions", "trial_regions", "merge_regions", "extract"}
 TEXT_SUMMARY_DETAIL = (
     "Compact text summary; *_approx locators are rounded to 0.1. Use offset=record_offset, "
@@ -268,6 +271,8 @@ class Gateway:
         self.booklet: dict[str, Any] | None = None
         self.task: str | None = None
         self.units: set[str] = set()
+        self._unit_aliases: dict[str, str] = {}
+        self._drawing_inventory: Any = None
         self.receipt = self.root / "selection.json"
         self.revision_path = self.root / "workspace_revision.json"
         self.revision, self.effective_revision = workspace_revisions(self.root)
@@ -279,6 +284,93 @@ class Gateway:
         if self.task is None:
             raise ValueError("Gateway task is not bound")
         return self.task
+
+    @property
+    def drawing_inventory(self):
+        if self._drawing_inventory is None:
+            from .fact_baseline import revision_inventory
+
+            self._drawing_inventory = revision_inventory(
+                task_inventory(self.store.read_task(self._bound_task())), self.settings
+            )
+            self._configure_units(self._drawing_inventory.engine_unit_ids())
+        return self._drawing_inventory
+
+    def _configure_units(self, mapping):
+        self.units = set(mapping.values())
+        self._unit_aliases = {
+            alias: engine
+            for canonical, engine in mapping.items()
+            for alias in (canonical, engine)
+        }
+
+    def resolve_unit_id(self, value: Any) -> str | None:
+        if self._drawing_inventory is not None:
+            return self._drawing_inventory.resolve_unit_id(value)
+        return value if isinstance(value, str) and value in self._unit_aliases else None
+
+    def engine_unit_id(self, value: Any) -> str | None:
+        return self._unit_aliases.get(value) if isinstance(value, str) else None
+
+    def _public_unit_id(self, value):
+        return self.resolve_unit_id(value) or value
+
+    def _style_of(self, value):
+        engine = self.engine_unit_id(value)
+        if engine is None:
+            return None
+        return "canonical" if value != engine else "engine"
+
+    def _bridge_units(self, value, *, to_engine, key=None):
+        if isinstance(value, dict):
+            return {
+                item_key: self._bridge_units(item_value, to_engine=to_engine, key=item_key)
+                for item_key, item_value in value.items()
+            }
+        if isinstance(value, list):
+            if key in _UNIT_LIST_KEYS:
+                return [self._bridge_units(item, to_engine=to_engine, key="unit_id") for item in value]
+            return [self._bridge_units(item, to_engine=to_engine) for item in value]
+        if isinstance(value, str) and key in _UNIT_VALUE_KEYS:
+            if to_engine:
+                return self.engine_unit_id(value) or value
+            return self._public_unit_id(value)
+        return value
+
+    def _request_style(self, name, args, scope):
+        values = []
+        for key in _UNIT_VALUE_KEYS:
+            value = args.get(key)
+            values.extend(value if isinstance(value, list) else [value])
+        source_ref = args.get("source_ref")
+        if isinstance(source_ref, dict):
+            values.append(source_ref.get("unit_id"))
+        if name == "classify_units" and isinstance(args.get("units"), dict):
+            values.extend(args["units"])
+        values.extend([scope] if isinstance(scope, str) else scope or ())
+        styles = {style for value in values if (style := self._style_of(value)) is not None}
+        return "engine" if styles == {"engine"} else "canonical"
+
+    def _unit_error(self, value, allowed=None, *, label="unit_id", style="canonical"):
+        display = self._public_unit_id(value) if style == "canonical" else value
+        allowed_units = self.units if allowed is None else set(allowed)
+        if self._drawing_inventory is not None:
+            return self._drawing_inventory.unit_error(display, allowed=allowed_units, label=label)
+        available = ", ".join(sorted(allowed_units)) or "<none>"
+        next_unit = min(allowed_units) if allowed_units else None
+        next_call = (
+            f'view_unit(unit_id="{next_unit}") or drawing_facts(action="inventory")'
+            if next_unit else 'drawing_facts(action="inventory")'
+        )
+        if self.resolve_unit_id(value) is not None:
+            return (
+                f"{label} {value!r} is outside assigned scope. Assigned units: {available}. "
+                f"Next call: {next_call}."
+            )
+        return f"Unknown {label} {value!r}. Valid units: {available}. Next call: {next_call}."
+
+    def _externalize_units(self, value, style):
+        return self._bridge_units(value, to_engine=False) if style == "canonical" else value
 
     def _progress(self, status, data):
         try:
@@ -393,20 +485,29 @@ class Gateway:
         review_session = _REVIEW_SESSION.get()
         if review_session is None:
             raise ValueError("Independent review observation requires an active reviewer session")
+        styles = {style for unit_id in unit_ids if (style := self._style_of(unit_id)) is not None}
+        style = "canonical" if "canonical" in styles else "engine"
+        bridged = []
+        for unit_id in unit_ids:
+            engine = self.engine_unit_id(unit_id)
+            if engine is None or engine not in self.units:
+                raise ValueError(self._unit_error(unit_id, label="Review unit", style=style))
+            bridged.append(engine)
         async with self.lock:
             if self._task_frozen():
                 raise ValueError("Task is frozen; modifications are not allowed")
             try:
-                return coverage.record_independent_observation(
+                result = coverage.record_independent_observation(
                     self.store,
                     self.task,
-                    unit_ids=unit_ids,
+                    unit_ids=bridged,
                     count=count,
                     basis=basis,
                     review_session=review_session,
                 )
             except OSError as exc:
                 raise WorkspacePersistenceError("Independent review evidence save failed") from exc
+            return self._externalize_units(result, style)
 
     def _input_file(self, name, label):
         if not isinstance(name, str) or not name or "\x00" in name:
@@ -442,24 +543,22 @@ class Gateway:
             return monotonic() + timeout
         return monotonic() + float(started_at) + timeout - time()
 
-    def _station_inventory(self, task_id):
+    async def _station_inventory(self, task_id):
         task = self.store.read_task(task_id)
         from .fact_baseline import revision_inventory
 
-        context = revision_inventory(task_inventory(task), self.settings)
+        context = revision_inventory(await calculate("inventory", task_inventory, task), self.settings)
+        self._drawing_inventory = context
         inputs = drawing_inputs(self.store.station_inputs(task_id, task))
         files = {}
         for name, meta in inputs["files"].items():
             alias = Path(name).stem
             files[alias] = dict(filename=meta.get("filename", name), path="/inputs/" + context.filenames[alias],
                                 **{k: meta[k] for k in ("booklet_id", "source_role") if k in meta})
-        positions = {name: index for index, name in enumerate(task["sources"])}
+        engine_ids = context.engine_unit_ids()
         units = []
-        for row in context.units().values():
-            key = row["source_id"]
-            prefix = "" if key == "main" else f"ref{positions[key]}-"
-            unit = "P" + str(row["page"]) if "page" in row else row["unit_id"].split("-")[-1]
-            units.append(dict(row, engine_unit_id=prefix + unit))
+        for name, row in context.units().items():
+            units.append(dict(row, engine_unit_id=engine_ids[name]))
         return dict(task_id=task_id, source=task["source"], units=units,
                     inventory=dict(source_ids=list(files), files=files, inventory_id=context.inventory_id))
 
@@ -468,8 +567,8 @@ class Gateway:
         task_id = self._bound_task()
         if self._deferred_engine:
             if not self.store.artifact_path(task_id, "units").exists():
-                await self.client.run(discover_registered, self.store, task_id, self.settings.label_pattern)
-                await self.client.run(initialize_survey, self.store, task_id)
+                await calculate_with_store("discover", discover_registered, self.store, task_id, self.settings.label_pattern)
+                await calculate_with_store("survey", initialize_survey, self.store, task_id)
             ledger = self.store.read_artifact(task_id, "units")
             if {u["unit_id"] for u in ledger["units"]} != self.units:
                 raise ValueError("Engine units differ from registered drawing inventory")
@@ -515,7 +614,7 @@ class Gateway:
             elif inventory_only and isinstance(self.client, LocalTools):
                 with _discovery_budget(self._discovery_deadline()):
                     task_id = await self.client.run(register_drawings, self.store, source_name, references)
-                booklet = await self.client.run(self._station_inventory, task_id)
+                booklet = await self._station_inventory(task_id)
             else:
                 arguments = {
                     **({"label_pattern": self.settings.label_pattern} if self.settings.label_pattern else {}),
@@ -543,14 +642,14 @@ class Gateway:
                 if any(Path(task["sources"][key]["source"]) != (self.root / value).resolve()
                        for key, value in references.items()):
                     raise ValueError("Saved references belong to different files")
-                booklet = await self.client.run(self._station_inventory, task_id)
+                booklet = await self._station_inventory(task_id)
             entries = booklet.get("units")
             if not isinstance(entries, list) or any(
                     not isinstance(entry, dict) or not isinstance(entry.get("unit_id"), str) for entry in entries):
                 raise ValueError("Saved booklet has invalid unit records")
             self.booklet = booklet
             self.task = task_id
-            self.units = {entry.get("engine_unit_id", entry["unit_id"]) for entry in entries}
+            self._configure_units({e["unit_id"]: e.get("engine_unit_id", e["unit_id"]) for e in entries})
             self._view_keys = None
             if isinstance(self.client, LocalTools) and "files" in booklet["inventory"]:
                 self._deferred_engine = True
@@ -558,7 +657,7 @@ class Gateway:
                     await self.prepare_engine(measure=not inventory_only and start_survey)
             elif isinstance(self.client, LocalTools):
                 if created:
-                    await self.client.run(initialize_survey, self.store, task_id)
+                    await calculate_with_store("survey", initialize_survey, self.store, task_id)
                 ledger = self.store.read_artifact(task_id, "units")
                 booklet["inventory"] = {k: v for k, v in booklet["inventory"].items()
                                         if k in {"mode", "source_ids", "units_total"}}
@@ -581,17 +680,25 @@ class Gateway:
         with (self.root / "actions.jsonl").open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(event, ensure_ascii=False, default=str) + "\n")
 
-    def _scope(self, scope):
+    def _scope(self, scope, *, style=None):
         if scope is None:
             return set(self.units)
         if isinstance(scope, str):
             scope = [scope]
         try:
-            units = set(scope)
+            values = list(scope)
         except TypeError as exc:
             raise ValueError("Assigned scope must be a collection of unit ids") from exc
-        if any(not isinstance(unit, str) for unit in units) or not units <= self.units:
-            raise ValueError("Assigned scope contains an unknown unit")
+        if any(not isinstance(unit, str) for unit in values):
+            raise ValueError("Assigned scope must be a collection of unit ids")
+        units = set()
+        for value in values:
+            engine = self.engine_unit_id(value)
+            if engine is None or engine not in self.units:
+                raise ValueError(self._unit_error(
+                    value, style=style or self._style_of(value) or "canonical", label="Assigned scope"
+                ))
+            units.add(engine)
         return units
 
     def _task_frozen(self):
@@ -663,7 +770,7 @@ class Gateway:
                 if not self._candidate_units(args.get(key)) <= units:
                     raise ValueError("Candidate outside assigned scope")
 
-    def _authorize(self, role, name, args, scope, *, automatic):
+    def _authorize(self, role, name, args, scope, *, automatic, style="canonical"):
         allowed = ROLE_TOOLS.get(role)
         if allowed is None:
             raise ValueError("Unknown agent role")
@@ -674,14 +781,27 @@ class Gateway:
             raise ValueError("Tool or task outside assigned scope")
         if "task_id" in args:
             raise ValueError("Tool or task outside assigned scope")
-        units = self._scope(scope)
+        units = self._scope(scope, style=style)
         if name == STRING_COUNT_TOOL and args.get("unit_id") not in units:
-            raise ValueError("Count evidence unit is outside assigned scope")
+            raise ValueError(self._unit_error(
+                args.get("unit_id"), allowed=units, label="Count evidence unit", style=style
+            ))
         if name in ORIGINAL:
             requested = args.get("unit_id")
             requested = requested if isinstance(requested, list) else [requested]
-            if any(unit not in units for unit in requested) or (role == "reviewer" and args.get("overlay")):
+            denied = next((unit for unit in requested if unit not in units), None)
+            if denied is not None:
+                raise ValueError(self._unit_error(
+                    denied, allowed=units, label="View unit", style=style
+                ))
+            if role == "reviewer" and args.get("overlay"):
                 raise ValueError("Only assigned original views are available")
+        if name == "classify_units" and isinstance(args.get("units"), dict):
+            denied = next((unit for unit in args["units"] if unit not in units), None)
+            if denied is not None:
+                raise ValueError(self._unit_error(
+                    denied, allowed=units, label="Classify unit", style=style
+                ))
         if name == "read_artifact" and args.get("role", "topology") not in ARTIFACTS:
             raise ValueError("Artifact outside assigned scope")
         if (name == "read_artifact" and args.get("role") == "glyphs" and units != self.units
@@ -792,18 +912,24 @@ class Gateway:
                 self.record(actor, name, error="TypeError")
                 return {"error": "Tool arguments must be an object"}
             try:
+                style = self._request_style(name, args, scope)
+                call_args = self._bridge_units(args, to_engine=True)
+                if name == "classify_units" and isinstance(call_args.get("units"), dict):
+                    decisions = call_args["units"]
+                    call_args["units"] = {self.engine_unit_id(k) or k: v for k, v in decisions.items()}
+                    if len(decisions) != len(call_args["units"]):
+                        raise ValueError("A drawing unit cannot be classified twice via aliases")
                 detail = False
-                call_args = args
-                if name in {"query_primitives", "read_artifact", "review_evidence"} and "detail" in args:
-                    if not isinstance(args["detail"], bool):
+                if name in {"query_primitives", "read_artifact", "review_evidence"} and "detail" in call_args:
+                    if not isinstance(call_args["detail"], bool):
                         raise ValueError("detail must be a boolean")
-                    detail = args["detail"]
-                    call_args = {key: value for key, value in args.items() if key != "detail"}
+                    detail = call_args["detail"]
+                    call_args = {key: value for key, value in call_args.items() if key != "detail"}
                 if self._deferred_engine:
                     await self.prepare_engine()
-                units = self._authorize(role, name, call_args, scope, automatic=automatic)
+                units = self._authorize(role, name, call_args, scope, automatic=automatic, style=style)
                 if name == STRING_COUNT_TOOL:
-                    Draft202012Validator(STRING_COUNT_SCHEMA).validate(args)
+                    Draft202012Validator(STRING_COUNT_SCHEMA).validate(call_args)
                 else:
                     params = {**call_args, "task_id": self.task}
                     Draft202012Validator(self.schemas[name].input_schema).validate(params)
@@ -813,12 +939,12 @@ class Gateway:
 
             if name == STRING_COUNT_TOOL:
                 try:
-                    data = await self._record_string_count(args)
+                    data = await self._record_string_count(call_args)
                 except (ValueError, TypeError, KeyError) as exc:
                     self.record(actor, name, error=type(exc).__name__)
                     return {"error": str(exc)[:1500]}
                 self.record(actor, name, args=args, seconds=monotonic() - start)
-                return json.dumps(data, ensure_ascii=False)
+                return json.dumps(self._externalize_units(data, style), ensure_ascii=False)
 
             if name not in WRITE_TOOLS:
                 await self._aprog("running", {})
@@ -827,9 +953,9 @@ class Gateway:
                     self._view_keys = self._ledger_view_keys()
                 comparison = None
                 if isinstance(self.client, LocalTools) and self.client.scope.exists():
-                    if name == "extract" or (name == "read_artifact" and args.get("role") == "first_trial"):
+                    if name == "extract" or (name == "read_artifact" and call_args.get("role") == "first_trial"):
                         self.client.start_survey(self._bound_task())
-                    if name == "read_artifact" and args.get("role") == "first_trial":
+                    if name == "read_artifact" and call_args.get("role") == "first_trial":
                         comparison = await self.client.compare(wait=True)
                     elif name == "extract" and not self.client.report.exists():
                         # Without an investigation phase, extraction can race the first measurement.
@@ -840,7 +966,7 @@ class Gateway:
                 if getattr(reply, "is_error", False):
                     raise ValueError(_reply_error(reply))
                 data = _document(reply)
-                if comparison is not None and (name == "extract" or not args.get("string_id") and args.get("page", 1) == 1):
+                if comparison is not None and (name == "extract" or not call_args.get("string_id") and call_args.get("page", 1) == 1):
                     data["first_trial"] = comparison
             except Exception as exc:
                 if name == "view_unit":
@@ -851,7 +977,7 @@ class Gateway:
             new_view = False
             reviewer_progress = False
             if name in {"view_unit", "review_evidence"}:
-                returned = _reply_view_records(args, reply)
+                returned = _reply_view_records(call_args, reply)
                 keys = {
                     _view_key(view)
                     for view in returned
@@ -885,22 +1011,23 @@ class Gateway:
                         self.client.freeze_scope(self.task, coverage.load_record(self.store, self.task))
                         if self.client.trial is not None or self.client.report.exists():
                             data["first_trial"] = await self.client.compare()
-                await self._record_tool_commit(name, args, data, effective_progress=effective_progress)
+                await self._record_tool_commit(name, call_args, data, effective_progress=effective_progress)
             self.record(actor, name, args=args, seconds=monotonic() - start)
             if automatic:
                 if name == "review_evidence":
-                    return json.loads(reply.content[0].text)
-                return data
+                    return self._externalize_units(json.loads(reply.content[0].text), style)
+                return self._externalize_units(data, style)
             if data is not None:
-                if name == "query_primitives" and args.get("kind") == "text" and not detail:
+                if name == "query_primitives" and call_args.get("kind") == "text" and not detail:
                     data = _text_summary_reply(data)
                 elif name == "extract" and "issue_groups" in data:
                     data = review_context.extraction_summary(data)
-                elif name == "read_artifact" and args.get("role") == "review_groups" and not detail:
+                elif name == "read_artifact" and call_args.get("role") == "review_groups" and not detail:
                     data = review_context.group_index(data)
                 elif name == "review_evidence" and not detail:
                     data = review_context.evidence_summary(data)
-                if not detail and (name in {"extract", "review_evidence"} or args.get("role") == "review_groups"):
+                data = self._externalize_units(data, style)
+                if not detail and (name in {"extract", "review_evidence"} or call_args.get("role") == "review_groups"):
                     return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
                 return json.dumps(data, ensure_ascii=False)
             blocks = []
@@ -914,6 +1041,9 @@ class Gateway:
                     if name == "review_evidence" and not detail:
                         project = review_context.tile_summary if blocks else review_context.evidence_summary
                         value = json.dumps(project(json.loads(value)), ensure_ascii=False, separators=(",", ":"))
+                    if style == "canonical" and name in {"view_unit", "review_evidence"}:
+                        value = json.dumps(self._externalize_units(json.loads(value), style),
+                                           ensure_ascii=False, separators=(",", ":"))
                     blocks.append({"type": "text", "text": value})
             return blocks
 
@@ -1121,11 +1251,14 @@ class Gateway:
         return {"accepted": delivery.version}
 
     async def submit_facts(self, raw, review_id, replay_id):
-        from .fact_baseline import fact_delivery
+        from .fact_baseline import fact_delivery, persist_fact_baseline
 
         async with self.lock:
             if self.delivery:
                 return {"accepted": self.delivery.version}
-            delivery = await asyncio.to_thread(fact_delivery, self.store, self._bound_task(), self.expected,
-                                               raw, review_id, replay_id, settings=self.settings)
+            delivery = await calculate_with_store(
+                "submit", fact_delivery, self.store, self._bound_task(), self.expected,
+                raw, review_id, replay_id, settings=self.settings, cached=True, persist=False,
+            )
+            persist_fact_baseline(self.store, delivery.pending_baseline)
             return await self._accept(delivery)

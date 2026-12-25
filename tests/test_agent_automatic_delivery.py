@@ -26,6 +26,8 @@ def booklet(path, *, count=4):
                 page.draw_rect((x, y, x + 20, y + 10), color=(.4, .4, .4), width=.4)
             page.draw_line((25, y + 5), (145, y + 5), color=(0, .5, 0), width=.65)
             page.insert_text((34, y), f"INV1-{num}(4)", fontsize=8)
+            page.insert_text((19, y+7), "+", fontsize=8)
+            page.insert_text((147, y+7), "-", fontsize=8)
         _table_section(doc.new_page(width=280, height=200), 15, "INV1", [
             dict(mppt=f"MPPT{i}", terminal=str(i), string=str(10 + i), count=count) for i in (1, 2)
         ])

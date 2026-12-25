@@ -58,7 +58,8 @@ def experiment(tmp_path, monkeypatch):
     runs = []
 
     @asynccontextmanager
-    async def clean(settings, data, source, record):
+    async def clean(settings, data, source, record, *, references):
+        assert references["inventory"][0] == "/inputs/inventory.json"
         assert source == "/inputs/drawing.pdf" and data == path.read_bytes()
         workspace.suspend.assert_awaited()
         record.update(id="fresh", engine_sha256="engine")
@@ -87,9 +88,10 @@ def test_pi_replay_then_trusted_freeze(experiment, tmp_path):
     run, = runs
     run.restore.assert_awaited_once_with(b"only .py files")
     assert run.command.await_args.args == ("python analysis.py 'a b'",)
-    run.read.assert_awaited_once_with("computed.json")
+    from pv_agent.pi_sandbox import MAX_FACT_FILE
+    run.read.assert_awaited_once_with("computed.json", limit=MAX_FACT_FILE)
     folder = tmp_path / "fact-replays" / report["replay_id"]
-    review = original_review(tmp_path, inventory, doc, "job")
+    review = original_review(tmp_path, inventory, doc, "job", replay_id=report["replay_id"])
 
     def freeze(task="job", observation=review):
         return freeze_baseline(tmp_path / "trusted" / "baseline.json", json.dumps(doc), context=inventory,
@@ -230,7 +232,7 @@ Path('computed.json').write_text(json.dumps({
 
     report = asyncio.run(run())
     receipt = freeze_baseline(tmp_path / "trusted" / "baseline.json", files["facts.json"], context=inventory,
-                              task_id="job", review=original_review(tmp_path, inventory, doc, "job"),
+                              task_id="job", review=original_review(tmp_path, inventory, doc, "job", replay_id=report["replay_id"]),
                               replay_dir=tmp_path / "fact-replays" / report["replay_id"])
     assert receipt["replay_id"] == report["replay_id"]
     shutil.rmtree(tmp_path / "fact-replays")
@@ -275,7 +277,7 @@ def test_pi_can_compare_trial_outputs_without_facts_or_engine(tmp_path):
     right = {MEMBERS: ["M1", "M2"], ORDER: ["M1", "M2"], "/evidence/E1/seqnos": [7, 4],
              "/objects/S1/declared_module_count": 2}
     outputs = {"trials/a.json": left, "trials/b.json": right}
-    workspace.read.side_effect = lambda path: json.dumps(outputs[path]).encode()
+    workspace.read.side_effect = lambda path, *, limit: json.dumps(outputs[path]).encode()
     request = dict(action="compare", left="trials/a.json", right="trials/b.json")
 
     def compare(**changes):
@@ -322,7 +324,8 @@ def test_selected_scripts_are_reproducible_and_exclude_unused_trials(tmp_path, m
     workspace.read.side_effect = read
 
     @asynccontextmanager
-    async def clean(settings, data, source, record):
+    async def clean(settings, data, source, record, *, references):
+        assert references["inventory"][0] == "/inputs/inventory.json"
         record.update(engine_sha256="engine")
         sandbox = AsyncMock()
         sandbox.command.side_effect = [(0, "packages"), (0, "")]

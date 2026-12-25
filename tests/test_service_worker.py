@@ -473,7 +473,8 @@ def test_incomplete_review_saves_work_without_publishing(tmp_path):
     assert storage.closed == 1
 
 
-def test_recoverable_incomplete_retries_in_workspace_with_fresh_round_budget(tmp_path, monkeypatch):
+@pytest.mark.parametrize("frozen_policy", [False, True])
+def test_recoverable_incomplete_retries_in_workspace_with_fresh_round_budget(tmp_path, monkeypatch, frozen_policy):
     job_id = "job-recoverable"
     settings = _service_settings(
         tmp_path,
@@ -482,6 +483,8 @@ def test_recoverable_incomplete_retries_in_workspace_with_fresh_round_budget(tmp
         task_timeout_seconds=120.0,
     )
     job = make_job(job_id)
+    if frozen_policy:
+        job["call_policy"] = {"max_model_calls": 36, "recovery_max_attempts": 1}
     job["created_at"] = 1000.0
     clock = {"now": 1000.0}
     monkeypatch.setattr(worker.time, "time", lambda: clock["now"])
@@ -497,11 +500,18 @@ def test_recoverable_incomplete_retries_in_workspace_with_fresh_round_budget(tmp
             "started": agent_settings.job_started_at,
         })
         if len(seen) == 1:
+            if frozen_policy:
+                from pv_agent.budget import TaskBudget
+                budget = TaskBudget(root, agent_settings, None, clock=lambda: clock["now"])
+                budget.begin_model_call("lead")
+                budget.reserve_tool_call("subagent")
             clock["now"] = 1010.0
             return SimpleNamespace(
                 problems=[{"type": "model_rate_limited", "retryable": True}],
                 delivery=None,
             )
+        if frozen_policy:
+            assert agent_settings._recovery_start_calls == {"model_calls": 1, "tool_calls": 1}
         return SimpleNamespace(problems=[], delivery=delivery)
 
     result = worker.execute_job(

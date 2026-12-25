@@ -1078,6 +1078,19 @@ class _BatchedCallBudget:
         with self._lock:
             self._flush_locked()
 
+    def reserve(self, previous, *, role=None, counter=None):
+        """Fence each live Pi operation before execution, including the last call before a crash."""
+        with self._lock:
+            calls = self.repository.call_budget(self.job_id, self.attempt, previous, role=role, counter=counter)
+            if calls is None:
+                raise AttemptLost("Attempt no longer owns the call budget")
+            self._base = calls
+            return calls
+
+    def spent(self) -> dict[str, int]:
+        with self._lock:
+            return {k: sum(row[k] for row in (self._base or {}).values()) for k in self._pending["lead"]}
+
     def __call__(
         self,
         previous: dict[str, dict[str, int]],
@@ -1144,6 +1157,9 @@ def _run_claimed(
             investigator=association_investigator,
             revision_enqueue=job_enqueue,
         )
+    policy = job.get("call_policy")
+    if policy is not None:
+        settings = settings.model_copy(update=policy)
     root = _job_root(settings, job_id)
     raw_progress = job.get("progress")
     progress: Mapping[str, Any] = raw_progress if isinstance(raw_progress, Mapping) else {}
@@ -1178,6 +1194,8 @@ def _run_claimed(
     timeout_seconds = _task_timeout_seconds(settings)
     deadline = started_at + timeout_seconds
     recovery_max = _recovery_max_attempts(settings)
+    final_deadline = _job_created_epoch(job) + timeout_seconds * (1 + recovery_max) if policy else float("inf")
+    deadline = min(deadline, final_deadline)
     recovery_delay = _recovery_delay_seconds(settings)
 
     def publication_start() -> float | None:
@@ -1229,7 +1247,7 @@ def _run_claimed(
 
     from pv_agent.budget import CALL_LEDGER
 
-    token = CALL_LEDGER.set(call_budget)
+    token = CALL_LEDGER.set(call_budget.reserve if policy else call_budget)
     recovery_state = dict(existing_recovery) if recovery_used and existing_recovery is not None else None
     try:
         while True:
@@ -1239,6 +1257,11 @@ def _run_claimed(
                 revision_finding=dict(revision_finding) if isinstance(revision_finding, Mapping) else None,
                 recovery_round=recovery_used,
             )
+            if policy and recovery_state:
+                runtime_settings._recovery_start_calls = recovery_state["start_calls"]
+            if policy and started_at + timeout_seconds > final_deadline:
+                runtime_settings = runtime_settings.model_copy(update={
+                    "task_timeout_seconds": max(0, final_deadline - started_at)})
             if parent is not None:
                 runtime_settings._fact_parent = parent
             review = None
@@ -1330,10 +1353,10 @@ def _run_claimed(
                 if not accepted:
                     return _job_summary(repository, job_id)
                 return {"job_id": job_id, "status": status, "version": version}
-            if recovery_used < recovery_max and _recoverable_incomplete(problems):
+            if recovery_used < recovery_max and time.time() < final_deadline and _recoverable_incomplete(problems):
                 recovery_used += 1
                 started_at = time.time()
-                deadline = started_at + timeout_seconds
+                deadline = min(started_at + timeout_seconds, final_deadline)
                 reason = _recovery_reason(problems)
                 reasons = list(recovery_state.get("reasons", ())) if isinstance(recovery_state, Mapping) else []
                 recovery_state = {
@@ -1345,6 +1368,8 @@ def _run_claimed(
                     "started_at": datetime.fromtimestamp(started_at, tz=timezone.utc).isoformat(),
                     "previous_attempt": attempt,
                 }
+                if policy:
+                    recovery_state["start_calls"] = call_budget.spent()
                 payload: dict[str, Any] = {"problems": problems, "recovery": recovery_state}
                 publisher.mark("recovering", payload, save=True)
                 if recovery_delay:

@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 class AgentSettings(BaseSettings):
     # Assigned from the worker's verified publication, never from environment settings.
     _fact_parent: "FactParent | None" = PrivateAttr(default=None)
+    _recovery_start_calls: dict[str, int] | None = PrivateAttr(default=None)
     model_config = SettingsConfigDict(env_prefix="PV_", env_file=".env", extra="ignore")
 
     booklet_runtime: Literal["pi"] = "pi"

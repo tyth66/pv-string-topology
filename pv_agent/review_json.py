@@ -2,6 +2,10 @@
 import json
 
 
+class ReviewTruncated(ValueError):
+    """Pi ended a read-only review before a complete answer was available."""
+
+
 def _unique_object(pairs):
     obj = dict(pairs)
     if len(pairs) != len(obj):

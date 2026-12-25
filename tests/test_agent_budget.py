@@ -101,6 +101,8 @@ class FakeGateway:
         self.settings, self.expected = settings, expected
         self.receipt = self.root / "selection.json"
         self.task = "a" * 32
+        from pv_topology.workflow.fact_inventory import DrawingInventory
+        self.drawing_inventory = DrawingInventory.from_bytes((self.root / "book.pdf").read_bytes())
         self.units = {"P1"}
         self.booklet = {
             "inventory": {"source_ids": ["main"]},
@@ -119,6 +121,9 @@ class FakeGateway:
     def review_session(self):
         from contextlib import nullcontext
         return nullcontext()
+
+    def engine_unit_id(self, value):
+        return self.drawing_inventory.engine_unit_id(value)
 
     def _bound_task(self):
         return self.task
@@ -571,7 +576,8 @@ def test_run_booklet_real_entry_executes_budget_context_and_audits_roles(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    (tmp_path / "book.pdf").write_bytes(b"source")
+    from test_minimal_pipeline import wiring_pdf
+    wiring_pdf(tmp_path / "book.pdf")
     gateways: list[FakeGateway] = []
     _install_fake_runtime(monkeypatch, gateways)
     model = ScriptedChatModel(responses=[
@@ -625,7 +631,8 @@ def test_run_booklet_real_entry_monitors_record_string_count_revisions(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    (tmp_path / "book.pdf").write_bytes(b"source")
+    from test_minimal_pipeline import wiring_pdf
+    wiring_pdf(tmp_path / "book.pdf")
     previous: list[int | None] = [None]
     revision = [0]
 
@@ -709,7 +716,8 @@ def test_run_booklet_timeout_interrupts_subtask_and_preserves_budget_for_recover
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    (tmp_path / "book.pdf").write_bytes(b"source")
+    from test_minimal_pipeline import wiring_pdf
+    wiring_pdf(tmp_path / "book.pdf")
     gateways: list[FakeGateway] = []
     _install_fake_runtime(monkeypatch, gateways)
 
@@ -784,7 +792,8 @@ def test_run_booklet_expired_budget_does_not_reuse_accepted_delivery(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    (tmp_path / "book.pdf").write_bytes(b"source")
+    from test_minimal_pipeline import wiring_pdf
+    wiring_pdf(tmp_path / "book.pdf")
     (tmp_path / "accepted.json").write_text(_stale_delivery().model_dump_json(), encoding="utf-8")
     gateways: list[FakeGateway] = []
     _install_fake_runtime(monkeypatch, gateways)
@@ -812,7 +821,8 @@ def test_run_booklet_does_not_swallow_external_cancellation(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    (tmp_path / "book.pdf").write_bytes(b"source")
+    from test_minimal_pipeline import wiring_pdf
+    wiring_pdf(tmp_path / "book.pdf")
     gateways: list[FakeGateway] = []
     _install_fake_runtime(monkeypatch, gateways)
 

@@ -22,6 +22,8 @@ from pv_topology.tools.candidate_versions import freeze_candidate_selection
 from . import delivery as delivery_module
 from .budget import TaskBudget, TaskBudgetExceeded
 from .delivery import DeliveryReceipt, Review
+from pv_topology.interfaces.compute import calculate, calculation_session
+
 from .gateway import Gateway, WRITE_TOOLS, client_for
 from .model_errors import PiModelError
 from .pi_review import ReviewTools, review_originals
@@ -34,13 +36,13 @@ SKILLS_ROOT = Path(__file__).resolve().parent / "skills"
 SKILL_SOURCE = "/skills/"
 
 
-LEAD_PROMPT = """你是电站主 Agent，自主组织全部图册、子任务和调查方法，核对全部页面、组件归属、串联顺序和电气接入。可自由编程、读取原件或调用视觉与专业工具，pv_topology 源码在 /opt/pv。
+LEAD_PROMPT = """你是电站主 Agent，自主组织全部图册、子任务和调查方法，核对全部页面、组件归属、串联顺序和电气接入。可自由编程、读取原件或调用视觉与专业工具，pv_topology 源码在 /opt/pv。原件索引 /inputs/inventory.json。pv_topology.engineering 提供 workspace.page、wiring.observe、access.observe、facts.new 和 compose.from_pages（已选 PDF 接线图与接入表批量成稿并登记复跑，签名见 drawing_facts）。
 清单中的 main 和 ref 是文件别名，不代表用途。优先用局部原图和已有证据核对走线；文字与图面冲突时保留两者及位置，成员顺序缺证时保留缺口，不补造证据。需要现有提取引擎时调用 run_engine，其工作稿工具与说明随调用提供。
 完成整站调查后，用 drawing_facts 的 validate 检查 facts.json、复跑采纳的程序计算并核对全部原图，再用 review 和 submit 申请验收。无法唯一确认的关系保留未决并说明依据。"""
 
 ENGINE_GUIDANCE = """以下操作仅用于引擎工作稿。全册预期组串数由你依据设计说明、设备表和图面路径自主提出并修订，冲突以实际绘线为准；无外部或先前预期时，首个自主值用 record_string_count(count, unit_id, source_ref, basis) 直接记录，改动外部 expected 或先前记录值须填写 difference_basis 并附 independent_review 返回且数量一致的 independent_review_id；source_ref 必须来自已查看的非叠加 view_unit。
 引擎工作稿通过 drawing_facts 的 from_engine 导出为可编辑事实草稿（可按 candidate_id 选择已校验候选）；将采用的成果合并到 facts.json 后，用 drawing_facts 的 view、coverage 核对全部原图，validate 验算，review 和 submit 完成正式交付。
-专业工具绑定服务任务，使用 engine_unit_id，可用 review_evidence 核查冲突；view_unit 只有 can_cite=true 的原图可引用。概览可按 next_views 参数逐项重读。大型工具结果保存为工作区文件；关系较多时用 Python 读取该文件并核对原图。根据校验反馈自行纠正，无法判定的关系按证据保留未决。"""
+专业工具绑定服务任务，使用清单中的 unit_id，可用 review_evidence 核查冲突；view_unit 只有 can_cite=true 的原图可引用。概览可按 next_views 参数逐项重读。大型工具结果保存为工作区文件；关系较多时用 Python 读取该文件并核对原图。根据校验反馈自行纠正，无法判定的关系按证据保留未决。"""
 
 REVIEWER_PROMPT = """你是独立复核子智能体。只根据本册原图和本次结构化单元范围独立取证。
 你没有主智能体的历史、候选、叠加图或预测；不要询问或推测主智能体结论。
@@ -267,11 +269,12 @@ def _validated_unit_scope(
 ) -> list[str]:
     if not isinstance(unit_ids, list) or not unit_ids:
         raise ValueError("unit_ids must be a non-empty list")
-    if len(set(unit_ids)) != len(unit_ids):
-        raise ValueError("unit_ids must not contain duplicates")
     if len(unit_ids) > settings.review_max_units:
         raise ValueError(f"At most {settings.review_max_units} unit_ids may be selected at once")
-    unknown = [unit_id for unit_id in unit_ids if unit_id not in gateway.units]
+    resolved = [gateway.engine_unit_id(unit_id) for unit_id in unit_ids]
+    unknown = [uid for uid, engine in zip(unit_ids, resolved) if engine not in gateway.units]
+    if not unknown and len(set(resolved)) != len(unit_ids):
+        raise ValueError("unit_ids must not contain duplicates")
     if unknown:
         raise ValueError(f"Unknown or unauthorized unit_ids: {unknown[:8]}")
     return list(unit_ids)
@@ -543,7 +546,7 @@ async def run_station_agent(
                     nonlocal status
                     budget.ensure_open()
                     progress("running", {"phase": "bind", "model": settings.vlm_model})
-                    async with client_for(root) as client:
+                    async with calculation_session(audit), client_for(root) as client:
                         gateway = Gateway(root, client, settings, expected, progress)
                         await gateway.bind(source, references, inventory_only=True)
                         bound_task = gateway.task
@@ -565,13 +568,12 @@ async def run_station_agent(
                                             problems=0, seconds=round(monotonic() - started, 3))
                             return Review(problems=[], delivery=delivery)
 
-                        accepted, accepted_issues = await asyncio.to_thread(
-                            delivery_module.recover_delivery,
-                            root,
-                            bound_task,
-                            expected,
-                            settings,
-                        )
+                        accepted, accepted_issues = None, []
+                        if (root / "accepted.json").is_file():
+                            accepted, accepted_issues = await calculate(
+                                "recover_delivery", delivery_module.recover_delivery, root,
+                                bound_task, expected, settings,
+                            )
                         budget.ensure_open()
 
                         if accepted is not None:
@@ -599,6 +601,7 @@ async def run_station_agent(
                         gaps = _cleaned_problems(gateway.gaps or accepted_issues) or [
                             {"type": "incomplete", "reason": "delivery_not_requested", "detail": conclusion[:1000]}]
                         _record_run_end(audit, status=status, delivery=None, problems=len(gaps),
+                                        stop_reason=gaps[0].get("reason") or gaps[0].get("type"),
                                         seconds=round(monotonic() - started, 3))
                         return Review(problems=gaps)
 
@@ -607,6 +610,7 @@ async def run_station_agent(
                 status = "incomplete"
                 problems = [exc.problem()]
                 _record_run_end(audit, status=status, delivery=None, problems=1,
+                                stop_reason=exc.reason, budget=budget.snapshot(),
                                 seconds=round(monotonic() - started, 3))
                 return Review(problems=problems, delivery=None)
             except BaseException as exc:

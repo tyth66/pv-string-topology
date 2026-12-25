@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import base64
+from collections.abc import Mapping
 from hashlib import sha256
 import json
 import os
@@ -13,10 +14,17 @@ from time import monotonic
 
 from pv_topology.workspace.io import write_json_atomic
 
-from .budget import TaskBudgetExceeded, format_budget_note, workspace_revisions
+from .budget import TaskBudget, TaskBudgetExceeded, format_budget_note, workspace_revisions
+from .investigation_continuity import (
+    RECOVERY_DIR,
+    canonical_script_digests,
+    format_continuity_note,
+    workspace_recovery_paths,
+)
 from .model_errors import PiModelError
 from .pi_sandbox import DrawingSandbox, drawing_sandbox
 from .pi_workspace import Checkpoint, Workspace
+from .review_json import ReviewTruncated
 from .settings import AgentSettings
 
 TASK = """在隔离 Linux 沙箱 /workspace 调查只读图纸 {source}。可以自由编写程序、运行命令和阅读图片。
@@ -33,6 +41,38 @@ def _rejection_key(check):
     return check["stage"], digest, check.get("script_sha256"), check["reason"]
 
 
+def _workspace_script_digests(sandbox: DrawingSandbox | Workspace | None) -> dict[str, str]:
+    if not isinstance(sandbox, Workspace) or not sandbox.files:
+        return {}
+    return canonical_script_digests(sandbox.files)
+
+
+async def _rpc_events(reader: asyncio.StreamReader):
+    """Pi repeats images already delivered by tool_execution_end in its boundary events."""
+    while True:
+        boundary = None
+        while True:
+            try:
+                line = await reader.readuntil()
+                break
+            except asyncio.IncompleteReadError as exc:
+                if exc.partial or boundary is not None:
+                    raise
+                return
+            except asyncio.LimitOverrunError as exc:
+                block = await reader.readexactly(exc.consumed)
+                if boundary is None:
+                    # Pi emits LF-delimited JSON.stringify records with type first.
+                    if block.startswith(b'{"type":"agent_end","messages":'):
+                        boundary = {"type": "agent_end"}
+                    elif block.startswith(b'{"type":"turn_end","message":') and b',"toolResults":' in block:
+                        boundary = json.loads(block[:block.index(b',"toolResults":')] + b'}')
+                    else:
+                        raise ValueError("Oversize Pi RPC event outside a replayed image history") from exc
+                del block
+        yield boundary if boundary is not None else json.loads(line)
+
+
 async def _conversation(process, sandbox: DrawingSandbox | Workspace | None, prompt: str, settings: AgentSettings, report: dict,
                         checkpoint: Checkpoint | None = None, *, gateway=None, tools=None, budget=None, audit=None, review=None, deadline=None, progress=None, images=None):
     async def send(message):
@@ -44,6 +84,53 @@ async def _conversation(process, sandbox: DrawingSandbox | Workspace | None, pro
         if progress:
             progress.commit(checkpoint.root / "checkpoint.zip", report.get("checks", []),
                             trials=report.get("trials", []))
+        return report["checkpoint"]
+
+    async def persist_turn(checkpoint: Checkpoint):
+        started = monotonic()
+        recovery: dict[str, bytes] = {}
+        if isinstance(budget, TaskBudget) and isinstance(sandbox, Workspace):
+            recovery = budget.recovery_updates()
+            if recovery:
+                result = await sandbox.operation({"op": "mkdir", "path": RECOVERY_DIR})
+                if isinstance(result, Mapping) and result.get("error"):
+                    raise ValueError(f"Recovery directory creation failed: {result['error']}")
+                for path, content in sorted(recovery.items()):
+                    result = await sandbox.operation({
+                        "op": "write", "path": path, "content": content.decode("utf-8"),
+                    })
+                    if isinstance(result, Mapping) and result.get("error"):
+                        raise ValueError(f"Recovery copy write failed: {result['error']}")
+        metadata = await save_turn(checkpoint)
+        if isinstance(budget, TaskBudget):
+            if recovery:
+                budget.acknowledge_recovery(recovery)
+            if isinstance(sandbox, Workspace):
+                budget.observe_scripts(_workspace_script_digests(sandbox))
+            budget.record_checkpoint(metadata, binding=checkpoint.binding)
+            await asyncio.to_thread(budget.record_timing, "checkpoint", monotonic() - started)
+        return metadata
+
+    role = report.get("role", "lead" if gateway else "analyst")
+    restored = report.get("restored")
+    if isinstance(budget, TaskBudget) and isinstance(restored, Mapping):
+        binding = checkpoint.binding if checkpoint is not None else restored
+        if isinstance(checkpoint, Checkpoint) and checkpoint.restore_seconds is not None:
+            await asyncio.to_thread(budget.record_timing, "restore", checkpoint.restore_seconds)
+        if isinstance(sandbox, Workspace):
+            budget.observe_scripts(_workspace_script_digests(sandbox))
+        budget.observe_restore(restored, binding)
+        if isinstance(sandbox, Workspace):
+            recovery_paths = workspace_recovery_paths(sandbox.files)
+            if recovery_paths:
+                prompt = (
+                    "工作区可编辑恢复副本（不含收据或权限）："
+                    f"{', '.join(recovery_paths)}。\n" + prompt
+                )
+        restored_snapshot = budget.snapshot(role)
+        summary = format_continuity_note(restored_snapshot.get("continuity"))
+        if summary:
+            prompt = summary + "\n" + prompt
 
     command = {"type": "prompt", "message": prompt}
     if images:
@@ -56,13 +143,15 @@ async def _conversation(process, sandbox: DrawingSandbox | Workspace | None, pro
     evidence = None
     started = report.get("tool_calls", 0)
     rejected = {_rejection_key(check) for check in report.get("checks", []) if check["status"] == "rejected"}
-    role = report.get("role", "lead" if gateway else "analyst")
+    pending: dict = {}
+    if audit and budget:
+        audit.record("runtime", "budget_open", agent_role=role, budget=budget.snapshot(role))
+    progress_count = None
     if audit and not gateway:
         audit.record("runtime", "delegation_started", agent_role=role, runtime="pi")
     model_started = None
     model_error = None
-    async for line in process.stdout:
-        event = json.loads(line)
+    async for event in _rpc_events(process.stdout):
         kind = event["type"]
         if kind == "response" and not event["success"]:
             raise RuntimeError("Pi rejected the RPC request")
@@ -70,6 +159,12 @@ async def _conversation(process, sandbox: DrawingSandbox | Workspace | None, pro
             if event["method"] != "input" or event.get("title") != "pv-sandbox":
                 raise RuntimeError("Unexpected Pi extension request")
             request = json.loads(event["placeholder"])
+            call = pending.get(request.get("id"))
+            if call is not None:
+                if request["op"] == "write":
+                    call["written_bytes"] = len(request["content"].encode())
+                if request["op"] == "professional" and request["name"] == "drawing_facts":
+                    call["action"] = request["args"].get("action")
             if request["op"] == "professional" and tools:
                 result = await tools.invoke(request["name"], request["args"], sandbox)
                 if result.get("details"):
@@ -83,8 +178,11 @@ async def _conversation(process, sandbox: DrawingSandbox | Workspace | None, pro
                 result = {}
                 if budget:
                     state, _ = await asyncio.to_thread(budget.begin_model_call, role)
+                    if progress_count is None:
+                        progress_count = state["progress_events"]
                     remaining = state["remaining_calls"]
-                    result["note"] = format_budget_note(state) if gateway else (
+                    lead_view = bool(gateway) or report.get("role") == "lead" or "restored" in report
+                    result["note"] = format_budget_note(state) if lead_view else (
                         f"与主任务共享预算，剩余模型调用 {remaining['model_calls']} 次、"
                         f"工具调用 {remaining['tool_calls']} 次、时间 {state['remaining_seconds']:.0f} 秒。"
                     )
@@ -102,6 +200,13 @@ async def _conversation(process, sandbox: DrawingSandbox | Workspace | None, pro
                 raise ValueError("Only scoped review tools are available")
             else:
                 result = await sandbox.operation(request)
+            if call is not None:
+                if request["op"] == "read" and "data" in result:
+                    call["read_bytes"] = len(base64.b64decode(result["data"]))
+                if request["op"] == "bash":
+                    call["exit_code"] = result.get("exitCode")
+                if "error" in result:
+                    call["error_type"] = "operation_error"
             if request["op"] == "read" and request["path"] == "/workspace/evidence.png" and "data" in result:
                 reads[request["id"]] = sha256(base64.b64decode(result["data"])).hexdigest()
             await send({"type": "extension_ui_response", "id": event["id"], "value": json.dumps(result)})
@@ -111,6 +216,10 @@ async def _conversation(process, sandbox: DrawingSandbox | Workspace | None, pro
             if budget:
                 await asyncio.to_thread(budget.reserve_tool_call, role)
             started += 1
+            if audit and "toolCallId" in event:
+                pending[event["toolCallId"]] = dict(
+                    call=started, start=monotonic(),
+                    input_bytes=len(json.dumps(event["args"], ensure_ascii=False).encode()) if "args" in event else None)
             report["tool_calls"] = started
             if budget is None and started > settings.max_tool_calls:
                 raise TaskBudgetExceeded("tool_calls", limit=settings.max_tool_calls,
@@ -121,6 +230,20 @@ async def _conversation(process, sandbox: DrawingSandbox | Workspace | None, pro
                 evidence = reads[event["toolCallId"]]
             name = event["toolName"]
             report["tools"].append({"tool": name, "error": event["isError"], "image": image})
+            if audit:
+                data = pending.pop(event["toolCallId"], {})
+                if data:
+                    data["seconds"] = round(monotonic() - data.pop("start"), 4)
+                    if isinstance(budget, TaskBudget) and not event["isError"]:
+                        operation = data.get("action")
+                        timing = f"facts_{operation}" if operation in ("review", "replay", "submit") else "tool_call"
+                        await asyncio.to_thread(budget.record_timing, timing, data["seconds"])
+                if event["isError"]:
+                    data.setdefault("error_type", "tool_error")
+                audit.record("runtime", "tool_result", agent_role=role, operation=name,
+                             images=sum(b["type"] == "image" for b in event["result"]["content"]),
+                             output_bytes=len(json.dumps(event["result"]["content"], ensure_ascii=False).encode()),
+                             **data)
             if audit and (not tools or name not in tools.tools or name == "independent_review"):
                 audit.record(role, name, error="PiToolError" if event["isError"] else None)
             if sandbox is None and tools and tools.complete:
@@ -142,10 +265,14 @@ async def _conversation(process, sandbox: DrawingSandbox | Workspace | None, pro
             reason = answer["stopReason"]
             failures = failures + 1 if reason == "error" else 0
             model_error = PiModelError(answer.get("errorMessage", ""), failures) if failures else None
+            elapsed_model = max(0.0, monotonic() - model_started) if model_started is not None else None
+            if isinstance(budget, TaskBudget) and elapsed_model is not None:
+                await asyncio.to_thread(budget.record_timing, "model_call", elapsed_model)
+                model_started = None
             if audit:
                 counts: dict = {"tool_calls": sum(b["type"] == "toolCall" for b in answer.get("content", []))}
-                if model_started is not None:
-                    counts["seconds"] = round(monotonic() - model_started, 3)
+                if elapsed_model is not None:
+                    counts["seconds"] = round(elapsed_model, 3)
                 if usage.get("totalTokens"):
                     counts.update(input_tokens=usage["input"] + usage["cacheRead"] + usage["cacheWrite"],
                                   output_tokens=usage["output"], total_tokens=usage["totalTokens"])
@@ -156,20 +283,28 @@ async def _conversation(process, sandbox: DrawingSandbox | Workspace | None, pro
                              model=settings.vlm_model, agent_role=role, agent_kind="main" if gateway else "subagent",
                              finish_reason=reason if reason in {"toolUse", "length", "stop", "error", "aborted"} else "other", **counts)
         elif kind == "turn_end" and checkpoint and event["message"]["stopReason"] == "toolUse":
-            await save_turn(checkpoint)
+            saving = monotonic()
+            await persist_turn(checkpoint)
             if gateway:
                 await gateway._commit_workspace(detail={"checkpoint": "pi_turn"}, effective_progress=False)
+            if audit:
+                audit.record("runtime", "checkpoint", agent_role=role, seconds=round(monotonic() - saving, 4),
+                             budget=budget.snapshot(role) if budget else None)
         elif kind == "agent_settled":
             if model_error:
                 raise model_error
             if gateway and answer and not event["aborted"] and answer["stopReason"] in {"stop", "length"}:
                 current = workspace_revisions(budget.root)[1]
+                advances = budget.snapshot()["progress_events"]
                 truncated = answer["stopReason"] == "length"
                 # A saved turn gives the worker a clean recovery point after truncation.
                 resume = truncated and ("checkpoint" in report or not tools)
-                if not resume and continuations < 3 and (current > revision or truncated and not continuations):
+                if not resume and continuations < 3 and (current > revision
+                                                         or progress_count is not None and advances > progress_count
+                                                         or truncated and not continuations):
                     continuations += 1
                     revision = current
+                    progress_count = advances
                     if audit:
                         audit.record("runtime", "continuation_requested", agent_kind="main", agent_role=role,
                                      reason="length" if truncated else "stage",
@@ -188,7 +323,7 @@ async def _conversation(process, sandbox: DrawingSandbox | Workspace | None, pro
                                                    "detail": report["conclusion"], "retryable": True}]
                     return None
             if sandbox is None and answer and answer["stopReason"] == "length":
-                raise ValueError("Pi review reached its output token limit")
+                raise ReviewTruncated("Pi review reached its output token limit")
             if event["aborted"] or not answer or answer["stopReason"] != "stop":
                 raise RuntimeError("Pi did not finish the investigation")
             conclusion = "\n".join(b["text"] for b in answer["content"] if b["type"] == "text").strip()
@@ -210,7 +345,7 @@ async def _conversation(process, sandbox: DrawingSandbox | Workspace | None, pro
                     raise
                 rejected.add(key)
                 if checkpoint:
-                    await save_turn(checkpoint)
+                    await persist_turn(checkpoint)
                 answer = evidence = None
                 reads.clear()
                 await send({"type": "prompt", "message": (

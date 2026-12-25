@@ -1,5 +1,6 @@
 """Drive the real Pi RPC loop with scripted messages and tool calls, without provider credentials."""
 
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -82,12 +83,16 @@ def script(model):
                         engine_active = True
                         model.bind_tools(_active_tools(tools, engine_active=True))
 
-        async def stream():
-            async for event in events():
-                yield json.dumps(event).encode() + b"\n"
+        stream = events()
+
+        async def readuntil():
+            event = await anext(stream, None)
+            if event is None:
+                raise asyncio.IncompleteReadError(b"", None)
+            return json.dumps(event).encode() + b"\n"
 
         process = SimpleNamespace(stdin=SimpleNamespace(write=lambda data: sent.append(json.loads(data)),
-                                                        drain=AsyncMock()), stdout=stream())
+                                                        drain=AsyncMock()), stdout=SimpleNamespace(readuntil=readuntil))
         return await pi_runtime._conversation(process, sandbox, prompt, settings, report, tools=tools, **kwargs)
     return run
 

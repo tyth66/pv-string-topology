@@ -21,8 +21,7 @@ from pv_topology.workflow.engine_facts import export_engine_facts
 from pv_topology.workflow.fact_validation import validate
 from pv_topology.workspace.engine_proofs import load_engine_proofs
 from pv_topology.workspace.fact_sources import observe_drawing, review_sources, task_inventory
-from test_professional_observations import wiring_labeled_pdf
-from test_minimal_pipeline import wiring_config
+from test_minimal_pipeline import two_page_pdf, wiring_config
 
 
 async def reviewed_booklet(root, source, references, settings, expected, thread, progress):
@@ -50,7 +49,7 @@ async def reviewed_booklet(root, source, references, settings, expected, thread,
     reviewed = review_sources(store.root / "facts", context, raw, task_id=task, view_ids=views,
                               basis="Reviewed paths", expected_count=expected, facts_digest=report.facts_digest)
     if "review_id" not in reviewed:
-        return Review(problems=[{"type": "review_blocked", "detail": str(reviewed.get("blocking"))}])
+        return Review(problems=[{"type": "review_blocked", "detail": str(reviewed["issues"])}])
     delivery = fact_delivery(store, task, expected, raw, reviewed["review_id"], None, settings=settings)
     return Review([], delivery)
 
@@ -64,7 +63,7 @@ class BenchmarkTests(unittest.TestCase):
         self.temp.cleanup()
 
     def test_manifest_booklet_is_run_and_scored_against_truth(self):
-        wiring_labeled_pdf(self.root / "book.pdf")
+        two_page_pdf(self.root / "book.pdf")
         truth = {
             "modules": [{"id": "T1", "center": [42, 45]}, {"id": "T2", "center": [70, 45]}],
             "strings": [{"id": "S1", "module_ids": ["T1", "T2"]}],
@@ -126,7 +125,7 @@ def test_local_agent_without_delivery_keeps_consumption_and_no_package(tmp_path,
     from test_agent_runtime import RecordingModel
 
     source = tmp_path / "book.pdf"
-    wiring_labeled_pdf(source)
+    two_page_pdf(source)
     model = RecordingModel(responses=["尚未交付"] * 5)
     from pi_script import script
     monkeypatch.setattr("pv_agent.pi_booklet.pi_executable", lambda settings: "pi")

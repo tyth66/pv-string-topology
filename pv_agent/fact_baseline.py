@@ -13,6 +13,7 @@ from pv_topology.contracts.drawing import encode
 from pv_topology.contracts.fact_snapshot import compile_facts
 from pv_topology.contracts.facts import facts_digest, normalized_facts, parse_facts
 from pv_topology.contracts.station_job import drawing_inputs
+from pv_topology.interfaces.compute import measure_stage
 from pv_topology.workflow.fact_validation import DrawingInventory, validate
 from pv_topology.workspace.engine_proofs import load_engine_proofs
 from pv_topology.workspace.fact_replay import load_replay, save_replay
@@ -21,17 +22,21 @@ from pv_topology.workspace.fact_sources import task_inventory, verify_review
 
 def _verify(raw: str | bytes, *, context: DrawingInventory, task_id: str, review: Path | None,
             replay_dir: Path | None = None, expected_count: int | None = None, count_store=None,
-            engine_proofs: dict | None = None):
+            engine_proofs: dict | None = None, cache=None):
     replay = scripts = None
     if replay_dir is not None:
         replay, scripts = load_replay(replay_dir)
-    report = validate(raw, context=context, task_id=task_id, replay=replay, engine_proofs=engine_proofs)
+    with measure_stage("verification"):
+        report = validate(raw, context=context, task_id=task_id, replay=replay, engine_proofs=engine_proofs,
+                          cache=cache)
     if report.blocking:
         raise ValueError(", ".join(report.blocking))
     if review is None:
         raise ValueError("SOURCE_REVIEW_REQUIRED")
     facts = parse_facts(raw)
-    observation = verify_review(review, context, task_id, facts, report)
+    with measure_stage("receipt"):
+        observation = verify_review(review, context, task_id, facts, report,
+                                    replay_id=replay.replay_id if replay else None, cache=cache)
     independent = observation["independent"]
     if count_store is not None:
         expected_count, recorded, history = fact_count_evidence(
@@ -44,7 +49,9 @@ def _verify(raw: str | bytes, *, context: DrawingInventory, task_id: str, review
     if observation["expected_count"] != expected_count:
         raise ValueError("SOURCE_REVIEW_COUNT_MISMATCH")
     receipt = dict(task_id=task_id, inventory_id=context.inventory_id, facts_digest=report.facts_digest,
-                   rules=report.rules, review=observation, review_id=review.stem)
+                   rules=report.rules, review=observation, review_id=review.stem,
+                   verification=report.verification, requirements=report.requirements,
+                   checked=report.checked, not_checked=report.not_checked)
     if replay:
         receipt["replay_id"] = replay.replay_id
     return dict(receipt=receipt, facts=facts), replay, scripts
@@ -79,6 +86,16 @@ def _save(path, record):
                 raise ValueError("BASELINE_CORRUPTED") from None
 
 
+def persist_fact_baseline(store, pending) -> Path:
+    if (not isinstance(pending, dict) or not isinstance(pending.get("receipt"), dict)
+            or not isinstance(pending.get("facts"), dict)
+            or facts_digest(pending["facts"]) != pending["receipt"].get("facts_digest")):
+        raise ValueError("BASELINE_CORRUPTED")
+    path = store.root / "facts" / "baseline.json"
+    _save(path, pending)
+    return path
+
+
 def revision_inventory(context, settings):
     parent = settings._fact_parent
     if not parent:
@@ -88,7 +105,8 @@ def revision_inventory(context, settings):
     return replace(context, parent_version=parent.version)
 
 
-def fact_delivery(store, task_id, expected, raw, review_id, replay_id, *, settings, recovering=False):
+def fact_delivery(store, task_id, expected, raw, review_id, replay_id, *, settings, recovering=False,
+                  cache=None, persist=True):
     from .delivery import AcceptedFacts
 
     task = store.read_task(task_id)
@@ -97,7 +115,8 @@ def fact_delivery(store, task_id, expected, raw, review_id, replay_id, *, settin
     parent = settings._fact_parent
     if settings.revision_finding and parent is None:
         raise ValueError("REVISION_REQUIRES_PARENT")
-    context = revision_inventory(task_inventory(task), settings)
+    with measure_stage("inventory"):
+        context = revision_inventory(task_inventory(task), settings)
     files = drawing_inputs(inputs)["files"]
     if {Path(k).stem: row["sha256"] for k, row in files.items()} != context.hashes:
         raise ValueError("INCOMPLETE_SOURCE_SET")
@@ -113,11 +132,13 @@ def fact_delivery(store, task_id, expected, raw, review_id, replay_id, *, settin
         raise ValueError("REPLAY_UNKNOWN")
     engine_proofs = load_engine_proofs(root, raw)
     record, replay, scripts = _verify(raw, context=context, task_id=task_id, review=review, replay_dir=folder,
-                                      expected_count=expected, count_store=store, engine_proofs=engine_proofs)
+                                      expected_count=expected, count_store=store, engine_proofs=engine_proofs,
+                                      cache=cache)
     from pv_topology.workflow.engine_facts import verify_engine_proof_state
 
     for proof in engine_proofs.values():
-        problem = verify_engine_proof_state(store, task_id, proof)
+        with measure_stage("engine_replay"):
+            problem = verify_engine_proof_state(store, task_id, proof)
         if problem:
             raise ValueError(f"ENGINE_PROOF_STALE: {problem}")
     receipt = record["receipt"]
@@ -135,18 +156,23 @@ def fact_delivery(store, task_id, expected, raw, review_id, replay_id, *, settin
     snapshot.evidence["source_reviews"][0]["archive"] = {
         name: dict(sha256=sha256(data).hexdigest(), size=len(data)) for name, data in archive.items()
     }
-    bundle = build_bundle(inputs["job_id"], snapshot, inputs["created_at"])
-    read_bundle(bundle)
+    with measure_stage("bundle"):
+        bundle = build_bundle(inputs["job_id"], snapshot, inputs["created_at"])
+        read_bundle(bundle)
     path = root / "baseline.json"
+    pending = None
     if recovering:
         if json.loads(path.read_bytes()) != record:
             raise ValueError("BASELINE_CORRUPTED")
-    else:
+    elif persist:
         _save(path, record)
+    else:
+        pending = record
     return AcceptedFacts(
         inputs_digest=fingerprint(inputs), snapshot=snapshot, version=bundle["manifest.json"]["version"],
         status=snapshot.report["status"], input_hashes=context.hashes,
         result=dict(task_id=task_id, source=source.name), decision=receipt["review"]["basis"],
         provenance=dict(baseline=fingerprint(receipt), review_id=review_id, replay_id=replay_id),
         archive={f"{review_id}/{name}": data for name, data in archive.items()},
+        pending_baseline=pending,
     )

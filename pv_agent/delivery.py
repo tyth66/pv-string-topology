@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from pv_topology import tools
 from pv_topology.contracts.artifacts import fingerprint
 from pv_topology.contracts.bundle import build_bundle
+from pv_topology.contracts.fact_snapshot import quality_summary, relation_statuses
 from pv_topology.contracts.snapshot import StationSnapshot
 from pv_topology.workspace.store import station_inputs
 
@@ -46,16 +47,28 @@ class AcceptedStation(DeliveryReceipt):
 
 class AcceptedFacts(AcceptedStation):
     archive: dict[str, bytes] = Field(exclude=True)
+    pending_baseline: dict | None = Field(default=None, exclude=True)
 
     def acceptance(self):
-        from pv_topology.contracts.fact_snapshot import relation_statuses
-
-        counts = relation_statuses(self.snapshot.topology)
-        total = sum(counts.values())
-        return dict(required_fields=total, reviewed_fields=total,
+        proofs = self.snapshot.evidence.get("source_reviews", [])
+        proof = next((row for row in proofs if isinstance(row.get("requirements"), dict)),
+                     proofs[0] if proofs else {})
+        counts = proof.get("requirements")
+        if not isinstance(counts, dict):
+            statuses = relation_statuses(self.snapshot.topology)
+            counts = dict(total=sum(statuses.values()), confirmed=statuses.get("confirmed", 0),
+                          unresolved=statuses.get("unresolved", 0), missing=0, contradicted=0)
+        quality = quality_summary(
+            counts, issues=self.snapshot.issues["issues"], checked=proof.get("checked", ()),
+            not_checked=proof.get("not_checked", ()), reviewed=True,
+            delivery_status=self.snapshot.report.get("status"),
+        )
+        return dict(required_fields=counts["total"], reviewed_fields=counts["total"],
                     confirmed_fields=counts["confirmed"], unresolved_fields=counts["unresolved"],
-                    inferred_fields=0, missing_fields=0, review_complete=True, affected_strings=0,
-                    open_issues=0, missing=[], missing_group_count=0)
+                    not_checked_fields=counts.get("not_checked", 0), inferred_fields=0,
+                    missing_fields=counts.get("missing", 0), review_complete=True, affected_strings=0,
+                    open_issues=len(self.snapshot.issues["issues"]), missing=[], missing_group_count=0,
+                    quality=quality)
 
 
 @dataclass(frozen=True)

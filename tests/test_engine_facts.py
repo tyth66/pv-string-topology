@@ -81,20 +81,21 @@ def test_engine_facts_export_keeps_access_devices_and_parent_relations(tmp_path)
     exported = export_engine_facts(store, task)
     doc = exported["facts"]
     assert exported["summary"]["inverters"] == 1 and exported["summary"]["mppts"] == 1
-    assert exported["unresolved"] == 1 and exported["conversion_issues"] == []
+    assert exported["unresolved"] == 2 and exported["conversion_issues"] == []
     inverter, = [obj for obj in doc["objects"] if obj["kind"] == "inverter"]
     assert (inverter["original_code"], inverter["usage_status"]) == ("INV", "used")
     connection, = [rel for rel in doc["relations"] if rel["kind"] == "string_connections"]
     assert connection["inverter"]["status"] == "confirmed" and connection["mppt"]["status"] == "confirmed"
     parent, = [rel for rel in doc["relations"] if rel["kind"] == "mppt_inverters"]
     assert parent["target"]["status"] == "confirmed" and parent["target"]["method"] == "observed"
-    gap, = doc["gaps"]
-    assert (gap["target"], gap["field"]) == ("connection:Q1-01", "terminal")
+    assert {(g["target"], g["field"]) for g in doc["gaps"]} == {
+        ("connection:Q1-01", "terminal"), ("connection:Q1-01", "connection_order")}
+    assert "direction" not in connection["connection_order"]
     proofs = load_engine_proofs(store.root / "facts", doc)
     report = validate(json.dumps(doc), context=task_inventory(store.read_task(task)), task_id=task,
                       engine_proofs=proofs)
     assert not report.blocking
-    assert [(issue["code"], issue["severity"]) for issue in report.issues] == [("UNRESOLVED", "unresolved")]
+    assert [(issue["code"], issue["severity"]) for issue in report.issues] == [("UNRESOLVED", "unresolved")] * 2
 
 
 def test_facts_contract_accepts_methods_inferred_labels_and_equipment_fields(tmp_path):
@@ -104,7 +105,7 @@ def test_facts_contract_accepts_methods_inferred_labels_and_equipment_fields(tmp
     doc = read_drawing(path, inventory.inventory_id)
     explain_access(doc)
     string = next(obj for obj in doc["objects"] if obj["kind"] == "string")
-    string.update(original_code="S01", label_status="inferred", inferred_code="S02",
+    string.update(original_code="S01", label_status="inferred", inferred_code="Q1-01",
                   label_basis="接入表与走线关系相互印证")
     doc["objects"].append({"id": "INV1", "kind": "inverter", "refs": ["page"], "original_code": "INV1",
                            "name": "INV-1", "model": "KTL", "usage_status": "used",
@@ -117,7 +118,7 @@ def test_facts_contract_accepts_methods_inferred_labels_and_equipment_fields(tmp
     parsed = parse_facts(json.dumps(doc))
     saved = next(obj for obj in parsed["objects"] if obj["kind"] == "string")
     assert (saved["original_code"], saved["inferred_code"], saved["label_status"], saved["label_basis"]) == (
-        "S01", "S02", "inferred", "接入表与走线关系相互印证")
+        "S01", "Q1-01", "inferred", "接入表与走线关系相互印证")
     assert parsed["relations"][0]["membership"]["method"] == "reasoned"
     unsupported = deepcopy(doc)
     unsupported["relations"][0]["membership"]["method"] = "computed"
@@ -213,3 +214,42 @@ def test_drawing_facts_from_engine_writes_an_editable_draft(tmp_path):
     assert write["op"] == "write" and write["path"] == result["file"] and write["path"] != "facts.json"
     draft = parse_facts(write["content"])
     assert draft["inventory_id"] == task_inventory(store.read_task(task)).inventory_id
+
+
+def test_module_polygon_only_uses_its_original_page_when_a_detail_also_exists(tmp_path):
+    import pymupdf
+
+    path = tmp_path / "book.pdf"
+    wiring_pdf(path)
+    with pymupdf.open(path) as pdf:
+        pdf.fullcopy_page(0)
+        inventory = DrawingInventory.from_bytes(pdf.tobytes())
+    primary = dict(unit_id="P1", bbox=[30, 30, 70, 60])
+    detail = dict(unit_id="P2", bbox=[100, 150, 200, 300])
+    module = dict(module_id="M", polygon=[[34, 32], [66, 32], [66, 43], [34, 43]],
+                  source_ref=primary, source_refs=[detail, primary])
+    doc = build_engine_facts(task={"sources": {"main": {}}}, inventory=inventory,
+                             artifacts={"topology": {"modules": [module]}, "issues": {}, "manifest": {}},
+                             decisions={})["facts"]
+    evidence = {e["id"]: e for e in doc["evidence"]}
+    assert {evidence[r]["unit_id"] for r in doc["objects"][0]["refs"]} == {"U1"}
+    assert any(e["unit_id"] == "U2" and e["observation"] == "光伏组件轮廓" for e in evidence.values())
+
+
+def test_large_diagnostics_keep_issue_counts_inline(tmp_path):
+    pytest.importorskip("opensandbox")
+    from pv_agent.pi_booklet import BookletTools
+
+    gateway = Mock()
+    gateway.available.return_value = []
+    bridge = BookletTools(gateway, Mock(), [], tmp_path / "book.pdf", tmp_path, None)
+    errors = [{"severity": "blocking", "code": "SERIES_OWNER_CONFLICT", "targets": [f"S{i}"]} for i in range(400)]
+    bridge._drawing_facts = AsyncMock(return_value=dict(issues=errors, summary={"blocking": len(errors)}))
+    sandbox = AsyncMock()
+    sandbox.export.return_value = "diagnostic.json"
+    response = asyncio.run(bridge.invoke("drawing_facts", {"action": "validate"}, sandbox))
+    result = json.loads(response["content"][0]["text"])
+    assert result["issue_counts"] == {"SERIES_OWNER_CONFLICT": 400}
+    assert result["summary"] == {"blocking": 400}
+    assert result["file"] == "diagnostic.json" and "issues" not in result
+    assert json.loads(sandbox.export.await_args.args[0])["issues"] == errors

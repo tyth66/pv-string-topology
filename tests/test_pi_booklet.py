@@ -341,7 +341,8 @@ def test_pi_diagnoses_pdf_facts_without_creating_candidate(tmp_path):
     sandbox.read.return_value = json.dumps(doc).encode()
     assert not request("validate", scope="R1")["issues"]
     assert "MISSING_STRING_CONNECTIONS" in {i["code"] for i in request("validate")["issues"]}
-    sandbox.read.assert_called_with("facts.json")
+    from pv_agent.pi_sandbox import MAX_FACT_FILE
+    sandbox.read.assert_called_with("facts.json", limit=MAX_FACT_FILE)
     assert not gateway.delivery and list(tmp_path.iterdir()) == [path]
 
 
@@ -400,7 +401,7 @@ def test_pi_compares_workspace_facts_without_trusting_reports(tmp_path):
     files = {"facts.json": json.dumps(doc).encode()}
     doc["relations"][0]["edges"] = []
     files["trial/old.json"] = json.dumps(doc).encode()
-    sandbox.read.side_effect = files.__getitem__
+    sandbox.read.side_effect = lambda path, *, limit: files[path]
     result = json.loads(request(previous="trial/old.json")["content"][0]["text"])
     assert len(result["delta"]["absent"]) == 1
     assert result["issues"] == [] and "station_coverage" in result["not_checked"]

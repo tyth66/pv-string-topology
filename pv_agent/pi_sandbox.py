@@ -8,8 +8,10 @@ from datetime import timedelta
 from functools import lru_cache
 from hashlib import sha256
 from io import BytesIO
+import json
 from pathlib import Path
 from shlex import quote
+from time import monotonic
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 import pv_topology
@@ -23,6 +25,7 @@ from .settings import AgentSettings
 
 WORKSPACE = "/workspace"
 MAX_FILE = 4 * 1024 * 1024
+MAX_FACT_FILE = 16 * 1024 * 1024
 MAX_WORKSPACE = 64 * 1024 * 1024
 
 
@@ -96,19 +99,19 @@ class DrawingSandbox:
             raise RuntimeError(f"Cannot export tool response: {log}")
         return f"{WORKSPACE}/{name}"
 
-    async def read(self, path: str) -> bytes:
+    async def read(self, path: str, *, limit: int = MAX_FILE) -> bytes:
         # The SDK file service runs as root. Keep agent-controlled paths under the same UID as bash.
         name = quote(path)
         code, data = await self.command(
-            f'test -f {name} && test ! -L {name} && test "$(stat -c %s -- {name})" -le {MAX_FILE} '
-            f'&& head -c {MAX_FILE + 1} -- {name} | base64 -w 4096',
-            limit=MAX_FILE * 2,
+            f'test -f {name} && test ! -L {name} && test "$(stat -c %s -- {name})" -le {limit} '
+            f'&& head -c {limit + 1} -- {name} | base64 -w 4096',
+            limit=limit * 2,
         )
         if code:
-            raise ValueError(f"Expected a regular file up to {MAX_FILE} bytes: {path}. {data}")
+            raise ValueError(f"Expected a regular file up to {limit} bytes: {path}. {data}")
         raw = base64.b64decode("".join(data.split()), validate=True)
-        if len(raw) > MAX_FILE:
-            raise ValueError(f"File exceeded {MAX_FILE} bytes during read: {path}")
+        if len(raw) > limit:
+            raise ValueError(f"File exceeded {limit} bytes during read: {path}")
         return raw
 
     async def snapshot(self, *, scripts_only: bool = False) -> bytes:
@@ -157,7 +160,16 @@ with tarfile.open('/inputs/workspace.tar.gz') as archive:
             return {"data": base64.b64encode(data).decode()}
         name = quote(path)
         if op == "write":
-            command = f"printf %s {quote(request['content'])} > {name}"
+            content = request["content"]
+            data = content.encode()
+            # Large engineering drafts exceed execve's single-argument limit.
+            # Only a worker-chosen staging path is ever written as root.
+            if len(data) > 16 * 1024 or "\0" in content:
+                temporary = "/inputs/write-" + sha256(data).hexdigest()
+                await self.sandbox.files.write_file(temporary, data, mode=444)
+                command = f"cat {temporary} > {name}"
+            else:
+                command = f"printf %s {quote(content)} > {name}"
         elif op == "mkdir":
             command = f"mkdir -p -- {name}"
         elif op == "access":
@@ -168,12 +180,39 @@ with tarfile.open('/inputs/workspace.tar.gz') as archive:
         return {"error": output or f"{op} failed: {path}"} if code else {}
 
 
+def sandbox_references(context):
+    """Use the same verified drawing paths in investigation and clean replay."""
+    refs = {}
+    sources = {}
+    for key, name in context.filenames.items():
+        path = "/inputs/" + name
+        if key != "main":
+            refs[key] = (path, context.originals[key])
+        meta = dict(path=path, original_path=path, sha256=context.hashes[key])
+        if name.endswith(".dwg"):
+            data = context.layouts[key].read_bytes()
+            converted = path + ".dxf"
+            refs["converted:" + key] = (converted, data)
+            if sha256(data).hexdigest() != context.converted[key]:
+                raise ValueError("INVENTORY_MISMATCH")
+            meta.update(path=converted, drawing_sha256=context.converted[key])
+        sources[key] = meta
+    units = []
+    for uid, row in context.units().items():
+        source = sources[row["source_id"]]
+        units.append(dict(unit_id=uid, path=source["path"], source_ref={**row, **source}))
+    manifest = dict(inventory_id=context.inventory_id, units=units)
+    refs["inventory"] = ("/inputs/inventory.json", json.dumps(manifest, sort_keys=True).encode())
+    return refs
+
+
 @asynccontextmanager
 async def drawing_sandbox(settings: AgentSettings, drawing: bytes, source: str, record: dict, *, references=None):
     config = ConnectionConfig(
         domain=settings.sandbox_domain, protocol=settings.sandbox_protocol, use_server_proxy=True,
         api_key=settings.sandbox_key.get_secret_value() if settings.sandbox_key else None,
     )
+    started = monotonic()
     sandbox = await Sandbox.create(
         settings.sandbox_image, connection_config=config, resource={"cpu": "1", "memory": "1Gi"},
         network_policy=NetworkPolicy(default_action="deny"), entrypoint=["sleep", "infinity"],
@@ -194,6 +233,7 @@ async def drawing_sandbox(settings: AgentSettings, drawing: bytes, source: str, 
         if installed.error or installed.exit_code != 0:
             raise RuntimeError(f"Cannot install drawing tools: {installed.error}")
         record["engine_sha256"] = sha256(engine).hexdigest()
+        record["startup_seconds"] = round(monotonic() - started, 4)
         yield DrawingSandbox(sandbox, settings.sandbox_timeout)
     finally:
         cancelled = await _cleanup(sandbox, record)

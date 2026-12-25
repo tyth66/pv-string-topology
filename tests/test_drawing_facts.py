@@ -24,7 +24,7 @@ def judgment(value, *refs):
 def read_drawing(path, inventory_id):
     with pymupdf.open(path) as pdf:
         page = pdf[0]
-        words, = page.get_text("words")
+        words, = [word for word in page.get_text("words") if "(" in word[4]]
         code, count = words[4].rstrip(")").split("(")
         first, second, wire = page.get_drawings()
         evidence = [dict(id="page", unit_id="U1", bbox=list(page.rect), observation="全页")]
@@ -72,10 +72,10 @@ def check(inventory, doc, scope=None):
     return validate(json.dumps(doc), context=inventory, scope=scope)
 
 
-def original_review(root, inventory, doc, task_id, basis="原图核对"):
+def original_review(root, inventory, doc, task_id, basis="原图核对", *, replay_id=None):
     view, _ = observe_drawing(root, inventory, task_id, "U1")
     result = review_sources(root, inventory, json.dumps(doc), task_id=task_id, view_ids=[view["view_id"]],
-                            facts_digest=check(inventory, doc).facts_digest, basis=basis)
+                            facts_digest=check(inventory, doc).facts_digest, basis=basis, replay_id=replay_id)
     return root / "fact-reviews" / (result["review_id"] + ".json")
 
 
@@ -113,8 +113,7 @@ def test_independent_pdf_baseline_without_engine(tmp_path, monkeypatch):
     doc["objects"].reverse()
     doc["relations"][0]["membership"]["value"].reverse()
     assert freeze_baseline(location, json.dumps(doc), context=inventory, task_id="station1", review=review) == receipt
-    doc["relations"][0]["order"]["value"].reverse()
-    doc["relations"][0]["edges"] = [{"from": "M2", "to": "M1", "refs": ["path"]}]
+    doc["relations"][0]["order"]["basis"] = "新的极性观察"
     with pytest.raises(ValueError, match="SOURCE_REVIEW"):
         freeze_baseline(location, json.dumps(doc), context=inventory, task_id="station1", review=review)
     other = original_review(tmp_path, inventory, doc, "station1", "new-observation")
@@ -282,7 +281,7 @@ def test_first_baseline_is_exclusive_and_rechecked(drawing, tmp_path):
 
     def attempt(label):
         candidate = deepcopy(doc)
-        candidate["objects"][-1]["original_code"] = label
+        candidate["relations"][0]["membership"]["basis"] = label
         raw = json.dumps(candidate)
         review = original_review(tmp_path, inventory, candidate, "job", label)
         return freeze_baseline(path, raw, context=inventory, task_id="job", review=review)

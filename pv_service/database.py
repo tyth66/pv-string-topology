@@ -48,13 +48,13 @@ def _json_dict(value: Any) -> dict:
     return dict(value) if isinstance(value, Mapping) else {}
 
 
-def _drawing_inputs(files: Mapping[str, Any], plant_id: str | None) -> dict:
-    if plant_id is None:
+def _drawing_inputs(files: Mapping[str, Any], plant_id: str | None, policy: dict | None) -> dict:
+    if plant_id is None and policy is None:
         return dict(files)
-    plant = canonical_plant_id(plant_id)
-    if not plant or len(plant) > 128:
+    plant = canonical_plant_id(plant_id) if plant_id is not None else None
+    if plant_id is not None and (not plant or len(plant) > 128):
         raise ValueError("Invalid drawing plant ID")
-    return {"kind": "drawing", "plant_id": plant, "files": dict(files)}
+    return {"kind": "drawing", "plant_id": plant, "files": dict(files), "call_policy": policy}
 
 
 class Base(DeclarativeBase):
@@ -204,6 +204,11 @@ class Repository:
     """Synchronous SQLAlchemy ledger with transactional ownership and publish guards."""
 
     def __init__(self, settings: Any) -> None:
+        from .settings import ServiceSettings
+
+        self._call_policy = settings.model_dump(include={
+            "max_model_calls", "max_tool_calls", "task_timeout_seconds", "recovery_max_attempts"
+        }) if isinstance(settings, ServiceSettings) else None
         self.database_url = str(settings.database_url)
         self.engine = _make_engine(self.database_url)
         self._sqlite_lock = threading.RLock() if self.database_url.startswith("sqlite") else None
@@ -234,7 +239,8 @@ class Repository:
             "project": job.project,
             "status": job.status,
             "inputs": inputs["files"] if bound else inputs,
-            **({"plant_id": inputs["plant_id"]} if bound else {}),
+            **({"plant_id": inputs["plant_id"]} if bound and inputs["plant_id"] else {}),
+            **({"call_policy": inputs["call_policy"]} if bound and inputs.get("call_policy") else {}),
             "expected": job.expected,
             "progress": _json_dict(job.progress),
             "index": dict(job.result_index) if isinstance(job.result_index, Mapping) else None,
@@ -290,7 +296,7 @@ class Repository:
                     owner=owner,
                     project=project,
                     status="queued",
-                    inputs=_drawing_inputs(inputs, plant_id),
+                    inputs=_drawing_inputs(inputs, plant_id, self._call_policy),
                     expected=expected,
                     progress={},
                     result_index=None,
@@ -705,7 +711,7 @@ class Repository:
                                 owner=owner,
                                 project=project,
                                 status="queued",
-                                inputs=_drawing_inputs(drawing_job["inputs"], plant),
+                                inputs=_drawing_inputs(drawing_job["inputs"], plant, self._call_policy),
                                 expected=drawing_job.get("expected"),
                                 progress={},
                                 result_index=None,
@@ -877,7 +883,7 @@ class Repository:
                     owner=owner,
                     project=run.project,
                     status="queued",
-                    inputs=_drawing_inputs(cloned_inputs, plant_id),
+                    inputs=_drawing_inputs(cloned_inputs, plant_id, self._call_policy),
                     expected=source.expected,
                     progress=progress,
                     result_index=None,
