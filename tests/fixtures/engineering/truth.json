@@ -1,0 +1,69 @@
+{
+  "input_sha256": "ae6e715de5e06b5bde8b0cb2f88d11d0d2689c991467372ec05001544f8fc398",
+  "strings": {
+    "INV3-07": {
+      "ordered_centers": [
+        [
+          132,
+          82
+        ],
+        [
+          208,
+          82
+        ],
+        [
+          284,
+          82
+        ],
+        [
+          284,
+          144
+        ],
+        [
+          208,
+          144
+        ],
+        [
+          132,
+          144
+        ]
+      ],
+      "mppt": 2,
+      "terminal": 2,
+      "connection_order": 2,
+      "inverter": "INV3"
+    },
+    "INV3-08": {
+      "ordered_centers": [
+        [
+          284,
+          244
+        ],
+        [
+          208,
+          244
+        ],
+        [
+          132,
+          244
+        ],
+        [
+          132,
+          306
+        ],
+        [
+          208,
+          306
+        ],
+        [
+          284,
+          306
+        ]
+      ],
+      "mppt": 1,
+      "terminal": 1,
+      "connection_order": 1,
+      "inverter": "INV3"
+    }
+  }
+}
