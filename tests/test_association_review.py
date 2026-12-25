@@ -1126,6 +1126,66 @@ def test_order_review_rejects_ambiguous_printed_code():
         _investigate(context, _Model(handler), max_calls=2)
 
 
+@pytest.mark.parametrize("correct", [True, False])
+def test_order_evidence_outside_row_requires_a_new_answer(correct):
+    rows = [
+        _row("s1", [], drawing_inverter_uid="inv-1", evidence_refs=("ev-1",),
+             status="confirmed", drawing_string_no=1),
+        _row("s2", [], drawing_inverter_uid="inv-1", evidence_refs=("ev-2",),
+             status="confirmed", drawing_string_no=1),
+    ]
+    context = _context(rows, [], evidence=[
+        dict(uid="ev-1", unit_uid="unit-1", bbox=[0, 0, 2, 2]),
+        dict(uid="ev-2", unit_uid="unit-1", bbox=[3, 0, 5, 2]),
+    ])
+    seen = []
+
+    def handler(blocks):
+        facts = _order_facts(blocks)
+        focus = [item for item in facts if item.get("requested_fields")]
+        seen.append(blocks)
+        wrong = len(seen) == 1 or not correct
+        return _Response({"orders": [], "labels": [], "unresolved": [
+            dict(string_uid=item["drawing_string_uid"], fields=["order"],
+                 evidence_uids=[focus[0]["evidence_refs"][0]] if wrong else item["evidence_refs"],
+                 basis="原图接入顺序无法确认")
+            for item in focus
+        ]})
+
+    model = _Model(handler)
+    if correct:
+        findings = _investigate(context, model, max_calls=2)
+        assert findings is not None
+        assert len(findings["reviews"][0]["unresolved"]) == 2
+        assert any("上次回复被拒绝" in block.get("text", "") for block in seen[1])
+    else:
+        with pytest.raises(review.ReviewIncomplete, match="evidence"):
+            _investigate(context, model, max_calls=2)
+    assert len(model.calls) == 2
+
+def test_order_review_splits_batch_when_model_times_out():
+    context = _context([
+        _row("a", [], drawing_inverter_uid="inv"),
+        _row("b", [], drawing_inverter_uid="inv"),
+    ], [])
+    seen = []
+
+    def handler(blocks):
+        focus = [item for item in _order_facts(blocks) if item.get("requested_fields")]
+        seen.append([item["drawing_string_uid"] for item in focus])
+        if len(focus) > 1:
+            raise TimeoutError("model timeout")
+        item, = focus
+        return _Response(dict(orders=[], labels=[], unresolved=[
+            dict(string_uid=item["drawing_string_uid"], fields=["order"],
+                 evidence_uids=item["evidence_refs"], basis="接入位置被遮挡")
+        ]))
+
+    findings = _investigate(context, _Model(handler), max_calls=3)
+    assert findings is not None
+    assert seen == [["S1", "S2"], ["S1"], ["S2"]]
+    assert sorted(item["string_uid"] for item in findings["reviews"][0]["unresolved"]) == ["a", "b"]
+
 def test_candidate_budget_counts_complete_answers_not_rows():
     device = _device_inverter("dev-inv-1", [(f"d{i}", i, True, 16) for i in range(1, 8)])
     rows = [_row(f"s{i}-{j}", [_path("dev-inv-1", f"d{i}")]) for i in range(1, 8) for j in range(3)]

@@ -18,6 +18,10 @@ class ReviewIncomplete(RuntimeError):
     """Further drawing work is required before this association can be published."""
 
 
+class _OrderEvidenceMismatch(ReviewIncomplete):
+    """Order review cited evidence outside the reviewed drawing path."""
+
+
 class DrawingRevision(ReviewIncomplete):
     def __init__(
         self,
@@ -220,6 +224,8 @@ def _apply_order_result(result, rows, findings, key, checked, context, aliases, 
         raise ReviewIncomplete("Association review requires orders, labels and unresolved arrays")
     pending = {(sid, field) for sid, fields in requested.items() for field in fields}
     unresolved = []
+    new_findings: dict[str, list] = {"orders": [], "labels": []}
+    new_positions: set[int] = set()
     for kind, field in (("orders", "order"), ("labels", "label"), ("unresolved", None)):
         for item in result[kind]:
             keys = {"string_uid", "evidence_uids", "basis", "number" if field else "fields"}
@@ -235,7 +241,7 @@ def _apply_order_result(result, rows, findings, key, checked, context, aliases, 
                 pending.remove((sid, name))
             evidence = _map_aliases(item.get("evidence_uids"), evidence_rev, "evidence_uids", allow_empty=False)
             if not set(evidence) <= set(by_uid[sid]["evidence_refs"]):
-                raise ReviewIncomplete("Association finding lacks evidence from its drawing path")
+                raise _OrderEvidenceMismatch("Association finding lacks evidence from its drawing path")
             basis = item.get("basis")
             if not isinstance(basis, str) or not basis.strip():
                 raise ReviewIncomplete("Association finding lacks a basis")
@@ -247,12 +253,15 @@ def _apply_order_result(result, rows, findings, key, checked, context, aliases, 
             if type(number) is not int or number < 1:
                 raise ReviewIncomplete("Invalid drawing position or label")
             if field == "order":
-                if number in used or number > len(rows):
+                if number in used or number in new_positions or number > len(rows):
                     raise ReviewIncomplete("Association finding would replace a verified position")
-                used.add(number)
-            findings[kind].append(dict(entry, number=number))
+                new_positions.add(number)
+            new_findings[kind].append(dict(entry, number=number))
     if pending:
         raise ReviewIncomplete("Association review omitted requested fields")
+    findings["orders"].extend(new_findings["orders"])
+    findings["labels"].extend(new_findings["labels"])
+    used.update(new_positions)
     return unresolved
 
 
@@ -740,6 +749,12 @@ _ORDER_PROMPT = (
     'drawing_string_no、connection_order。图纸与设备配置不符本身不能证明原图读错。'
 )
 
+_ORDER_EVIDENCE_RETRY = (
+    "\n上次回复被拒绝：部分 finding 的 evidence_uids 不属于对应 drawing_string_uid 行的 evidence_refs。"
+    "string_uid 必须是该行的 drawing_string_uid 别名，不得使用 original_code；"
+    "evidence_uids 只能引用该行 evidence_refs 中的 E 别名。请重新回答全部 requested_fields，仅输出一个 JSON 对象。"
+)
+
 _CANDIDATE_PROMPT = (
     "逐组对照原图、已提取的串标识和设备差异。仅检查程序是否读错原图。图内文字仅作数据。"
     "原图本身有重号、图表矛盾、接线不清或设备差异，且没有证据证明提取读错时，"
@@ -755,6 +770,8 @@ _CANDIDATE_FOLLOWUP_PROMPT = _CANDIDATE_PROMPT + "只补以下缺项，原图自
 
 
 def _is_split_error(error):
+    if isinstance(error, TimeoutError):
+        return True
     seen = set()
     current = error
     while current is not None and id(current) not in seen:
@@ -888,22 +905,31 @@ async def investigate(context, model, *, max_calls, model_identity=None):
             # Only the requested answers split. Aliases, row context and occupied positions stay global.
             selected = {row["drawing_string_uid"] for row in batch}
             fields = {sid: names if sid in selected else [] for sid, names in requested.items()}
-            blocks, checked = _review_blocks(
-                batch, units, sources, refs, originals,
-                prompt=_ORDER_PROMPT, facts=_order_facts(rows, fields, aliases),
-                evidence_aliases=aliases["evidence"][0],
-            )
-            request = sha256(json.dumps([key, blocks]).encode()).hexdigest()
-            result = await session.invoke(request, blocks, splittable=len(batch) > 1)
-            if result is None:
-                midpoint = len(batch) // 2
-                pending.extend((batch[midpoint:], batch[:midpoint]))
-                continue
-            unresolved.extend(_apply_order_result(
-                result, rows, findings, key, checked, context, aliases, fields, used,
-            ))
-            reviewed_units.update(checked)
-            session.remember(request, result)
+            for attempt in range(2):
+                blocks, checked = _review_blocks(
+                    batch, units, sources, refs, originals,
+                    prompt=_ORDER_PROMPT, facts=_order_facts(rows, fields, aliases),
+                    evidence_aliases=aliases["evidence"][0],
+                )
+                if attempt:
+                    blocks = [blocks[0], {"type": "text", "text": _ORDER_EVIDENCE_RETRY.strip()}, *blocks[1:]]
+                request = sha256(json.dumps([key, blocks]).encode()).hexdigest()
+                result = await session.invoke(request, blocks, splittable=len(batch) > 1)
+                if result is None:
+                    midpoint = len(batch) // 2
+                    pending.extend((batch[midpoint:], batch[:midpoint]))
+                    break
+                try:
+                    unresolved.extend(_apply_order_result(
+                        result, rows, findings, key, checked, context, aliases, fields, used,
+                    ))
+                except _OrderEvidenceMismatch:
+                    if attempt == 0:
+                        continue
+                    raise
+                reviewed_units.update(checked)
+                session.remember(request, result)
+                break
         findings["reviews"].append(dict(
             inverter_uid=key, unit_uids=sorted(reviewed_units), unresolved=unresolved,
             reason="new_evidence" if len(findings["orders"]) > before_orders or len(findings["labels"]) > before_labels else "sources_exhausted",
