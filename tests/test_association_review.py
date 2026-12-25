@@ -1261,6 +1261,94 @@ def test_order_revision_must_match_pdf_text_layer():
     assert len(findings["reviews"][0]["unresolved"]) == 1
     assert any("does not match printed PDF text S17" in block.get("text", "") for block in seen[1])
 
+def test_candidate_malformed_revision_is_reasked_with_feedback():
+    context = _single_candidate_context()
+    seen = []
+
+    def handler(blocks):
+        facts, _ = _candidate_facts(blocks)
+        task = facts["tasks"][0]
+        evidence = task["rows"][0]["evidence_refs"][0]
+        seen.append(blocks)
+        if len(seen) == 1:
+            return _Response({"reviews": [{
+                "task_id": task["task_id"], "decision": "revise",
+                "evidence_uids": [evidence], "basis": "尝试修订",
+                "revision": {"drawing_uids": "S1", "field": "original_code",
+                             "observed": "S07", "reason": "字形"},
+            }]})
+        return _Response({"reviews": [{
+            "task_id": task["task_id"], "decision": "retain",
+            "evidence_uids": [evidence], "basis": "保留候选", "revision": None,
+        }]})
+
+    model = _Model(handler)
+    findings = _investigate(context, model, max_calls=3)
+    assert findings is not None
+    assert len(model.calls) == 2
+    assert findings["reviews"][0]["decision"] == "retain"
+    assert any("上次回复被拒绝" in block.get("text", "") for block in seen[1])
+
+
+def test_candidate_revision_must_match_pdf_text_layer():
+    import pymupdf
+
+    document = pymupdf.open()
+    page = document.new_page(width=300, height=300)
+    page.insert_text((100, 100), "S17(12)", fontsize=12)
+    rect = page.search_for("S17(12)")[0]
+    pdf = document.tobytes()
+    context = _single_candidate_context()
+    context.mapping["strings"]["s1"]["original_code"] = "S17"
+    context.snapshot.topology["strings"][0]["original_code"] = "S17"
+    context.snapshot.evidence["sources"][0]["sha256"] = sha256(pdf).hexdigest()
+    context.snapshot.evidence["evidence"][0]["bbox"] = [rect.x0, rect.y0, rect.x1, rect.y1]
+    context.original_files = {"drawing.pdf": pdf}
+    seen = []
+
+    def handler(blocks):
+        followup = blocks[0]["text"].startswith(review._CANDIDATE_FOLLOWUP_PROMPT)
+        facts, _ = _candidate_facts(blocks, followup=followup)
+        task = facts["tasks"][0]
+        row = task["rows"][0]
+        evidence = row["evidence_refs"][0]
+        seen.append(blocks)
+        if len(seen) == 1:
+            return _Response({"reviews": [{
+                "task_id": task["task_id"], "decision": "revise",
+                "evidence_uids": [evidence], "basis": "字形辨认为S07",
+                "revision": {"drawing_uids": [row["drawing_string_uid"]],
+                             "field": "original_code", "observed": "S07(12)",
+                             "evidence_uids": [evidence], "reason": "原图字形辨认为S07"},
+            }]})
+        return _Response({"reviews": [{
+            "task_id": task["task_id"], "decision": "retain",
+            "evidence_uids": [evidence], "basis": "PDF文字层为S17", "revision": None,
+        }]})
+
+    model = _Model(handler)
+    findings = _investigate(context, model, max_calls=3)
+    assert findings is not None
+    assert len(model.calls) == 2
+    assert findings["reviews"][0]["decision"] == "retain"
+    assert any("does not match printed PDF text S17" in block.get("text", "") for block in seen[1])
+
+
+def test_candidate_batch_limit_caps_calls():
+    device = _device_inverter("dev-inv-1", [(f"d{i}", i, True, 16) for i in range(1, 12)])
+    rows = [_row(f"s{i}", [_path("dev-inv-1", f"d{i}")]) for i in range(1, 12)]
+    context = _context(rows, [device])
+    batches = []
+
+    def handler(blocks):
+        facts, _ = _candidate_facts(blocks)
+        batches.append(len(facts["tasks"]))
+        return _Response(_retain_reviews(facts))
+
+    result = _investigate(context, _Model(handler), max_calls=3)
+    assert len(result["reviews"]) == 11
+    assert sorted(batches) == [1, 10]
+
 def test_candidate_budget_counts_complete_answers_not_rows():
     device = _device_inverter("dev-inv-1", [(f"d{i}", i, True, 16) for i in range(1, 8)])
     rows = [_row(f"s{i}-{j}", [_path("dev-inv-1", f"d{i}")]) for i in range(1, 8) for j in range(3)]
@@ -1274,5 +1362,5 @@ def test_candidate_budget_counts_complete_answers_not_rows():
         return _Response(_retain_reviews(facts))
 
     result = _investigate(context, _Model(handler), max_calls=2)
-    assert len(result["reviews"]) == 7 and sorted(batches) == [3, 4]
+    assert len(result["reviews"]) == 7 and batches == [7]
     assert {sid for item in result["reviews"] for sid in item["drawing_uids"]} == set(context.mapping["strings"])

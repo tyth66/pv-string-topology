@@ -715,6 +715,15 @@ def _candidate_review_entries(result, batch, context, *, allowed_task_ids=None):
         if target is None or not discrepancy or not set(evidence).intersection(target["evidence_refs"]):
             incomplete[task_id] = ["需定位到一条读错的线路并指出原图的实际值及证据"]
             continue
+        if discrepancy.get("field") == "original_code":
+            target_evidence = sorted(set(evidence) & set(target["evidence_refs"]))
+            codes = _pdf_label_codes(context, target_evidence)
+            if codes and _printed_code(revision.get("observed")) not in codes:
+                incomplete[task_id] = [
+                    f"revision observed original_code {revision.get('observed')} "
+                    "does not match printed PDF text " + "/".join(sorted(codes))
+                ]
+                continue
         drawing_inverter_uids = _map_aliases(
             revision.get("drawing_inverter_uids", [inverter_fwd[uid] for uid in task["drawing_inverter_uids"]]),
             inverter_rev, "drawing_inverter_uids", allow_empty=True,
@@ -824,6 +833,26 @@ _CANDIDATE_PROMPT = (
 
 _CANDIDATE_FOLLOWUP_PROMPT = _CANDIDATE_PROMPT + "只补以下缺项，原图自身矛盾应保留为候选。"
 
+_CANDIDATE_TASK_LIMIT = 10
+
+
+def _candidate_retry_text(error):
+    return (
+        f"上次回复被拒绝：{error}。请严格只输出 JSON 对象，reviews 数组按任务 T 别名逐项回答；"
+        "task_id 只能使用当前任务的 T 别名，evidence_uids 只能引用该任务 rows 的 E 别名；"
+        "revision.drawing_uids 必须是包含一个 S 别名的数组；"
+        "无法确认或原图与已验收值一致时用 retain，不得提出 revision。"
+    )
+
+
+def _candidate_rejection_is_final(error):
+    message = str(error)
+    return message.startswith((
+        "Association review model attempted to bind a candidate",
+        "Association review model selected a non-candidate device string",
+        "Association review model attempted an unsupported candidate decision",
+    ))
+
 
 def _is_split_error(error):
     if isinstance(error, TimeoutError):
@@ -900,8 +929,8 @@ async def _candidate_call(
         return entries, incomplete
 
     # Each connected set needs one answer, regardless of the number of competing rows.
-    if len(tasks) > 4:
-        return await split(4)
+    if len(tasks) > _CANDIDATE_TASK_LIMIT:
+        return await split(_CANDIDATE_TASK_LIMIT)
     if followup is None:
         prompt = _CANDIDATE_PROMPT
     else:
@@ -918,16 +947,27 @@ async def _candidate_call(
         evidence_aliases=batch["evidence_aliases"],
     )
     task_ids = [task["task_id"] for task in tasks]
-    request = sha256(json.dumps([task_ids, blocks]).encode()).hexdigest()
-    result = await session.invoke(request, blocks, splittable=len(tasks) > 1)
-    if result is None:
-        return await split((len(tasks) + 1) // 2)
-    entries, incomplete = _candidate_review_entries(
-        result, batch, context, allowed_task_ids=set(task_ids),
-    )
-    if not incomplete:
-        session.remember(request, result)
-    return entries, incomplete
+    feedback = None
+    for attempt in range(2):
+        active_blocks = blocks if feedback is None else [blocks[0], {"type": "text", "text": feedback}, *blocks[1:]]
+        request = sha256(json.dumps([task_ids, active_blocks]).encode()).hexdigest()
+        cached = request in session.state["responses"]
+        result = await session.invoke(request, active_blocks, splittable=len(tasks) > 1)
+        if result is None:
+            return await split((len(tasks) + 1) // 2)
+        try:
+            entries, incomplete = _candidate_review_entries(
+                result, batch, context, allowed_task_ids=set(task_ids),
+            )
+        except ReviewIncomplete as error:
+            if isinstance(error, DrawingRevision) or attempt or cached or _candidate_rejection_is_final(error):
+                raise
+            feedback = _candidate_retry_text(str(error))
+            continue
+        if not incomplete:
+            session.remember(request, result)
+        return entries, incomplete
+    raise AssertionError("candidate review retry loop exhausted")
 
 
 async def investigate(context, model, *, max_calls, model_identity=None):
@@ -961,17 +1001,16 @@ async def investigate(context, model, *, max_calls, model_identity=None):
             # Only the requested answers split. Aliases, row context and occupied positions stay global.
             selected = {row["drawing_string_uid"] for row in batch}
             fields = {sid: names if sid in selected else [] for sid, names in requested.items()}
+            blocks, checked = _review_blocks(
+                batch, units, sources, refs, originals,
+                prompt=_ORDER_PROMPT, facts=_order_facts(rows, fields, aliases),
+                evidence_aliases=aliases["evidence"][0],
+            )
             feedback = None
             for attempt in range(2):
-                blocks, checked = _review_blocks(
-                    batch, units, sources, refs, originals,
-                    prompt=_ORDER_PROMPT, facts=_order_facts(rows, fields, aliases),
-                    evidence_aliases=aliases["evidence"][0],
-                )
-                if feedback is not None:
-                    blocks = [blocks[0], {"type": "text", "text": feedback}, *blocks[1:]]
-                request = sha256(json.dumps([key, blocks]).encode()).hexdigest()
-                result = await session.invoke(request, blocks, splittable=len(batch) > 1)
+                active_blocks = blocks if feedback is None else [blocks[0], {"type": "text", "text": feedback}, *blocks[1:]]
+                request = sha256(json.dumps([key, active_blocks]).encode()).hexdigest()
+                result = await session.invoke(request, active_blocks, splittable=len(batch) > 1)
                 if result is None:
                     midpoint = len(batch) // 2
                     pending.extend((batch[midpoint:], batch[:midpoint]))
