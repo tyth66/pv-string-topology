@@ -18,6 +18,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 from sqlalchemy.pool import StaticPool
 
 from .association import AssociationIdempotencyConflict, DrawingPlantMismatch, canonical_plant_id
+from .errors import JobIdempotencyConflict
 
 
 def _rowcount(result: Any) -> int:
@@ -151,6 +152,17 @@ class AssociationIdempotency(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
 
 
+class JobIdempotency(Base):
+    __tablename__ = "job_idempotency"
+
+    owner: Mapped[str] = mapped_column(String(128), primary_key=True)
+    operation: Mapped[str] = mapped_column(String(32), primary_key=True)
+    idempotency_key: Mapped[str] = mapped_column(String(255), primary_key=True)
+    request_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    job_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
 class AssociationDeviceSnapshot(Base):
     __tablename__ = "association_device_snapshots"
 
@@ -172,8 +184,11 @@ def _make_engine(url: str) -> Engine:
 
 @boundary_adapter
 def _initialize_schema(engine: Engine) -> None:
+    from .schema import upgrade_schema
+
     if engine.dialect.name not in {"mysql", "mariadb"}:
-        Base.metadata.create_all(engine)
+        with engine.connect() as connection:
+            upgrade_schema(connection)
         return
 
     database = engine.url.database or ""
@@ -188,8 +203,7 @@ def _initialize_schema(engine: Engine) -> None:
         if acquired != 1:
             raise TimeoutError("Timed out waiting for the MySQL schema initialization lock")
         try:
-            Base.metadata.create_all(connection)
-            connection.commit()
+            upgrade_schema(connection)
         finally:
             try:
                 connection.rollback()
@@ -281,29 +295,80 @@ class Repository:
             except IntegrityError as error:
                 logger.debug("Concurrent permission insert for %s/%s: %s", owner, project, type(error).__name__)
 
-    def create(self, owner: str, project: str, job_id: str, inputs: dict, expected: int | None,
-               *, plant_id: str | None = None) -> None:
+    def get_job_request(self, owner: str, operation: str, idempotency_key: str) -> dict[str, Any] | None:
+        with self._guard(), Session(self.engine) as session:
+            row = session.get(JobIdempotency, (owner, operation, idempotency_key))
+            if row is None:
+                return None
+            return {
+                "job_id": row.job_id,
+                "request_digest": row.request_digest,
+                "created_at": _iso(row.created_at),
+            }
+
+    def create(
+        self,
+        owner: str,
+        project: str,
+        job_id: str,
+        inputs: dict,
+        expected: int | None,
+        *,
+        plant_id: str | None = None,
+        operation: str | None = None,
+        idempotency_key: str | None = None,
+        request_digest: str | None = None,
+    ) -> tuple[str, bool]:
         if not owner or not project or not job_id:
             raise ValueError("owner, project, and job_id are required")
         if not isinstance(inputs, Mapping):
             raise TypeError("inputs must be a mapping")
-        now = _utcnow()
-        with self._guard(), Session(self.engine) as session:
-            with session.begin():
-                self._ensure_owner_rows(session, owner, project)
-                session.add(Job(
-                    id=job_id,
-                    owner=owner,
-                    project=project,
-                    status="queued",
-                    inputs=_drawing_inputs(inputs, plant_id, self._call_policy),
-                    expected=expected,
-                    progress={},
-                    result_index=None,
-                    attempt=None,
-                    created_at=now,
-                    updated_at=now,
-                ))
+        if idempotency_key is not None and (not operation or not request_digest):
+            raise ValueError("operation and request_digest are required for idempotency")
+        attempts = 2 if idempotency_key is not None else 1
+        for _attempt in range(attempts):
+            try:
+                with self._guard(), Session(self.engine) as session:
+                    with session.begin():
+                        self._ensure_owner_rows(session, owner, project)
+                        if idempotency_key is not None:
+                            stored = session.get(
+                                JobIdempotency, (owner, operation, idempotency_key), with_for_update=True
+                            )
+                            if stored is not None:
+                                if stored.request_digest != request_digest:
+                                    raise JobIdempotencyConflict(
+                                        "Idempotency-Key was already used for a different request"
+                                    )
+                                return stored.job_id, False
+                        now = _utcnow()
+                        session.add(Job(
+                            id=job_id,
+                            owner=owner,
+                            project=project,
+                            status="queued",
+                            inputs=_drawing_inputs(inputs, plant_id, self._call_policy),
+                            expected=expected,
+                            progress={},
+                            result_index=None,
+                            attempt=None,
+                            created_at=now,
+                            updated_at=now,
+                        ))
+                        if idempotency_key is not None:
+                            session.add(JobIdempotency(
+                                owner=owner,
+                                operation=str(operation),
+                                idempotency_key=idempotency_key,
+                                request_digest=str(request_digest),
+                                job_id=job_id,
+                                created_at=now,
+                            ))
+                        return job_id, True
+            except IntegrityError:
+                if idempotency_key is None:
+                    raise
+        raise JobIdempotencyConflict("Concurrent idempotency request could not be reconciled")
 
     def get(self, job_id: str, owner: str | None = None) -> dict[str, Any] | None:
         with self._guard(), Session(self.engine) as session:
@@ -351,6 +416,45 @@ class Repository:
                 .limit(limit)
             )
             return [self._job_dict(job) for job in jobs]
+
+    def stale_queued_jobs(self, stale_before: datetime, limit: int = 50) -> list[dict[str, Any]]:
+        """Return queued or waiting-input runs whose dispatch has gone stale."""
+        if not isinstance(stale_before, datetime):
+            raise ValueError("stale_before must be a datetime")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("limit must be a positive integer")
+        if stale_before.tzinfo is None:
+            stale_before = stale_before.replace(tzinfo=timezone.utc)
+        with self._guard(), Session(self.engine) as session:
+            jobs = session.scalars(
+                select(Job)
+                .where(
+                    Job.status.in_(("queued", "waiting_inputs")),
+                    Job.updated_at < stale_before,
+                )
+                .order_by(Job.updated_at)
+                .limit(limit)
+            )
+            rows = []
+            for job in jobs:
+                inputs = _json_dict(job.inputs)
+                rows.append({
+                    "id": job.id,
+                    "kind": "association" if inputs.get("kind") == "association" else "drawing",
+                    "status": job.status,
+                    "updated_at": _iso(job.updated_at),
+                })
+            return rows
+
+    def mark_dispatched(self, job_id: str) -> bool:
+        """Record a reconciliation dispatch without changing the job state."""
+        with self._guard(), Session(self.engine) as session, session.begin():
+            result = session.execute(
+                update(Job)
+                .where(Job.id == job_id, Job.status.in_(("queued", "waiting_inputs")))
+                .values(updated_at=_utcnow())
+            )
+            return bool(_rowcount(result))
 
     def defer_cleanup(self, job_id: str) -> bool:
         """Move a repeatedly failing cleanup task behind other pending cleanups."""

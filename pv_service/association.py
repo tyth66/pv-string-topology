@@ -100,6 +100,38 @@ def fetch_devices(owner: str, plant_id: str) -> dict[str, Any]:
     )
 
 
+def device_directory_provider(directory: str | Path) -> DeviceFetcher:
+    """Load one raw device response for a plant from a local JSON directory.
+
+    Each JSON file must be an object whose ``plant_id`` identifies the plant. This
+    provider is for local and container deployments where an operator mounts the
+    device exports. It does not implement per-owner access control.
+    """
+    root = Path(directory)
+
+    def fetch(owner: str, plant_id: str) -> dict[str, Any]:
+        if not root.is_dir():
+            raise DeviceProviderUnavailable(
+                "Device provider is not configured: PV_DEVICE_DIR must name an existing directory"
+            )
+        target = canonical_plant_id(str(plant_id))
+        matches = []
+        for path in sorted(root.rglob("*.json")):
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                continue
+            if isinstance(raw, dict) and "plant_id" in raw and canonical_plant_id(str(raw["plant_id"])) == target:
+                matches.append(raw)
+        if not matches:
+            raise DeviceProviderUnavailable(f"Device provider found no JSON for plant {target}")
+        if len(matches) > 1:
+            raise DeviceProviderUnavailable(f"Device provider found multiple JSON files for plant {target}")
+        return matches[0]
+
+    return fetch
+
+
 @dataclass(frozen=True)
 class AssociationInvestigationContext:
     owner: str
@@ -191,6 +223,23 @@ def get_component(repository: Any, owner: str, plant_id: str, component_id: str)
     from pv_service.components import ComponentRegistry
 
     return ComponentRegistry(repository.engine).get(owner, plant_id, component_id)
+
+
+def link_component(
+    repository: Any,
+    owner: str,
+    plant_id: str,
+    component_id: str,
+    kind: str,
+    version: str,
+    reference_id: str,
+    evidence: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    from pv_service.components import ComponentRegistry
+
+    return ComponentRegistry(repository.engine).link(
+        owner, plant_id, component_id, kind, version, reference_id, evidence
+    )
 
 
 def _published_index(job: Mapping[str, Any], drawing_job_id: str) -> dict[str, Any]:
@@ -614,8 +663,10 @@ __all__ = [
     "associate_mapping",
     "bind_components",
     "canonical_plant_id",
+    "device_directory_provider",
     "fetch_devices",
     "get_component",
+    "link_component",
     "lookup_module_mapping",
     "project_mapping",
     "read_device_snapshot",

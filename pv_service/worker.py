@@ -1553,6 +1553,19 @@ def _investigate_association(context):
     return _run_runtime(review, context, _load_settings())
 
 
+def _association_fetcher(
+    deps: WorkerDependencies, settings: Any
+) -> Callable[[str, str], dict[str, Any]] | None:
+    if deps.association_fetcher is not None:
+        return deps.association_fetcher
+    device_dir = getattr(settings, "device_dir", None)
+    if device_dir is None:
+        return None
+    from .association import device_directory_provider
+
+    return device_directory_provider(device_dir)
+
+
 DEFAULT_DEPENDENCIES = WorkerDependencies(
     settings_factory=_load_settings,
     repository_factory=_load_repository,
@@ -1645,6 +1658,7 @@ def execute_job(
         if _sweep:
             _cleanup_pending_inputs(storage, limit=20)
 
+        association_fetcher = _association_fetcher(deps, settings)
         result = _run_claimed_guarded(
             job=job,
             settings=settings,
@@ -1656,7 +1670,7 @@ def execute_job(
             job_id=job_id,
             attempt=attempt,
             can_retry=can_retry,
-            association_fetcher=deps.association_fetcher,
+            association_fetcher=association_fetcher,
             association_investigator=deps.association_investigator,
             job_enqueue=deps.job_enqueue,
         )
@@ -1738,15 +1752,76 @@ def associate_plant(self: Any, run_id: str) -> dict[str, Any]:
     return result
 
 
+def _enqueue_stale_job(job: Mapping[str, Any]) -> None:
+    if job.get("kind") == "association":
+        associate_plant.apply_async(args=[job["id"]])
+    else:
+        extract_booklet.apply_async(args=[job["id"]])
+
+
+def reconcile_queued_jobs(
+    *,
+    dependencies: "WorkerDependencies" | None = None,
+    stale_seconds: float | None = None,
+    limit: int = 50,
+    enqueue: Callable[[Mapping[str, Any]], Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Re-enqueue persisted queued runs whose broker message may be lost."""
+    deps = dependencies or DEFAULT_DEPENDENCIES
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError("limit must be a positive integer")
+    if stale_seconds is None:
+        stale_seconds = _env_float("PV_DISPATCH_STALE_SECONDS", 60.0, minimum=1.0)
+    if stale_seconds <= 0:
+        raise ValueError("stale_seconds must be positive")
+    settings = deps.settings_factory()
+    repository = deps.repository_factory(settings)
+    cutoff = datetime.fromtimestamp((time.time() if now is None else now) - stale_seconds, tz=timezone.utc)
+    report: dict[str, Any] = {"scanned": 0, "dispatched": [], "failed": []}
+    try:
+        rows = repository.stale_queued_jobs(cutoff, limit=limit)
+    except API_BOUNDARY_ERRORS as exc:
+        error = _safe_error(exc, settings)
+        report["failed"].append({"job_id": None, "error": error})
+        logger.warning("Queued job reconciliation scan failed: %s", error)
+        return report
+    if not isinstance(rows, list):
+        raise TypeError("repository.stale_queued_jobs must return a list")
+    report["scanned"] = len(rows)
+    dispatch = enqueue or _enqueue_stale_job
+    for row in rows:
+        if not isinstance(row, Mapping) or not isinstance(row.get("id"), str):
+            continue
+        try:
+            dispatch(dict(row))
+            repository.mark_dispatched(row["id"])
+        except API_BOUNDARY_ERRORS as exc:
+            report["failed"].append({"job_id": row["id"], "error": _safe_error(exc, settings)})
+        else:
+            report["dispatched"].append(row["id"])
+    return report
+
+
 @celery_app.task(name="pv_service.worker.cleanup_pending_jobs")
 def cleanup_pending_jobs_task() -> dict[str, Any]:
     """Retry terminal jobs whose storage/checkpoint cleanup was interrupted."""
     return sweep_pending_cleanups(limit=50)
 
 
+@celery_app.task(name="pv_service.worker.reconcile_queued_jobs")
+def reconcile_queued_jobs_task() -> dict[str, Any]:
+    """Re-enqueue queued runs whose broker delivery may have been lost."""
+    return reconcile_queued_jobs(limit=50)
+
+
 celery_app.conf.beat_schedule = {
     "pv-cleanup-pending-jobs": {
         "task": "pv_service.worker.cleanup_pending_jobs",
+        "schedule": 60.0,
+    },
+    "pv-reconcile-queued-jobs": {
+        "task": "pv_service.worker.reconcile_queued_jobs",
         "schedule": 60.0,
     },
 }

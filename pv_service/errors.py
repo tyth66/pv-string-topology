@@ -23,6 +23,10 @@ class AttemptLost(JobControlError):
     """MySQL rejected a write from the current attempt, for example after cancellation."""
 
 
+class JobIdempotencyConflict(RuntimeError):
+    """A job Idempotency-Key was reused for a different request body."""
+
+
 def error_category(error: BaseException) -> str:
     """Classify a boundary error without depending on optional SDK imports."""
     names = {cls.__name__ for cls in type(error).__mro__}

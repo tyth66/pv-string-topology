@@ -36,6 +36,7 @@ dependencies = [
 mcp = ["mcp>=2.3,<3", "matplotlib>=3.7,<4"]
 service = [
     "pv-string-topology[mcp]",
+    "alembic>=1.14,<2; python_version >= '3.11'",
     "langchain-core>=1,<2; python_version >= '3.11'",
     "pymongo>=4.18.2,<5; python_version >= '3.11'",
     "httpx>=0.27,<1; python_version >= '3.11'",
@@ -68,6 +69,7 @@ include = ["pv_topology*", "pv_agent*", "pv_service*"]
 
 [tool.setuptools.package-data]
 pv_agent = ["skills/*/SKILL.md", "pi_tools.ts"]
+pv_service = ["migrations/script.py.mako", "migrations/versions/*.py"]
 
 [tool.setuptools.data-files]
 # 安装后由 MCP 的 read_artifact(role="skill") 从 sys.prefix/share 读取原技能正文。

@@ -11,6 +11,7 @@ x-service-environment: &service-environment
   PV_MINIO_SECURE: ${PV_MINIO_SECURE:-false}
   PV_MINIO_BUCKET: ${PV_MINIO_BUCKET:-pv-topology}
   PV_WORK_ROOT: ${PV_WORK_ROOT:-/var/lib/pv/work}
+  PV_DEVICE_DIR: ${PV_DEVICE_DIR:-}
   PV_API_TOKENS: '${PV_API_TOKENS:-{}}'
   PV_MAX_UPLOAD_BYTES: ${PV_MAX_UPLOAD_BYTES:-67108864}
   PV_MAX_REFERENCES: ${PV_MAX_REFERENCES:-16}

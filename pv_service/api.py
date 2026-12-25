@@ -14,17 +14,19 @@ from pathlib import Path
 import secrets
 import threading
 import tempfile
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 import uuid
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from .boundary import API_BOUNDARY_ERRORS
 from .association import AssociationIdempotencyConflict, DrawingPlantMismatch, canonical_plant_id
+from .errors import JobIdempotencyConflict
 from .protocols import CleanupRepository
 
 
@@ -33,6 +35,15 @@ logger = logging.getLogger(__name__)
 
 ALLOWED_SUFFIXES = frozenset({".pdf", ".dxf", ".dwg"})
 TERMINAL_STATUSES = frozenset({"completed", "completed_with_unresolved", "incomplete", "failed", "cancelled"})
+
+
+class ComponentLinkRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["image", "defect"]
+    version: str = Field(min_length=1, max_length=255)
+    reference_id: str = Field(min_length=1, max_length=255)
+    evidence: dict[str, Any] = Field(default_factory=dict)
 
 
 @dataclass
@@ -287,6 +298,17 @@ def _job_view(job: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(progress.get("problems"), list):
         view["problems"] = _public_problems(progress["problems"])
     return view
+
+
+def _job_response(job: Mapping[str, Any], *, replayed: bool = False) -> JSONResponse:
+    headers = {"Location": f"/jobs/{job['id']}"}
+    if replayed:
+        headers["Idempotency-Replayed"] = "true"
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content=jsonable_encoder(_job_view(job)),
+        headers=headers,
+    )
 
 
 def _public_problems(problems: list[Any], *, limit: int = 20, detail_limit: int = 500) -> list[dict[str, Any]]:
@@ -564,6 +586,7 @@ async def _store_uploaded_inputs(
 async def _persist_uploaded_job(
     request: Request,
     *,
+    operation: str,
     plant_id: str | None,
     project: str,
     expected: int | None,
@@ -576,6 +599,29 @@ async def _persist_uploaded_job(
     repo = await run_in_threadpool(services.repository_instance)
     if plant_id is not None and not plant_id.strip():
         raise HTTPException(status_code=422, detail="Plant ID is invalid")
+    idempotency_key = _idempotency_key(request)
+    request_digest = None
+    if idempotency_key is not None:
+        request_digest = _request_digest({
+            "operation": operation,
+            "project": project,
+            "expected": expected,
+            "plant_id": plant_id,
+            "filenames": filenames,
+            "files": await run_in_threadpool(_file_digests, files),
+            "booklets": booklets,
+        })
+        existing = await run_in_threadpool(repo.get_job_request, owner, operation, idempotency_key)
+        if existing is not None:
+            if existing["request_digest"] != request_digest:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Idempotency-Key was already used for a different request",
+                )
+            job = await run_in_threadpool(repo.get, existing["job_id"], owner=owner)
+            if job is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+            return _job_response(job, replayed=True)
     file_store = await run_in_threadpool(services.storage_instance)
     job_id = uuid.uuid4().hex
     hashes = await _store_uploaded_inputs(
@@ -589,10 +635,33 @@ async def _persist_uploaded_job(
     )
 
     try:
-        await run_in_threadpool(repo.create, owner, project, job_id, hashes, expected, plant_id=plant_id)
+        stored_job_id, created = await run_in_threadpool(
+            repo.create,
+            owner,
+            project,
+            job_id,
+            hashes,
+            expected,
+            plant_id=plant_id,
+            operation=operation,
+            idempotency_key=idempotency_key,
+            request_digest=request_digest,
+        )
+    except JobIdempotencyConflict as exc:
+        await _discard_inputs(file_store, job_id)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Idempotency-Key was already used for a different request",
+        ) from exc
     except API_BOUNDARY_ERRORS:
         await _discard_inputs(file_store, job_id)
         raise
+    if not created:
+        await _discard_inputs(file_store, job_id)
+        job = await run_in_threadpool(repo.get, stored_job_id, owner=owner)
+        if job is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+        return _job_response(job, replayed=True)
     try:
         await run_in_threadpool(services.enqueue_callable(), job_id)
     except HTTPException as exc:
@@ -617,11 +686,7 @@ async def _persist_uploaded_job(
     job = await run_in_threadpool(repo.get, job_id, owner=owner)
     if job is None:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Job could not be read")
-    return JSONResponse(
-        status_code=status.HTTP_202_ACCEPTED,
-        content=jsonable_encoder(_job_view(job)),
-        headers={"Location": f"/jobs/{job_id}"},
-    )
+    return _job_response(job)
 
 
 @boundary_adapter
@@ -837,6 +902,7 @@ def create_app(
                 )
             return await _persist_uploaded_job(
                 request,
+                operation="create_job",
                 plant_id=plant_id,
                 project=project_name,
                 expected=expected,
@@ -883,6 +949,7 @@ def create_app(
             )
             return await _persist_uploaded_job(
                 request,
+                operation="create_station_job",
                 plant_id=plant_id,
                 project=project_name,
                 expected=expected,
@@ -1264,6 +1331,37 @@ def create_app(
             except API_BOUNDARY_ERRORS as exc:
                 raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Component lookup is unavailable") from exc
         return {**dict(component), "mapping_id": mapping_id, "electrical": electrical}
+
+    @app.post("/plants/{plant_id}/components/{component_id}/links", status_code=status.HTTP_201_CREATED)
+    def link_plant_component(
+        plant_id: str,
+        component_id: str,
+        payload: ComponentLinkRequest,
+        request: Request,
+        owner: str = Depends(_current_user),
+    ) -> dict[str, Any]:
+        services = _services(request)
+        repo = services.repository_instance()
+        plant = canonical_plant_id(plant_id)
+        try:
+            from .association import link_component
+
+            binding = link_component(
+                repo, owner, plant, component_id, payload.kind, payload.version,
+                payload.reference_id, payload.evidence,
+            )
+        except ValueError as exc:
+            message = str(exc)
+            if message == "Unknown station component":
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Component not found") from exc
+            if "immutably" in message:
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=message) from exc
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=message) from exc
+        except API_BOUNDARY_ERRORS as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Component registry is unavailable"
+            ) from exc
+        return dict(binding)
 
     @app.get("/jobs/{job_id}")
     def get_job(job_id: str, request: Request, owner: str = Depends(_current_user)) -> dict[str, Any]:

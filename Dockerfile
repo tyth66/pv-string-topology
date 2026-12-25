@@ -49,7 +49,7 @@ RUN pi --version
 
 WORKDIR /app
 
-COPY pyproject.toml uv.lock README.md SKILL.md ./
+COPY pyproject.toml uv.lock alembic.ini README.md SKILL.md ./
 COPY pv_topology ./pv_topology
 COPY pv_agent ./pv_agent
 COPY pv_service ./pv_service
