@@ -54,6 +54,61 @@ def test_repeated_marks_consume_positions_without_binding_the_disputed_strings(g
     assert mapping["summary"]["attached_modules"] == 3
 
 
+def test_reverse_terminal_printing_keeps_numeric_physical_order():
+    snapshot, _ = drawing({"A": [["S01"], ["S02"], ["S03"], ["S05", "S04"]]})
+    snapshot.topology["inverters"][0]["access_diagram"] = {"status": "present"}
+    relations = snapshot.topology["relations"]
+    links = relations["string_connections"]
+    links[0]["connection_order"] = dict(status="confirmed", value=1, evidence_uids=["A"])
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=400, height=400)
+        rows = [
+            [("3", "03"), ("2", "/"), ("1", "01")],
+            [("6", "04"), ("5", "05"), ("4", "03")],
+        ]
+        for row, columns in enumerate(rows):
+            y = 40 + row * 60
+            page.insert_text((10, y), "Terminal", fontsize=8)
+            page.insert_text((10, y + 15), "String", fontsize=8)
+            for column, (terminal, marker) in enumerate(columns):
+                x = 100 + column * 50
+                page.insert_text((x, y), terminal, fontsize=8)
+                page.insert_text((x, y + 15), marker, fontsize=8)
+        words = page.get_text("words")
+        raw = pdf.tobytes()
+    snapshot.evidence.update(
+        sources=[dict(uid="s", sha256=sha256(raw).hexdigest())],
+        units=[dict(uid="page", source_uid="s", kind="pdf_page", decision="reference", page=1)],
+    )
+    markers = {1: "01", 2: "/", 3: "03", 4: "03", 5: "05", 6: "04"}
+    tracks = {1: 1, 2: 1, 3: 2, 4: 3, 5: 4, 6: 4}
+    printed_links = {1: 0, 2: None, 3: 1, 4: 2, 5: 3, 6: 4}
+    marker_indices = []
+    for number in range(1, 7):
+        terminal, = [word for word in words if word[4] == str(number)]
+        x = (terminal[0] + terminal[2]) / 2
+        marker, = [word for word in words if word[4] == markers[number]
+                   and abs((word[0] + word[2]) / 2 - x) < 6 and word[1] > terminal[1]]
+        marker_indices.append(words.index(marker))
+        uid = f"port-{number}"
+        link = printed_links[number]
+        snapshot.evidence["evidence"].append(
+            dict(uid=uid, unit_uid="page", bbox=list(terminal[:4])))
+        snapshot.topology["terminals"].append(dict(
+            uid=uid, original_code=str(number), evidence_uids=[uid],
+            usage_status="unused" if link is None else "used"))
+        relations["terminal_mppts"].append(dict(
+            source_uid=uid, target=dict(status="confirmed", target_uid=f"A-MPPT{tracks[number]}")))
+        if link in (0, 3, 4):
+            links[link]["terminal"].update(status="confirmed", target_uid=uid, basis="access_table")
+    assert marker_indices != sorted(marker_indices)
+    locator = dict(inverter_uid="A", unit_uid="page", marker_words=marker_indices)
+    orders = verify_access(snapshot, {"page.pdf": raw}, [locator])
+    assert [(row["string_uid"], row["number"]) for row in orders] == [("A-4", 4), ("A-5", 5)]
+    with pytest.raises(ValueError):
+        verify_access(snapshot, {"page.pdf": raw}, [dict(locator, marker_words=list(reversed(marker_indices)))])
+
+
 @pytest.mark.parametrize("fault", ["omitted", "wrong_row", "shift", "forged", "changed", "occupied", "conflict"])
 def test_incomplete_or_conflicting_table_never_reranks(gap, fault):
     snapshot, files, locator = gap

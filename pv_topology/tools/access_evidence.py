@@ -172,8 +172,10 @@ def verify_access(snapshot, originals, locators):
             pages[uid], _ = _read_page(files[digest], unit["page"])
         cells = [_marker(pages[uid], port["original_code"], [r for r in refs if r["unit_uid"] == uid])
                  for port, refs in ports]
-        if (indices != [i for _, _, (i, _) in cells] or len(set(indices)) != len(cells)
-                or [p for p, _, _ in cells] != sorted(p for p, _, _ in cells)):
+        # Terminal numbers define the physical order. A table may print them
+        # left-to-right or right-to-left, so require matching marker positions
+        # without forcing them to follow the page direction.
+        if indices != [i for _, _, (i, _) in cells] or len(set(indices)) != len(cells):
             raise ValueError(f"access {key}: Expected complete physical terminal order, including idle markers")
         occupied: dict[str, tuple[int, int, int]] = {}
         for (port, _), (_, _, (index, text)) in zip(ports, cells, strict=True):
