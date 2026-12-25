@@ -7,10 +7,11 @@ import pytest
 
 pytest.importorskip("sqlalchemy")
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
-from pv_service.components import ComponentRegistry
+from pv_service.components import ComponentBinding, ComponentRegistry
 from pv_topology.contracts.snapshot import StationSnapshot
 
 
@@ -144,6 +145,24 @@ def test_bind_does_not_infer_identity_from_geometry_alone() -> None:
     assert record is not None
     assert len(record["history"]) == 1
 
+
+def test_bind_is_idempotent_after_json_float_roundtrip() -> None:
+    registry = _registry()
+    polygon = [[0.0, 0.0], [4.0, 0.0], [4.0, 2.0], [0.0, 2.0]]
+    snapshot = _snapshot("a" * 64, [("M17", polygon)])
+    initial = registry.bind("alice", "plant-1", "drawing-v1", snapshot)
+    where = (
+        ComponentBinding.owner == "alice",
+        ComponentBinding.plant_id == "plant-1",
+        ComponentBinding.version == "drawing-v1",
+        ComponentBinding.reference_id == "M17",
+    )
+    with Session(registry.engine) as session, session.begin():
+        row = session.scalars(select(ComponentBinding).where(*where)).one()
+        row.geometry = [[0.0, 0.0], [4.0, 0.0], [4.0, 2.0000000000000004], [0.0, 2.0]]
+    with Session(registry.engine) as session:
+        assert session.scalars(select(ComponentBinding.geometry).where(*where)).one()[2][1] == 2.0000000000000004
+    assert registry.bind("alice", "plant-1", "drawing-v1", snapshot) == initial
 
 def test_verified_cross_link_reuses_identity_and_unconfirmed_link_does_not() -> None:
     registry = _registry()

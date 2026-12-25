@@ -612,7 +612,6 @@ class ComponentRegistry:
                 "unit_key": record.unit_key,
                 "frame_uid": record.frame_uid,
                 "geometry_digest": record.geometry_digest,
-                "geometry": record.geometry,
                 "evidence": {
                     "evidence_uids": list(record.evidence_uids),
                     "cross_link_uids": sorted(cross_links.references.get(record.uid, set())),
@@ -638,11 +637,11 @@ class ComponentRegistry:
                             "unit_key": row.unit_key,
                             "frame_uid": row.frame_uid,
                             "geometry_digest": row.geometry_digest,
-                            "geometry": row.geometry,
                             "evidence": row.evidence,
                         }
                         for row in existing
                     }
+                    # geometry_digest is authoritative; JSON columns may round float coordinates.
                     if stored != expected:
                         raise ValueError(
                             f"Drawing version {drawing_version!r} is already bound to different source geometry"
