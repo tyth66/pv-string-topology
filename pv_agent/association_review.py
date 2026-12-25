@@ -4,7 +4,11 @@ from collections import defaultdict
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
+import unicodedata
+
+import pymupdf
 
 from pv_topology.contracts.association_drawing import drawing_discrepancy
 from pv_topology.tools.booklet import _convert_dwg
@@ -190,6 +194,41 @@ def _order_facts(rows, requested, aliases):
     return facts
 
 
+def _printed_code(text):
+    normalized = re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(text or "")).strip().upper())
+    return normalized.split("(", 1)[0]
+
+
+def _pdf_label_codes(context, evidence_uids):
+    evidence = context.snapshot.evidence
+    units = {unit["uid"]: unit for unit in evidence["units"]}
+    sources = {source["uid"]: source for source in evidence["sources"]}
+    records = {item["uid"]: item for item in evidence["evidence"]}
+    originals = {sha256(data).hexdigest(): data for data in context.original_files.values()}
+    codes = set()
+    for eid in evidence_uids:
+        record = records.get(eid)
+        if record is None:
+            continue
+        unit = units.get(record["unit_uid"])
+        if unit is None or unit.get("kind") != "pdf_page":
+            continue
+        page_number = unit.get("page")
+        if type(page_number) is not int or page_number < 1:
+            continue
+        source = sources.get(unit["source_uid"])
+        data = originals.get(source["sha256"]) if source else None
+        if not data or not data.startswith(b"%PDF-"):
+            continue
+        with pymupdf.open(stream=data, filetype="pdf") as document:
+            page = document[page_number - 1]
+            box = pymupdf.Rect(record["bbox"])
+            for x0, y0, x1, y1, text, *_ in page.get_text("words"):
+                if pymupdf.Rect(x0, y0, x1, y1).intersects(box):
+                    codes.add(_printed_code(text))
+    return codes
+
+
 def _apply_order_result(result, rows, findings, key, checked, context, aliases, requested, used):
     _, string_rev = aliases["string"]
     _, evidence_rev = aliases["evidence"]
@@ -216,6 +255,13 @@ def _apply_order_result(result, rows, findings, key, checked, context, aliases, 
         discrepancy = drawing_discrepancy(row, revision)
         if not discrepancy or not set(refs) <= set(row["evidence_refs"]):
             raise ReviewIncomplete("Drawing revision lacks a different value and original path evidence")
+        if discrepancy.get("field") == "original_code":
+            codes = _pdf_label_codes(context, refs)
+            if codes and _printed_code(revision.get("observed")) not in codes:
+                raise _OrderAnswerMismatch(
+                    f"Drawing revision observed original_code {revision.get('observed')} "
+                    "does not match printed PDF text " + "/".join(sorted(codes))
+                )
         raise DrawingRevision(
             key, checked, reason.strip(), drawing_uids=targets, drawing_inverter_uids=[key],
             target_uids=targets, evidence_uids=refs, source_version=context.drawing_version, discrepancy=discrepancy,
@@ -752,7 +798,7 @@ _ORDER_PROMPT = (
     '前两者分别回答order和label，每项形如{"string_uid":"S1","number":1,"evidence_uids":["E1"],"basis":"依据"}。'
     '不能唯一确定或原图无需修订时列入unresolved，每项形如{"string_uid":"S2","fields":["order"],'
     '"evidence_uids":["E2"],"basis":"具体依据"}，fields从该行requested_fields选取，空数组不可省略。'
-    '仅当已验收值与原图明确不同时，单独返回{"revision":{"drawing_uids":["S1"],"field":"drawing_mppt_no",'
+    '仅当已验收值与原图明确不同时（须以原图文字层核对，不得凭模糊字形推断），单独返回{"revision":{"drawing_uids":["S1"],"field":"drawing_mppt_no",'
     '"observed":2,"evidence_uids":["E1"],"reason":"原图位置和差异"}}。field限original_code、drawing_mppt_no、'
     'drawing_string_no、connection_order。图纸与设备配置不符本身不能证明原图读错。'
 )
@@ -761,7 +807,7 @@ def _order_retry_text(error):
     return (
         f"上次回复被拒绝：{error}。请仅使用待核行 drawing_string_uid 的别名，不得使用 original_code 或印刷串号；"
         "evidence_uids 只能引用该行 evidence_refs 中的 E 别名；每个 requested_fields 恰好回答一次，"
-        "无法确认的字段列入 unresolved。仅输出一个 JSON 对象。"
+        "无法确认的字段列入 unresolved；若原图文本与已验收值一致，不得提出 revision。仅输出一个 JSON 对象。"
     )
 
 

@@ -1226,6 +1226,41 @@ def test_order_answer_mismatch_is_reasked_once(case):
     assert len(model.calls) == 2
     assert any("上次回复被拒绝" in block.get("text", "") for block in seen[1])
 
+def test_order_revision_must_match_pdf_text_layer():
+    import pymupdf
+
+    document = pymupdf.open()
+    page = document.new_page(width=300, height=300)
+    page.insert_text((100, 100), "S17(12)", fontsize=12)
+    rect = page.search_for("S17(12)")[0]
+    pdf = document.tobytes()
+    row = _row("s1", [], drawing_inverter_uid="inv-1", status="confirmed", drawing_string_no=1)
+    context = _context([row], [])
+    context.snapshot.evidence["sources"][0]["sha256"] = sha256(pdf).hexdigest()
+    context.snapshot.evidence["evidence"][0]["bbox"] = [rect.x0, rect.y0, rect.x1, rect.y1]
+    context.original_files = {"drawing.pdf": pdf}
+    seen = []
+
+    def handler(blocks):
+        item, = _order_facts(blocks)
+        seen.append(blocks)
+        if len(seen) == 1:
+            return _Response(dict(revision=dict(
+                drawing_uids=[item["drawing_string_uid"]], field="original_code", observed="S07(12)",
+                evidence_uids=item["evidence_refs"], reason="原图字形辨认为S07",
+            )))
+        return _Response({"orders": [], "labels": [], "unresolved": [
+            dict(string_uid=item["drawing_string_uid"], fields=["order"],
+                 evidence_uids=item["evidence_refs"], basis="PDF文字层为S17")
+        ]})
+
+    model = _Model(handler)
+    findings = _investigate(context, model, max_calls=2)
+    assert findings is not None
+    assert len(model.calls) == 2
+    assert len(findings["reviews"][0]["unresolved"]) == 1
+    assert any("does not match printed PDF text S17" in block.get("text", "") for block in seen[1])
+
 def test_candidate_budget_counts_complete_answers_not_rows():
     device = _device_inverter("dev-inv-1", [(f"d{i}", i, True, 16) for i in range(1, 8)])
     rows = [_row(f"s{i}-{j}", [_path("dev-inv-1", f"d{i}")]) for i in range(1, 8) for j in range(3)]
