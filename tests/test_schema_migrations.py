@@ -37,8 +37,10 @@ def test_fresh_database_is_created_at_migration_head(tmp_path):
     inspector = inspect(repository.engine)
     assert inspector.has_table("jobs")
     assert inspector.has_table("station_components")
+    assert inspector.has_table("job_idempotency")
+    assert not inspector.has_table("project_permissions")
     with repository.engine.connect() as connection:
-        assert connection.exec_driver_sql("select version_num from alembic_version").scalar() == "0002_job_idempotency"
+        assert connection.exec_driver_sql("select version_num from alembic_version").scalar() == "0003_drop_project_permissions"
     repository.close()
     # Reopening an already migrated database is a no-op.
     Repository(settings).close()
@@ -50,11 +52,20 @@ def test_existing_create_all_database_is_stamped_and_upgraded(tmp_path):
     Base.metadata.create_all(engine)
     _RegistryBase.metadata.create_all(engine)
     JobIdempotency.__table__.drop(engine)
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TABLE project_permissions (owner VARCHAR(128) NOT NULL, "
+            "project VARCHAR(255) NOT NULL, username VARCHAR(128) NOT NULL, "
+            "role VARCHAR(32) NOT NULL, created_at DATETIME NOT NULL, "
+            "PRIMARY KEY (owner, project, username))"
+        )
+    assert inspect(engine).has_table("project_permissions")
     assert not inspect(engine).has_table("alembic_version")
     repository = Repository(settings)
     with repository.engine.connect() as connection:
-        assert connection.exec_driver_sql("select version_num from alembic_version").scalar() == "0002_job_idempotency"
+        assert connection.exec_driver_sql("select version_num from alembic_version").scalar() == "0003_drop_project_permissions"
     assert inspect(repository.engine).has_table("jobs")
     assert inspect(repository.engine).has_table("job_idempotency")
     assert inspect(repository.engine).has_table("station_component_bindings")
+    assert not inspect(repository.engine).has_table("project_permissions")
     repository.close()

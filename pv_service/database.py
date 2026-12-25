@@ -77,16 +77,6 @@ class Project(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
 
 
-class ProjectPermission(Base):
-    __tablename__ = "project_permissions"
-
-    owner: Mapped[str] = mapped_column(String(128), primary_key=True)
-    project: Mapped[str] = mapped_column(String(255), primary_key=True)
-    username: Mapped[str] = mapped_column(String(128), primary_key=True)
-    role: Mapped[str] = mapped_column(String(32), default="owner", nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
-
-
 class RecoveryPoint(Base):
     __tablename__ = "job_recovery_points"
 
@@ -280,21 +270,6 @@ class Repository:
                     session.flush()
             except IntegrityError as error:
                 logger.debug("Concurrent project insert for %s/%s: %s", owner, project, type(error).__name__)
-        permission = session.get(ProjectPermission, (owner, project, owner))
-        if permission is None:
-            try:
-                with session.begin_nested():
-                    session.add(ProjectPermission(
-                        owner=owner,
-                        project=project,
-                        username=owner,
-                        role="owner",
-                        created_at=_utcnow(),
-                    ))
-                    session.flush()
-            except IntegrityError as error:
-                logger.debug("Concurrent permission insert for %s/%s: %s", owner, project, type(error).__name__)
-
     def get_job_request(self, owner: str, operation: str, idempotency_key: str) -> dict[str, Any] | None:
         with self._guard(), Session(self.engine) as session:
             row = session.get(JobIdempotency, (owner, operation, idempotency_key))

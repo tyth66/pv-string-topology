@@ -23,7 +23,7 @@ from sqlalchemy import inspect, select
 
 from pv_service.api import app as module_app
 from pv_service.api import _job_view, create_app
-from pv_service.database import Project, ProjectPermission, Repository, User
+from pv_service.database import Project, Repository, User
 from pv_service.settings import ServiceSettings
 
 
@@ -278,7 +278,8 @@ def test_service_settings_reads_shared_pv_environment(monkeypatch, tmp_path):
 def test_repository_owner_attempt_and_publication_guards(tmp_path):
     repo = Repository(_settings(tmp_path))
     tables = set(inspect(repo.engine).get_table_names())
-    assert {"users", "projects", "project_permissions", "jobs"} <= tables
+    assert {"users", "projects", "jobs"} <= tables
+    assert "project_permissions" not in tables
 
     inputs = {"main.pdf": "a" * 64}
     repo.create("alice", "site-a", "job-1", inputs, 12)
@@ -298,13 +299,6 @@ def test_repository_owner_attempt_and_publication_guards(tmp_path):
     with repo.engine.connect() as connection:
         assert connection.scalar(select(User.username).where(User.username == "alice")) == "alice"
         assert connection.scalar(select(Project.name).where(Project.owner == "alice")) == "site-a"
-        assert connection.scalar(
-            select(ProjectPermission.role).where(
-                ProjectPermission.owner == "alice",
-                ProjectPermission.project == "site-a",
-                ProjectPermission.username == "alice",
-            )
-        ) == "owner"
 
     claimed = repo.claim("job-1", "attempt-1")
     assert claimed is not None
@@ -931,7 +925,8 @@ def test_real_mysql_concurrent_initialization_and_claim(tmp_path):
 
         repository = repositories[0]
         tables = set(inspect(repository.engine).get_table_names())
-        assert {"users", "projects", "project_permissions", "jobs"} <= tables
+        assert {"users", "projects", "jobs"} <= tables
+        assert "project_permissions" not in tables
 
         repository.create("alice", "site-mysql", "mysql-job", {"main.pdf": "a" * 64}, 2)
         first = repository.claim("mysql-job", "attempt-old")
