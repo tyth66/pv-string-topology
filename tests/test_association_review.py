@@ -1078,6 +1078,54 @@ def test_split_order_review_keeps_global_positions_and_rejects_out_of_scope_resu
     assert len(model.calls) == (3 if failure == "repeated_position" else 2)
 
 
+def test_order_review_resolves_unique_printed_code_with_matching_evidence():
+    rows = []
+    for index, (sid, code) in enumerate((("s3", "S01"), ("s2", "S02"), ("s1", "S03"))):
+        row = _row(sid, [], original_code=code)
+        row.update(declared_drawing_inverter_uid="inv-1", declared_drawing_mppt_no=index + 1)
+        rows.append(row)
+    context = _context(rows, [])
+    facts_seen = []
+
+    def handler(blocks):
+        facts = _order_facts(blocks)
+        facts_seen.extend(facts)
+        return _Response({"orders": [], "labels": [], "unresolved": [
+            dict(string_uid=item["original_code"], fields=["revision"],
+                 evidence_uids=item["evidence_refs"], basis="原图无法确认MPPT归属")
+            for item in facts if item.get("requested_fields")
+        ]})
+
+    findings = _investigate(context, _Model(handler), max_calls=2)
+    assert findings is not None
+    assert {item["original_code"]: item["drawing_string_uid"] for item in facts_seen} == {
+        "S01": "S3", "S02": "S2", "S03": "S1",
+    }
+    unresolved = findings["reviews"][0]["unresolved"]
+    assert sorted(item["string_uid"] for item in unresolved) == ["s1", "s2", "s3"]
+    assert all(item["fields"] == ["revision"] for item in unresolved)
+
+
+def test_order_review_rejects_ambiguous_printed_code():
+    rows = []
+    for sid in ("s1", "s2"):
+        row = _row(sid, [], original_code="S01")
+        row.update(declared_drawing_inverter_uid="inv-1", declared_drawing_mppt_no=1)
+        rows.append(row)
+    context = _context(rows, [])
+
+    def handler(blocks):
+        facts = _order_facts(blocks)
+        return _Response({"orders": [], "labels": [], "unresolved": [
+            dict(string_uid="S01", fields=["revision"],
+                 evidence_uids=item["evidence_refs"], basis="原图无法确认MPPT归属")
+            for item in facts if item.get("requested_fields")
+        ]})
+
+    with pytest.raises(review.ReviewIncomplete, match="unrequested"):
+        _investigate(context, _Model(handler), max_calls=2)
+
+
 def test_candidate_budget_counts_complete_answers_not_rows():
     device = _device_inverter("dev-inv-1", [(f"d{i}", i, True, 16) for i in range(1, 8)])
     rows = [_row(f"s{i}-{j}", [_path("dev-inv-1", f"d{i}")]) for i in range(1, 8) for j in range(3)]

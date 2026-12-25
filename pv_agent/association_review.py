@@ -190,6 +190,17 @@ def _apply_order_result(result, rows, findings, key, checked, context, aliases, 
     _, string_rev = aliases["string"]
     _, evidence_rev = aliases["evidence"]
     by_uid = {row["drawing_string_uid"]: row for row in rows}
+
+    def resolve_string(value):
+        sid = string_rev.get(value)
+        if sid is not None:
+            return sid
+        matches = [
+            row["drawing_string_uid"] for row in rows
+            if requested[row["drawing_string_uid"]] and row.get("original_code") == value
+        ]
+        return matches[0] if len(matches) == 1 else None
+
     if set(result) == {"revision"} and isinstance(result["revision"], dict):
         revision = result["revision"]
         targets = _map_aliases(revision.get("drawing_uids"), string_rev, "drawing_uids", allow_empty=False)
@@ -214,7 +225,7 @@ def _apply_order_result(result, rows, findings, key, checked, context, aliases, 
             keys = {"string_uid", "evidence_uids", "basis", "number" if field else "fields"}
             if not isinstance(item, dict) or set(item) != keys or not isinstance(item["string_uid"], str):
                 raise ReviewIncomplete("Invalid association review item")
-            sid = string_rev.get(item["string_uid"])
+            sid = resolve_string(item["string_uid"])
             fields = [field] if field else item.get("fields")
             if not isinstance(fields, list) or not fields:
                 raise ReviewIncomplete("Missing reviewed fields")
