@@ -20,11 +20,18 @@ from test_drawing_facts import explain_access, judgment, read_drawing
 from test_minimal_pipeline import wiring_pdf
 
 
-def access_pdf(path):
-    wiring_pdf(path)
+def access_pdf(path, *, table=False):
+    wiring_pdf(path, code="INV1-01" if table else "Q1-01")
     with pymupdf.open(path) as pdf:
         page = pdf.new_page(width=200, height=100)
-        page.insert_text((10, 50), "INV1 MPPT1 DC2 Q1-01")
+        if table:
+            from test_engineering_access import _table_section
+            _table_section(page, 15, "INV1", [
+                dict(mppt="MPPT2", terminal="1", string="/", count=None),
+                dict(mppt="MPPT1", terminal="2", string="01", count=2),
+            ])
+        else:
+            page.insert_text((10, 50), "INV1 MPPT1 DC2 Q1-01")
         pdf.saveIncr()
     context = DrawingInventory.from_bytes(path.read_bytes())
     doc = read_drawing(path, context.inventory_id)
@@ -88,9 +95,13 @@ def submit(root, path, doc, references=None, prepare=None, *, settings=None, dif
             assert "review_id" in review, review
             assert not gateway.delivery
             assert "error" in await call("submit", review_id="../bad")
-            assert "error" in await call("submit", scope="S1", review_id=review["review_id"])
+            assert review["submission"] == {"action": "submit", "review_id": review["review_id"]}
+            for extra in ({"scope": "S1"}, {"facts_digest": digest, "basis": "全图"}):
+                rejected = await call(**review["submission"], **extra)
+                assert "INVALID_SUBMISSION" in rejected["error"]
+                assert all(key in rejected["error"] for key in extra)
             assert not (root / "accepted.json").exists()
-            result = await call("submit", review_id=review["review_id"])
+            result = await call(**review["submission"])
             assert "accepted" in result, result
             assert events[-1][1]["publication"]["version"] == result["accepted"]
             assert not gateway.receipt.exists()
@@ -100,7 +111,7 @@ def submit(root, path, doc, references=None, prepare=None, *, settings=None, dif
 
 def test_accepted_facts_recover_and_attach_enabled_port(tmp_path):
     path = tmp_path / "main.pdf"
-    doc = access_pdf(path)
+    doc = access_pdf(path, table=True)
     gateway = submit(tmp_path, path, doc)
     accepted = gateway.delivery
     task = gateway.task
@@ -132,7 +143,7 @@ def test_published_snapshot_keeps_methods_inferred_codes_and_equipment_fields(tm
     path = tmp_path / "main.pdf"
     doc = access_pdf(path)
     string = next(obj for obj in doc["objects"] if obj["kind"] == "string")
-    string.update(original_code="S01", label_status="inferred", inferred_code="S02",
+    string.update(original_code="S01", label_status="inferred", inferred_code="Q1-01",
                   label_basis="接入表与走线关系相互印证")
     inverter = next(obj for obj in doc["objects"] if obj["kind"] == "inverter")
     inverter.update(name="INV-1", model="KTL", usage_status="used",
@@ -149,7 +160,7 @@ def test_published_snapshot_keeps_methods_inferred_codes_and_equipment_fields(tm
     string_row, = snapshot.topology["strings"]
     assert (string_row["code"], string_row["original_code"], string_row["inferred_code"],
             string_row["label_status"], string_row["label_basis"]) == (
-        "S02", "S01", "S02", "inferred", "接入表与走线关系相互印证")
+        "Q1-01", "S01", "Q1-01", "inferred", "接入表与走线关系相互印证")
     inverter_row, = snapshot.topology["inverters"]
     assert (inverter_row["name"], inverter_row["model"], inverter_row["usage_status"]) == (
         "INV-1", "KTL", "used")
@@ -186,12 +197,15 @@ def test_incomplete_order_preserves_both_wired_segments(tmp_path):
             page.draw_rect((*polygon[0], *polygon[2]))
             doc["objects"].append(dict(id=f"M{index}", kind="module", refs=["lower"], polygon=polygon))
         page.draw_line((25, 70), (84, 70))
+        page.insert_text((34, 66), "Q1-01(4)", fontsize=8)
+        page.insert_text((19, 72), "+", fontsize=8)
+        page.insert_text((86, 72), "-", fontsize=8)
         pdf.saveIncr()
     context = DrawingInventory.from_bytes(path.read_bytes())
     doc["inventory_id"] = context.inventory_id
-    doc["objects"][2]["declared_module_count"] = 4
+    doc["objects"][2].update(declared_module_count=4, refs=["path", "lower"])
     doc["evidence"][3]["observation"] = "Q1-01(4)"
-    doc["evidence"].append(dict(id="lower", unit_id="U1", bbox=[24, 64, 85, 76], observation="下排接线"))
+    doc["evidence"].append(dict(id="lower", unit_id="U1", bbox=[18, 57, 92, 76], observation="下排接线"))
     series = doc["relations"][0]
     members = ["M1", "M2", "M3", "M4"]
     series["membership"] = series["order"] = judgment(members, "path", "lower")
@@ -290,6 +304,12 @@ def test_revise_published_facts_on_original_path(tmp_path):
 
     path = tmp_path / "main.pdf"
     corrected = access_pdf(path)
+    # The wiring label is unavailable, so the association revision relies on the other sheet.
+    with pymupdf.open(path) as pdf:
+        pdf[0].add_redact_annot((34, 30, 78, 42))
+        pdf[0].apply_redactions(graphics=0)
+        pdf.saveIncr()
+    corrected["inventory_id"] = DrawingInventory.from_bytes(path.read_bytes()).inventory_id
     original = deepcopy(corrected)
     original["objects"][2]["original_code"] = "Q1-02"
     gateway = submit(tmp_path, path, original)
@@ -405,3 +425,23 @@ def test_validation_delta_requires_comparable_candidates(tmp_path):
     doc["relations"][0]["subject"] = "S2"
     result = diagnose(json.dumps(doc), context=context, scope="R1", previous=raw)
     assert result["delta"]["unavailable"] and "absent" not in result["delta"]
+
+
+def test_unverified_access_cannot_close_a_physical_mppt(tmp_path):
+    path = tmp_path / "main.pdf"
+    accepted = submit(tmp_path, path, access_pdf(path)).delivery
+    snapshot = accepted.snapshot
+    link, = snapshot.topology["relations"]["string_connections"]
+    assert set(link["source_checks"].values()) == {"not_checked"}
+    tree = read_devices(devices(), "1")
+    mapping = associate(snapshot, tree, drawing_version=accepted.version)
+    assert not mapping["observations"].get("string_scopes")
+    assert mapping["summary"]["confirmed_strings"] == mapping["summary"]["attached_modules"] == 0
+    assert mapping["summary"]["candidate_device_strings"] == ["active"]
+    ports = project(mapping, snapshot, tree)["inverters"][0]["mppts"][0]["strings"]
+    assert all(not port.get("association", {}).get("module_uids") for port in ports)
+    with pytest.raises(ValueError, match="verified terminal coverage"):
+        associate(snapshot, tree, drawing_version=accepted.version, observations={"string_scopes": [
+            dict(drawing_uids=[link["string_uid"]], device_ids=["active"], basis="未验证端子",
+                 evidence_uids=link["terminal"]["evidence_uids"])
+        ]})

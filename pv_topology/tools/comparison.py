@@ -2,6 +2,7 @@
 
 from collections import Counter, defaultdict
 
+from pv_topology.contracts.association import association_reasons
 from pv_topology.contracts.association_drawing import drawing_rows
 from pv_topology.contracts.bundle import read_bundle
 from pv_topology.contracts.device_snapshot import read_devices
@@ -60,6 +61,11 @@ def association_findings(snapshot, inventory, mapping):
                   "device_string_id", "device_mppt_no", "mppt_check", "count_basis", "drawing_component_count",
                   "configured_component_count", "evidence_refs")
         strings[key] = {field: row[field] for field in fields if field in row}
+        strings[key]["candidate_basis"] = [
+            {k: path[k] for k in ("device_inverter_id", "device_string_id", "device_mppt_no", "active_rank",
+                                  "mppt_active_rank", "method", "mppt_check")}
+            for path in row["candidates"]
+        ]
         strings[key]["device_candidates"] = sorted(p["device_string_id"] for p in row["candidates"])
     summary = mapping["summary"]
     return dict(drawing_minus_active=summary["drawing_strings"] - summary["active_strings"],
@@ -68,6 +74,9 @@ def association_findings(snapshot, inventory, mapping):
 
 def association_trial(snapshot, inventory, baseline, mapping):
     """Compare a verified trial to the frozen baseline, including the device side of each gap."""
+    if any(baseline[k] != mapping[k] for k in ("drawing_version", "drawing_digest", "device_version", "binding_version",
+                                               "policy_version")) or mapping["device_version"] != inventory.version:
+        raise ValueError("Incompatible association trial versions")
     findings = association_findings(snapshot, inventory, mapping)
     summary = findings["summary"]
     pending = set(summary["candidate_device_strings"]) | set(summary["unmatched_device_strings"])
@@ -89,7 +98,34 @@ def association_trial(snapshot, inventory, baseline, mapping):
         key: sorted(excluded) for key, row in mapping["inverters"].items()
         if (excluded := set(baseline["inverters"][key]["candidates"]) - set(row["candidates"]))
     }
-    findings["mapping_id"] = mapping["mapping_id"]
+    findings["reasons"] = association_reasons(mapping, snapshot, inventory)
+    findings.update(mapping_id=mapping["mapping_id"], baseline_id=baseline["mapping_id"],
+                    path_changes={}, attachment_changes={}, conflicts=mapping["issues"])
+
+    def paths(row):
+        if row["device_string_id"]:
+            return {row["device_string_id"]}
+        return {path["device_string_id"] for path in row["candidates"]}
+
+    def attachment(row):
+        if row["module_uids"]:
+            return dict(device_string_id=row["device_string_id"], module_uids=sorted(row["module_uids"]))
+        return None
+
+    for sid, row in mapping["strings"].items():
+        old = baseline["strings"][sid]
+        before, after = paths(old), paths(row)
+        if before != after:
+            findings["path_changes"][sid] = dict(
+                excluded=sorted(before - after), added=sorted(after - before), method=row.get("method"),
+                parent=row["drawing_inverter_uid"], evidence_refs=row["evidence_refs"],
+                retained=sorted(before & after),
+            )
+        previous, current = attachment(old), attachment(row)
+        if previous != current:
+            findings["attachment_changes"][sid] = dict(before=previous, after=current)
+    if findings["excluded_inverter_candidates"] or findings["path_changes"]:
+        findings["trial_observations"] = mapping["observations"]
     for kind, field in (("inverters", "device_inverter_id"), ("strings", "device_string_id")):
         changes = {}
         for key, row in mapping[kind].items():

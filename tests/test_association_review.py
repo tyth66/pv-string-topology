@@ -1022,3 +1022,74 @@ def test_checkpoint_matches_exact_review_and_rechecks_evidence(changed, monkeypa
     identity = "model-b" if changed == "model" else "model-a"
     _investigate(context, model, max_calls=3, model_identity=identity)
     assert len(model.calls) == 2
+
+
+def test_truncated_order_review_resumes_only_unanswered_rows_within_budget():
+    from pv_agent.review_json import ReviewTruncated
+
+    rows = [dict(_row(f"s{i}", []), declared_drawing_inverter_uid="inv") for i in range(4)]
+    context = _context(rows, [])
+    context.save_review = lambda state: setattr(context, "review_checkpoint", json.loads(json.dumps(state)))
+    seen = []
+
+    def handler(blocks):
+        facts = _order_facts(blocks)
+        assert len(facts) == 4
+        focus = [item for item in facts if item.get("requested_fields")]
+        seen.append([item["drawing_string_uid"] for item in focus])
+        if len(focus) > 2:
+            raise ReviewTruncated("output limit")
+        return _Response(dict(orders=[], labels=[], unresolved=[
+            dict(string_uid=item["drawing_string_uid"], fields=["revision"],
+                 evidence_uids=item["evidence_refs"], basis="原图不足以判定归属")
+            for item in focus
+        ]))
+
+    with pytest.raises(review.ReviewIncomplete, match="budget"):
+        _investigate(context, _Model(handler), max_calls=2)
+    findings = _investigate(context, _Model(handler), max_calls=3)
+    assert seen == [["S1", "S2", "S3", "S4"], ["S1", "S2"], ["S3", "S4"]]
+    assert context.review_checkpoint["model_calls"] == 3
+    result, = findings["reviews"]
+    assert [r["string_uid"] for r in result["unresolved"]] == ["s0", "s1", "s2", "s3"]
+
+
+@pytest.mark.parametrize("failure", ["repeated_position", "wrong_target", "truncated"])
+def test_split_order_review_keeps_global_positions_and_rejects_out_of_scope_results(failure):
+    from pv_agent.review_json import ReviewTruncated
+
+    context = _context([_row(sid, [], drawing_inverter_uid="inv") for sid in ("a", "b")], [])
+
+    def handler(blocks):
+        focus = [item for item in _order_facts(blocks) if item.get("requested_fields")]
+        if len(focus) > 1 or failure == "truncated":
+            raise ReviewTruncated("output limit")
+        item, = focus
+        return _Response(dict(orders=[dict(
+            string_uid="S2" if failure == "wrong_target" else item["drawing_string_uid"],
+            number=1, evidence_uids=item["evidence_refs"], basis="接入表首行",
+        )], labels=[], unresolved=[]))
+
+    model = _Model(handler)
+    with pytest.raises(review.ReviewIncomplete, match={
+        "wrong_target": "unrequested", "repeated_position": "position", "truncated": "output limit",
+    }[failure]):
+        _investigate(context, model, max_calls=3)
+    assert len(model.calls) == (3 if failure == "repeated_position" else 2)
+
+
+def test_candidate_budget_counts_complete_answers_not_rows():
+    device = _device_inverter("dev-inv-1", [(f"d{i}", i, True, 16) for i in range(1, 8)])
+    rows = [_row(f"s{i}-{j}", [_path("dev-inv-1", f"d{i}")]) for i in range(1, 8) for j in range(3)]
+    context = _context(rows, [device])
+    batches = []
+
+    def handler(blocks):
+        facts, _ = _candidate_facts(blocks)
+        batches.append(len(facts["tasks"]))
+        assert all(len(item["rows"]) == 3 for item in facts["tasks"])
+        return _Response(_retain_reviews(facts))
+
+    result = _investigate(context, _Model(handler), max_calls=2)
+    assert len(result["reviews"]) == 7 and sorted(batches) == [3, 4]
+    assert {sid for item in result["reviews"] for sid in item["drawing_uids"]} == set(context.mapping["strings"])

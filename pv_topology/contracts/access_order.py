@@ -10,6 +10,8 @@ if TYPE_CHECKING:
 
 def confirmed_connection_order(link: Mapping) -> int | None:
     """Only an order on a known inverter identifies an input position."""
+    if "source_checks" in link and link["source_checks"].get("connection_order") != "supported":
+        return None
     inverter = link.get("inverter") or {}
     order = link.get("connection_order")
     if (inverter.get("status") != "confirmed" or not inverter.get("target_uid")

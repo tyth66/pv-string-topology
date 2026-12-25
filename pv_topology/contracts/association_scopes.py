@@ -12,8 +12,12 @@ def equipment_number(code, *, device=False):
     return int(match[1] or match[2]) if match else None
 
 
-def inverter_scopes(inverters, devices, drawing, active, choices, fixed):
-    """An equipment designation needs independent support from the connected paths."""
+def inverter_scopes(inverters, devices, drawing, active, choices, fixed, *, topology=None):
+    """Close an equipment number by member closure or verified string ownership."""
+    if topology is None:
+        links = {}
+    else:
+        links = {link["string_uid"]: link for link in topology["relations"]["string_connections"]}
     plans = defaultdict(list)
     inventory = defaultdict(list)
     for inv in inverters:
@@ -31,7 +35,18 @@ def inverter_scopes(inverters, devices, drawing, active, choices, fixed):
             rows = list(drawing[inv["uid"]].values())
             if not rows or not inv["evidence_uids"] or not set(right) & choices[inv["uid"]]:
                 break
-            if any(row["membership_status"] != "confirmed" or not row["evidence_refs"] for row in rows):
+            member_closed = all(
+                row["membership_status"] == "confirmed" and row["evidence_refs"] for row in rows
+            )
+            owned = (topology is not None and all(
+                row["evidence_refs"]
+                and (link := links.get(row["drawing_string_uid"])) is not None
+                and _confirmed(link, "inverter")
+                and link.get("source_checks", {}).get("inverter") == "supported"
+                and link["inverter"].get("target_uid") == inv["uid"]
+                for row in rows
+            ))
+            if not (member_closed or owned):
                 break
             if any(len(active[i]) != len(rows) for i in right):
                 break
@@ -44,13 +59,18 @@ def inverter_scopes(inverters, devices, drawing, active, choices, fixed):
                        evidence_uids=sorted(refs))
 
 
+def _confirmed(edge, field):
+    return edge[field]["status"] == "confirmed" and (
+        "source_checks" not in edge or edge["source_checks"].get(field) == "supported")
+
+
 def string_scopes(topology, drawing, active, fixed):
     """Require a fully observed occupied terminal set before closing a physical MPPT."""
     relations = topology["relations"]
     usage = {t["uid"]: t.get("usage_status") for t in topology["terminals"]}
     ports: dict[str, dict[str, str | None]] = defaultdict(dict)
     for edge in relations["terminal_mppts"]:
-        if edge["target"]["status"] == "confirmed":
+        if _confirmed(edge, "target"):
             ports[edge["target"]["target_uid"]][edge["source_uid"]] = usage[edge["source_uid"]]
     links = {link["string_uid"]: link for link in relations["string_connections"]}
     for inv in topology["inverters"]:
@@ -64,7 +84,8 @@ def string_scopes(topology, drawing, active, fixed):
             if number is None or all(row["connection_order"] is not None for row in rows):
                 continue
             edges = [links[row["drawing_string_uid"]] for row in rows]
-            if any(e[k]["status"] != "confirmed" for e in edges for k in ("inverter", "mppt", "terminal")):
+            if any(not _confirmed(e, k)
+                   for e in edges for k in ("inverter", "mppt", "terminal")):
                 continue
             track_ids = {e["mppt"]["target_uid"] for e in edges}
             connected = {e["terminal"]["target_uid"] for e in edges}
@@ -96,14 +117,14 @@ def _port_inventory(topology):
     status = {t["uid"]: t["usage_status"] for t in topology["terminals"]}
     for edge in topology["relations"]["terminal_mppts"]:
         target = edge["target"]
-        if target["status"] != "confirmed" or not target["evidence_uids"]:
+        if not _confirmed(edge, "target") or not target["evidence_uids"]:
             return {}
         ports[target["target_uid"]].append(status[edge["source_uid"]])
     codes = {m["uid"]: _number(m["original_code"], "MPPT") for m in topology["mppts"]}
     result: dict[str, dict] = defaultdict(dict)
     for edge in topology["relations"]["mppt_inverters"]:
         target = edge["target"]
-        if target["status"] != "confirmed" or not target["evidence_uids"]:
+        if not _confirmed(edge, "target") or not target["evidence_uids"]:
             return {}
         inv = result[target["target_uid"]]
         track = edge["source_uid"]
@@ -114,7 +135,8 @@ def _port_inventory(topology):
     return result
 
 
-def model_scopes(snapshot, devices, drawing, active, models, fixed, groups):
+def model_scopes(snapshot, devices, drawing, active, models, fixed, groups,
+                 *, allow_unresolved_membership=False):
     """Infer only within a fully accounted series, retaining every indistinguishable pairing."""
     inverters = {i["uid"]: i for i in snapshot.topology["inverters"]}
     evidence = {e["uid"]: e["unit_uid"] for e in snapshot.evidence["evidence"]}
@@ -148,7 +170,9 @@ def model_scopes(snapshot, devices, drawing, active, models, fixed, groups):
             rows = drawing[key].values()
             usage = Counter(row["drawing_mppt_no"] for row in rows)
             if (not rows or key not in ports or inverters[key].get("access_diagram", {}).get("status") != "present"
-                    or any(r["membership_status"] != "confirmed" or not r["evidence_refs"] for r in rows)
+                    or any((not allow_unresolved_membership and r["membership_status"] != "confirmed")
+                           or not r["evidence_refs"]
+                           for r in rows)
                     or usage != Counter({n: count for n, (_, count) in ports[key].items()})):
                 break
             left[tuple(sorted(ports[key].items()))].append(key)

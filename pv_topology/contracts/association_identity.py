@@ -69,7 +69,7 @@ def _perfect_edges(choices):
             for node, targets in choices.items()}
 
 
-def resolve_scopes(kind, choices, fixed, scopes, device_ids, groups, conflicts):
+def resolve_scopes(kind, choices, fixed, scopes, device_ids, groups, conflicts, *, preserve_fixed=True):
     """Restrict only explicitly closed, disjoint scopes. A complete matching alone proves no closure."""
     used_drawings: set[str] = set()
     used_devices: set[str] = set()
@@ -83,6 +83,12 @@ def resolve_scopes(kind, choices, fixed, scopes, device_ids, groups, conflicts):
         used_drawings.update(left)
         used_devices.update(right)
         restricted = {node: choices[node] & right for node in left}
+        if preserve_fixed:
+            for node in left & fixed.keys():
+                if fixed[node] not in right or fixed[node] not in choices[node]:
+                    restricted[node] = set()
+                else:
+                    restricted[node] = {fixed[node]}
         feasible = _perfect_edges(restricted) if len(left) == len(right) else None
         if not feasible or any(value in right for node, value in fixed.items() if node not in left):
             conflicts.append({"kind": kind, "scope": scope, "reason": "no_perfect_matching"})

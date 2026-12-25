@@ -11,7 +11,7 @@ from pv_topology.tools.booklet import _convert_dwg
 from pv_topology.workflow.pdf_views import render_pdf_page
 from pv_topology.workflow.units import render_layout
 
-from .review_json import parse_review
+from .review_json import ReviewTruncated, parse_review
 
 
 class ReviewIncomplete(RuntimeError):
@@ -130,6 +130,9 @@ def _requested_fields(rows):
     requested = {}
     for row in rows:
         fields = []
+        if row.get("declared_drawing_inverter_uid") and not row["drawing_inverter_uid"]:
+            requested[row["drawing_string_uid"]] = ["revision"]
+            continue
         if (row["drawing_inverter_uid"] and row["connection_order"] is None
                 and row.get("method") != "drawing_string_no"):
             fields.append("order")
@@ -170,6 +173,9 @@ def _order_facts(rows, requested, aliases):
             "original_code", "connection_order", "drawing_mppt_no", "drawing_string_no",
             "label_status", "membership_status", "status", "mppt_check", "count_basis",
         )}
+        if row.get("declared_drawing_inverter_uid") and not row["drawing_inverter_uid"]:
+            item.update(declared_drawing_mppt_no=row.get("declared_drawing_mppt_no"),
+                        declared_drawing_inverter_uid=inverter_fwd[row["declared_drawing_inverter_uid"]])
         item.update(
             drawing_string_uid=string_fwd[row["drawing_string_uid"]],
             drawing_inverter_uid=inverter_fwd.get(row["drawing_inverter_uid"]),
@@ -180,11 +186,10 @@ def _order_facts(rows, requested, aliases):
     return facts
 
 
-def _apply_order_result(result, rows, findings, key, checked, context, aliases):
+def _apply_order_result(result, rows, findings, key, checked, context, aliases, requested, used):
     _, string_rev = aliases["string"]
     _, evidence_rev = aliases["evidence"]
     by_uid = {row["drawing_string_uid"]: row for row in rows}
-    requested = _requested_fields(rows)
     if set(result) == {"revision"} and isinstance(result["revision"], dict):
         revision = result["revision"]
         targets = _map_aliases(revision.get("drawing_uids"), string_rev, "drawing_uids", allow_empty=False)
@@ -203,7 +208,6 @@ def _apply_order_result(result, rows, findings, key, checked, context, aliases):
     if set(result) != {"orders", "labels", "unresolved"} or any(not isinstance(v, list) for v in result.values()):
         raise ReviewIncomplete("Association review requires orders, labels and unresolved arrays")
     pending = {(sid, field) for sid, fields in requested.items() for field in fields}
-    used = {row["connection_order"] for row in rows if row["connection_order"]}
     unresolved = []
     for kind, field in (("orders", "order"), ("labels", "label"), ("unresolved", None)):
         for item in result[kind]:
@@ -786,7 +790,10 @@ class _ReviewSession:
             try:
                 return _parse_json(await self.model(blocks))
             except Exception as error:
-                if splittable and (_is_split_error(error) or isinstance(error.__cause__, json.JSONDecodeError)):
+                if isinstance(error, ReviewTruncated) and not splittable:
+                    raise ReviewIncomplete(str(error)) from error
+                if splittable and (isinstance(error, ReviewTruncated) or _is_split_error(error)
+                                   or isinstance(error.__cause__, json.JSONDecodeError)):
                     self.remember(key, None)
                     return None
                 if splittable or attempt or not _is_split_error(error):
@@ -796,20 +803,21 @@ class _ReviewSession:
 async def _candidate_call(
     session, batch, tasks, context, units, sources, refs, originals, *, followup=None,
 ):
-    async def split():
-        midpoint = len(tasks) // 2
-        left_entries, left_incomplete = await _candidate_call(
-            session, batch, tasks[:midpoint], context, units, sources, refs, originals,
-            followup=followup,
-        )
-        right_entries, right_incomplete = await _candidate_call(
-            session, batch, tasks[midpoint:], context, units, sources, refs, originals,
-            followup=followup,
-        )
-        return left_entries + right_entries, {**left_incomplete, **right_incomplete}
+    async def split(size):
+        entries = []
+        incomplete = {}
+        for index in range(0, len(tasks), size):
+            results, missing = await _candidate_call(
+                session, batch, tasks[index:index + size], context, units, sources, refs, originals,
+                followup=followup,
+            )
+            entries.extend(results)
+            incomplete.update(missing)
+        return entries, incomplete
 
-    if len(tasks) > 1 and sum(len(task["rows"]) for task in tasks) > 4:
-        return await split()
+    # Each connected set needs one answer, regardless of the number of competing rows.
+    if len(tasks) > 4:
+        return await split(4)
     if followup is None:
         prompt = _CANDIDATE_PROMPT
     else:
@@ -829,7 +837,7 @@ async def _candidate_call(
     request = sha256(json.dumps([task_ids, blocks]).encode()).hexdigest()
     result = await session.invoke(request, blocks, splittable=len(tasks) > 1)
     if result is None:
-        return await split()
+        return await split((len(tasks) + 1) // 2)
     entries, incomplete = _candidate_review_entries(
         result, batch, context, allowed_task_ids=set(task_ids),
     )
@@ -849,27 +857,44 @@ async def investigate(context, model, *, max_calls, model_identity=None):
 
     grouped = defaultdict(list)
     for row in _local_rows(context, refs):
-        if row["drawing_inverter_uid"]:
-            grouped[row["drawing_inverter_uid"]].append(row)
+        key = row["drawing_inverter_uid"] or row.get("declared_drawing_inverter_uid")
+        if key:
+            grouped[key].append(row)
     for key, rows in sorted(grouped.items()):
         requested = _requested_fields(rows)
         if not any(requested.values()):
             continue
         aliases = _order_aliases(rows, key)
         focus = [row for row in rows if requested[row["drawing_string_uid"]]]
-        blocks, checked = _review_blocks(
-            focus, units, sources, refs, originals,
-            prompt=_ORDER_PROMPT, facts=_order_facts(rows, requested, aliases),
-            evidence_aliases=aliases["evidence"][0],
-        )
-        request = sha256(json.dumps([key, blocks]).encode()).hexdigest()
-        result = await session.invoke(request, blocks)
         before_orders = len(findings["orders"])
         before_labels = len(findings["labels"])
-        unresolved = _apply_order_result(result, rows, findings, key, checked, context, aliases)
-        session.remember(request, result)
+        used = {row["connection_order"] for row in rows if row["connection_order"]}
+        unresolved = []
+        reviewed_units: set[str] = set()
+        pending = [focus]
+        while pending:
+            batch = pending.pop()
+            # Only the requested answers split. Aliases, row context and occupied positions stay global.
+            selected = {row["drawing_string_uid"] for row in batch}
+            fields = {sid: names if sid in selected else [] for sid, names in requested.items()}
+            blocks, checked = _review_blocks(
+                batch, units, sources, refs, originals,
+                prompt=_ORDER_PROMPT, facts=_order_facts(rows, fields, aliases),
+                evidence_aliases=aliases["evidence"][0],
+            )
+            request = sha256(json.dumps([key, blocks]).encode()).hexdigest()
+            result = await session.invoke(request, blocks, splittable=len(batch) > 1)
+            if result is None:
+                midpoint = len(batch) // 2
+                pending.extend((batch[midpoint:], batch[:midpoint]))
+                continue
+            unresolved.extend(_apply_order_result(
+                result, rows, findings, key, checked, context, aliases, fields, used,
+            ))
+            reviewed_units.update(checked)
+            session.remember(request, result)
         findings["reviews"].append(dict(
-            inverter_uid=key, unit_uids=checked, unresolved=unresolved,
+            inverter_uid=key, unit_uids=sorted(reviewed_units), unresolved=unresolved,
             reason="new_evidence" if len(findings["orders"]) > before_orders or len(findings["labels"]) > before_labels else "sources_exhausted",
         ))
 

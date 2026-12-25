@@ -364,7 +364,13 @@ def test_fact_delivery_and_device_gate(isolated_services, monkeypatch, tmp_path,
     from pv_topology.contracts.bundle import read_bundle
 
     pdf = tmp_path / "drawing.pdf"
-    doc = access_pdf(pdf)
+    doc = access_pdf(pdf, table=not revise)
+    if revise:
+        # The first draft cites only a headerless note. The revision also locates the printed branch.
+        with pymupdf.open(pdf) as original:
+            original[1].insert_text((5, 17), "INV1 -> MPPT1 -> DC2 -> Q1-01", fontsize=9)
+            original.saveIncr()
+        doc["evidence"][-1]["bbox"] = [0, 30, 200, 70]
     filenames = ["drawing.pdf"]
     endpoint = "/jobs"
     files = {"source": ("drawing.pdf", pdf.read_bytes(), "application/pdf")}
@@ -388,6 +394,7 @@ def test_fact_delivery_and_device_gate(isolated_services, monkeypatch, tmp_path,
 
     if revise:
         doc["objects"][4]["original_code"] = "MPPT2"
+        next(o for o in doc["objects"] if o["kind"] == "terminal")["usage_status"] = "unknown"
 
     def unexpected(*args, **kwargs):
         raise AssertionError("No engine tools were requested")
@@ -406,16 +413,24 @@ json.dump({'/relations/R1/order': [f'M{i+1}' for i in order]}, open('computed.js
 
     def reply(request, calls):
         prompt = str(request["messages"])
+        if revise and "candidate_device_strings" in prompt and '"task_id":"T1"' in prompt.replace(" ", ""):
+            assert "image_url" in prompt
+            calls.append("candidate_review")
+            answer = dict(reviews=[dict(task_id="T1", decision="retain", evidence_uids=["E1"],
+                                        basis="原图无端子表头，单独保留候选")])
+            return dict(role="assistant", content=json.dumps(answer)), "stop"
         if revise and "requested_fields" in prompt:
             assert "image_url" in prompt
-            if "different" in prompt:
+            if '"declared_drawing_mppt_no":2' in prompt.replace(" ", ""):
+                assert '"requested_fields":["revision"]' in prompt.replace(" ", "")
                 calls.append("discrepancy")
                 answer = dict(revision=dict(drawing_uids=["S1"], evidence_uids=["E1", "E2"],
                                             field="drawing_mppt_no", observed=1, reason="端子表标注 MPPT1"))
             else:
+                assert '"requested_fields":["order"]' in prompt.replace(" ", "")
                 calls.append("rechecked")
-                answer = dict(orders=[], labels=[dict(string_uid="S1", number=1, evidence_uids=["E1", "E2"],
-                                                      basis="Q1-01 对应第一条组串")], unresolved=[])
+                answer = dict(orders=[dict(string_uid="S1", number=1, evidence_uids=["E1", "E2"],
+                                           basis="唯一接入的组串，排位第一")], labels=[], unresolved=[])
             return dict(role="assistant", content=json.dumps(answer)), "stop"
         correcting = "/inputs/parent.json" in prompt
         replies = [m["content"] for m in request["messages"] if m["role"] == "tool"]
@@ -433,6 +448,8 @@ json.dump({'/relations/R1/order': [f'M{i+1}' for i in order]}, open('computed.js
             script = ("import json; f=json.load(open('/inputs/parent.json')); "
                       "assert f['objects'][0] and f['parent'] is None; "
                       "next(o for o in f['objects'] if o['kind']=='mppt')['original_code']='MPPT1'; "
+                      "a=next(e for e in f['evidence'] if e['id']=='A'); a['bbox']=[0,0,200,70]; "
+                      "a['observation']='INV1 -> MPPT1 -> DC2 -> Q1-01'; "
                       f"f['parent']={job['version']!r}; json.dump(f, open('facts.json','w'))")
             actions[0] = ("bash", dict(command=f"python - <<'PY'\n{script}\nPY"))
         if i >= 5:
@@ -514,7 +531,16 @@ json.dump({'/relations/R1/order': [f'M{i+1}' for i in order]}, open('computed.js
                     ("wiring", "main"), ("access", "main")}
                 assert snapshot.report["coverage"]["total_units"] == 2
             assert "model_confirmation" not in snapshot.evidence
-            assert job["acceptance"]["confirmed_fields"] == job["acceptance"]["required_fields"] == 8
+            assert job["acceptance"]["required_fields"] == job["acceptance"]["reviewed_fields"] == 8
+            if revise:
+                # The parent has a headerless annotation, so the device inquiry must recheck it.
+                assert job["acceptance"]["confirmed_fields"] == 2
+                assert job["acceptance"]["not_checked_fields"] == 6
+                assert proof["requirements"] == dict(total=8, confirmed=2, not_checked=6, unresolved=0,
+                                                      missing=0, contradicted=0)
+            else:
+                assert job["acceptance"]["confirmed_fields"] == 8
+                assert proof["requirements"] == dict(total=8, confirmed=8, unresolved=0, missing=0, contradicted=0)
             assert calls == ["write", "write", "view", "view", "replay", "review", "submit", "discard_in_memory_result"]
             response = client.post("/plants/1/associations", data={"drawing_job_id": job_id})
             assert response.status_code == 202, response.text
@@ -533,6 +559,9 @@ json.dump({'/relations/R1/order': [f'M{i+1}' for i in order]}, open('computed.js
                 assert change["discrepancy"] == dict(field="drawing_mppt_no", extracted=2, observed=1)
                 assert updated.topology["strings"] == snapshot.topology["strings"]
                 assert updated.topology["mppts"][0]["original_code"] == "MPPT1"
+                access, = updated.topology["relations"]["string_connections"]
+                assert access["source_checks"] == dict(inverter="supported", mppt="supported", terminal="supported",
+                                                       connection_order="not_checked")
                 assert client.get(f"/jobs/{job_id}/download").json() == bundle
                 # Eager Celery skips the delayed poll normally scheduled after waiting_inputs.
                 worker.associate_plant.delay(run_id)
@@ -540,7 +569,8 @@ json.dump({'/relations/R1/order': [f'M{i+1}' for i in order]}, open('computed.js
             assert run["status"] == "completed", (run, calls)
             if revise:
                 assert save("calls", calls)[8:] == ["devices", "discrepancy", "bash", "write", "view", "view",
-                                                    "replay", "review", "submit", "discard_in_memory_result", "rechecked"]
+                                                    "replay", "review", "submit", "discard_in_memory_result", "rechecked",
+                                                    "candidate_review"]
             else:
                 assert save("calls", calls)[-1] == "devices"
             path = "/mappings/" + run["mapping_id"]
@@ -552,6 +582,16 @@ json.dump({'/relations/R1/order': [f'M{i+1}' for i in order]}, open('computed.js
             attached = active["association"]
             assert attached["module_uids"] == snapshot.topology["relations"]["series"][0]["module_uids"]
             assert len(attached["component_ids_by_module_uid"]) == 2
+
+            def check_reverse(mapping_path, port):
+                space = save("space-" + port["id"], client.get(mapping_path + "/space").raise_for_status().json())
+                for mid, component in attached["component_ids_by_module_uid"].items():
+                    lookup = client.get(mapping_path + "/modules/" + mid).raise_for_status().json()
+                    assert lookup["component_id"] == space["modules"][mid]["component_id"] == component
+                    assert lookup["device_string_id"] == space["modules"][mid]["device_string_id"] == port["id"]
+                    assert lookup["mapping_id"] == space["mapping_id"] == mapping_path.split("/")[-1]
+
+            check_reverse(path, active)
 
             if revise:
                 response = client.post(f"/associations/{run_id}/rematch")
@@ -565,7 +605,9 @@ json.dump({'/relations/R1/order': [f'M{i+1}' for i in order]}, open('computed.js
                 first, second = projection["inverters"][0]["mppts"][0]["strings"]
                 assert first["association"]["component_ids_by_module_uid"] == attached["component_ids_by_module_uid"]
                 assert not second["association"]["module_uids"]
-                assert save("rematch-calls", calls)[-2:] == ["devices", "rechecked"]
+                check_reverse(new_path, first)
+                check_reverse(path, active)
+                assert save("rematch-calls", calls)[-3:] == ["devices", "rechecked", "candidate_review"]
                 assert calls.count("submit") == 2
                 assert client.get(path + "/devices").json() == result
 
@@ -614,8 +656,10 @@ def test_large_sheet_coverage_from_pi_to_published_review(isolated_services, mon
         name = "drawing_facts"
         if i == 0:
             args = dict(action="view", unit_id="U1")
-        elif i in (1, 3):
+        elif i == 1:
             args = json.loads(replies[-1])["next_views"][0]
+        elif i == 3:
+            args = dict(action="view", unit_id="U1", next_missing=True)
         elif i in (2, 4):
             args = dict(action="coverage")
         elif i == 5:
@@ -628,6 +672,7 @@ def test_large_sheet_coverage_from_pi_to_published_review(isolated_services, mon
         elif i == 6:
             args = dict(action="validate")
         elif i == 7:
+            assert json.loads(replies[6])["source_coverage"]["complete"]
             args = dict(action="review", coverage_id=json.loads(replies[4])["coverage_id"],
                         basis="两侧核对组串编号，缺少接入表", facts_digest=json.loads(replies[6])["facts_digest"])
         elif i == 8:
@@ -871,6 +916,8 @@ PYTHON""")
         _, image = render_original(inventory, inventory.units()[view["unit_id"]], bbox=view["bbox"], scale=view["scale"])
         assert (tmp_path / f"view-{index}.png").read_bytes() == image
     assert after["delta"] == dict(previous_digest=before["facts_digest"], added=[], absent=[issue["issue_id"]],
-                                  persisting=[], changed={})
+                                  persisting=[], changed={}, conflicts_added=[], conflicts_removed=[],
+                                  support=dict(before=2, after=2, added=[], lost=[], deleted=[], unresolved=[]),
+                                  competition=dict(validation=dict(added=[], removed=[], changed=[])))
     assert not after["issues"] and after["facts_digest"] == proof["facts_digest"]
     assert facts["relations"][1]["inverter"]["value"] == "INV1"

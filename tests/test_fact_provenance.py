@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from test_drawing_facts import explain_access, read_drawing
 from test_minimal_pipeline import wiring_config, wiring_pdf
 from pv_topology import tools
 from pv_topology.contracts.facts import facts_digest
@@ -44,12 +43,8 @@ def _reverse_series_order(doc):
 
 
 def _replay(task, context, doc, results):
-    bindings = fact_bindings(doc)
-    paths = {path for job in doc["computations"]
-             if (job.get("source") or "program") == "program" for path in job["fact_paths"]}
     return ReplayRecord(task_id=task, inventory_id=context.inventory_id, facts_digest=facts_digest(doc),
-                        rules=RULES, scripts_sha256="0" * 64, environment={}, results=results,
-                        bindings={path: bindings[path] for path in paths})
+                        rules=RULES, scripts_sha256="0" * 64, environment={}, results=results)
 
 
 def test_engine_proof_binds_fields_and_rejects_unproven_edits(tmp_path):
@@ -83,30 +78,10 @@ def test_engine_proof_binds_fields_and_rejects_unproven_edits(tmp_path):
 
 
 def test_engine_proof_rejects_swapped_series_subject(tmp_path):
-    path = tmp_path / "drawing.pdf"
-    wiring_pdf(path)
-    context = DrawingInventory.from_bytes(path.read_bytes())
-    doc = read_drawing(path, context.inventory_id)
-    explain_access(doc)
-    doc["objects"][2].pop("declared_module_count")
-    doc["objects"].append({"id": "S2", "kind": "string", "refs": ["path"]})
-    series = doc["relations"][0]
-    series["membership"]["value"] = ["M1"]
-    series["order"]["value"] = ["M1"]
-    series["edges"] = []
-    series["membership"]["method"] = "computed"
-    series["order"]["method"] = "computed"
-    second = deepcopy(series)
-    second.update(id="R3", subject="S2", membership={**deepcopy(series["membership"]), "value": ["M2"]},
-                  order={**deepcopy(series["order"]), "value": ["M2"]})
-    doc["relations"].append(second)
-    connection = deepcopy(doc["relations"][1])
-    connection.update(id="R4", subject="S2")
-    doc["relations"].append(connection)
-    for target in ("R4",):
-        for field in ("inverter", "mppt", "terminal"):
-            doc["gaps"].append({"target": target, "field": field, "refs": ["page"],
-                                 "attempts": ["追踪接线至两端"], "candidates": [], "reason": "无接入表"})
+    from test_engineering_verification import PDF, candidate
+
+    context = DrawingInventory.from_bytes(PDF)
+    doc = candidate()
     fields = fact_targets(doc)
     bindings = fact_bindings(doc)
     proof_id, proof = build_engine_proof(task_id="job", context=context, candidate_id=None,
@@ -135,8 +110,10 @@ def test_computed_order_without_declared_source_is_rejected(tmp_path):
     rejected = validate(json.dumps(edited), context=context, task_id=task, engine_proofs=proofs)
     assert "COMPUTED_WITHOUT_PROOF" in rejected.blocking
     edited["relations"][0]["order"]["method"] = "observed"
-    accepted = validate(json.dumps(edited), context=context, task_id=task, engine_proofs=proofs)
-    assert not accepted.blocking
+    observed = validate(json.dumps(edited), context=context, task_id=task, engine_proofs=proofs)
+    assert observed.blocking == ["SERIES_EDGE_CONFLICT"]
+    _reverse_series_order(edited)
+    assert not validate(json.dumps(edited), context=context, task_id=task, engine_proofs=proofs).blocking
 
 
 def test_engine_only_facts_reject_unrelated_program_replay(tmp_path):
@@ -165,12 +142,12 @@ def test_mixed_engine_and_program_replay_and_archive(tmp_path, monkeypatch):
         "inputs": ["drawing.pdf"], "outputs": ["order.json"], "fact_paths": [order_path, edges_path],
     })
     doc["scripts"] = ["order.py"]
-    _reverse_series_order(doc)
     revised = fact_targets(doc)
     commands = []
 
     @asynccontextmanager
-    async def clean(settings, data, source, record):
+    async def clean(settings, data, source, record, *, references):
+        assert references["inventory"][0] == "/inputs/inventory.json"
         record.update(engine_sha256="engine")
         sandbox = AsyncMock()
         sandbox.command.side_effect = [(0, "python 3.14 linux\npackages"), (0, "")]
@@ -221,7 +198,14 @@ def test_engine_proof_rejects_changed_engine_version(tmp_path, monkeypatch):
 
 
 def test_engine_membership_and_program_order_can_share_one_document(tmp_path):
+    from test_drawing_facts import explain_access, read_drawing
+
     _, task, _, doc, context, proofs = _engine_export(tmp_path)
+    direct = read_drawing(tmp_path / "book.pdf", context.inventory_id)
+    explain_access(direct)
+    observed = validate(json.dumps(direct), context=context)
+    engine = validate(json.dumps(doc), context=context, task_id=task, engine_proofs=proofs)
+    assert not observed.blocking and not engine.blocking
     targets = fact_targets(doc)
     order_path = next(path for path in targets if path.endswith("/order"))
     edges_path = next(path for path in targets if path.endswith("/edges"))
@@ -235,6 +219,9 @@ def test_engine_membership_and_program_order_can_share_one_document(tmp_path):
                                                         edges_path: targets[edges_path]}})
     report = validate(json.dumps(doc), context=context, task_id=task, replay=replay, engine_proofs=proofs)
     assert not report.blocking and "replay" in report.checked
+    assert observed.requirements == engine.requirements == report.requirements
+    assert observed.verification["R1"] == engine.verification["series:Q1-01"] == report.verification["series:Q1-01"]
+    assert observed.verification["R1"] == {"membership": "supported", "order": "supported"}
 
     revised = deepcopy(doc)
     _reverse_series_order(revised)
@@ -247,8 +234,8 @@ def test_engine_membership_and_program_order_can_share_one_document(tmp_path):
     assert "REPLAY_MISMATCH" in stale.blocking
     fresh = _replay(task, context, revised, {"order-calc": {order_path: new_order, edges_path: new_edges}})
     accepted = validate(json.dumps(revised), context=context, task_id=task, replay=fresh, engine_proofs=proofs)
-    assert not accepted.blocking
-    # The edited order is now proven by the program while membership stays engine-supported.
+    assert "SERIES_EDGE_CONFLICT" in accepted.blocking
+    # Reproducing the reversal cannot override the polarity printed in the original.
     assert order_path not in revised["computations"][0]["fact_paths"]
     assert edges_path not in revised["computations"][0]["fact_paths"]
     assert "/relations/series:Q1-01/membership" in revised["computations"][0]["fact_paths"]
@@ -287,7 +274,16 @@ def test_reexported_tampered_engine_artifacts_fail_independent_replay(tmp_path):
              for unit in context.units()]
     review = review_sources(store.root / "facts", context, raw, task_id=task, view_ids=views,
                             basis="核对原图", facts_digest=report.facts_digest)
-    assert "review_id" in review
+    assert "review_id" not in review and "SERIES_EDGE_CONFLICT" in report.blocking
+    # A different artifact change with a source-consistent projection still needs independent recomputation.
+    row["ordered_module_ids"].reverse()
+    row["edges"][0].reverse()
+    topology["modules"]["P1-Q0"]["polygon"].reverse()
+    store.write_artifact(task, "topology", topology)
+    fresh = export_engine_facts(store, task)
+    raw = json.dumps(fresh["facts"])
+    review = review_sources(store.root / "facts", context, raw, task_id=task, view_ids=views,
+                            basis="核对原图", facts_digest=facts_digest(fresh["facts"]))
     with pytest.raises(ValueError, match="ENGINE_PROOF_STALE: Independent engine recomputation differs"):
         fact_delivery(store, task, None, raw, review["review_id"], None, settings=_settings())
 

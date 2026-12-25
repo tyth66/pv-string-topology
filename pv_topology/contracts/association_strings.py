@@ -4,6 +4,40 @@ from collections import Counter
 from .association_identity import resolve_scopes
 
 
+def membership_state(series):
+    """Use the verified membership state without making legacy snapshots look newly checked."""
+    membership = series["membership"]
+    if membership["status"] != "confirmed" or not membership.get("evidence_uids"):
+        return "unresolved"
+    checks = series.get("source_checks")
+    reverse = series.get("membership_reverse_status")
+    if checks is not None:
+        return "confirmed" if checks.get("membership") == reverse == "supported" else "unresolved"
+    if reverse is not None:
+        return "confirmed" if reverse == "supported" else "unresolved"
+    return "confirmed"
+
+
+def membership_outcome(series, configured_count, *, count_disputed):
+    """Return membership status, attached members, count basis and effective count."""
+    status = membership_state(series)
+    if status != "confirmed":
+        return status, None, "membership_unresolved", None
+    members = list(series["module_uids"])
+    count = len(members)
+    if count_disputed:
+        basis, effective = "conflict", None
+    elif configured_count is None:
+        basis, effective = "drawing", count
+    elif configured_count == count:
+        basis, effective = "matched", count
+    elif series.get("membership_reverse_status") == "supported":
+        basis, effective = "drawing_corrected", count
+    else:
+        basis, effective = "conflict", None
+    return status, members, basis, effective
+
+
 def _choices(rows, active, access):
     if not access:
         method = "drawing_string_no"
@@ -68,23 +102,14 @@ def pair_strings(rows, active, access, inverter_id, confirmed, scopes, groups, c
 
 
 def attach_members(result, series, bindings, *, count_disputed):
-    if result["membership_status"] != "confirmed":
-        result.update(effective_component_count=None, count_basis="membership_unresolved")
+    status, members, basis, effective = membership_outcome(
+        series, result["configured_component_count"], count_disputed=count_disputed,
+    )
+    result["membership_status"] = status
+    if members is None:
+        result.update(module_uids=None, effective_component_count=None, count_basis=basis)
         return
-    members = series["module_uids"]
-    configured = result["configured_component_count"]
-    count = len(members)
-    if count_disputed:
-        basis = "conflict"
-    elif configured is None:
-        basis = "drawing"
-    elif configured == count:
-        basis = "matched"
-    elif series.get("membership_reverse_status") == "supported" and series["membership"]["evidence_uids"]:
-        basis = "drawing_corrected"
-    else:
-        basis = "conflict"
     result.update(
         module_uids=list(members), component_ids_by_module_uid={mid: bindings[mid] for mid in members if mid in bindings},
-        drawing_component_count=count, count_basis=basis, effective_component_count=None if basis == "conflict" else count,
+        drawing_component_count=len(members), count_basis=basis, effective_component_count=effective,
     )

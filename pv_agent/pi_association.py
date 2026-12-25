@@ -180,7 +180,7 @@ class AssociationTools:
     schemas = [{
         "name": "preview_association",
         "description": "只读核验 /workspace/candidate.json 的原图定位，从初始状态重新试算。"
-                       "file 含逐串变更、逆变器等价组、未决设备的图纸候选和证据引用。试算不会提交或累加。",
+                       "file 含逐串候选依据、排除与待查字段、挂接和撤销、等价组及证据引用。试算不会提交或累加。",
         "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
     }]
 
@@ -204,7 +204,10 @@ class AssociationTools:
                       candidate_strings=len(summary["candidate_device_strings"]),
                       unmatched_strings=len(summary["unmatched_device_strings"]),
                       unresolved_inverters=len(summary["unresolved_device_inverters"]),
-                      inverter_groups=len(trial["inverter_groups"]))
+                      inverter_groups=len(trial["inverter_groups"]),
+                      attachment_changes=len(trial["attachment_changes"]),
+                      revoked_strings=sum(change["before"] is not None
+                                          for change in trial["attachment_changes"].values()))
         file = await sandbox.export(encode(trial))
         return {"content": [{"type": "text", "text": json.dumps(dict(result, file=file))}], "details": result}
 

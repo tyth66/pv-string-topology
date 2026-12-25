@@ -4,6 +4,7 @@ import re
 import unicodedata
 
 from .access_order import access_inverters, connection_orders
+from .association_strings import membership_state
 from .route_partition import verified_partition_links
 
 
@@ -18,9 +19,14 @@ def drawing_discrepancy(row, revision):
     elif (field not in ("drawing_mppt_no", "connection_order", "drawing_string_no")
           or type(observed) is not int or observed <= 0):
         return None
-    if field not in row or observed == row[field]:
+    if field not in row and not (field == "drawing_mppt_no" and "declared_drawing_mppt_no" in row):
         return None
-    return dict(field=field, extracted=row[field], observed=observed)
+    extracted = row.get(field)
+    if field == "drawing_mppt_no" and extracted is None:
+        extracted = row.get("declared_drawing_mppt_no")
+    if observed == extracted:
+        return None
+    return dict(field=field, extracted=extracted, observed=observed)
 
 
 def _number(code, prefix):
@@ -67,12 +73,28 @@ def _drawing_code(string):
     return string.get("original_code")
 
 
-def _target(link):
-    return link["target_uid"] if link["status"] == "confirmed" else None
+def _confirmed(owner, field):
+    judgment = owner.get(field)
+    checks = owner.get("source_checks")
+    return (judgment is not None and judgment.get("status") == "confirmed"
+            and (checks is None or checks.get(field) == "supported"))
 
 
-def _parents(relations, name):
-    return {item["source_uid"]: _target(item["target"]) for item in relations[name]}
+def _target(owner):
+    return owner["target_uid"] if owner["status"] == "confirmed" else None
+
+
+def _parents(relations, name, *, verified=False):
+    if not verified:
+        return {item["source_uid"]: _target(item["target"]) for item in relations[name]}
+    return {item["source_uid"]: item["target"]["target_uid"] if _confirmed(item, "target") else None
+            for item in relations[name]}
+
+
+def verified_connection_orders(snapshot):
+    links = {link["string_uid"]: link for link in snapshot.topology["relations"]["string_connections"]}
+    return {sid: number for sid, number in connection_orders(snapshot).items()
+            if sid in links and _confirmed(links[sid], "inverter")}
 
 
 def _observations(snapshot, observations):
@@ -105,14 +127,14 @@ def _observations(snapshot, observations):
     return result
 
 
-def drawing_rows(snapshot, observations):
+def drawing_rows(snapshot, observations, *, enforce_source_checks=True):
     findings = _observations(snapshot, observations)
-    orders = connection_orders(snapshot)
+    orders = verified_connection_orders(snapshot) if enforce_source_checks else connection_orders(snapshot)
     access = access_inverters(snapshot)
     topology = snapshot.topology
     relations = topology["relations"]
-    terminals = _parents(relations, "terminal_mppts")
-    parents = _parents(relations, "mppt_inverters")
+    terminals = _parents(relations, "terminal_mppts", verified=enforce_source_checks)
+    parents = _parents(relations, "mppt_inverters", verified=enforce_source_checks)
     inverters = {row["uid"]: row for row in topology["inverters"]}
     mppts = {row["uid"]: _number(row["original_code"], "MPPT") for row in topology["mppts"]}
     strings = {row["uid"]: row for row in topology["strings"]}
@@ -121,8 +143,19 @@ def drawing_rows(snapshot, observations):
     for link in relations["string_connections"]:
         sid = link["string_uid"]
         string = strings[sid]
-        track = _target(link["mppt"]) or terminals.get(_target(link["terminal"]))
-        inverter = _target(link["inverter"]) or parents.get(track)
+        declared_inverter = link["inverter"].get("target_uid")
+        declared_mppt = link["mppt"].get("target_uid")
+        declared_mppt_no = mppts.get(declared_mppt) if declared_mppt else None
+        if enforce_source_checks:
+            mppt_target = link["mppt"]["target_uid"] if _confirmed(link, "mppt") else None
+            terminal_target = link["terminal"]["target_uid"] if _confirmed(link, "terminal") else None
+            track = mppt_target or terminals.get(terminal_target)
+            inverter = link["inverter"]["target_uid"] if _confirmed(link, "inverter") else None
+            inverter = inverter or parents.get(track)
+        else:
+            mppt_target = _target(link["mppt"])
+            track = mppt_target or terminals.get(_target(link["terminal"]))
+            inverter = _target(link["inverter"]) or parents.get(track)
         if inverter and parents.get(track) not in (None, inverter):
             track = None
         refs = set(string["evidence_uids"])
@@ -141,10 +174,19 @@ def drawing_rows(snapshot, observations):
                                      for level in ("inverter", "mppt", "terminal"))):
                 access.add(inverter)
         else:
-            inv_candidates = sorted({
-                candidate for candidate in link["inverter"].get("candidates", [])
-                if candidate in inverters
-            }) if link["inverter"]["status"] != "confirmed" else []
+            if enforce_source_checks:
+                raw_inverters = {
+                    candidate for candidate in link["inverter"].get("candidates", [])
+                    if candidate in inverters
+                }
+                if declared_inverter and "source_checks" in link:
+                    raw_inverters.add(declared_inverter)
+                inv_candidates = sorted(raw_inverters)
+            else:
+                inv_candidates = sorted({
+                    candidate for candidate in link["inverter"].get("candidates", [])
+                    if candidate in inverters
+                }) if link["inverter"]["status"] != "confirmed" else []
             context = inverters[inv_candidates[0]] if len(inv_candidates) == 1 else None
             label = _string_number(_drawing_code(string), context)
             label_status = _label_status(string, label)
@@ -168,19 +210,27 @@ def drawing_rows(snapshot, observations):
             drawing_string_no=label, original_code=string["original_code"], label_status=label_status,
             connection_order=orders.get(sid), mppt_connection_order=None,
             evidence_refs=evidence_refs,
-            membership_status=series[sid]["membership"]["status"],
+            membership_status=membership_state(series[sid]),
         )
+        if enforce_source_checks and (inverter is None or mppts.get(track) is None):
+            if declared_inverter is not None:
+                row["declared_drawing_inverter_uid"] = declared_inverter
+            if declared_mppt_no is not None:
+                row["declared_drawing_mppt_no"] = declared_mppt_no
         if sid in findings["partitions"]:
             row["inferred_code"] = f"{inverters[inverter]['original_code']}-{label}"
         if inverter is None:
             candidates = []
             if inv_candidates:
-                mppt_target = track or _target(link["mppt"])
+                mppt_target = mppt_target or track
                 if mppt_target is not None:
                     mppt_options = {mppt_target}
                     raw_mppts = []
                 else:
-                    raw_mppts = link["mppt"].get("candidates", [])
+                    raw_mppts = list(link["mppt"].get("candidates", []))
+                    if (enforce_source_checks and declared_mppt and "source_checks" in link
+                            and declared_mppt not in raw_mppts):
+                        raw_mppts.append(declared_mppt)
                     mppt_options = {
                         candidate for candidate in raw_mppts if candidate in mppts
                     }
@@ -204,7 +254,7 @@ def drawing_rows(snapshot, observations):
                         label_status=_label_status(string, candidate_label),
                         connection_order=None, mppt_connection_order=None,
                         evidence_refs=evidence_refs,
-                        membership_status=series[sid]["membership"]["status"],
+                        membership_status=membership_state(series[sid]),
                     ))
             if candidates:
                 row["_candidate_targets"] = candidates

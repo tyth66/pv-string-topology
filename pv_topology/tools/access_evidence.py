@@ -3,6 +3,7 @@ from collections import Counter, defaultdict
 from hashlib import sha256
 
 from pv_topology.contracts.association_drawing import drawing_rows
+from pv_topology.engineering.access import locate_terminal_marker
 
 from .inverter_evidence import _read_page
 
@@ -50,27 +51,7 @@ def access_tables(snapshot):
 
 
 def _marker(words, code, refs):
-    boxes = {tuple(ref["bbox"]): ref["uid"] for ref in refs}
-    matches = [(box, boxes[tuple(box)]) for text, box in words if text == code and tuple(box) in boxes]
-    if len(matches) != 1:
-        raise ValueError("Missing or ambiguous original terminal")
-    box, ref = matches[0]
-    x = (box.x0 + box.x1) / 2
-    y = (box.y0 + box.y1) / 2
-    headers = [r for text, r in words if text.lower() in {"mppt端子编号", "端子编号", "terminal"}
-               and r.x1 < x and r.y0 < y < r.y1]
-    if len(headers) != 1:
-        raise ValueError("Missing or ambiguous terminal row")
-    labels = [r for text, r in words if text.lower() in {"组串编号", "string"}
-              and headers[0].x0 < (r.x0+r.x1)/2 < headers[0].x1 and y < r.y0 < y+3*box.height]
-    if len(labels) != 1:
-        raise ValueError("Missing or ambiguous string row")
-    cy = (labels[0].y0 + labels[0].y1) / 2
-    marks = [(i, text) for i, (text, r) in enumerate(words)
-             if r.y0 < cy < r.y1 and abs((r.x0+r.x1)/2-x) < box.height]
-    if len(marks) != 1:
-        raise ValueError("Missing or ambiguous original string marker")
-    return (headers[0].y0, x), ref, marks[0]
+    return locate_terminal_marker(words, code, refs)
 
 
 def _paired_labels(snapshot, files, pair, table_uid):

@@ -4,20 +4,41 @@ from copy import deepcopy
 from typing import Any
 
 from .access_order import connection_orders
-from .association_drawing import drawing_rows
+from .association_drawing import drawing_rows, verified_connection_orders
 from .association_identity import group_string_candidates, inverter_choices, resolve_scopes
 from .association_scopes import inverter_scopes, model_scopes, string_scopes
-from .association_strings import attach_members, device_path, pair_strings
+from .association_strings import (
+    attach_members, device_path, membership_outcome, membership_state, pair_strings,
+)
 from .device_snapshot import DeviceSnapshot, ranked_strings
 from .drawing import uid
 from .issues import MODULE_COUNT_CONFLICTS
 from .snapshot import StationSnapshot
 
 
+ASSOCIATION_POLICY_VERSION = 2
+
+
+def _require_current_policy(snapshot, policy_version):
+    if policy_version != 1:
+        return
+    for proof in snapshot.evidence.get("source_reviews", []):
+        prefix, _, number = str(proof.get("rules") or "").rpartition("-")
+        if prefix == "drawing-facts/station" and number.isdigit() and int(number) >= 4:
+            raise ValueError(f"Legacy association policy cannot be used for {proof['rules']}")
+
+
 def _status(target, candidates):
     if target:
         return "confirmed"
     return "candidate" if candidates else "unmatched"
+
+
+def _disputed_counts(snapshot):
+    return {
+        issue["target_uid"] for issue in snapshot.issues["issues"]
+        if issue["type"] in MODULE_COUNT_CONFLICTS and issue.get("target_uid")
+    }
 
 
 def _scope_index(observations, drawing, fixed):
@@ -31,8 +52,9 @@ def _scope_index(observations, drawing, fixed):
     return index
 
 
-def _resolve(snapshot, devices, bindings, observations, *, discover):
-    drawing, access, series = drawing_rows(snapshot, observations)
+def _resolve(snapshot, devices, bindings, observations, *, discover, policy_version):
+    legacy = policy_version == 1
+    drawing, access, series = drawing_rows(snapshot, observations, enforce_source_checks=not legacy)
     inverters = snapshot.topology["inverters"]
     choices, fixed = inverter_choices(inverters, devices.inverters)
     direct = set(fixed)
@@ -45,12 +67,34 @@ def _resolve(snapshot, devices, bindings, observations, *, discover):
         except ValueError as error:
             conflicts.append(dict(kind="inverter", device_id=device["id"], reason=str(error)))
     partitions = observations.get("route_partitions", [])
-    if discover or partitions:
-        parents_scope = list(inverter_scopes(inverters, devices.inverters, drawing, active, choices, fixed))
-        if discover and parents_scope:
+    parents_scope = []
+    if legacy:
+        if discover or partitions:
+            parents_scope = list(inverter_scopes(
+                inverters, devices.inverters, drawing, active, choices, fixed,
+            ))
+            if discover and parents_scope:
+                observations["inverter_scopes"] = parents_scope
+    else:
+        parents_scope = list(inverter_scopes(
+            inverters, devices.inverters, drawing, active, choices, fixed,
+            topology=snapshot.topology,
+        ))
+        checked = any("source_checks" in edge
+                      for edge in snapshot.topology["relations"]["string_connections"])
+        if checked and "inverter_scopes" in observations:
+            backed = {
+                (frozenset(scope["drawing_uids"]), frozenset(scope["device_ids"]))
+                for scope in parents_scope
+            }
+            if any((frozenset(scope["drawing_uids"]), frozenset(scope["device_ids"])) not in backed
+                   for scope in observations["inverter_scopes"]):
+                raise ValueError("Inverter scope lacks verified ownership")
+        if (discover or "inverter_scopes" not in observations) and parents_scope:
             observations["inverter_scopes"] = parents_scope
     resolve_scopes("inverter", choices, fixed, observations.get("inverter_scopes", []),
-                   {device["id"] for device in devices.inverters}, groups, conflicts)
+                   {device["id"] for device in devices.inverters}, groups, conflicts,
+                   preserve_fixed=not legacy)
     if partitions:
         eligible = {s["drawing_uids"][0]: s["device_ids"][0] for s in parents_scope if len(s["drawing_uids"]) == 1}
         for partition in partitions:
@@ -59,11 +103,20 @@ def _resolve(snapshot, devices, bindings, observations, *, discover):
                     raise ValueError("Route partition does not match the active inverter inventory")
     inferred_profiles = {}
     if models := observations.get("inverter_models"):
-        scopes_by_model = list(model_scopes(snapshot, devices.inverters, drawing, active, models, fixed, groups))
-        resolve_scopes("inverter", choices, fixed, scopes_by_model, active.keys(), groups, conflicts)
+        scopes_by_model = list(model_scopes(
+            snapshot, devices.inverters, drawing, active, models, fixed, groups,
+            allow_unresolved_membership=not legacy,
+        ))
+        resolve_scopes("inverter", choices, fixed, scopes_by_model, active.keys(), groups, conflicts,
+                       preserve_fixed=not legacy)
         inferred_profiles = {key: scope["basis"] for scope in scopes_by_model for key in scope["drawing_uids"]}
-    if discover and (tracks := list(string_scopes(snapshot.topology, drawing, active, fixed))):
-        observations["string_scopes"] = tracks
+    if discover or observations.get("string_scopes"):
+        tracks = list(string_scopes(snapshot.topology, drawing, active, fixed))
+        if discover and tracks:
+            observations["string_scopes"] = tracks
+        if not discover and any("source_checks" in e for e in snapshot.topology["relations"]["string_connections"]):
+            if any(scope not in tracks for scope in observations["string_scopes"]):
+                raise ValueError("String scope lacks verified terminal coverage")
     scopes = _scope_index(observations, drawing, fixed)
     parents = {}
     paths = defaultdict(list)
@@ -133,10 +186,35 @@ def _resolve(snapshot, devices, bindings, observations, *, discover):
             key=lambda path: (path["device_inverter_id"], path["device_mppt_no"] or 0,
                               path["device_string_id"]),
         )
-    disputed_counts = {
-        issue["target_uid"] for issue in snapshot.issues["issues"]
-        if issue["type"] in MODULE_COUNT_CONFLICTS and issue.get("target_uid")
-    }
+    if not legacy:
+        grouped = {key for group in groups if group["kind"] == "string" for key in group["drawing_uids"]}
+        row_parents = {
+            sid: row["drawing_inverter_uid"] for rows in drawing.values() for sid, row in rows.items()
+        }
+        confirmed_parents = {
+            key for key, row in parents.items() if row["status"] == "confirmed"
+        }
+        settled_parents = {
+            parent for sid, parent in row_parents.items()
+            if parent in confirmed_parents and any(path["status"] == "confirmed" for path in paths.get(sid, ()))
+        }
+        pending_choices = {}
+        pending_evidence = {}
+        row_evidence = {sid: row["evidence_refs"] for rows in drawing.values() for sid, row in rows.items()}
+        for sid, options in paths.items():
+            if sid in grouped or row_parents.get(sid) not in settled_parents:
+                continue
+            if not options or any(path["status"] == "confirmed" for path in options):
+                continue
+            pending_targets = {path["device_string_id"] for path in options}
+            if len(pending_targets) == 1 and len(options) == 1:
+                continue
+            pending_choices[sid] = pending_targets
+            pending_evidence[sid] = row_evidence[sid]
+        group_string_candidates(pending_choices, pending_evidence, groups)
+        for sid, allowed in pending_choices.items():
+            paths[sid] = [path for path in paths[sid] if path["device_string_id"] in allowed]
+    disputed_counts = _disputed_counts(snapshot)
     strings = {}
     for rows in drawing.values():
         for sid, row in rows.items():
@@ -195,6 +273,18 @@ def _coverage(devices, inverters, strings, issues):
 
 def associate(snapshot: StationSnapshot, devices: DeviceSnapshot, *, drawing_version: str,
               component_ids: dict[str, str] | None = None, observations: dict | None = None) -> dict:
+    return _associate(
+        snapshot, devices, drawing_version=drawing_version, component_ids=component_ids,
+        observations=observations, policy_version=ASSOCIATION_POLICY_VERSION,
+    )
+
+
+def _associate(snapshot: StationSnapshot, devices: DeviceSnapshot, *, drawing_version: str,
+               component_ids: dict[str, str] | None = None, observations: dict | None = None,
+               policy_version: int) -> dict:
+    if policy_version not in {1, ASSOCIATION_POLICY_VERSION}:
+        raise ValueError("Unsupported association policy version")
+    _require_current_policy(snapshot, policy_version)
     if not drawing_version or snapshot.report["status"] not in {"completed", "completed_with_unresolved"}:
         raise ValueError("A published drawing version is required")
     bindings = dict(component_ids or {})
@@ -202,12 +292,15 @@ def associate(snapshot: StationSnapshot, devices: DeviceSnapshot, *, drawing_ver
     if not bindings.keys() <= modules:
         raise ValueError("Invalid component bindings for drawing")
     evidence = deepcopy(observations or {})
-    parents, strings, groups, issues = _resolve(snapshot, devices, bindings, evidence, discover=observations is None)
+    parents, strings, groups, issues = _resolve(
+        snapshot, devices, bindings, evidence, discover=observations is None, policy_version=policy_version,
+    )
     summary = _coverage(devices, parents, strings, issues)
     unresolved = (issues or summary["unresolved_device_inverters"] or summary["unmatched_device_strings"]
                   or summary["attached_modules"] < len(modules) or (component_ids is not None and bindings.keys() != modules))
     mapping: dict[str, Any] = dict(
-        policy_version=1, drawing_version=drawing_version, drawing_digest=uid("drawing", snapshot.bodies()),
+        policy_version=policy_version,
+        drawing_version=drawing_version, drawing_digest=uid("drawing", snapshot.bodies()),
         plant_id=devices.plant_id, device_version=devices.version, component_ids=bindings,
         binding_version=uid("bindings", bindings) if component_ids is not None else None,
         observations=evidence, inverters=parents, strings=strings, groups=groups, issues=issues, summary=summary,
@@ -219,6 +312,10 @@ def associate(snapshot: StationSnapshot, devices: DeviceSnapshot, *, drawing_ver
 
 def _validate_paths(mapping, snapshot, devices):
     """Check device paths against raw enabled ports independently of the matching algorithm."""
+    policy_version = mapping.get("policy_version")
+    if policy_version not in {1, ASSOCIATION_POLICY_VERSION}:
+        raise ValueError("Association policy version is not supported")
+    legacy = policy_version == 1
     if mapping["plant_id"] != devices.plant_id or mapping["device_version"] != devices.version:
         raise ValueError("Mapping does not belong to this device snapshot")
     active = {}
@@ -230,12 +327,12 @@ def _validate_paths(mapping, snapshot, devices):
             active[string["id"]] = (inv["id"], mppt["id"], mppt["mpptNo"], string["stringNo"], rank, local)
 
     series = {r["string_uid"]: r for r in snapshot.topology["relations"]["series"]}
-    orders = connection_orders(snapshot)
+    orders = connection_orders(snapshot) if legacy else verified_connection_orders(snapshot)
     for observation in mapping["observations"].get("orders", []):
         if orders.setdefault(observation["string_uid"], observation["number"]) != observation["number"]:
             raise ValueError("Conflicting original connection positions")
     evidence = {item["uid"] for item in snapshot.evidence["evidence"]}
-    disputed = {i["target_uid"] for i in snapshot.issues["issues"] if i["type"] in MODULE_COUNT_CONFLICTS}
+    disputed = _disputed_counts(snapshot)
     used: set[str] = set()
     attached: set[str] = set()
     pending: set[str] = set()
@@ -252,7 +349,10 @@ def _validate_paths(mapping, snapshot, devices):
             if not confirmed:
                 pending.add(target)
         if not confirmed:
-            if row["module_uids"] or row["device_string_id"] is not None:
+            if (row["module_uids"] is not None or row["device_string_id"] is not None
+                    or row.get("component_ids_by_module_uid")
+                    or row.get("drawing_component_count") is not None or row.get("count_basis") is not None
+                    or row.get("effective_component_count") is not None):
                 raise ValueError("Unconfirmed paths cannot bind components")
             continue
         parent = mapping["inverters"].get(row["drawing_inverter_uid"])
@@ -271,29 +371,47 @@ def _validate_paths(mapping, snapshot, devices):
                 row["drawing_mppt_no"] != row["device_mppt_no"]
                 or row[method] != row["mppt_active_rank"]):
             raise ValueError("Drawing and device MPPT ranks disagree")
-        members = row["module_uids"] or []
         source = series[sid]
-        expected = source["module_uids"] if source["membership"]["status"] == "confirmed" else []
-        if members != expected or attached.intersection(members) or len(set(members)) != len(members):
-            raise ValueError("Invalid or duplicate component membership")
-        bindings = mapping["component_ids"]
-        if row.get("component_ids_by_module_uid", {}) != {m: bindings[m] for m in members if m in bindings}:
-            raise ValueError("Component identity differs from the registered drawing binding")
+        members = _validate_member_row(
+            row, source, mapping["component_ids"], count_disputed=sid in disputed, attached=attached,
+        )
         attached.update(members)
-        if (sid in disputed or row["count_basis"] in {"conflict", "membership_unresolved"}):
-            if row["effective_component_count"] is not None or row["count_basis"] not in {"conflict", "membership_unresolved"}:
-                raise ValueError("Disputed component count cannot be adopted")
-        elif row["effective_component_count"] != len(members):
-            raise ValueError("Effective count differs from the confirmed members")
     if used & pending:
         raise ValueError("Confirmed device string remains a candidate")
 
 
+def _validate_member_row(row, source, bindings, *, count_disputed, attached=None):
+    status, expected, basis, effective = membership_outcome(
+        source, row.get("configured_component_count"), count_disputed=count_disputed,
+    )
+    if row.get("membership_status") != status:
+        raise ValueError("Membership status differs from the verified drawing membership")
+    if expected is None:
+        if (row["module_uids"] is not None or row.get("component_ids_by_module_uid")
+                or row.get("drawing_component_count") is not None
+                or row.get("count_basis") != basis or row.get("effective_component_count") is not None):
+            raise ValueError("Unverified component membership cannot bind components")
+        return []
+    members = row["module_uids"]
+    if members != expected or len(set(members)) != len(members):
+        raise ValueError("Invalid component membership")
+    if attached is not None and attached.intersection(members):
+        raise ValueError("Duplicate component membership")
+    if (row.get("component_ids_by_module_uid") != {m: bindings[m] for m in members if m in bindings}
+            or row.get("drawing_component_count") != len(members)):
+        raise ValueError("Component identity differs from the registered drawing binding")
+    if row.get("count_basis") != basis or row.get("effective_component_count") != effective:
+        raise ValueError("Component count differs from the membership outcome")
+    return members
+
+
 def validate_mapping(mapping, snapshot, devices):
     _validate_paths(mapping, snapshot, devices)
-    expected = associate(snapshot, devices, drawing_version=mapping["drawing_version"],
-                         component_ids=mapping["component_ids"] if mapping["binding_version"] else None,
-                         observations=mapping["observations"])
+    expected = _associate(
+        snapshot, devices, drawing_version=mapping["drawing_version"],
+        component_ids=mapping["component_ids"] if mapping["binding_version"] else None,
+        observations=mapping["observations"], policy_version=mapping["policy_version"],
+    )
     if expected != mapping:
         raise ValueError("Mapping does not match the drawing, device snapshot or evidence")
 
@@ -302,6 +420,87 @@ def _check_version(mapping, snapshot):
     body = {k: v for k, v in mapping.items() if k != "mapping_id"}
     if mapping["mapping_id"] != uid("mapping", body) or mapping["drawing_digest"] != uid("drawing", snapshot.bodies()):
         raise ValueError("Mapping or drawing version mismatch")
+
+
+def _validate_membership_mapping(mapping, snapshot):
+    policy_version = mapping.get("policy_version")
+    if policy_version not in {1, ASSOCIATION_POLICY_VERSION}:
+        raise ValueError("Association policy version is not supported")
+    _require_current_policy(snapshot, policy_version)
+    legacy = policy_version == 1
+    series = {row["string_uid"]: row for row in snapshot.topology["relations"]["series"]}
+    if mapping["strings"].keys() != series.keys():
+        raise ValueError("Incomplete drawing string inventory")
+    disputed = _disputed_counts(snapshot)
+    if legacy:
+        for sid, source in series.items():
+            row = mapping["strings"][sid]
+            if row.get("membership_status") != membership_state(source):
+                raise ValueError("Membership status differs from the verified drawing membership")
+            if row["status"] == "confirmed":
+                _validate_member_row(
+                    row, source, mapping.get("component_ids", {}), count_disputed=sid in disputed,
+                )
+            elif (row["module_uids"] is not None or row.get("component_ids_by_module_uid")
+                  or row.get("drawing_component_count") is not None or row.get("count_basis") is not None
+                  or row.get("effective_component_count") is not None):
+                raise ValueError("Unconfirmed paths cannot bind components")
+        return
+    if mapping["inverters"].keys() != {row["uid"] for row in snapshot.topology["inverters"]}:
+        raise ValueError("Incomplete drawing inverter inventory")
+    evidence = {item["uid"] for item in snapshot.evidence["evidence"]}
+    drawing = {} if legacy else drawing_rows(
+        snapshot, mapping.get("observations", {}), enforce_source_checks=True,
+    )[0]
+    confirmed_inverters: set[str] = set()
+    confirmed_strings: set[str] = set()
+    pending_strings: set[str] = set()
+    attached: set[str] = set()
+    for inverter in mapping["inverters"].values():
+        if inverter["status"] == "confirmed":
+            target = inverter["device_inverter_id"]
+            if not isinstance(target, str) or target in confirmed_inverters:
+                raise ValueError("Duplicate or invalid confirmed inverter path")
+            confirmed_inverters.add(target)
+        elif inverter["device_inverter_id"] is not None:
+            raise ValueError("Unconfirmed inverter path cannot bind a device")
+    for sid, source in series.items():
+        row = mapping["strings"][sid]
+        status = membership_state(source)
+        if row.get("membership_status") != status:
+            raise ValueError("Membership status differs from the drawing membership")
+        if row["status"] == "confirmed":
+            parent_key = row.get("drawing_inverter_uid")
+            if not legacy and (not parent_key or sid not in drawing.get(parent_key, {})):
+                raise ValueError("Confirmed string path lacks verified drawing ownership")
+            target = row["device_string_id"]
+            if (not isinstance(target, str) or target in confirmed_strings or row.get("candidates")):
+                raise ValueError("Duplicate or unconfirmed device string path")
+            confirmed_strings.add(target)
+            parent = mapping["inverters"].get(row["drawing_inverter_uid"])
+            if (not parent or parent["status"] != "confirmed"
+                    or parent["device_inverter_id"] != row["device_inverter_id"]):
+                raise ValueError("Confirmed string lacks a confirmed parent inverter")
+            refs = row.get("evidence_refs")
+            if not isinstance(refs, list) or not refs or not set(refs) <= evidence:
+                raise ValueError("Confirmed string path lacks original drawing evidence")
+            members = _validate_member_row(
+                row, source, mapping.get("component_ids", {}), count_disputed=sid in disputed,
+                attached=attached,
+            )
+            attached.update(members)
+        elif (row["module_uids"] is not None or row.get("component_ids_by_module_uid")
+              or row.get("drawing_component_count") is not None or row.get("count_basis") is not None
+              or row.get("effective_component_count") is not None):
+            raise ValueError("Unconfirmed paths cannot bind components")
+        if row["status"] != "confirmed":
+            for path in row.get("candidates", []):
+                target = path.get("device_string_id")
+                if not isinstance(target, str):
+                    raise ValueError("Unconfirmed string path lacks a device string candidate")
+                pending_strings.add(target)
+    if confirmed_strings & pending_strings:
+        raise ValueError("Confirmed device string remains a candidate")
 
 
 def project(mapping, snapshot, devices):
@@ -346,12 +545,13 @@ def project_space(mapping, snapshot):
     from .station_space import build_station_space
 
     _check_version(mapping, snapshot)
+    _validate_membership_mapping(mapping, snapshot)
     view = build_station_space(snapshot)
     view.update(mapping_id=mapping["mapping_id"], plant_id=mapping["plant_id"],
                 drawing_version=mapping["drawing_version"], device_version=mapping["device_version"])
     by_module = {
         mid: mapping["strings"][row["string_uid"]]
-        for row in snapshot.topology["relations"]["series"] if row["membership"]["status"] == "confirmed"
+        for row in snapshot.topology["relations"]["series"] if membership_state(row) == "confirmed"
         for mid in row["module_uids"]
     }
     for mid, module in view["modules"].items():
@@ -367,11 +567,151 @@ def project_space(mapping, snapshot):
 
 def lookup_module(mapping, snapshot, module_uid):
     _check_version(mapping, snapshot)
+    _validate_membership_mapping(mapping, snapshot)
     if module_uid not in {module["uid"] for module in snapshot.topology["modules"]}:
         raise KeyError(module_uid)
     matches = [mapping["strings"][row["string_uid"]] for row in snapshot.topology["relations"]["series"]
-               if module_uid in row["module_uids"] and row["membership"]["status"] == "confirmed"]
+               if module_uid in row["module_uids"] and membership_state(row) == "confirmed"]
     result = deepcopy(matches[0]) if matches else dict(status="unmatched", candidates=[])
     result.update(module_uid=module_uid, component_id=mapping["component_ids"].get(module_uid),
                   mapping_id=mapping["mapping_id"])
     return result
+
+
+def association_reasons(mapping, snapshot, devices):
+    """Return stable retained/excluded bases and remaining gaps for one mapping."""
+    _validate_paths(mapping, snapshot, devices)
+
+    def add_gap(gaps, code, needed):
+        if all(item["code"] != code for item in gaps):
+            gaps.append({"code": code, "needed_observation": needed})
+
+    def finish(rows, gaps):
+        rows["gaps"] = gaps
+        rows["primary_gap"] = gaps[0]["code"] if gaps else None
+        rows["needed_observations"] = list(dict.fromkeys(item["needed_observation"] for item in gaps))
+
+    confirmed_inverters = {
+        row["device_inverter_id"]: key
+        for key, row in mapping["inverters"].items() if row["status"] == "confirmed"
+    }
+    inverters = {}
+    for key, row in mapping["inverters"].items():
+        retained = {}
+        if row["status"] == "confirmed":
+            retained[row["device_inverter_id"]] = [
+                "direct_identifier" if row["method"] == "direct" else "closed_identity_scope",
+            ]
+        else:
+            for target in row["candidates"]:
+                bases = ["identity_candidate"]
+                if row.get("group_id"):
+                    bases.append("equivalence_group")
+                retained[target] = bases
+        excluded = {}
+        for device in devices.inverters:
+            target = device["id"]
+            if target in retained:
+                continue
+            if target in confirmed_inverters:
+                excluded[target] = ["assigned_to_another_drawing_inverter"]
+            elif row.get("basis"):
+                excluded[target] = ["outside_closed_identity_scope"]
+            else:
+                excluded[target] = ["outside_identity_candidates"]
+        gaps: list[dict[str, str]] = []
+        if row["status"] == "candidate":
+            if len(row["candidates"]) > 1:
+                add_gap(gaps, "identity_ambiguous", "补核区分剩余设备候选的原图符号、分区或设备依据")
+            else:
+                add_gap(gaps, "identity_scope_not_closed", "排除剩余设备候选并闭合逆变器身份范围")
+        elif row["status"] != "confirmed":
+            add_gap(gaps, "identity_unresolved", "补核设备编号、型号或独立身份范围")
+        item = dict(status=row["status"], retained=retained, excluded=excluded)
+        finish(item, gaps)
+        inverters[key] = item
+
+    inventory = {}
+    device_conflicts = {}
+    for device in devices.inverters:
+        try:
+            active = {string["id"] for string in ranked_strings(device)}
+        except ValueError as error:
+            device_conflicts[device["id"]] = str(error)
+            active = {string["id"] for mppt in device["mppts"]
+                      for string in mppt["strings"] if string["isMain"]}
+        for mppt in device["mppts"]:
+            for string in mppt["strings"]:
+                inventory[string["id"]] = dict(
+                    inverter_id=device["id"], mppt_no=mppt["mpptNo"], active=string["id"] in active,
+                )
+    used_strings = {
+        row["device_string_id"]: key
+        for key, row in mapping["strings"].items() if row["status"] == "confirmed"
+    }
+    method_reasons = {
+        "connection_order": "verified_connection_order",
+        "mppt_connection_order": "local_mppt_rank",
+        "drawing_string_no": "drawing_string_number",
+        "inferred": "unconfirmed_rank_candidate",
+    }
+    strings = {}
+    for key, row in mapping["strings"].items():
+        paths = [row] if row["status"] == "confirmed" else row["candidates"]
+        retained = {}
+        for path in paths:
+            bases = [method_reasons[path["method"]]]
+            if path["status"] == "confirmed":
+                bases.insert(0, "confirmed_path")
+            else:
+                bases.insert(0, "candidate_path")
+            if path["mppt_check"] == "different":
+                bases.append("drawing_mppt_differs")
+            if row.get("group_id"):
+                bases.append("equivalence_group")
+            retained.setdefault(path["device_string_id"], [])
+            for basis in bases:
+                if basis not in retained[path["device_string_id"]]:
+                    retained[path["device_string_id"]].append(basis)
+        parents = {path["device_inverter_id"] for path in paths}
+        parent = mapping["inverters"].get(row.get("drawing_inverter_uid"))
+        if parent and row["drawing_inverter_uid"] is not None:
+            if parent["status"] == "confirmed":
+                parents.add(parent["device_inverter_id"])
+            else:
+                parents.update(parent["candidates"])
+        excluded = {}
+        for device_string, details in inventory.items():
+            if details["inverter_id"] not in parents or device_string in retained:
+                continue
+            if not details["active"]:
+                reason = "disabled_device_string"
+            elif device_string in used_strings and used_strings[device_string] != key:
+                reason = "assigned_to_another_drawing_string"
+            elif row["drawing_mppt_no"] is not None and details["mppt_no"] != row["drawing_mppt_no"]:
+                reason = "different_physical_mppt"
+            else:
+                reason = "outside_rank_or_scope"
+            excluded[device_string] = [reason]
+        gaps = []
+        if row["drawing_inverter_uid"] is None:
+            add_gap(gaps, "drawing_inverter_unresolved", "核实图纸串所属逆变器及原图归属依据")
+        elif not parent or parent["status"] != "confirmed":
+            add_gap(gaps, "device_inverter_unresolved", "先确认该图纸逆变器对应的唯一设备")
+        if row["status"] == "confirmed":
+            if row["mppt_check"] == "different":
+                add_gap(gaps, "device_mppt_disagreement", "核对设备物理 MPPT 与图纸分组的差异")
+        elif not paths:
+            add_gap(gaps, "no_device_string_candidate", "补核设备启用串与图纸排位依据")
+        elif len(retained) > 1:
+            add_gap(gaps, "device_string_ambiguous", "核实唯一设备串位置或完整闭合范围")
+        else:
+            add_gap(gaps, "rank_not_confirmed", "补核唯一设备串的接线顺序或完整无表编号依据")
+        if row["membership_status"] != "confirmed":
+            add_gap(gaps, "membership_unresolved", "核实完整组件成员集合及反向连续性")
+        if row.get("count_basis") == "conflict":
+            add_gap(gaps, "component_count_conflict", "独立核实组件数量差异，不修改原始设备快照")
+        item = dict(status=row["status"], retained=retained, excluded=excluded)
+        finish(item, gaps)
+        strings[key] = item
+    return dict(inverters=inverters, strings=strings, device_conflicts=device_conflicts)
