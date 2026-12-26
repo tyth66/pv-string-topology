@@ -353,6 +353,51 @@ def test_review_reuses_original_pixels_but_rechecks_coverage_and_metadata(tmp_pa
     assert len(renders) == 4
 
 
+def test_worker_view_reuses_only_its_own_unmodified_render_receipt(monkeypatch):
+    from pv_topology.workflow import fact_sources
+    from test_engineering_verification import PDF
+
+    context = DrawingInventory.from_bytes(PDF)
+    cache = context.source_cache
+    doc = {"objects": [], "evidence": []}
+    views = [fact_sources.render_review_view(context, unit, bbox=None, scale=1, task_id="A", cache=cache)[0]
+             for unit in context.units().values()]
+    review = dict(views=views, task_id="A", expected_count=None, independent=None, count_record=None)
+    renders = []
+    original = fact_sources.render_original
+
+    def render(ctx, unit, **kwargs):
+        renders.append(unit["unit_id"])
+        return original(ctx, unit, **kwargs)
+
+    monkeypatch.setattr(fact_sources, "render_original", render)
+
+    def verify(receipt):
+        report = ValidationReport(None, context.inventory_id)
+        fact_sources.check_sources(report, context, doc, receipt, cache=cache)
+        assert not report.issues
+
+    verify(review)
+    assert not renders
+    view = views[0]
+    digest = view["png_sha256"]
+    view["png_sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="SOURCE_REVIEW_IMAGE_MISMATCH"):
+        verify(review)
+    assert not renders
+    view["png_sha256"] = digest
+    verify(dict(review, task_id="B"))
+    assert renders == ["U1", "U2"]
+    view["bbox"][2] /= 2
+    with pytest.raises(ValueError, match="SOURCE_REVIEW_IMAGE_MISMATCH"):
+        verify(review)
+    assert renders == ["U1", "U2", "U1"]
+    view["bbox"][2] *= 2
+    cache.clear()
+    verify(review)
+    assert renders[-2:] == ["U1", "U2"]
+
+
 def test_evicting_live_entry_after_miss_history_rollover(monkeypatch):
     from dataclasses import replace
     from pv_topology.workflow import source_cache

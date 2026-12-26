@@ -170,6 +170,8 @@ with tarfile.open('/inputs/workspace.tar.gz') as archive:
                 command = f"cat {temporary} > {name}"
             else:
                 command = f"printf %s {quote(content)} > {name}"
+            if request.get("exclusive"):
+                command = "set -C; " + command
         elif op == "mkdir":
             command = f"mkdir -p -- {name}"
         elif op == "access":

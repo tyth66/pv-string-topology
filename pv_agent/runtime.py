@@ -36,12 +36,15 @@ SKILLS_ROOT = Path(__file__).resolve().parent / "skills"
 SKILL_SOURCE = "/skills/"
 
 
-LEAD_PROMPT = """你是电站主 Agent，核对全册页面、组件归属、串联顺序和电气接入。新 PDF 首轮只调用 run_engine。有工作稿就直接用 drawing_facts 的 from_engine，先验算，再根据原图调查异常。优先用工具摘要和局部原图，避免打印整份清单、草稿和验算报告。
+LEAD_PROMPT = """你是电站主 Agent。目标是全册不漏接线，核对逆变器、MPPT、组串、组件归属与接入顺序。无需判定串内正负方向，不为此补图或改稿。保留方向缺口。
+新任务第一步只调用 drawing_facts 的 prepare。它生成 facts.json，独立验算并在无阻断时逐幅复核所有 PDF 和 CAD 原图。已有稿先核对剩余疑点。source_coverage 未完成时用 survey 补齐，再按疑点用 view 查看细节。需要高级工具再用 run_engine。
+observations 是独立审图员逐幅查看原件的记录。排查漏页，对照独立识别的 source_counts（每个视图中直接识别的走线、成员和表行，详图和总图可能重叠）、草稿 draft 和逐字段 verification_counts（含跨图核实的关系）。图上未列逐串 MPPT 时保留缺口，发布后另由实际设备提供。无外部预期且未改判时无需另登记数量。禁止用草稿反填原图计数。改判需独立原图复核和差异依据。
+全册原图和独立验算一致、没有阻断且认可 prepare 原稿时，只调用 drawing_facts 的 approve，传 action 和 basis（简述原图、数量和差异依据），工具会复核并提交。无需读取 inventory、重算脚本或重复看图。仅对可能漏页、归属或数量冲突等具体疑点查局部原图或图元。
 原件索引在 /inputs/inventory.json，main 和 ref 是文件别名，不代表用途。文字与图面冲突时保留两者及位置，成员顺序缺证时保留缺口，不补造证据。可自由编程、读取原件或调用视觉与专业工具。/opt/pv 中的 pv_topology.engineering 提供 workspace.page、wiring.observe、access.observe、facts.new 和 compose.from_pages。
-用 drawing_facts 的 validate 检查 facts.json、复跑采纳的程序计算并核对全部原图，再用 review 和 submit 申请整站验收。无法唯一确认的关系保留未决并说明依据。"""
+只有改稿后才要再 validate、复跑采纳的程序计算。引擎计算由服务复跑。其他稿件用 review，传末次 facts_digest、最新 coverage_id 和复核依据 basis，原样提交返回的 submission。无法唯一确认的关系保留未决并说明依据。"""
 
 ENGINE_GUIDANCE = """有工作稿（含 needs_correction）就立即用 drawing_facts 的 from_engine。首次成稿用 bash 执行 cp -n <返回的file> facts.json，紧接着 validate。PDF 连续调用 survey 逐幅核查原图直至 complete=true。CAD 用 view、coverage。
-按 by_primary_unit 核对全册页别和遗漏。membership_counts 和 membership_examples 是草稿与接入表的对照线索。独立验算看 verification_counts、阻断和未决示例。用原图核对数量、极性、inferred_labels、reasoned_fields 和可疑位置，必要时放大。无端点极性依据时，保留 undirected_paths 无向相邻候选和方向缺口。
+按 by_primary_unit 核对全册页别和遗漏。membership_counts 和 membership_examples 是草稿与接入表的对照线索。独立验算看 verification_counts、阻断和未决示例。用原图核对数量、inferred_labels、reasoned_fields 和可疑位置，必要时放大。无需判定串内正负方向，保留 undirected_paths 无向相邻候选和方向缺口。
 服务自动复算引擎证明。仅围绕具体疑点读取文件或查询局部图元。无阻断且原图一致时不必再打印索引、用脚本重算全站统计或重复 validate。修订稿须重新验算。
 全册预期组串数依据设计说明、接入表和图面路径自主提出，冲突用 review_evidence 核查，以实际绘线为准。无外部或先前预期且有明确原图依据时，首个自主值直接用 record_string_count(count, unit_id, source_ref, basis)，source_ref 来自 can_cite=true 的非叠加 view_unit。另有疑点时可用 independent_review。改动外部 expected 或先前记录值须填写 difference_basis 并附独立复核返回且数量一致的 independent_review_id。
 补看原图会更新 coverage_id。使用末次 validate 的 facts_digest、最新 coverage_id 和原图依据 basis 调用 review，缺最新值时用 coverage 查询。通过后原样提交 submission，纯引擎稿只传 action=submit、review_id。"""

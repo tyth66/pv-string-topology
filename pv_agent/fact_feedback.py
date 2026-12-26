@@ -80,11 +80,12 @@ def draft_scope(doc):
         observations.append(dict(strings=len(group), basis=basis[:240], example=sample,
                                  unit_id=source["unit_id"], bbox=source["bbox"]))
     return dict(by_primary_unit=totals, gaps_by_field=Counter(gap["field"] for gap in doc["gaps"]),
+                access_diagram=Counter(c["value"] for c in doc["claims"] if c["field"] == "access_diagram"),
                 inferred_labels=inferred, membership_counts=checks, membership_examples=observations,
                 reasoned_fields={key: dict(count=len(ids), examples=ids[:8]) for key, ids in reasoned.items()})
 
 
-def highlights(result):
+def highlights(result, *, prepared=None):
     """Keep root causes and a few original locators visible even for exported reports."""
     issues = result.get("issues", [])
     counts = Counter(i["code"] for i in issues)
@@ -119,7 +120,26 @@ def highlights(result):
             for field, state in fields.items():
                 verified[field][state] += 1
         compact["verification_counts"] = verified
+    for key in ("source_counts", "access_corrections", "count_discrepancies", "capacity_discrepancies"):
+        if data := result.get("diagnostics", {}).get(key):
+            compact[key] = data
     ownership = result.get("diagnostics", {}).get("ownership", {})
+    if prepared and ownership:
+        compact["ownership_evidence"] = dict(Counter(
+            item["reason"] for item in ownership.values() if item["state"] == "supported"
+        ))
+    if prepared and set(prepared["access_diagram"]) == {"absent"}:
+        total = prepared["summary"]["strings"]
+        gaps = {"order": total, "terminal": total, "mppt": total}
+        if (total and prepared["gaps_by_field"] == gaps and counts == {"UNRESOLVED": 3 * total}
+                and all(i["severity"] == "unresolved" and i["targets"][-1] in gaps for i in issues)
+                and all(compact["verification_counts"].get(key) == {"supported": total}
+                        for key in ("membership", "inverter"))):
+            compact.pop("problems", None)
+            compact["scope_note"] = (
+                "每串成员和逆变器归属均经原件支持。图纸未识别逐串接入表，保留 MPPT、端子和正负方向缺口。"
+                "核对 observations 是否有遗漏的接入页。实际 MPPT 在图纸发布后从设备 JSON 获取。"
+            )
     if paths := result.get("diagnostics", {}).get("undirected_paths"):
         compact["undirected_paths"] = dict(strings=len(paths), links=sum(len(p["modules"]) - 1 for p in paths.values()))
         if issues and all(i["code"] == "UNRESOLVED" and i["severity"] == "unresolved"

@@ -1,20 +1,20 @@
 {
-  "baseline_chars": 464,
-  "baseline_bytes": 910,
+  "baseline_chars": 948,
+  "baseline_bytes": 2018,
   "variants": [
     {
       "rule": "preserve-conflicts",
       "claim": "比较有无该句时冲突和缺证缺口的保留情况，以及把缺失证据写成已确认的次数。",
       "removed_chars": 34,
-      "prompt_chars": 430,
-      "prompt_bytes": 808
+      "prompt_chars": 914,
+      "prompt_bytes": 1916
     },
     {
       "rule": "unresolved-evidence",
       "claim": "比较有无该句时无法唯一确认关系的处理（保留未决或强行确认）与返工成本。",
       "removed_chars": 19,
-      "prompt_chars": 445,
-      "prompt_bytes": 853
+      "prompt_chars": 929,
+      "prompt_bytes": 1961
     }
   ]
 }

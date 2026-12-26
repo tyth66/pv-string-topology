@@ -15,6 +15,36 @@ from pv_topology.workflow.fact_sources import render_original
 from pv_topology.workspace.fact_sources import source_coverage
 
 
+def test_survey_checks_cad_originals_and_follows_subpixel_text_cluster(tmp_path, monkeypatch):
+    import ezdxf
+
+    drawing = tmp_path / "book.dxf"
+    doc = ezdxf.new()
+    model = doc.modelspace()
+    model.add_line((0, 0), (1e9, 1e9))
+    for i in range(4):
+        model.add_text(f"S{i}", dxfattribs={"insert": (12 * i, 6), "height": 2})
+    doc.saveas(drawing)
+
+    async def exercise():
+        async with client_for(tmp_path) as client:
+            gateway = Gateway(tmp_path, client, AgentSettings(_env_file=None), None, lambda *_: None)
+            await gateway.bind(drawing.name, {}, inventory_only=True)
+            bridge = BookletTools(gateway, Mock(), [], drawing, tmp_path, None)
+            reader = AsyncMock(side_effect=['{"1":"整幅有线","2":"空布局"}', '{"1":"放大后见 S0 至 S3"}'])
+            monkeypatch.setattr(page_review, "review_originals", reader)
+            first = await bridge.invoke("drawing_facts", {"action": "survey"}, None)
+            window = json.loads(first["content"][0]["text"])
+            assert not window["complete"] and window["missing_units"] == 1
+            last = await bridge.invoke("drawing_facts", {"action": "survey"}, None)
+            result = json.loads(last["content"][0]["text"])
+            assert result["complete"] and result["view_count"] == 3
+            assert result["observations"][0]["bbox"] == window["next_views"][0]["bbox"]
+            assert reader.await_count == 2 and not gateway.delivery
+
+    asyncio.run(exercise())
+
+
 def test_survey_cites_only_returned_images_resumes_and_does_not_issue_review(tmp_path, monkeypatch):
     drawing = tmp_path / "book.pdf"
     with pymupdf.open() as doc:

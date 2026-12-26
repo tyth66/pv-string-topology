@@ -370,6 +370,9 @@ async def _run_pi(executable, settings, sandbox, prompt, output, report, checkpo
             "baseUrl": settings.vlm_base_url, "api": "openai-completions", "apiKey": "$PV_VLM_API_KEY",
             "models": [{"id": settings.vlm_model, "input": ["text", "image"], "maxTokens": settings.vlm_max_tokens}],
         }
+        # Pi only sends the explicit "off" request for a reasoning-capable model.
+        if settings.vlm_model.rsplit("/", 1)[-1].lower().startswith("deepseek-v4"):
+            provider["models"][0].update(reasoning=True, compat={"thinkingFormat": "deepseek"})
         write_json_atomic(Path(home) / "models.json", {"providers": {"pv": provider}})
         retries = settings.model_retries if budget is not None else 0
         write_json_atomic(Path(home) / "settings.json", {

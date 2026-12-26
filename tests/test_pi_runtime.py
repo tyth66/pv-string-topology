@@ -3,6 +3,7 @@ import base64
 from contextlib import asynccontextmanager
 from hashlib import sha256
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -22,6 +23,26 @@ PNG = b"\x89PNG\r\n\x1a\nexample"
 @pytest.fixture
 def settings():
     return AgentSettings(_env_file=None, sandbox_domain="sandbox.test", vlm_api_key="test-key")
+
+
+@pytest.mark.parametrize("model", ["provider/deepseek-v4.1-flash", "deepseek-v4-pro", "unrelated"])
+def test_pi_transmits_explicit_thinking_off_for_deepseek_v4(settings, model, monkeypatch, tmp_path):
+    settings.vlm_model = model
+
+    async def start(*args, **kwargs):
+        assert args[args.index("--thinking") + 1] == "off"
+        config = json.loads((Path(kwargs["cwd"]) / "models.json").read_bytes())
+        entry, = config["providers"]["pv"]["models"]
+        assert entry["id"] == model and entry["input"] == ["text", "image"]
+        if model == "unrelated":
+            assert "compat" not in entry and "reasoning" not in entry
+        else:
+            assert entry["reasoning"] and entry["compat"]["thinkingFormat"] == "deepseek"
+        return SimpleNamespace(returncode=0, communicate=AsyncMock())
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", start)
+    monkeypatch.setattr(pi_runtime, "_conversation", AsyncMock())
+    asyncio.run(pi_runtime._run_pi("pi", settings, None, "prompt", tmp_path, {}, None))
 
 
 def conversation(settings, events, **kwargs):

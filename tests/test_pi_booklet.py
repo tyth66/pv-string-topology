@@ -94,6 +94,74 @@ def test_large_run_engine_result_keeps_instructions_and_summary():
     assert len(json.dumps(response)) < 2000
 
 
+@pytest.mark.parametrize("count,answer", [(4, '{"1":"接线图两串","2":"接入表两行"}'), (3, None), (4, '{}')])
+def test_prepare_creates_one_verified_draft_without_overwriting_or_accepting_it(tmp_path, monkeypatch, count, answer):
+    from pv_agent import page_review
+    from pv_agent.pi_booklet import BookletTools
+    from pv_agent.runtime import _booklet_tools
+    from test_agent_automatic_delivery import booklet
+
+    path = tmp_path / "book.pdf"
+    booklet(path, count=count)
+    reviewer = AsyncMock(return_value=answer)
+    monkeypatch.setattr(page_review, "review_originals", reviewer)
+
+    async def run():
+        async with client_for(tmp_path) as client:
+            gateway = Gateway(tmp_path, client, AgentSettings(_env_file=None), None, lambda *_: None)
+            await gateway.bind(path.name, {}, inventory_only=True)
+            budget = Mock()
+            budget.after_tool_call.return_value = []
+            tools = BookletTools(gateway, budget, _booklet_tools(gateway, budget, None),
+                                 path, tmp_path, None, fact_root=tmp_path / "facts")
+            sandbox = AsyncMock()
+            sandbox.operation.side_effect = [{"error": "missing"}, {}, {}]
+            sandbox.export.return_value = "/workspace/report.json"
+            bad = await tools.invoke("drawing_facts", {"action": "prepare", "scope": "U1"}, sandbox)
+            assert "error" in bad
+            sandbox.operation.assert_not_called()
+            response = await tools.invoke("drawing_facts", {"action": "prepare"}, sandbox)
+            result = json.loads(response["content"][0]["text"])
+            assert result["draft"]["summary"]["strings"] == 2
+            assert result["draft"]["file"] == "facts.json"
+            assert result["validation_file"] == sandbox.export.return_value
+            if answer is None:
+                assert result["summary"]["blocking"] > 0 and result["source_coverage"]["missing_units"] == 2
+                reviewer.assert_not_called()
+            elif answer == '{}':
+                assert result["survey_error"] and result["source_coverage"]["missing_units"] == 2
+                assert "coverage_id" not in result["source_coverage"]
+            else:
+                assert result["source_coverage"]["complete"] and result["source_coverage"]["coverage_id"]
+                assert [n["observation"] for n in result["observations"]] == ["接线图两串", "接入表两行"]
+                assert list(result["source_counts"].values()) == [
+                    {"routes": 2, "members": 8}, {"access_rows": 2, "declared_modules": 8}]
+                assert len(reviewer.await_args.kwargs["images"]) == 2
+            assert "submission" not in result and gateway.delivery is None
+            write = sandbox.operation.await_args_list[1].args[0]
+            assert write["op"] == "write" and write["path"] == "facts.json" and write["exclusive"]
+            sandbox.read.return_value = write["content"].encode()
+            separate = await tools.invoke("drawing_facts", {"action": "validate"}, sandbox)
+            assert result["facts_digest"] == json.loads(separate["content"][0]["text"])["facts_digest"]
+            assert "error" in await tools.invoke("drawing_facts", {"action": "prepare"}, sandbox)
+            assert sandbox.operation.await_count == 3
+            assert not (tmp_path / "accepted.json").exists()
+            approve = dict(action="approve", basis="已核对两页原图，两串各四块，接入表两行。")
+            assert "error" in await tools.invoke("drawing_facts", dict(approve, replay_id="engine"), sandbox)
+            if not result["source_coverage"]["complete"]:
+                assert "error" in await tools.invoke("drawing_facts", approve, sandbox)
+                assert gateway.delivery is None
+                return
+            sandbox.read.return_value = b"{}"
+            changed = await tools.invoke("drawing_facts", approve, sandbox)
+            assert "accepted" not in str(changed) and gateway.delivery is None
+            sandbox.read.return_value = write["content"].encode()
+            approved = await tools.invoke("drawing_facts", approve, sandbox)
+            assert json.loads(approved["content"][0]["text"])["accepted"] == gateway.delivery.version
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("large", [False, True])
 def test_pi_can_continue_investigation_after_proposing_candidate(large):
     from pv_agent.pi_booklet import BookletTools

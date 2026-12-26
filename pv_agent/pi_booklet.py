@@ -35,7 +35,7 @@ from .pi_workspace import Checkpoint, Workspace
 
 CORE_LEAD_TOOLS = frozenset({
     "view_unit", "query_primitives", "calibrate_region",
-    "drawing_facts", "run_engine", "independent_review", "delegate_investigation", "request_resources",
+    "drawing_facts", "run_engine", "record_string_count", "independent_review", "delegate_investigation", "request_resources",
 })
 
 def _wiring_config(proposal):
@@ -172,6 +172,7 @@ class BookletTools:
         self.drawing = drawing
         self.output = output
         self.fact_root = fact_root or output
+        self.prepared_digest = None
         self.audit = audit
         self.references = references
         self.tools = {tool.name: tool for tool in [*gateway.available("lead"), *extra_tools]}
@@ -179,21 +180,23 @@ class BookletTools:
         if drawing and drawing.suffix.lower() in {".pdf", ".dxf", ".dwg"}:
             self.schemas.append({
                 "name": "drawing_facts",
-                "description": "全册图纸独立验算。inventory 返回原图清单，schema 返回兼容 drawing-facts/1 与 drawing-facts/2 的统一格式，"
+                "description": "新任务用 prepare 提取、创建 facts.json 并做全册 validate，不覆盖已有稿。无阻断时逐幅审图并返回 observations。"
+                               "核对原图后，未改动的 prepare 稿用 approve，只传 action 和 basis。工具绑定原稿，复核通过后提交全站。"
+                               "inventory 返回原图清单，schema 返回兼容 drawing-facts/1 与 drawing-facts/2 的统一格式，"
                                "可自由写 JSON 或用 pv_topology.engineering 的 facts.new('/inputs/inventory.json')。"
                                "原生 PDF 路径和表格逐串一一对应时，可在 analysis.py 中 from pv_topology.engineering import compose，"
                                "调用 compose.from_pages(wiring_pages={接线单元ID:调查依据},access_pages={表格单元ID:调查依据},program='analysis.py').save('facts.json')。"
                                "validate 默认检查 facts.json，可传 file=工作区局部稿相对路径做局部诊断（仅 validate 支持，不计入整站验收）。scope 指定组串或关系 ID，next_views 定位原图。"
                                "可选 previous 传工作区旧版事实 JSON 相对路径，delta 对照前后阻断及独立核验支持的增减，affected_tasks 列出须重做的证明。"
                                "view 按 unit_id 和可选 bbox、scale 返回原图和 view_id，或用 unit_id 和 next_missing=true 精确查看该页首个未覆盖区域。"
-                               "survey 由只读复核员逐幅查看并记录尚未覆盖的 PDF 原图，每次最多32幅，complete=false 时继续调用。"
+                               "survey 由只读复核员逐幅查看尚未覆盖的原图，每次最多32幅，complete=false 时继续调用。"
                                "coverage 查询全册未查看区域，next_views 可逐条用于 view，has_more 时补查后重查。"
-                               "review 用 coverage_id 或 view_ids、facts_digest、basis 确认原图；采用程序计算的稿件须带 replay_id。改判组串总数须 difference_basis 和 independent_review_id。"
+                               "其他稿件用 review，传 coverage_id 或 view_ids、facts_digest、basis。只有自行编程计算才传 replay_id。改判组串总数须 difference_basis 和 independent_review_id。"
                                "compare 用 left、right 比较两份计算输出 JSON 的事实路径和值，文件名相对工作区。"
                                "from_engine 将当前引擎工作稿或指定 candidate_id 导出为可编辑事实草稿，不覆盖 facts.json。"
                                "replay 按 facts.json 的 scripts 源码清单在干净沙箱复跑 computations，省略清单时带入全部 .py。复核通过后，用返回的 submission 对象原样调用本工具提交整站。",
                 "parameters": {"type": "object", "properties": {
-                    "action": {"enum": ["inventory", "schema", "validate", "view", "survey", "coverage", "review", "from_engine", "compare", "replay", "submit"], "type": "string"},
+                    "action": {"enum": ["prepare", "approve", "inventory", "schema", "validate", "view", "survey", "coverage", "review", "from_engine", "compare", "replay", "submit"], "type": "string"},
                     "candidate_id": {"type": "string"},
                     "previous": {"type": "string"},
                     "file": {"type": "string", "minLength": 1},
@@ -298,7 +301,7 @@ class BookletTools:
         raise ValueError("Unknown drawing_facts action")
 
     async def _source_review(self, args, raw):
-        from pv_topology.workflow.fact_sources import render_original
+        from pv_topology.workflow.fact_sources import render_review_view
         from pv_topology.workspace.fact_sources import persist_review
 
         context = self._inventory
@@ -320,8 +323,9 @@ class BookletTools:
                 if set(args) != {"action", "unit_id", "next_missing"}:
                     raise ValueError("next_missing uses the exact coverage bounds and scale. Supply only unit_id.")
                 args = next_missing_view(self.fact_root, context, task, unit)
-            original, image = await calculate("render", render_original, context, context.units()[unit],
-                                              bbox=args.get("bbox"), scale=args.get("scale", 2))
+            original, image = await calculate("render", render_review_view, context=context, unit=context.units()[unit],
+                                              task_id=task, bbox=args.get("bbox"), scale=args.get("scale", 2),
+                                              cached=True)
             view = persist_view(self.fact_root, context, task, original)
             if view["can_cite"]:
                 coverage = source_coverage(self.fact_root, context, task)
@@ -457,9 +461,19 @@ class BookletTools:
 
     async def _invoke(self, name, args, sandbox):
         raw = None
+        prepared = None
+        approve = name == "drawing_facts" and args.get("action") == "approve"
         started = monotonic()
         fragment = False
         try:
+            if approve:
+                if not self.prepared_digest or set(args) != {"action", "basis"}:
+                    raise ValueError("approve 仅适用于本次 prepare 无阻断的原稿，且只传 action 和 basis。")
+                coverage = source_coverage(self.fact_root, self._inventory, self.gateway._bound_task())
+                if not coverage["complete"]:
+                    raise ValueError("请先用 survey 补齐原图观察。")
+                args = dict(action="review", facts_digest=self.prepared_digest,
+                            coverage_id=coverage["coverage_id"], basis=args["basis"])
             if name == "drawing_facts" and "next_missing" in args and args["action"] != "view":
                 raise ValueError("next_missing requires action=view")
             if name == "drawing_facts" and "file" in args:
@@ -480,7 +494,16 @@ class BookletTools:
                                      f"必填 action=submit 和 review_id，程序稿加 replay_id。多余字段 {unexpected}")
                 result = await self.gateway.submit_facts(await sandbox.read("facts.json", limit=MAX_FACT_FILE), args["review_id"],
                                                          args.get("replay_id"))
-            elif name == "drawing_facts" and args["action"] == "from_engine":
+            elif name == "drawing_facts" and args["action"] in ("prepare", "from_engine"):
+                initialize = args["action"] == "prepare"
+                if initialize:
+                    if set(args) != {"action"} or self.gateway.settings.revision_finding or self.gateway.settings._fact_parent:
+                        raise ValueError("prepare 只用于新任务，不能带其他参数。")
+                    if not (await sandbox.operation({"op": "access", "path": "facts.json"})).get("error"):
+                        raise ValueError("已存在 facts.json，使用 validate 验算现有稿。")
+                    result = await self.tools["run_engine"].ainvoke({})
+                    if "error" in result or result["investigation"]["pending"]:
+                        return {"error": result.get("error") or result["guidance"]}
                 if set(args) - {"action", "candidate_id"}:
                     raise ValueError("from_engine accepts only candidate_id")
                 candidate_id = args.get("candidate_id")
@@ -494,13 +517,22 @@ class BookletTools:
                     "export_engine", prepare_engine_facts, self.gateway.store, task_id, candidate_id)
                 save_engine_proof(self.gateway.store.root / "facts", proof)
                 content = json.dumps(exported["facts"], ensure_ascii=False, allow_nan=False)
-                relative = f"drafts/engine-{sha256(content.encode()).hexdigest()[:12]}.json"
-                await sandbox.operation({"op": "mkdir", "path": "drafts"})
-                written = await sandbox.operation({"op": "write", "path": relative, "content": content})
+                if initialize:
+                    relative = "facts.json"
+                else:
+                    relative = f"drafts/engine-{sha256(content.encode()).hexdigest()[:12]}.json"
+                    await sandbox.operation({"op": "mkdir", "path": "drafts"})
+                written = await sandbox.operation({"op": "write", "path": relative, "content": content,
+                                                   "exclusive": initialize})
                 if isinstance(written, dict) and written.get("error"):
                     raise ValueError(str(written["error"])[:500])
                 result = {"file": relative, "summary": exported["summary"], "unresolved": exported["unresolved"],
                           "conversion_issues": exported["conversion_issues"], **draft_scope(exported["facts"])}
+                if initialize:
+                    prepared = result
+                    raw = content.encode()
+                    args = {"action": "validate"}
+                    result = await self._drawing_facts("validate", raw, None, None, False)
             elif name == "drawing_facts" and args["action"] == "compare":
                 if set(args) != {"action", "left", "right"} or not all(
                     workspace_file(args[key], "json") for key in ("left", "right")
@@ -570,6 +602,32 @@ class BookletTools:
         if not fragment:
             events = self.budget.after_tool_call("lead", name, progress)
             self._record_budget(events, result if name == "request_resources" else None)
+        if approve and "submission" in result:
+            return await self.invoke(name, result["submission"], sandbox)
+        if prepared:
+            report_path = await sandbox.export(json.dumps(result, ensure_ascii=False).encode())
+            result = dict(draft=prepared, validation_file=report_path, **highlights(result, prepared=prepared))
+            if not result["summary"]["blocking"]:
+                self.prepared_digest = result["facts_digest"]
+                notes = []
+                while not result["source_coverage"]["complete"]:
+                    try:
+                        survey = await self._source_review({"action": "survey"}, None)
+                    except ValueError as exc:
+                        result["survey_error"] = str(exc)[:500]
+                        result["source_coverage"] = source_coverage(
+                            self.fact_root, self._inventory, self.gateway._bound_task())
+                        break
+                    notes.extend(survey.pop("observations"))
+                    result["source_coverage"] = survey
+                    self._record_budget(self.budget.after_tool_call("lead", name, dict(survey, action="coverage")))
+                result["observations"] = notes
+                if result["source_coverage"]["complete"]:
+                    result["next_action"] = (
+                        "原图已全部逐幅查看，记录在 observations。对照本次返回的数量、推断和差异，"
+                        "认可原稿就直接调用 drawing_facts(action=approve, basis=核对依据)。"
+                        "只对具体矛盾追加调查，无须查询 coverage、survey、文件或 replay_id。"
+                    )
         if isinstance(result, dict) and "error" in result:
             return result
         if name in {"extract", "commit_candidate"} and isinstance(result, str):
@@ -610,6 +668,13 @@ class BookletTools:
                 if name == "drawing_facts":
                     if isinstance(result, dict):
                         exported.update(highlights(result))
+                    if prepared:
+                        if "next_action" in result:
+                            exported["next_action"] = result["next_action"]
+                        exported.update(validation_file=report_path, facts_digest=result["facts_digest"],
+                                        draft={k: prepared[k] for k in ("file", "summary", "membership_counts")})
+                        if result.get("observations"):
+                            exported["hint"] = "逐幅原图观察在 file 的 observations，读取后对照 source_counts 再签收。"
                 elif name == "propose_candidate":
                     fields = ("candidate_id", "base_candidate_id", "experiment_id", "status",
                               "open_issues", "unresolved_issues", "next_query")

@@ -1,5 +1,6 @@
 """Original drawing pixels and spatial coverage for an independent fact submission."""
 from collections import defaultdict
+from copy import deepcopy
 from dataclasses import replace
 from hashlib import sha256
 from itertools import islice, pairwise
@@ -103,6 +104,20 @@ def view_requests(units, gaps):
     return dict(next_views=batch[:limit], has_more=len(batch) > limit)
 
 
+def _render_key(context, unit, task_id, view, *, rules=None):
+    key = source_cache_key(context, unit, task_id=task_id, rules=rules)
+    crop = fingerprint([key.location, unit["unit_id"], view["bbox"], view.get("scale", 2)])
+    return replace(key, location=("image", crop), parser="render/1:" + key.parser)
+
+
+def render_review_view(context, unit, *, bbox, scale, task_id, cache):
+    """Retain only the trusted renderer's receipt, isolated from the caller's view."""
+    view, pixels = render_original(context, unit, bbox=bbox, scale=scale)
+    if view["can_cite"]:
+        cache.put(_render_key(context, unit, task_id, view), deepcopy(view))
+    return view, pixels
+
+
 def check_sources(report, context, doc, review, *, cache=None):
     units = context.units()
     for view in review["views"]:
@@ -111,9 +126,7 @@ def check_sources(report, context, doc, review, *, cache=None):
         # Cache the worker's render metadata only. Recheck each submitted view and coverage.
         actual = None
         if cache is not None:
-            key = source_cache_key(context, unit, task_id=review["task_id"], rules=report.rules)
-            crop = fingerprint([key.location, unit["unit_id"], view["bbox"], scale])
-            key = replace(key, location=("image", crop), parser="render/1:" + key.parser)
+            key = _render_key(context, unit, review["task_id"], view, rules=report.rules)
             actual = cache.get(key)
         if actual is None:
             actual, _ = render_original(context, unit, bbox=view["bbox"], scale=scale)

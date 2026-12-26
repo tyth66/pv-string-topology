@@ -191,6 +191,20 @@ def test_compact_direction_feedback_retains_mixed_or_blocking_problems():
         assert highlights(report)["problems"]["file"] == "facts.json"
 
 
+def test_prepared_wiring_summary_only_compacts_complete_verified_owners_without_access():
+    gaps = dict(order=1, mppt=1, terminal=1)
+    issues = [dict(code="UNRESOLVED", severity="unresolved", targets=["s", key]) for key in gaps]
+    prepared = dict(access_diagram={"absent": 1}, gaps_by_field=gaps, summary=dict(strings=1))
+    states = dict(membership="supported", inverter="supported")
+    report = dict(issues=issues, verification=dict(s=states), feedback=dict(problems={"file": "details"}))
+    compact = highlights(report, prepared=prepared)
+    assert compact["scope_note"] and "problems" not in compact
+    assert highlights(report)["problems"] == {"file": "details"}
+    assert "scope_note" not in highlights(report, prepared=dict(prepared, access_diagram={"present": 1}))
+    states["inverter"] = "not_checked"
+    assert highlights(report, prepared=prepared)["problems"] == {"file": "details"}
+
+
 def test_page_coverage_groups_issue_families_by_shared_unit_without_doc():
     issues = []
     for unit, count in (("U1", 2), ("U2", 1)):
