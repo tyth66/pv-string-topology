@@ -22,7 +22,7 @@ def hatched_symbols(drawings, matrix):
                 if path["type"] != "s" or len(path["items"]) != 1 or path["items"][0][0] != "l":
                     break
                 _, a, b = path["items"][0]
-                dx, dy = b.x - a.x, b.y - a.y
+                dx, dy = b[0] - a[0], b[1] - a[1]
                 if path["rect"] in outer and .8 * abs(dx) <= abs(dy) <= 1.2 * abs(dx) and dx:
                     slopes[int(dx * dy > 0)] += 1
                 end += 1

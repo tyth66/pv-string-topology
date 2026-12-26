@@ -317,8 +317,21 @@ def prepare_region(page, source, region, x_offset, atlas, glyph_tolerance, multi
     cable = region["cable"]
     axes = extract({"source": source, "coordinate_frame": "pdf_display_pt", "pages": [page]},
                    argparse.Namespace(bounds=bounds, **cable))
+    inset = module.get("member_inset_pt", small * 0.04)
+    min_overlap = module.get("member_min_intersection_pt", small * 0.18)
+    max_offset = module.get("member_max_center_offset_pt", float("inf"))
+    interiors = [outline.buffer(-inset) if inset else outline for outline in outlines]
+    index = STRtree(interiors)
+
+    # The same pen often draws roofs and cables. Keep clipped strokes and any
+    # contact with an interior, even if too short or off-center for membership.
     for issue in axes["unresolved"]:
         source_ref = dict(issue)
+        strokes = source_ref.pop("polylines_pt", ())
+        if strokes and modules and not any(
+            len(index.query(LineString(points), predicate="intersects")) for points in strokes
+        ):
+            continue
         if "bbox" not in source_ref and source_ref.get("bbox_pt") is not None:
             source_ref["bbox"] = list(source_ref["bbox_pt"])
         if issue.get("reason") == "clipped_by_bounds":
@@ -336,11 +349,7 @@ def prepare_region(page, source, region, x_offset, atlas, glyph_tolerance, multi
     if not axes["candidates"]:
         issues.append({"description": f"Page {number} has no cable candidates in the calibrated crop.",
                        "source_ref": {"page": number}})
-    inset = module.get("member_inset_pt", small * 0.04)
-    min_overlap = module.get("member_min_intersection_pt", small * 0.18)
-    max_offset = module.get("member_max_center_offset_pt", float("inf"))
-    interiors = [outline.buffer(-inset) if inset else outline for outline in outlines]
-    index = STRtree(interiors)
+
     def crossings(line):
         for i in index.query(line, predicate="intersects"):
             crossing = line.intersection(interiors[i])
@@ -369,6 +378,9 @@ def prepare_region(page, source, region, x_offset, atlas, glyph_tolerance, multi
             xs, ys = zip(*candidate["points_pt"])
             ref["bbox"] = [min(xs), min(ys), max(xs), max(ys)]
         if not hits:
+            if (cable["encoding"] == "stroked-polylines" and modules
+                    and not len(index.query(line, predicate="intersects"))):
+                continue
             issues.append({"description": f"Page {number} cable axis has no component interior crossings.",
                            "source_ref": ref, "points_pt": candidate["points_pt"]})
             continue
@@ -382,6 +394,10 @@ def prepare_region(page, source, region, x_offset, atlas, glyph_tolerance, multi
             route["ambiguous_crossings"] = ambiguous_crossings
         routes.append(route)
         route_offsets.append(offsets)
+
+    if modules and not routes and axes["candidates"]:
+        issues.append({"description": f"Page {number} has no cable axis crossing any component interior.",
+                       "source_ref": {"page": number, "region_id": region_id, "bounds_pt": bounds}})
 
     channel_radius = small / 2
     claimants = defaultdict(list)

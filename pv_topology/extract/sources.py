@@ -2,6 +2,7 @@
 """Inspect one PDF or DXF and export coordinates without classifying PV entities."""
 import argparse
 from collections import Counter
+from ctypes import c_float
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -54,7 +55,7 @@ def source_info(path):
     return dict(_source_info_cached(str(path.resolve()), _file_identity(stat), evidence_path(path)))
 
 
-def pdf_page(page, detailed, *, drawings=None):
+def pdf_page(page, detailed, *, drawings=None, readonly=False):
     rotation = page.rotation_matrix
     words = page.get_text("words")
     paths = page.get_cdrawings() if drawings is None else drawings
@@ -74,11 +75,18 @@ def pdf_page(page, detailed, *, drawings=None):
 
     identity = rotation == pymupdf.Identity
 
+    a, b, c, d, e, f = rotation
+
     def display_point(point):
-        return list(point) if identity else list(pymupdf.Point(point) * rotation)
+        if identity:
+            return list(point)
+        # Native PDF coordinates are single precision. Each orthogonal matrix
+        # row selects one coordinate and adds a translation, rounded by MuPDF.
+        x, y = point
+        return [c_float(a*x + c*y + e).value, c_float(b*x + d*y + f).value]
 
     def display_rect(rect):
-        return list(rect) if identity else list(pymupdf.Rect(rect) * rotation)
+        return list(rect) if identity else list(pymupdf.Rect(rect).transform(rotation))
 
     def display_item(item):
         op = item[0]
@@ -92,6 +100,13 @@ def pdf_page(page, detailed, *, drawings=None):
         if op == "re":
             return [op, list(pymupdf.Rect(item[1]).normalize() * rotation), item[2]]
         raise ValueError(f"Page {page.number + 1}: unsupported PDF path operation {op!r}")
+
+    def display_items(items):
+        # Dense vector text can have millions of segments already in display coordinates.
+        # Only internal readers may borrow native tuples. Rectangles and quads need conversion.
+        if readonly and identity and all(item[0] in ("l", "c") and isinstance(item[1], tuple) for item in items):
+            return items
+        return [display_item(item) for item in items]
 
     result["words"] = [
         {"text": word[4], "bbox_pt": display_rect(word[:4]), "line": list(word[5:7])}
@@ -108,7 +123,7 @@ def pdf_page(page, detailed, *, drawings=None):
             "width_pt": path.get("width"),
             "dashes": path.get("dashes"),
             "close_path": path.get("closePath"),
-            "items": [display_item(item) for item in path["items"]],
+            "items": display_items(path["items"]),
         }
         for path in paths
     ]
@@ -135,6 +150,26 @@ def load_pdf_page(path, number, detailed=True):
     return deepcopy(_load_pdf_page_readonly(path, number, detailed))
 
 
+@lru_cache(maxsize=8)
+def _raster_table_slot(resolved, identity, page):
+    # Only successful, unscoped reads populate the slot. Failed OCR remains retryable.
+    return {}
+
+
+def load_raster_table(path, page):
+    """Share one original-page OCR across discovery, calibration and extraction."""
+    from .access.raster_table import raster_access
+
+    path = Path(path).resolve()
+    slot = _raster_table_slot(path, _file_identity(path.stat()), page)
+    if not slot:
+        table = raster_access(path, page)
+        if not table or table["unresolved"]:
+            return table
+        slot.update(table)
+    return deepcopy(slot)
+
+
 @lru_cache(maxsize=3)
 def _dxf_document_cached(resolved, identity):
     from ezdxf import recover
@@ -158,6 +193,7 @@ def clear_source_caches():
     """Drop drawing-derived caches when a task no longer uses the source files."""
     _source_info_cached.cache_clear()
     _pdf_page_cached.cache_clear()
+    _raster_table_slot.cache_clear()
     clear_dxf_document_cache()
 
 

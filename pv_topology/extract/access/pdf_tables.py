@@ -274,9 +274,9 @@ def clip_to_bounds(page, bounds):
 
 
 def raster_page_access(drawing, page, source_id, region_id=None, unit_id=None):
-    from .raster_table import raster_access
+    from pv_topology.extract.sources import load_raster_table
 
-    table = raster_access(drawing, page)
+    table = load_raster_table(drawing, page)
     if not table:
         return None
     scope = {k: v for k, v in dict(source_id=source_id, region_id=region_id, unit_id=unit_id).items()

@@ -32,8 +32,14 @@ def midpoint(a, b):
 def triangle(items, digits):
     if len(items) != 3 or any(item[0] != "l" for item in items):
         return None
-    edges = [frozenset(tuple(round(value, digits) for value in point) for point in item[1:])
-             for item in items]
+    def point(v):
+        return round(v[0], digits), round(v[1], digits)
+
+    (_, a, b), (_, c, d), (_, e, f) = items
+    x, y, z = point(a), point(b), point(d)
+    if b == c and d == e and f == a:
+        return {x, y, z} if x != y and y != z and x != z else None
+    edges = [frozenset((x, y)), frozenset((point(c), z)), frozenset((point(e), point(f)))]
     vertices = set().union(*edges)
     if len(vertices) == 3 and len(set(edges)) == 3 and all(len(edge) == 2 for edge in edges):
         return vertices
@@ -50,7 +56,10 @@ def strip_outline(first, second):
 
 
 def strip_axis(outline):
-    corners = list(outline.exterior.coords)
+    return _axis(list(outline.exterior.coords))
+
+
+def _axis(corners):
     sizes = [dist(a, b) for a, b in zip(corners, corners[1:])]
     pair = min((0, 1), key=lambda i: sizes[i] + sizes[i + 2])
     ends = tuple(midpoint(corners[i], corners[i + 1]) for i in (pair, pair + 2))
@@ -109,14 +118,38 @@ def join_strips(strips, tolerance):
     return points
 
 
+def _ribbon_axis(first, second):
+    if not first or not second or len(first & second) != 2:
+        return None
+    # Each strip consists of triangles sharing a diagonal. Opposite tips
+    # give its four boundary edges directly; keep the union's clockwise order.
+    a, b, c = sorted(first)
+    tip, = first - second
+    opposite, = second - first
+    u, v = (c, b) if tip == a else (a, c) if tip == b else (b, a)
+    dx, dy = v[0] - u[0], v[1] - u[1]
+    left = dx * (tip[1] - u[1]) - dy * (tip[0] - u[0])
+    right = dx * (opposite[1] - u[1]) - dy * (opposite[0] - u[0])
+    if left * right >= 0:
+        outline = strip_outline(first, second)
+        return strip_axis(outline) if outline is not None else None
+    if left < 0:
+        return _axis((tip, u, opposite, v, tip))
+    if tip == a:
+        return _axis((v, opposite, u, tip, v))
+    return _axis((tip, v, opposite, u, tip))
+
+
 def ribbon_axes(items):
     if not items or len(items) % 6:
         return []
-    outlines = [strip_outline(triangle(items[i:i + 3], 4), triangle(items[i + 3:i + 6], 4))
-                for i in range(0, len(items), 6)]
-    if any(outline is None for outline in outlines):
-        return []
-    return [strip_axis(outline) for outline in outlines]
+    axes = []
+    for i in range(0, len(items), 6):
+        axis = _ribbon_axis(triangle(items[i:i + 3], 4), triangle(items[i + 3:i + 6], 4))
+        if axis is None:
+            return []
+        axes.append(axis)
+    return axes
 
 
 def _drawing_frames(paths, bounds):
@@ -338,7 +371,7 @@ def stroked_subpaths(path):
         if points and (op not in ("l", "c") or tuple(args[0]) != points[-1]):
             if linear and len(points) > 1:
                 yield points, {"seqno": path["seqno"], "start": start, "stop": i}
-        points = []
+            points = []
         if op in ("l", "c"):
             a, b = tuple(args[0]), tuple(args[-1])
             if not points:
@@ -389,7 +422,8 @@ def stroke_axes(page, args):
             if line.is_ring or not line.is_simple:
                 if record_rectangle(line, item):
                     continue
-                unresolved.append({**item, "reason": "closed_or_self_intersecting_stroke", "bbox_pt": [a, b, c, d]})
+                unresolved.append({**item, "reason": "closed_or_self_intersecting_stroke",
+                                   "bbox_pt": [a, b, c, d], "polylines_pt": [points]})
                 continue
             axis = tuple(tuple(round(value, 3) for value in point) for point in points)
             _, refs = groups[color, round(width, 3)].setdefault(min(axis, axis[::-1]), (points, []))
@@ -409,7 +443,7 @@ def stroke_axes(page, args):
                 if record_rectangle(geometry, item):
                     continue
                 unresolved.append({**item, "reason": "ambiguous_stroke_connection",
-                                   "bbox_pt": list(geometry.bounds)})
+                                   "bbox_pt": list(geometry.bounds), "polylines_pt": [paths[i][0] for i in indices]})
     return candidates, unresolved, frames, rectangles
 
 

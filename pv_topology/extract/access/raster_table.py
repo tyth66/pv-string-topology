@@ -6,6 +6,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+import os
 import re
 import shutil
 import subprocess
@@ -196,11 +197,20 @@ def _ocr_frames(
     target.close()
     try:
         images = [Image.fromarray(frame) for _, frame in frames]
-        images[0].save(filename, save_all=True, append_images=images[1:], format="TIFF", compression="tiff_deflate")
+        images[0].save(filename, save_all=True, append_images=images[1:], format="TIFF", compression="raw")
         command = [executable, filename, "stdout", "-l", language, "--psm", psm, "tsv"]
         if whitelist is not None:
             command.extend(["-c", f"tessedit_char_whitelist={whitelist}"])
-        completed = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
+        child_env = os.environ.copy()
+        child_env.setdefault("OMP_THREAD_LIMIT", "2")
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            env=child_env,
+        )
         if completed.returncode != 0:
             return {}, completed.stderr.strip() or f"tesseract exited {completed.returncode}"
         words: dict[int, list[tuple[int, str]]] = defaultdict(list)

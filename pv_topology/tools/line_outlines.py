@@ -192,7 +192,10 @@ def annotation_leader(paths, index):
             or not line["layer"] or line["rect"].width < 8 * line["width"]
             or not 0 < line["rect"].height < .15 * line["rect"].width):
         return False
-    _, a, b = line["items"][0]
+    import pymupdf
+
+    _, start, end = line["items"][0]
+    a, b = pymupdf.Point(start), pymupdf.Point(end)
     dot = paths[index - 4:index]
     if not all(p["type"] == "fs" and p["layer"] == line["layer"] and p["fill"] == line["color"]
                and max(p["rect"].width, p["rect"].height) < 2 * line["width"]

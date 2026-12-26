@@ -6,7 +6,7 @@ import unittest
 import pymupdf
 from shapely.geometry import box
 
-from pv_topology.extract.pdf.linework import color_in, extract
+from pv_topology.extract.pdf.linework import color_in, extract, ribbon_axes, strip_axis, strip_outline, triangle
 from pv_topology.extract.pdf.strings import (associate_labels, build_manifest, module_outlines, native_labels,
                                  prepare_region, region_labels)
 from pv_topology.extract.sources import pdf_page
@@ -29,6 +29,17 @@ def test_chains_join_across_query_batches_and_keep_ambiguous_branches():
     assert list(endpoint_chains([point], .01)) == [(point, [0])]
 
 
+def test_blocked_stroke_endpoints_keep_segment_order_and_original_join_indices():
+    segments = [[(i, 0), (i + 1, 0)] for i in range(1500)]
+    segments.append([(600, 0), (600, 1)])
+    ends = [p for segment in segments for p in segment]
+    blocked = {(i, 0) for i in range(0, 1500, 4)} | {(600, 0)}
+    allowed = lambda i, j: {i, j} != {1233, 1234}
+    baseline = list(endpoint_chains(segments, 0, joinable=lambda i, j: ends[i] not in blocked and allowed(i, j)))
+    assert list(endpoint_chains(segments, 0, blocked=blocked, joinable=allowed)) == baseline
+    assert list(endpoint_chains(segments, 0, blocked=set(ends))) == [(s, [i]) for i, s in enumerate(segments)]
+
+
 def strip(start, end):
     length = dist(start, end)
     dx = (start[1] - end[1]) / (2 * length)
@@ -36,6 +47,24 @@ def strip(start, end):
     a, b = (start[0] + dx, start[1] + dy), (start[0] - dx, start[1] - dy)
     c, d = (end[0] + dx, end[1] + dy), (end[0] - dx, end[1] - dy)
     return [["l", p, q] for p, q in [(a, b), (b, c), (c, a), (b, d), (d, c), (c, b)]]
+
+
+def test_direct_ribbon_axes_match_polygon_union_for_either_diagonal_and_winding():
+    for end in [(40, 0), (0, 50), (-12, 29), (-15, -15), (3, -8), (1, 0)]:
+        items = strip((0, 0), end)
+        for run in [items, items[3:] + items[:3], items[::-1]]:
+            first, second = triangle(run[:3], 4), triangle(run[3:], 4)
+            assert ribbon_axes(run) == [strip_axis(strip_outline(first, second))]
+
+
+def test_filled_strips_reject_broken_degenerate_or_overlapping_ink():
+    pair = strip((0, 0), (10, 0))
+    assert not ribbon_axes(pair + pair[:3] * 2)
+    assert not ribbon_axes([["l", (0, 0), (0, 0)]] * 6)
+    assert not ribbon_axes([pair[0], pair[0], *pair[2:]])
+    one = [["l", (0, 0), (0, 4)], ["l", (0, 4), (4, 0)], ["l", (4, 0), (0, 0)]]
+    inside = [["l", (0, 0), (0, 4)], ["l", (0, 4), (1, 1)], ["l", (1, 1), (0, 0)]]
+    assert not ribbon_axes(one + inside)
 
 
 def path(seq, kind, items):
@@ -902,6 +931,19 @@ class PdfLineworkTests(unittest.TestCase):
         strokes[-1]["stroke"] = [1, 0, 0]
         self.assertEqual(rectangle_outlines(strokes, [0, 0, 20, 20], [[3.9, 4.1], [7.9, 8.1]]),
                          [((2, 3, 6, 11), [1, 2, 3, 4, 5])])
+
+    def test_outline_rounds_almost_axis_aligned_sides_before_clipping(self):
+        strokes = [
+            path(1, "s", [["l", (2, 2.9951), (6, 3.0049)]]),
+            path(2, "s", [["l", (2, 11), (6, 11)]]),
+            path(3, "s", [["l", (1.9951, 3), (2.0049, 11)]]),
+            path(4, "s", [["l", (6, 3), (6, 11)]]),
+        ]
+        for side in strokes:
+            side["stroke"] = [0, 0, 0]
+        self.assertEqual(rectangle_outlines(strokes, [2, 3, 6, 11]), [((2, 3, 6, 11), [1, 2, 3, 4])])
+        strokes[0]["items"] = [["l", (2, 2.9951), (6, 3.0051)]]
+        self.assertEqual(rectangle_outlines(strokes, [2, 3, 6, 11]), [])
 
     def test_repeated_physical_labels_do_not_share_one_confirmed_pdf_terminal(self):
         ref = {"page": 2, "bbox": [1, 2, 3, 4]}

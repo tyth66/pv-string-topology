@@ -5,9 +5,8 @@ from collections import Counter, defaultdict
 from functools import cache as memoize
 from pathlib import Path
 
-from shapely import STRtree
+from shapely import STRtree, linestrings, points as point_array, polygonize
 from shapely.geometry import LineString, Point, Polygon, box
-from shapely.ops import polygonize
 
 from pv_topology.contracts.drawing import module_polygon
 from pv_topology.engineering.geometry import match_route_outlines
@@ -39,10 +38,7 @@ def _chains(groups, *, joints=None, blocked=()):
     for segments in groups.values():
         ends = [(path[0], path[-1]) for path, _ in segments]
 
-        def joinable(i, j):
-            return ends[i // 2][i % 2] not in blocked
-
-        for points, indices in endpoint_chains(ends, 0, joinable=joinable if blocked else None):
+        for points, indices in endpoint_chains(ends, 0, blocked=blocked):
             widths = [segments[i][1] for i in indices]
             if points and joints is not None:
                 points = (join_strips([segments[i][0] for i in indices], 0)
@@ -56,7 +52,7 @@ def _chains(groups, *, joints=None, blocked=()):
                     yield LineString(segments[i][0])
 
 
-def _polyline_joints(turns, strokes, rectangles, *, restrict=None):
+def _polyline_joints(turns, excluded, rectangles, *, restrict=None):
     """Require one shared terminal cell with no third stroke at the junction."""
     opposite = defaultdict(list)
     for group in turns.values():
@@ -66,18 +62,22 @@ def _polyline_joints(turns, strokes, rectangles, *, restrict=None):
     shared = {pt for pt, ends in opposite.items() if len(ends) == 2}
     if restrict is not None:
         shared.intersection_update(restrict)
-    shared.difference_update(pt for group in strokes.values() for pair, _ in group for pt in pair)
-    if not shared:
+    shared.difference_update(excluded)
+    if not shared or not rectangles:
         return set()
     cells = STRtree([box(*rect) for rect in set(rectangles)])
-    joints = set()
-    for point in shared:
-        # A roof or sheet border can enclose both arms as well as the cell.
-        ends = [Point(pt) for pt in opposite[point]]
-        candidates = cells.query(Point(point), predicate="within")
-        if sum(all(not cells.geometries[i].covers(end) for end in ends) for i in candidates) == 1:
-            joints.add(point)
-    return joints
+    locations = list(shared)
+    hits: Counter[Any] = Counter()
+    # Only construct the two neighbouring endpoints for actual cell hits.
+    # A sheet border may enclose both arms, so it cannot prove a splice.
+    for start in range(0, len(locations), 4096):
+        subset = locations[start:start+4096]
+        rows, indices = cells.query(point_array(subset), predicate="within")
+        for i, j in zip(rows.tolist(), indices.tolist()):
+            vertex = subset[i]
+            if all(not cells.geometries[j].covers(Point(pt)) for pt in opposite[vertex]):
+                hits[vertex] += 1
+    return {pt for pt, n in hits.items() if n == 1}
 
 
 def _ribbon_lines(paths, matrix):
@@ -120,7 +120,7 @@ def _ribbon_lines(paths, matrix):
                     yield LineString([tuple(pymupdf.Point(*point) * matrix) for point in part])
 
 
-def _pdf_shapes(page, paths, *, bands=None, symbol_ink=()):
+def _pdf_shapes(page, paths, *, bands=None, symbol_ink=(), display_paths=None):
     rectangles, lines = [], []
     import pymupdf
 
@@ -163,7 +163,7 @@ def _pdf_shapes(page, paths, *, bands=None, symbol_ink=()):
         strokes = borders[path["color"], path["width"]]
         parts: list[Any] = []
         points: list[Any] = []
-        for item in path["items"]:
+        for k, item in enumerate(path["items"]):
             if item[0] in ("re", "qu"):
                 rect = (item[1] if item[0] == "re" else item[1].rect) * matrix
                 if module_size_like([rect.width, rect.height]):
@@ -172,10 +172,13 @@ def _pdf_shapes(page, paths, *, bands=None, symbol_ink=()):
                 strokes.update(tuple(sorted(pair)) for pair in zip(vertices, vertices[1:]))
             if item[0] != "l":
                 continue
-            if identity:
+            if display_paths is not None:
+                _, start, end = display_paths[index]["items"][k]
+                a, b = tuple(start), tuple(end)
+            elif identity:
                 a, b = tuple(item[1]), tuple(item[2])
             else:
-                a, b = (tuple(point * matrix) for point in item[1:3])
+                a, b = (tuple(pymupdf.Point(point) * matrix) for point in item[1:3])
             if a[0] == b[0] or a[1] == b[1]:
                 strokes.add(tuple(sorted((a, b))))
             if points and a != points[-1]:
@@ -201,9 +204,11 @@ def _pdf_shapes(page, paths, *, bands=None, symbol_ink=()):
                 lines.append(LineString(part))
     if packed_ends:
         # Within a packed PDF path, each straight run needs a physical joint on the same layer.
-        shared = _polyline_joints(axes, turns, rectangles, restrict=packed_ends)
+        ends = (pt for group in turns.values() for pair, _ in group for pt in pair)
+        shared = _polyline_joints(axes, ends, rectangles, restrict=packed_ends)
         packed_ends -= {pt for pt in shared if stroke_layers[pt] is not None}
     lines.extend(_chains(axes, blocked=packed_ends))
+    del axes, packed_ends
     for segments in fills.values():
         for line, indices in filled_chains(segments):
             if line is None:
@@ -213,12 +218,18 @@ def _pdf_shapes(page, paths, *, bands=None, symbol_ink=()):
     lines.extend(_ribbon_lines(paths, matrix))
     for strokes in borders.values():
         stroke_segments = sorted({tuple((round(x, 2), round(y, 2)) for x, y in pair) for pair in strokes})
-        for face in polygonize(stroke_segments):
+        # A dangling edge cannot bound a face. Drop it before allocating GEOS lines.
+        degree = Counter(pt for edge in stroke_segments for pt in edge)
+        sides = [(a, b) for a, b in stroke_segments if degree[a] > 1 and degree[b] > 1]
+        del degree, stroke_segments
+        if not sides:
+            continue
+        for face in polygonize(linestrings(sides)).geoms:
             x0, y0, x1, y1 = face.bounds
             if module_size_like((x1 - x0, y1 - y0)) and Polygon(face.exterior).area >= .99 * (x1 - x0) * (y1 - y0):
                 rectangles.append(face.bounds)
     rectangles = [r for r in rectangles if r not in excluded]
-    lines.extend(_chains(turns, joints=_polyline_joints(turns, axes, rectangles)))
+    lines.extend(_chains(turns, joints=_polyline_joints(turns, stroke_layers, rectangles)))
     return rectangles, lines
 
 
@@ -298,7 +309,7 @@ def _paths(rectangles, lines):
 
 
 def _drawing_paths(page):
-    """Only stroke geometry needs MuPDF objects. Filled vector glyphs can use numeric tuples."""
+    """Keep numeric line vertices. Only rectangle and quad operations need MuPDF objects."""
     import pymupdf
 
     paths = page.get_cdrawings()
@@ -307,9 +318,7 @@ def _drawing_paths(page):
         if path["type"] != "s":
             continue
         for index, item in enumerate(path["items"]):
-            if item[0] == "l":
-                path["items"][index] = ("l", pymupdf.Point(item[1]), pymupdf.Point(item[2]))
-            elif item[0] == "qu":
+            if item[0] == "qu":
                 path["items"][index] = ("qu", pymupdf.Quad(item[1]))
             elif item[0] == "re":
                 path["items"][index] = ("re", pymupdf.Rect(item[1]).normalize(), item[2])
@@ -326,7 +335,7 @@ def _observe(path, units, semantics=None):
             for unit in units:
                 page = doc[unit["source_ref"]["page"] - 1]
                 drawings = _drawing_paths(page)
-                original = pdf_page(page, True, drawings=drawings)
+                original = pdf_page(page, True, drawings=drawings, readonly=True)
                 data = pdf_text(original, semantics)
                 data["printed_rows"] = list(printed_rows(data, drawings, page.rotation_matrix, semantics))
                 data["labels"].extend(original_labels(original))
@@ -335,7 +344,8 @@ def _observe(path, units, semantics=None):
                 data["inverter_symbols"] = symbols
                 data["bands"] = [dict(kind="inverter_symbol", **s["symbol_ref"]) for s in symbols]
                 ink = {seq for symbol in symbols for seq in symbol["symbol_ref"]["seqnos"]}
-                data["paths"] = _paths(*_pdf_shapes(page, drawings, bands=data["bands"], symbol_ink=ink))
+                data["paths"] = _paths(*_pdf_shapes(page, drawings, bands=data["bands"], symbol_ink=ink,
+                                                   display_paths=original["paths"]))
                 separate_partitions(data, original, drawings)
                 mark_auxiliary(data["paths"], original, drawings, _rail_pairs(data["paths"]))
                 found[unit["unit_id"]] = data

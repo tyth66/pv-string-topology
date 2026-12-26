@@ -87,7 +87,7 @@ def test_raster_table_roundtrip_keeps_page_and_booklet_on_every_cell(tmp_path, m
         ref = dict(page=page, coordinate_frame="pdf_display_pt", bbox=[4, 8, 12, 16])
         row = dict(string_id="S1", group_id="I1", mppt="MPPT1", terminal="PV01", count=12,
                    source_ref=ref.copy(), terminal_source_ref=ref.copy())
-        return dict(rows=[row], inverters=[dict(inverter_id="I1", source_refs=[ref.copy()])],
+        return dict(rows=[row], unresolved=[], inverters=[dict(inverter_id="I1", source_refs=[ref.copy()])],
                     terminal_inventory=[dict(usage_source_ref=ref.copy())])
 
     monkeypatch.setattr(raster_table, "raster_access", read_fixture)
