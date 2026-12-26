@@ -976,6 +976,7 @@ class Gateway:
 
             new_view = False
             reviewer_progress = False
+            count_views = set()
             if name in {"view_unit", "review_evidence"}:
                 returned = _reply_view_records(call_args, reply)
                 keys = {
@@ -987,7 +988,10 @@ class Gateway:
                 view_keys.update(keys)
                 self._view_keys = view_keys
                 if role == "reviewer":
-                    reviewer_progress = self._record_reviewer_views([v for v in returned if not v.get("overview")])
+                    originals = [v for v in returned if not v.get("overview")]
+                    reviewer_progress = self._record_reviewer_views(originals)
+                    if _REVIEW_SESSION.get() is not None:
+                        count_views = {v["unit_id"] for v in originals if v["full"] and not v["overlay"]}
             if name == "plan_regions" and units != self.units:
                 data = self._filter_plan(data, units)
             if name == "list_candidates" and units != self.units:
@@ -1038,6 +1042,13 @@ class Gateway:
                     blocks.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{item.data}"}})
                 elif kind == "text":
                     value = item.text
+                    if role == "reviewer" and name == "view_unit":
+                        meta = json.loads(value)
+                        if "source_ref" in meta:
+                            meta["count_view"] = meta["unit_id"] in count_views
+                            if not meta["count_view"] and isinstance(call_args["unit_id"], list):
+                                meta["next_view"] = dict(unit_id=meta["unit_id"], scale=1)
+                            value = json.dumps(meta, ensure_ascii=False)
                     if name == "review_evidence" and not detail:
                         project = review_context.tile_summary if blocks else review_context.evidence_summary
                         value = json.dumps(project(json.loads(value)), ensure_ascii=False, separators=(",", ":"))

@@ -536,6 +536,7 @@ json.dump({'/relations/R1/order': [f'M{i+1}' for i in order]}, open('computed.js
                 # The parent has a headerless annotation, so the device inquiry must recheck it.
                 assert job["acceptance"]["confirmed_fields"] == 2
                 assert job["acceptance"]["not_checked_fields"] == 6
+                assert job["acceptance"]["source_checked_fields"] == 2
                 assert proof["requirements"] == dict(total=8, confirmed=2, not_checked=6, unresolved=0,
                                                       missing=0, contradicted=0)
             else:

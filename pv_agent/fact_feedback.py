@@ -1,6 +1,6 @@
 """Small projections of a worker report for Pi and the content-free action log."""
+from collections import Counter, defaultdict
 from collections.abc import Mapping
-from collections import Counter
 from hashlib import sha256
 import json
 
@@ -38,6 +38,52 @@ def _compact(value):
     return str(value)[:280]
 
 
+def draft_scope(doc):
+    """Summarize the draft's primary references so the lead can compare it with the originals."""
+    refs = {item["id"]: item for item in doc["evidence"]}
+    totals: dict[str, Counter[str]] = defaultdict(Counter)
+    inferred = []
+    strings = {}
+    for obj in doc["objects"]:
+        if obj["kind"] not in ("module", "string", "terminal") or not obj["refs"]:
+            continue
+        unit = refs[obj["refs"][0]]["unit_id"]
+        key = obj["kind"]
+        if key == "terminal" and "usage_status" in obj:
+            key += "_" + obj["usage_status"]
+        if key == "string":
+            strings[obj["id"]] = obj
+        totals[unit][key] += 1
+        if obj.get("label_status") == "inferred":
+            inferred.append(dict(unit_id=unit, printed=obj.get("original_code"), inferred=obj["inferred_code"],
+                                 basis=obj["label_basis"][:240]))
+    reasoned: dict[str, list] = defaultdict(list)
+    bases: dict[str, list[str]] = defaultdict(list)
+    checks: Counter[str] = Counter()
+    for relation in doc["relations"]:
+        if relation["kind"] == "series" and relation["membership"]["status"] == "confirmed":
+            obj = strings[relation["subject"]]
+            members = relation["membership"]
+            count = len(members["value"])
+            declared = obj.get("declared_module_count")
+            checks["members"] += count
+            checks["undeclared" if declared is None else "matched" if declared == count else "different"] += 1
+            bases[members["basis"]].append(obj["id"])
+        for field, value in relation.items():
+            if (isinstance(value, dict) and value.get("status") == "confirmed"
+                    and value.get("method") == "reasoned"):
+                reasoned[field].append(relation["subject"])
+    observations = []
+    for basis, group in list(bases.items())[:4]:
+        sample = group[0]
+        source = refs[strings[sample]["refs"][0]]
+        observations.append(dict(strings=len(group), basis=basis[:240], example=sample,
+                                 unit_id=source["unit_id"], bbox=source["bbox"]))
+    return dict(by_primary_unit=totals, gaps_by_field=Counter(gap["field"] for gap in doc["gaps"]),
+                inferred_labels=inferred, membership_counts=checks, membership_examples=observations,
+                reasoned_fields={key: dict(count=len(ids), examples=ids[:8]) for key, ids in reasoned.items()})
+
+
 def highlights(result):
     """Keep root causes and a few original locators visible even for exported reports."""
     issues = result.get("issues", [])
@@ -67,7 +113,22 @@ def highlights(result):
             compact["feedback"] = compact_feedback
         else:
             compact.pop("feedback", None)
+    if result.get("verification"):
+        verified: dict[str, Counter[str]] = defaultdict(Counter)
+        for fields in result["verification"].values():
+            for field, state in fields.items():
+                verified[field][state] += 1
+        compact["verification_counts"] = verified
     ownership = result.get("diagnostics", {}).get("ownership", {})
+    if paths := result.get("diagnostics", {}).get("undirected_paths"):
+        compact["undirected_paths"] = dict(strings=len(paths), links=sum(len(p["modules"]) - 1 for p in paths.values()))
+        if issues and all(i["code"] == "UNRESOLVED" and i["severity"] == "unresolved"
+                          and len(i["targets"]) == 2 and i["targets"][1] == "order" and i["targets"][0] in paths
+                          and i["reason"] == issues[0]["reason"] for i in issues):
+            # Repeated direction gaps already share a count, cause and example.
+            # The complete per-string problem groups remain in the exported report.
+            compact.pop("problems", None)
+            compact["undirected_paths"]["direction_gaps"] = len(issues)
     pending = {key: item for key, item in ownership.items() if item["state"] != "supported"}
     if pending:
         samples = {}

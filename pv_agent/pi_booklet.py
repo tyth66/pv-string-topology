@@ -23,9 +23,10 @@ from pv_topology.workspace.io import write_json_atomic
 from pv_topology.workflow.evidence import _nonoverlay_view_matches, _validate_evidence
 
 from .coverage import fact_count_evidence
-from .fact_feedback import check_event, highlights
+from .fact_feedback import check_event, draft_scope, highlights
 from .fact_replay import replay_facts
 from .gateway import Gateway
+from .page_review import review_missing_pages
 from .pi_review import _content
 from .pi_runtime import _run_pi, pi_executable, replay_scripts, run_experiment
 from .pi_sandbox import MAX_FACT_FILE, drawing_sandbox, sandbox_references
@@ -185,13 +186,14 @@ class BookletTools:
                                "validate 默认检查 facts.json，可传 file=工作区局部稿相对路径做局部诊断（仅 validate 支持，不计入整站验收）。scope 指定组串或关系 ID，next_views 定位原图。"
                                "可选 previous 传工作区旧版事实 JSON 相对路径，delta 对照前后阻断及独立核验支持的增减，affected_tasks 列出须重做的证明。"
                                "view 按 unit_id 和可选 bbox、scale 返回原图和 view_id，或用 unit_id 和 next_missing=true 精确查看该页首个未覆盖区域。"
+                               "survey 由只读复核员逐幅查看并记录尚未覆盖的 PDF 原图，每次最多32幅，complete=false 时继续调用。"
                                "coverage 查询全册未查看区域，next_views 可逐条用于 view，has_more 时补查后重查。"
                                "review 用 coverage_id 或 view_ids、facts_digest、basis 确认原图；采用程序计算的稿件须带 replay_id。改判组串总数须 difference_basis 和 independent_review_id。"
                                "compare 用 left、right 比较两份计算输出 JSON 的事实路径和值，文件名相对工作区。"
                                "from_engine 将当前引擎工作稿或指定 candidate_id 导出为可编辑事实草稿，不覆盖 facts.json。"
                                "replay 按 facts.json 的 scripts 源码清单在干净沙箱复跑 computations，省略清单时带入全部 .py。复核通过后，用返回的 submission 对象原样调用本工具提交整站。",
                 "parameters": {"type": "object", "properties": {
-                    "action": {"enum": ["inventory", "schema", "validate", "view", "coverage", "review", "from_engine", "compare", "replay", "submit"], "type": "string"},
+                    "action": {"enum": ["inventory", "schema", "validate", "view", "survey", "coverage", "review", "from_engine", "compare", "replay", "submit"], "type": "string"},
                     "candidate_id": {"type": "string"},
                     "previous": {"type": "string"},
                     "file": {"type": "string", "minLength": 1},
@@ -290,6 +292,8 @@ class BookletTools:
                     complete=coverage["complete"], missing_units=coverage["missing_units"],
                     view_count=coverage["view_count"], next_views=coverage["next_views"][:2],
                 )
+                if coverage["complete"]:
+                    report["source_coverage"]["coverage_id"] = coverage["coverage_id"]
             return report
         raise ValueError("Unknown drawing_facts action")
 
@@ -299,6 +303,11 @@ class BookletTools:
 
         context = self._inventory
         task = self.gateway._bound_task()
+        if args["action"] == "survey":
+            if set(args) != {"action"}:
+                raise ValueError("Survey takes no input beyond action")
+            return await review_missing_pages(self.fact_root, context, task, self.gateway.settings,
+                                              self.budget, self.audit)
         if args["action"] == "coverage":
             if set(args) != {"action"}:
                 raise ValueError("Coverage reads all recorded station views")
@@ -314,6 +323,10 @@ class BookletTools:
             original, image = await calculate("render", render_original, context, context.units()[unit],
                                               bbox=args.get("bbox"), scale=args.get("scale", 2))
             view = persist_view(self.fact_root, context, task, original)
+            if view["can_cite"]:
+                coverage = source_coverage(self.fact_root, context, task)
+                if coverage["complete"]:
+                    view["coverage_id"] = coverage["coverage_id"]
             return [*_content(view), dict(type="image", mimeType="image/png", data=base64.b64encode(image).decode())]
         expected, independent, record = fact_count_evidence(
             self.gateway.store, task, context, self.gateway.expected, args.get("independent_review_id")
@@ -455,7 +468,7 @@ class BookletTools:
                 fragment = args["file"] != "facts.json"
             if name == "request_resources":
                 result = await asyncio.to_thread(self.budget.request_resources, **args)
-            elif name == "drawing_facts" and args["action"] in ("view", "coverage", "review"):
+            elif name == "drawing_facts" and args["action"] in ("view", "survey", "coverage", "review"):
                 if "scope" in args:
                     raise ValueError("Source evidence requires the entire submission")
                 raw = await sandbox.read("facts.json", limit=MAX_FACT_FILE) if args["action"] == "review" else None
@@ -487,7 +500,7 @@ class BookletTools:
                 if isinstance(written, dict) and written.get("error"):
                     raise ValueError(str(written["error"])[:500])
                 result = {"file": relative, "summary": exported["summary"], "unresolved": exported["unresolved"],
-                          "conversion_issues": exported["conversion_issues"]}
+                          "conversion_issues": exported["conversion_issues"], **draft_scope(exported["facts"])}
             elif name == "drawing_facts" and args["action"] == "compare":
                 if set(args) != {"action", "left", "right"} or not all(
                     workspace_file(args[key], "json") for key in ("left", "right")
@@ -524,8 +537,8 @@ class BookletTools:
             if action == "view":
                 view = json.loads(result[0]["text"])
                 progress = dict(view, action=action, unit_bbox=self._inventory.units()[view["unit_id"]]["bbox"])
-            elif action in ("coverage", "submit"):
-                progress = dict(result, action=action)
+            elif action in ("survey", "coverage", "submit"):
+                progress = dict(result, action="coverage" if action == "survey" else action)
             elif action in ("validate", "review", "replay") and "verification" in result:
                 progress = dict(result, action=action, raw=raw if result["facts_digest"] else None)
                 progress.pop("source_coverage", None)
@@ -581,6 +594,10 @@ class BookletTools:
                     if meta["can_cite"]:
                         saved = persist_view(self.fact_root, self._inventory, self.gateway._bound_task(), original)
                         meta["view_id"] = saved["view_id"]
+                        if index + 1 + count == len(blocks):
+                            coverage = source_coverage(self.fact_root, self._inventory, self.gateway._bound_task())
+                            if coverage["complete"]:
+                                meta["coverage_id"] = coverage["coverage_id"]
                         changes = self.budget.after_tool_call(
                             "lead", "drawing_facts", dict(saved, action="view", unit_bbox=source["bbox"]),
                         )
@@ -650,12 +667,17 @@ async def investigate(gateway: Gateway, budget, source, references, extra_tools,
             if restored is not None:
                 report["restored"] = restored
             assert gateway.booklet is not None
+            station: dict = {"engine_unit_ids": {
+                row["unit_id"]: row.get("engine_unit_id", row["unit_id"]) for row in gateway.booklet["units"]
+            }}
+            if "inventory" in gateway.booklet:
+                station["inventory"] = gateway.booklet["inventory"]
             prompt = (
                 instructions
-                + json.dumps({"inputs": inputs, "station": {k: gateway.booklet[k] for k in ("inventory", "units")
-                                                          if k in gateway.booklet},
+                + json.dumps({"inputs": inputs, "station": station,
                               "recovery_issues": recovery_issues,
-                              "expected": gateway.expected, "revision": settings.revision_finding}, ensure_ascii=False))
+                              "expected": gateway.expected, "revision": settings.revision_finding},
+                             ensure_ascii=False, separators=(",", ":")))
             await _run_pi(executable, settings, sandbox, prompt, output, report, checkpoint,
                           gateway=gateway, tools=bridge, budget=budget, audit=audit)
         report["status"] = "accepted" if gateway.delivery else "incomplete"

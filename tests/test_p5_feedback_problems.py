@@ -174,6 +174,23 @@ def test_highlights_keeps_bounded_groups_full_issue_counts_and_file_path():
     assert first["distinguishing_views"]
 
 
+def test_compact_direction_feedback_retains_mixed_or_blocking_problems():
+    issues = [dict(code="UNRESOLVED", severity="unresolved", targets=[key, "order"], reason="端点极性未知")
+              for key in ("s1", "s2")]
+    paths = {key: dict(modules=["m1", "m2"]) for key in ("s1", "s2")}
+    states = {key: dict(membership="supported", order="unresolved") for key in paths}
+    report = dict(issues=issues, verification=states, diagnostics=dict(undirected_paths=paths),
+                  feedback=dict(problems=dict(file="facts.json")))
+    compact = highlights(report)
+    assert compact["undirected_paths"] == dict(strings=2, links=2, direction_gaps=2)
+    assert compact["verification_counts"] == dict(membership={"supported": 2}, order={"unresolved": 2})
+    assert "problems" not in compact and compact["examples"]["UNRESOLVED"]["reason"] == "端点极性未知"
+    for other in (dict(targets=[]), dict(targets=["s2", "membership"]), dict(targets=["s3", "order"]),
+                  dict(reason="走线冲突"), dict(severity="blocking")):
+        report["issues"] = [issues[0], dict(issues[1], **other)]
+        assert highlights(report)["problems"]["file"] == "facts.json"
+
+
 def test_page_coverage_groups_issue_families_by_shared_unit_without_doc():
     issues = []
     for unit, count in (("U1", 2), ("U2", 1)):

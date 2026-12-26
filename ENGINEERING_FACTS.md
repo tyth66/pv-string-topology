@@ -199,6 +199,14 @@ flowchart LR
 
 [原图核验器](pv_topology/workflow/fact_verification.py) 从原件读取矢量路径、极性、组件轮廓和接入表。它按印刷主体、位置和实际路径检查成员集合及相邻边。它还核对表中的逆变器、MPPT、物理端子及跳过空位后的接入顺序。相同编号的不同位置不能直接合并。组件多边形只引用所在坐标系的证据。
 
+对光栅接入表，[独立读表](pv_topology/engineering/raster_access.py)保留各次识读、单元格范围、空闲端子及合并栏父级。整组串号前缀疑似复制时，原组和目标组必须逐行匹配 MPPT、端子和原印串号，且两组接线图都要有唯一完整的对应后缀。满足条件的接入关系标为推断，保留两处原印。
+
+对带材料数量和填充走线的阵列，[成员核验](pv_topology/engineering/array_membership.py)要求整页轮廓数量、接入表逐串数量、走线穿过组件内部及唯一归属同时成立。走线整体偏移时，只有端点和折点存在唯一一致的[平移解](pv_topology/engineering/route_registration.py)并经原图核验才采用。数量本身不能补出缺少走线的组件。
+
+只有两端正负号能唯一绑定时才用极性决定正向或反向。无极性且原图几何可独立追踪时，服务可在 `series.unresolved_edges` 中保留无向候选。每对都引用成员原图证据，端点按 UID 排序。出现不能区分的重复穿越时，成员可获支持，遍历仍留空。设备有效排名与串内方向分别判定。
+
+验收摘要的 `reviewed_fields` 统计签收范围，`source_checked_fields` 扣除未核验和缺失项。已核验项还应区分确认与未决。`inferred_fields` 统计有支持的推断关系字段，`inferred_labels` 单列推断串号，`affected_strings` 统计自身关系存在未决或未核验项的组串。
+
 每个组串检查成员、顺序、逆变器、MPPT 和端子。存在接入表或范围待查时增加接入顺序。MPPT 和端子各检查一项父级。整串遗漏也计入缺失项。标准双页样例共 16 项，省略两个接入顺序会报告 14 项支持、2 项缺失。
 
 | 核验结果 | 交付处理 |
@@ -308,9 +316,10 @@ Pi 可用 `{"action":"validate","previous":"old.json"}` 重新验算工作区旧
 | --- | --- |
 | `view` | 提供 `unit_id`、可选的 `bbox` 和 `scale`。工作进程直接从原件渲染 PNG，返回图片、`view_id`、实际比例、尺寸、图像摘要与 `can_cite`。PDF 使用旋转后左上角为原点的 pt 坐标。CAD 按布局坐标框裁图，使用原始绘图单位，放大时缩小 `bbox` |
 | `coverage` | 无需 `facts.json`。查询本任务已返回的可引用原图，`next_views` 最多列出 32 个补查请求，可直接逐条传给 `drawing_facts`。补查后可重新查询。只有全册覆盖时才返回 `coverage_id` |
-| `review` | 用 `coverage_id` 选择当前全部可引用视图，或用 `view_ids` 显式选取。新增可引用视图后须重新查询覆盖编号。提供验算返回的 `facts_digest` 和本次原图判断 `basis`。有采纳的程序计算时必须带本次 `replay_id`。通过后生成 `review_id`。数量改判另需 `difference_basis` 和 `independent_review_id` |
+| `survey` | 只传 `action`。按当前缺口分批查看 PDF 原图，每次最多 32 幅，每批最多 8 幅。收齐对应观察才登记整批，后续从缺口继续。CAD 布局用 `view`。此操作不签发审阅收据或独立计数证明 |
+| `review` | 用 `coverage_id` 选择当前全部可引用视图，或用 `view_ids` 显式选取。补看原图后使用最后返回的覆盖编号，缺少时调用 `coverage`。提供验算返回的 `facts_digest` 和本次原图判断 `basis`。有采纳的程序计算时必须带本次 `replay_id`。通过后生成 `review_id`。数量改判另需 `difference_basis` 和 `independent_review_id` |
 | `submit` | 提供 `review_id`，有采纳的程序计算时还须提供 `replay_id`。始终读取完整 `facts.json`，禁止指定 `scope`。通过时返回 `accepted` 版本，发布仍由 Worker 完成 |
-| `from_engine` | 仅传可选的 `candidate_id`。读取当前引擎工作稿或已验证候选，导出独立 `drafts/engine-*.json`（`drawing-facts/1`），返回 `file`、`summary`、`unresolved` 与 `conversion_issues`；不覆盖 `facts.json`、不确认关系、不发布。Python 入口为 [export_engine_facts](pv_topology/workflow/engine_facts.py) |
+| `from_engine` | 仅传可选的 `candidate_id`。导出独立 `drafts/engine-*.json`（`drawing-facts/1`），返回文件路径、数量摘要、转换问题、按主要证据页统计的对象、推断串号和推断关系样例。保留现有 `facts.json`。正式验收仍需核验与重算。Python 入口为 [export_engine_facts](pv_topology/workflow/engine_facts.py) |
 
 整站 `validate` 的 `source_coverage` 提前列出未覆盖单元数与两条取景示例，不签发复核收据。用 `{"action":"view","unit_id":"U4","next_missing":true}` 可直接读取指定页的首个缺口，无需抄写小数坐标。CAD 布局的文字锚点全部挤在不足一个像素内时，`text_cluster_bbox` 标出仍需放大的范围。
 

@@ -122,7 +122,10 @@ class FakeRuntimeGateway:
         from pv_topology.workflow.fact_inventory import DrawingInventory
         self.drawing_inventory = DrawingInventory.from_bytes((self.root / "book.pdf").read_bytes())
         self.units = {"P1"}
-        self.booklet: dict[str, Any] = {}
+        self.booklet: dict[str, Any] = {"units": [
+            dict(unit_id=unit, engine_unit_id=alias)
+            for unit, alias in self.drawing_inventory.engine_unit_ids().items()
+        ]}
         self.delivery = None
         self.gaps: list[dict[str, Any]] = []
         self.progress = progress
@@ -133,7 +136,7 @@ class FakeRuntimeGateway:
         self.require_model_confirmation = True
 
     async def bind(self, source: str, references: dict[str, str], *, inventory_only: bool) -> dict[str, Any]:
-        return {}
+        return self.booklet
 
     def _bound_task(self):
         return self.task

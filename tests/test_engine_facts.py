@@ -30,6 +30,42 @@ def _wiring_task(root):
     return store, task, path
 
 
+def test_final_unassigned_modules_require_one_table_row_and_original_passages():
+    from pv_topology.workflow.engine_facts import _remaining_trace
+
+    row = dict(string_id="A1ZC1", membership_reverse_status="insufficient", declared_module_count=2)
+    route = dict(status="traced", source_polyline_pt=[[1, 1], [4, 1]])
+    cells = [dict(id=i, polygon=[[x, 0], [x+2, 0], [x+2, 2], [x, 2]]) for i, x in enumerate((0, 3, 6))]
+    table = dict(string_id="A1 ZC1", count=2)
+    args = (row, route, [0, 1], cells, {2})
+    assert _remaining_trace(*args, [table]) == table
+    assert _remaining_trace(*args, [table, table]) is None
+    assert _remaining_trace(*args, [dict(table, count=1)]) is None
+    assert _remaining_trace(*args[:-1], set(), [table]) is None
+    assert _remaining_trace(*args[:-1], {0}, [table]) is None
+    assert _remaining_trace(row, route, [0, 1], cells[:2], set(), [table]) is None
+    route["source_polyline_pt"] = [[1, 1], [3, 1]]
+    assert _remaining_trace(*args, [table]) is None
+
+
+def test_draft_scope_shows_only_confirmed_inferences(tmp_path):
+    from pv_agent.fact_feedback import draft_scope
+
+    store, task, _ = _wiring_task(tmp_path)
+    doc = export_engine_facts(store, task)["facts"]
+    obj = next(o for o in doc["objects"] if o["kind"] == "string")
+    obj.update(label_status="inferred", original_code="Q1-A", inferred_code=obj["id"], label_basis="重号")
+    doc["relations"][0]["membership"]["method"] = "reasoned"
+    scope = draft_scope(doc)
+    assert scope["reasoned_fields"] == {"membership": dict(count=1, examples=[obj["id"]])}
+    assert scope["inferred_labels"] == [dict(unit_id="U1", printed="Q1-A", inferred=obj["id"], basis="重号")]
+    assert scope["membership_examples"][0]["example"] == obj["id"]
+    assert scope["membership_examples"][0]["bbox"] and scope["membership_examples"][0]["unit_id"] == "U1"
+    for count, key in ((None, "undeclared"), (2, "matched"), (3, "different")):
+        obj["declared_module_count"] = count
+        assert draft_scope(doc)["membership_counts"] == {"members": 2, key: 1}
+
+
 def test_engine_facts_export_keeps_wiring_and_unresolved_connections(tmp_path):
     store, task, _ = _wiring_task(tmp_path)
     exported = export_engine_facts(store, task)
@@ -214,6 +250,8 @@ def test_drawing_facts_from_engine_writes_an_editable_draft(tmp_path):
     assert write["op"] == "write" and write["path"] == result["file"] and write["path"] != "facts.json"
     draft = parse_facts(write["content"])
     assert draft["inventory_id"] == task_inventory(store.read_task(task)).inventory_id
+    assert sum(v.get("module", 0) for v in result["by_primary_unit"].values()) == 2
+    assert sum(result["gaps_by_field"].values()) == result["unresolved"]
 
 
 def test_module_polygon_only_uses_its_original_page_when_a_detail_also_exists(tmp_path):

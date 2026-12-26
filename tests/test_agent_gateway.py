@@ -328,16 +328,27 @@ def test_independent_review_count_uses_only_current_review_full_views(tmp_path):
                     )
 
             with gateway.review_session():
-                await gateway.invoke(
+                cropped = await gateway.invoke(
                     "reviewer",
                     "view_unit",
                     {"unit_id": "P1", "bbox": [0, 0, 20, 20]},
                     {"P1"},
                 )
+                assert json.loads(cropped[0]["text"])["count_view"] is False
                 with pytest.raises(ValueError, match="full non-overlay view"):
                     await gateway.record_independent_observation(
                         ["P1"], 1, "A cropped view is not full-page count evidence."
                     )
+                small = await gateway.invoke("reviewer", "view_unit", {"unit_id": ["P1"], "scale": .5}, {"P1"})
+                assert "error" not in small
+                meta = json.loads(small[0]["text"])
+                assert meta["count_view"] is False and meta["next_view"] == {"unit_id": "P1", "scale": 1}
+                with pytest.raises(ValueError, match="full non-overlay view"):
+                    await gateway.record_independent_observation(["P1"], 1, "The batch contains an overview.")
+                single = await gateway.invoke("reviewer", "view_unit", meta["next_view"], {"P1"})
+                assert json.loads(single[0]["text"])["count_view"] is True
+                observed = await gateway.record_independent_observation(["P1"], 1, "The single full page is clear.")
+                assert observed["views"][0]["full"] and observed["count"] == 1
 
             second = await _review_count(
                 gateway, ["P1"], 1, "Second independent full-page review counts one string."

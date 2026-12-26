@@ -203,6 +203,12 @@ def test_pi_overview_points_to_original_tiles_and_keeps_crop_references(tmp_path
             assert overview["scale"] < 1 and not overview["can_cite"]
             details = [await view(**args) for args in overview["next_views"]]
             assert len(details) == 2 and all(row["can_cite"] for row in details)
+            assert "coverage_id" not in details[0]
+            assert details[1]["coverage_id"]
+            more = await view(unit_id="P1", bbox=[100, 100, 300, 300], scale=2)
+            assert more["coverage_id"] != details[1]["coverage_id"]
+            coverage = await tools.invoke("drawing_facts", {"action": "coverage"}, None)
+            assert more["coverage_id"] == json.loads(coverage["content"][0]["text"])["coverage_id"]
             ledger = gateway.store.read_artifact(gateway.task, "units")
             assert not _nonoverlay_view_matches(ledger, overview["source_ref"])
             refs = [row["source_ref"] for row in details]
