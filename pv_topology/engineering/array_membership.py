@@ -64,7 +64,7 @@ def _traversal(line, panels, hits, ids):
     return [position for _, position in visits]
 
 
-def _forced_owners(candidates, quotas):
+def forced_owners(candidates, quotas):
     """Apply only forced assignments. If two assignments remain possible, certify neither."""
     owners = {}
     remaining = dict(quotas)
@@ -133,7 +133,7 @@ def counted_array(routes, outlines, counts):
         walks.append((hits, fit))
     if len(options) != len(outlines):
         return None
-    owners = _forced_owners(options, quotas)
+    owners = forced_owners(options, quotas)
     if owners is None:
         return None
     resolved = []

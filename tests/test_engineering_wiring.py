@@ -86,6 +86,7 @@ def test_minimal_straight_line_through_two_plain_panels_is_undirected():
 
     assert route.code == "Q1-01"
     assert route.directed is False
+    assert route.evidence["label_text"] == "Q1-01(2)"
     assert route.panels == [(32.0, 40.0, 52.0, 50.0), (60.0, 40.0, 80.0, 50.0)]
     assert route.seqnos == [2]
 
@@ -104,6 +105,89 @@ def test_filled_panels_and_filled_ribbon_are_observed_with_all_wire_seqnos():
     assert route.directed is False
     assert [((box[0] + box[2]) / 2) for box in route.panels] == [42.0, 94.0]
     assert len(route.seqnos) == 6
+
+
+def test_centered_caption_prefers_u_route_over_adjacent_straight_line():
+    doc = pymupdf.open()
+    page = doc.new_page(width=200, height=150)
+    for y in (35, 100):
+        for x in (60, 140):
+            add_panel(page, x, y, width=64, height=28)
+    add_filled_wire(page, [(20, 35), (180, 35), (180, 100), (20, 100)])
+    page.draw_line((20, 23), (180, 23), color=WIRE_COLOR, width=1.2)
+    page.insert_text((80, 38), "N05-6(4)", fontsize=10)
+
+    observation = wiring.inspect(page)
+
+    assert [route.code for route in observation.routes] == ["N05-6"]
+    assert len(observation.routes[0].panels) == 4
+    assert observation.unresolved == []
+
+
+def test_filled_text_glyph_is_not_a_connector_marker():
+    doc = pymupdf.open()
+    page = doc.new_page(width=200, height=100)
+    glyph = [(10, 10)] + [(10 + 5 * i, 10 + (3 if i % 2 else 0)) for i in range(1, 12)] + [(10, 10)]
+    page.draw_polyline(glyph, fill=(0, 0, 0), color=None, closePath=True)
+    page.draw_rect((60, 10, 68, 18), fill=(0, 0, 0), color=None)
+
+    markers = wiring._connector_markers(pdf_page(page, True), excluded=set(), maximum_side=20)
+
+    assert [bbox for _, bbox in markers] == [(60.0, 10.0, 68.0, 18.0)]
+
+
+def test_arrowhead_attached_to_straight_stroke_is_not_a_connector_marker():
+    doc = pymupdf.open()
+    page = doc.new_page(width=200, height=100)
+    page.draw_line((20, 30), (70, 30), color=(0, 0, 0), width=1)
+    page.draw_polyline([(70, 30), (60, 27), (60, 33), (70, 30)], fill=(0, 0, 0), color=None, closePath=True)
+    page.draw_rect((120, 20, 128, 28), fill=(0, 0, 0), color=None)
+
+    markers = wiring._connector_markers(pdf_page(page, True), excluded=set(), maximum_side=20)
+
+    assert [bbox for _, bbox in markers] == [(120.0, 20.0, 128.0, 28.0)]
+
+
+def test_only_arrowheads_touching_an_actual_stroke_endpoint_are_excluded_across_batches():
+    doc = pymupdf.open()
+    page = doc.new_page(width=200, height=100)
+    page.draw_line((20, 30), (70, 30), color=(0, 0, 0), width=1)
+    for x in [70, 100, 150]:
+        page.draw_polyline([(x, 30), (x-10, 27), (x-10, 33), (x, 30)], fill=(0, 0, 0), color=None, closePath=True)
+    page.draw_line((30, 30), (150, 30), color=(0, 0, 0), width=1)
+    record = pdf_page(page, True)
+    first, *others = record["paths"]
+    record["paths"] = [first] * 2048 + others
+    markers = wiring._connector_markers(record, excluded=set(), maximum_side=20)
+    assert [bbox for _, bbox in markers] == [(90.0, 27.0, 100.0, 33.0)]
+
+
+def test_walkway_rectangles_and_non_component_shapes_are_excluded():
+    doc = pymupdf.open()
+    page = doc.new_page(width=700, height=400)
+    for row in range(4):
+        for column in range(4):
+            x, y = 100 + column * 50, 80 + row * 32
+            page.draw_rect((x, y, x + 40, y + 20), color=(0.2, 0.2, 0.2), width=0.5)
+        page.draw_line((80, 90 + row * 32), (330, 90 + row * 32), color=WIRE_COLOR, width=1)
+    page.draw_rect((400, 80, 560, 90), color=(0.2, 0.2, 0.2), width=0.5)
+    page.draw_line((390, 85), (570, 85), color=WIRE_COLOR, width=1)
+    page.draw_rect((500, 150, 502, 152), color=(0.2, 0.2, 0.2), width=0.5)
+    page.draw_line((490, 151), (512, 151), color=WIRE_COLOR, width=1)
+    page.draw_rect((500, 220, 525, 235), color=(0.2, 0.2, 0.2), width=0.5)
+
+    roles = wiring.contour_roles(pdf_page(page, True))
+    by_bbox = {tuple(item["bbox"]): item for item in roles}
+
+    assert sum(item["role"] == "component" for item in roles) == 16
+    assert (by_bbox[(400.0, 80.0, 560.0, 90.0)]["role"],
+            by_bbox[(400.0, 80.0, 560.0, 90.0)]["reason"]) == ("line_or_fill", "thin_contour")
+    assert (by_bbox[(500.0, 150.0, 502.0, 152.0)]["role"],
+            by_bbox[(500.0, 150.0, 502.0, 152.0)]["reason"]) == (
+                "line_or_fill", "inconsistent_component_size")
+    assert (by_bbox[(500.0, 220.0, 525.0, 235.0)]["role"],
+            by_bbox[(500.0, 220.0, 525.0, 235.0)]["reason"]) == (
+                "line_or_fill", "inconsistent_component_size")
 
 
 def test_component_legend_is_excluded_from_panel_members():
@@ -285,3 +369,15 @@ def test_self_intersecting_wire_is_exposed_instead_of_claiming_a_route():
 
     assert observation.routes == []
     assert any(candidate.reason == "jump_or_self_intersection" for candidate in observation.unresolved)
+
+
+def test_verifier_skips_pages_without_codes_but_full_inspection_keeps_unlabelled_cables(monkeypatch):
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=220, height=120)
+        for x in (70, 132):
+            add_panel(page, x, 60)
+        page.draw_line((60, 60), (140, 60), color=WIRE_COLOR, width=0.8)
+        record = pdf_page(page, True)
+    assert any(item.panels and not item.code for item in wiring.inspect_record(record, 1).unresolved)
+    monkeypatch.setattr(wiring, "_partition_contours", lambda _: pytest.fail("no route label"))
+    assert wiring.inspect_record(record, 1, identified_only=True) == wiring.WiringObservation([], [])

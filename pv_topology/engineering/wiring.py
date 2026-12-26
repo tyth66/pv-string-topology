@@ -10,7 +10,7 @@ from typing import Any, Iterable, Sequence
 from unicodedata import normalize
 
 import pymupdf
-from shapely import linestrings
+from shapely import linestrings, points as point_array
 from shapely.geometry import LineString, MultiPoint, Point, box
 from shapely.strtree import STRtree
 
@@ -104,14 +104,14 @@ class _Label:
         return max(6.0, 1.5 * self.text_size)
 
 
-@dataclass
+@dataclass(slots=True)
 class _Wire:
     points: list[Point2]
     seqnos: list[int]
     style: tuple[Any, ...]
     curved: bool = False
     reason: str | None = None
-    polylines: list[list[Point2]] = field(default_factory=list)
+    polylines: Sequence[list[Point2]] = ()
 
 
 @dataclass
@@ -280,7 +280,7 @@ def _collect_contours(record: dict[str, Any]) -> list[_Contour]:
         if width < 1.0 or height < 1.0:
             contour.role, contour.reason = "line_or_fill", "degenerate_contour"
             excluded.append(contour)
-        elif max(width, height) / min(width, height) > 25.0:
+        elif max(width, height) / min(width, height) > 6.0:
             contour.role, contour.reason = "line_or_fill", "thin_contour"
             excluded.append(contour)
         elif _area(contour.bbox) >= 0.85 * page_area:
@@ -308,7 +308,8 @@ def _collect_contours(record: dict[str, Any]) -> list[_Contour]:
         shapes = [box(*contour.bbox) for contour in active]
         tree = STRtree(shapes)
         for index, contour in enumerate(active):
-            for raw_other in tree.query(shapes[index].buffer(0.05), predicate="intersects"):
+            # Merging requires strict containment on all four sides.
+            for raw_other in tree.query(shapes[index]):
                 other_index = int(raw_other)
                 if other_index <= index:
                     continue
@@ -383,8 +384,9 @@ def _partition_contours(
     active = [item for item in raw if item.role == "candidate"]
 
     groups: list[dict[str, Any]] = []
+    shape_ids = {id(contour): _shape_group_id(contour) for contour in active}
     for contour in active:
-        short, long = _shape_group_id(contour)
+        short, long = shape_ids[id(contour)]
         group = next(
             (
                 item
@@ -404,24 +406,27 @@ def _partition_contours(
                 contour.evidence.append("repeated_shape")
 
     protected = {seqno for contour in active for seqno in contour.seqnos}
-    fragments = _wire_fragments(record, protected)
-    components = _wire_components(fragments)
+    components = _wire_components(_wire_fragments(record, protected))
     if active:
         panel_index = geometry.PanelIndex([contour.bbox for contour in active])
-        paths = [path for wire in components for path in (wire.polylines or [wire.points]) if len(path) >= 2]
+        paths = [path for wire in components for path in (wire.polylines or (wire.points,)) if len(path) >= 2]
         # Contour classification needs one passage per panel. Check the original
         # segments until a passage is proved, even when the first hit only touches.
         if paths and panel_index.tree is not None:
-            lines = linestrings([p for path in paths for p in path],
-                                indices=[i for i, path in enumerate(paths) for _ in path])
-            rows, cells = panel_index.tree.query(lines, predicate="intersects")
-            checked: set[int] = set()
             crossed: set[int] = set()
-            for i, cell in zip(rows.tolist(), cells.tolist()):
-                if i in checked or cell in crossed:
-                    continue
-                checked.add(i)
-                crossed.update(hit.panel_index for hit in panel_index.intersections(paths[i]))
+            for start in range(0, len(paths), 4096):
+                batch = paths[start:start + 4096]
+                lines = linestrings([p for path in batch for p in path],
+                                    indices=[i for i, path in enumerate(batch) for _ in path])
+                rows, cells = panel_index.tree.query(lines, predicate="intersects")
+                checked: set[int] = set()
+                for i, cell in zip(rows.tolist(), cells.tolist()):
+                    if i in checked or cell in crossed:
+                        continue
+                    checked.add(i)
+                    crossed.update(hit.panel_index for hit in panel_index.intersections(batch[i]))
+                if len(crossed) == len(active):
+                    break
             for cell in crossed:
                 active[cell].evidence.append("wire_passage")
 
@@ -436,7 +441,7 @@ def _partition_contours(
     def active_child(contour: _Contour) -> bool:
         if "repeated_shape" not in contour.evidence:
             return False
-        short, long = _shape_group_id(contour)
+        short, long = shape_ids[id(contour)]
         nearest = min(
             (
                 (abs(short - item[0]) + abs(long - item[1]), value)
@@ -446,10 +451,12 @@ def _partition_contours(
         )
         return nearest[1] and nearest[0] <= max(1.0, 0.05 * max(short, long))
 
-    supported = [contour for contour in active if substantive(contour)]
+    supported = [(c, _area(c.bbox)) for c in active if substantive(c)]
+    active_children = [(c, area) for c, area in supported if active_child(c)]
+    smallest_child = min((area for _, area in active_children), default=math.inf)
 
     def group_size(contour: _Contour) -> int:
-        short, long = _shape_group_id(contour)
+        short, long = shape_ids[id(contour)]
         return max(
             (
                 len(group["contours"])
@@ -460,53 +467,83 @@ def _partition_contours(
             default=1,
         )
 
-    for container in supported:
+    for container, container_area in supported:
+        limit = container_area / 2.5
+        if limit < smallest_child:
+            continue
         children = [
-            child
-            for child in supported
+            (child, child_area)
+            for child, child_area in active_children
             if child is not container
-            and _area(child.bbox) <= _area(container.bbox) / 2.5
-            and active_child(child)
+            and child_area <= limit
             and _contains(container.bbox, child.bbox)
         ]
-        if len(children) < 2 or sum(_area(child.bbox) for child in children) < 0.06 * _area(container.bbox):
+        if len(children) < 2 or sum(child_area for _, child_area in children) < 0.06 * container_area:
             continue
         container.role = "container_frame"
         container.reason = "contains_component_grid"
         container.evidence.append("contains_component_grid")
-        container.support_seqnos = sorted(seqno for child in children for seqno in child.seqnos)
+        container.support_seqnos = sorted(seqno for child, _ in children for seqno in child.seqnos)
 
-    core = [
-        contour
-        for contour in supported
+    core_entries = [
+        (contour, area)
+        for contour, area in supported
         if "repeated_shape" in contour.evidence and "wire_passage" in contour.evidence
     ]
-    for frame in supported:
+    for frame, frame_area in supported:
         if frame.reason is not None or group_size(frame) > 2:
             continue
         width = frame.bbox[2] - frame.bbox[0]
         height = frame.bbox[3] - frame.bbox[1]
         reach = 2.5 * max(width, height)
         nearby = [
-            contour
-            for contour in core
+            (contour, area)
+            for contour, area in core_entries
             if contour is not frame
-            and _area(contour.bbox) <= _area(frame.bbox) / 8.0
+            and area <= frame_area / 8.0
             and _distance(frame.bbox, contour.bbox) <= reach
         ]
         if len(nearby) < 8:
             continue
-        areas = sorted(_area(contour.bbox) for contour in nearby)
-        if _area(frame.bbox) < 8.0 * areas[len(areas) // 2]:
+        nearby_areas = sorted(area for _, area in nearby)
+        if frame_area < 8.0 * nearby_areas[len(nearby_areas) // 2]:
             continue
         frame.role = "equipment_frame"
         frame.reason = "local_scale_and_grid"
         frame.evidence.append("local_scale_and_grid")
-        frame.support_seqnos = sorted(seqno for contour in nearby for seqno in contour.seqnos)
+        frame.support_seqnos = sorted(seqno for contour, _ in nearby for seqno in contour.seqnos)
+
+    # A lone small symbol or annotation cannot define a second module scale.
+    arrays = [(g["short"], g["long"]) for g in groups
+              if len(g["contours"]) >= 4 and group_has_wire[g["short"], g["long"]]]
+    if arrays:
+        for outline in active:
+            if outline.reason or "repeated_shape" in outline.evidence:
+                continue
+            short, long = shape_ids[id(outline)]
+            if all(short <= 0.75 * w and long <= 0.75 * h for w, h in arrays):
+                outline.role, outline.reason = "line_or_fill", "inconsistent_component_size"
+
+    # Removing members of a smaller grid can turn its internal symbol strokes
+    # into a fictitious wire between the larger panels underneath.
+    grid_members = {seq for frame, _ in supported if frame.role == "container_frame" for seq in frame.support_seqnos}
+    panels = [(c, area) for c, area in supported if c.reason is None and "repeated_shape" in c.evidence]
+    largest = max((area for _, area in panels), default=0)
+    for child, child_area in panels:
+        if 2.5 * child_area > largest or grid_members.intersection(child.seqnos):
+            continue
+        for container, container_area in panels:
+            if container.reason is not None or container_area < 2.5 * child_area:
+                continue
+            if _rect_overlap_area(child.bbox, container.bbox) >= 0.75 * child_area:
+                child.role = "annotation"
+                child.reason = "embedded_in_panel"
+                child.evidence.append("embedded_in_panel")
+                break
 
     candidates = [
         _Panel(contour.bbox, list(contour.seqnos))
-        for contour in supported
+        for contour, _ in supported
         if contour.reason is None
     ]
     legend = _legend_rectangles(candidates, record.get("words", []))
@@ -564,29 +601,28 @@ def _flatten_cubic(start: Point2, controls: tuple[Point2, Point2, Point2], steps
     return points
 
 
-def _stroke_subpaths(path: dict[str, Any]) -> list[tuple[list[Point2], bool]]:
+def _stroke_subpaths(path: dict[str, Any], *, include_closed=False) -> list[tuple[list[Point2], bool]]:
     subpaths: list[tuple[list[Point2], bool]] = []
     points: list[Point2] = []
     curved = False
 
     def flush() -> None:
         nonlocal points, curved
-        if len(points) >= 2 and math.dist(points[0], points[-1]) > 1e-5:
+        if len(points) >= 2 and (include_closed or math.dist(points[0], points[-1]) > 1e-5):
             subpaths.append((points, curved))
         points = []
         curved = False
 
     for item in path.get("items") or []:
-        operation, *args = item
-        if operation == "l" and len(args) >= 2:
-            start = (float(args[0][0]), float(args[0][1]))
-            end = (float(args[1][0]), float(args[1][1]))
+        if item[0] == "l" and len(item) >= 3:
+            start, end = tuple(item[1]), tuple(item[2])
             if points and math.dist(points[-1], start) > 1e-4:
                 flush()
             if not points:
                 points = [start]
             points.append(end)
-        elif operation == "c" and len(args) >= 4:
+        elif item[0] == "c" and len(item) >= 5:
+            args = item[1:]
             start = (float(args[0][0]), float(args[0][1]))
             p1 = (float(args[1][0]), float(args[1][1]))
             p2 = (float(args[2][0]), float(args[2][1]))
@@ -612,7 +648,7 @@ def _wire_fragments(record: dict[str, Any], panel_seqnos: set[int]) -> list[_Wir
     bounds = _rect(record["display_bbox_pt"])
     page_area = (bounds[2] - bounds[0]) * (bounds[3] - bounds[1])
     fragments: list[_Wire] = []
-    paths_by_seqno = {path["seqno"]: path for path in record["paths"]}
+    paths_by_seqno = None
     for path in record["paths"]:
         if path["seqno"] in panel_seqnos or path.get("type") not in ("s", "fs"):
             continue
@@ -620,9 +656,10 @@ def _wire_fragments(record: dict[str, Any], panel_seqnos: set[int]) -> list[_Wir
             path_bounds = _rect(path["bbox_pt"])
             if (path_bounds[2] - path_bounds[0]) * (path_bounds[3] - path_bounds[1]) >= 0.85 * page_area:
                 continue
+            style = _style(path)
             for points, curved in _stroke_subpaths(path):
                 fragments.append(
-                    _Wire(points, [path["seqno"]], _style(path), curved=curved)
+                    _Wire(points, [path["seqno"]], style, curved=curved)
                 )
         if path.get("type") == "fs" and (path.get("width_pt") or 0) == 0:
             axes = ribbon_axes(path.get("items") or [])
@@ -637,6 +674,8 @@ def _wire_fragments(record: dict[str, Any], panel_seqnos: set[int]) -> list[_Wir
             continue
         points = [(float(point[0]), float(point[1])) for point in cable["points"]]
         if len(points) >= 2:
+            if paths_by_seqno is None:
+                paths_by_seqno = {path["seqno"]: path for path in record["paths"]}
             first_path = paths_by_seqno.get(seqnos[0])
             fill = tuple(round(float(value), 4) for value in (first_path or {}).get("fill") or ())
             fragments.append(_Wire(points, seqnos, ("fill", fill)))
@@ -735,11 +774,28 @@ def _parse_code(text: str) -> str | None:
     return parsed[0] if parsed is not None else None
 
 
+def _certificate_code(word, words):
+    """Recognize the certificate cell beside the design review and date cells."""
+    if not re.fullmatch(r"[A-Z]\d{8,}", word["text"]):
+        return False
+    x, y, right, bottom = word["bbox_pt"]
+    height = bottom - y
+    review = []
+    date = False
+    for other in words:
+        a, b, c, d = other["bbox_pt"]
+        if right <= a <= right + 3 * height and y <= (b+d)/2 <= bottom:
+            review.append((a, other["text"]))
+        if x <= (a+c)/2 <= right and bottom <= b < bottom + height and re.fullmatch(r"\d{4}年", other["text"]):
+            date = True
+    return date and "".join(text for _, text in sorted(review)) in ("校核", "审核")
+
+
 def _labels(record: dict[str, Any]) -> list[_Label]:
     found: list[_Label] = []
     for word in record.get("words", []):
         parsed = _parse_label(word["text"])
-        if parsed is None:
+        if parsed is None or _certificate_code(word, record["words"]):
             continue
         code, count = parsed
         found.append(_Label(code, word["text"], _rect(word["bbox_pt"]), count=count))
@@ -1000,14 +1056,52 @@ def _connector_markers(
     maximum_side: float,
 ) -> list[tuple[tuple[int, ...], Rect]]:
     markers: list[tuple[tuple[int, ...], Rect]] = [((), bbox) for _, bbox in _native_signs(record)]
+    triangles: dict[int, Any] = {}
     for path in record["paths"]:
         if path["seqno"] in excluded:
             continue
+        items = path.get("items") or []
+        if (
+            path.get("type") == "f"
+            and not path.get("stroke")
+            and path.get("fill") is not None
+            and len(items) >= 12
+            and all(item and item[0] == "l" for item in items)
+        ):
+            continue
         bounds = _rect(path["bbox_pt"])
         width, height = bounds[2] - bounds[0], bounds[3] - bounds[1]
-        if 0.0 < max(width, height) <= maximum_side:
-            markers.append(((path["seqno"],), bounds))
-    return markers
+        if not 0.0 < max(width, height) <= maximum_side:
+            continue
+        if (path.get("type") in ("f", "fs") and path.get("fill") is not None and len(items) == 3
+                and all(item and item[0] == "l" and len(item) >= 3 for item in items)
+                and math.dist(items[0][1], items[-1][2]) <= .05 and min(width, height) > 0
+                and max(width, height) / min(width, height) >= 1.5):
+            triangles[len(markers)] = box(*bounds).buffer(.05)
+        markers.append(((path["seqno"],), bounds))
+
+    # Only a narrow filled triangle touching a stroke end is an arrowhead.
+    # Index those rare candidates instead of building a tree of every endpoint.
+    if not triangles:
+        return markers
+    tree = STRtree(list(triangles.values()))
+    attached: set[int] = set()
+    endpoints: list[Point2] = []
+    for path in record["paths"]:
+        if (path.get("type") not in ("s", "fs") or path.get("stroke") is None
+                or (path.get("width_pt") or 0.0) <= 0.0):
+            continue
+        for line, _ in _stroke_subpaths(path):
+            endpoints.extend((line[0], line[-1]))
+            if len(endpoints) >= 4096:
+                attached.update(tree.query(point_array(endpoints), predicate="intersects")[1])
+                endpoints.clear()
+        if len(attached) == len(triangles):
+            break
+    if endpoints:
+        attached.update(tree.query(point_array(endpoints), predicate="intersects")[1])
+    drop = {index for i, index in enumerate(triangles) if i in attached}
+    return [marker for i, marker in enumerate(markers) if i not in drop]
 
 
 def _terminal_association(
@@ -1146,11 +1240,11 @@ def _label_pair_evidence(
         tier = 0
     elif endpoint_marker:
         tier = 1
-    elif terminal:
+    elif centered:
         tier = 2
     elif enclosed:
         tier = 3
-    elif centered:
+    elif terminal:
         tier = 4
     else:
         tier = None
@@ -1280,7 +1374,18 @@ def _unresolved(
     details: dict[str, Any] | None = None,
 ) -> UnresolvedRoute:
     label_items = list(labels)
-    polylines = wire.polylines or ([wire.points] if wire.points else [])
+    details = dict(details or {})
+    if label_items and "label_candidates" not in details:
+        details["label_candidates"] = [
+            {
+                "code": label.code,
+                "text": label.text,
+                "bbox": list(label.bbox),
+                "seqnos": list(label.seqnos),
+            }
+            for label in label_items
+        ]
+    polylines = list(wire.polylines) or ([wire.points] if wire.points else [])
     rectangles = [panel for panel in panels if panel != (0.0, 0.0, 0.0, 0.0)]
     rectangles.extend(rect for path in polylines for rect in [_path_bbox(path)])
     rectangles.extend(label.bbox for label in label_items)
@@ -1292,7 +1397,7 @@ def _unresolved(
         code=code,
         label_bboxes=[label.bbox for label in label_items],
         polylines=polylines,
-        details=dict(details or {}),
+        details=details,
     )
 
 
@@ -1343,9 +1448,9 @@ def _wire_geometry(wire: _Wire, panels: STRtree) -> dict[str, Any]:
     }
 
 
-def _wire_topologies(
-    wires: Sequence[_Wire],
-) -> dict[int, dict[str, Any]]:
+def _add_wire_relations(wires: Sequence[_Wire], retained: dict[int, dict[str, Any]]) -> None:
+    if not retained:
+        return
     flat: list[list[Point2]] = []
     groups: list[str] = []
     for wire_index, wire in enumerate(wires):
@@ -1354,18 +1459,13 @@ def _wire_topologies(
             if len(path) >= 2:
                 flat.append(path)
                 groups.append(str(wire_index))
-    relations = wiring_geometry.wire_relations(flat, groups=groups, tolerance=_JOIN_TOLERANCE)
-    result: dict[int, dict[str, Any]] = {
-        index: {
-            "joined_sequences": list(wire.seqnos) if wire.reason is None and len(wire.seqnos) > 1 else [],
-            "relations": [],
-        }
-        for index, wire in enumerate(wires)
-    }
+    relations = wiring_geometry.wire_relations(
+        flat, groups=groups, tolerance=_JOIN_TOLERANCE, focus={str(k) for k in retained},
+    )
     for item in relations:
-        for key in {item["left"], item["right"]}:
-            result[int(key)]["relations"].append(item)
-    return result
+        for index in {int(item["left"]), int(item["right"])}:
+            if index in retained:
+                retained[index]["relations"].append(item)
 
 
 def _wire_contention(
@@ -1383,25 +1483,41 @@ def _wire_contention(
     return result
 
 
+def _is_filled_route(wire: _Wire) -> bool:
+    return bool(wire.style) and wire.style[0] == "fill"
+
+
+def _is_simple_straight_stroke(wire: _Wire) -> bool:
+    return len(wire.points) == 2 and bool(wire.style) and wire.style[0] != "fill"
+
+
 def inspect_record(record: dict[str, Any], page_number: int, *, identified_only: bool = False) -> WiringObservation:
     """The verifier only consumes unresolved candidates with both a code and panel geometry."""
     if isinstance(page_number, bool) or not isinstance(page_number, int) or page_number < 1:
         raise ValueError("page_number must be a positive 1-based integer")
+    labels = _labels(record)
+    if identified_only and not labels:
+        return WiringObservation([], [])
+    if labels and labels[0].count:
+        from .printed_array import observe as original_grid
+        observation = original_grid(record, labels)
+        if observation is not None:
+            return observation
     panels, _, components = _partition_contours(record)
     if identified_only and not panels:
         return WiringObservation([], [])
     panel_rects = [panel.rect for panel in panels]
     panel_index = geometry.PanelIndex(panel_rects)
     panel_seqnos = {seqno for panel in panels for seqno in panel.seqnos}
-    labels = _labels(record)
     outlines = STRtree(panel_index.full_boxes)
-    topology_by_wire = None
+    topology_by_wire: dict[int, dict[str, Any]] = {}
 
     def wire_topology(index):
-        nonlocal topology_by_wire
-        if topology_by_wire is None:
-            topology_by_wire = _wire_topologies(components)
-        return topology_by_wire[index]
+        wire = components[index]
+        return topology_by_wire.setdefault(index, {
+            "joined_sequences": list(wire.seqnos) if wire.reason is None and len(wire.seqnos) > 1 else [],
+            "relations": [],
+        })
 
     captions = [box(*label.bbox) for label in labels]
     label_index_tree = STRtree(captions)
@@ -1470,13 +1586,14 @@ def inspect_record(record: dict[str, Any], page_number: int, *, identified_only:
     excluded_paths = panel_seqnos | label_seqnos | {
         seqno for wire in components for seqno in wire.seqnos
     }
-    leader_paths = _leader_paths(record, excluded_paths)
+    leader_paths = _leader_paths(record, excluded_paths) if valid and labels else []
     leader_tree = STRtree([MultiPoint([a, b]) for _, a, b in leader_paths])
     maximum_side = max([12.0, *(2.0 * label.text_size for label in labels)])
-    markers = _connector_markers(record, excluded_paths, maximum_side)
+    markers = _connector_markers(record, excluded_paths, maximum_side) if valid and labels else []
     marker_tree = STRtree([box(*bounds) for _, bounds in markers])
     wire_lines = {wire_index: LineString(wire.points) for wire_index, wire, _ in valid}
 
+    wire_tree = STRtree(list(wire_lines.values()))
     evidence_by_label: dict[int, list[_LabelEvidence]] = defaultdict(list)
     evidence_by_wire: dict[int, list[_LabelEvidence]] = defaultdict(list)
     for label_index, label in enumerate(labels):
@@ -1498,9 +1615,11 @@ def inspect_record(record: dict[str, Any], page_number: int, *, identified_only:
             markers[i]
             for i in sorted(marker_tree.query(captions[label_index], predicate="dwithin", distance=label.strong_threshold))
         ]
-        for wire_index, wire, sequence in valid:
-            if not wire.points:
-                continue
+        # Distant captions are eligible only via an explicit leader. Keep original wire order.
+        candidates = range(len(valid)) if label_leaders else sorted(
+            wire_tree.query(captions[label_index], predicate="dwithin", distance=_label_threshold(label)))
+        for i in candidates:
+            wire_index, wire, sequence = valid[i]
             evidence = _label_pair_evidence(
                 label_index,
                 label,
@@ -1520,16 +1639,29 @@ def inspect_record(record: dict[str, Any], page_number: int, *, identified_only:
         evidence_by_label, evidence_by_wire = relaxed
 
     graph: dict[int, list[int]] = {}
+    panels_by_wire = {wire_index: len(sequence.panels) for wire_index, _, sequence in valid}
     for label_index, rows in evidence_by_label.items():
         tiered = [item for item in rows if item.reason is None and item.tier is not None]
         if not tiered:
             continue
         best_tier = min(item.tier for item in tiered if item.tier is not None)
-        graph[label_index] = [
-            item.wire_index
-            for item in tiered
-            if item.tier == best_tier
-        ]
+        best = [item for item in tiered if item.tier == best_tier]
+        if len(best) > 1 and best_tier == 2 and all("centered_axis_span" in item.evidence for item in best):
+            best_distance = min(item.distance for item in best)
+            tolerance = max(0.1, 0.1 * best_distance)
+            closest = [item for item in best if item.distance <= best_distance + tolerance]
+            closest_ids = {item.wire_index for item in closest}
+            other_ids = {item.wire_index for item in best} - closest_ids
+            closest_counts = {panels_by_wire[wire_index] for wire_index in closest_ids}
+            other_counts = {panels_by_wire[wire_index] for wire_index in other_ids}
+            if (
+                len(closest) < len(best)
+                and len(closest_counts) == 1
+                and len(other_counts) == 1
+                and min(closest_counts) > max(other_counts)
+            ):
+                best = closest
+        graph[label_index] = [item.wire_index for item in best]
 
     adjacency: dict[tuple[str, int], set[tuple[str, int]]] = defaultdict(set)
     for label_index, wire_indices in graph.items():
@@ -1539,6 +1671,7 @@ def inspect_record(record: dict[str, Any], page_number: int, *, identified_only:
 
     selected_labels: dict[int, _Label]
     selected_labels = {}
+    selected_label_wires: dict[int, int] = {}
     ambiguity_by_wire: dict[int, dict[str, Any]] = {}
     seen: set[tuple[str, int]] = set()
     for label_index in sorted(graph):
@@ -1564,6 +1697,7 @@ def inspect_record(record: dict[str, Any], page_number: int, *, identified_only:
         if len(solutions) == 1:
             for li, wi in solutions[0].items():
                 selected_labels[wi] = labels[li]
+                selected_label_wires[li] = wi
             continue
         group = {
             "labels": component_labels,
@@ -1634,7 +1768,24 @@ def inspect_record(record: dict[str, Any], page_number: int, *, identified_only:
             members.reverse()
             seqnos.reverse()
         route_geometry = wiring_geometry.analyze_route(points, outlines)
+        counted_array = None
+        if not directed and route_geometry.get("ambiguous"):
+            proof_geometry = wiring_geometry.analyze_route(points, members)
+            counted_array = wiring_geometry.counted_array_proof(
+                proof_geometry, members, panel_rects, points
+            )
         bbox = _union_rects([label.bbox, _path_bbox(points), *members])
+        route_evidence = {
+            "label_text": label.text,
+            "geometry": {
+                **route_geometry,
+                "contention": list(contention_by_wire.get(wire_index, [])),
+                "wire_topology": wire_topology(wire_index),
+            },
+            "polarity": polarity,
+        }
+        if counted_array is not None:
+            route_evidence["counted_array"] = counted_array
         routes.append(
             Route(
                 code=label.code,
@@ -1644,21 +1795,28 @@ def inspect_record(record: dict[str, Any], page_number: int, *, identified_only:
                 seqnos=seqnos,
                 label_bbox=label.bbox,
                 polyline=points,
-                evidence={
-                    "geometry": {
-                        **route_geometry,
-                        "contention": list(contention_by_wire.get(wire_index, [])),
-                        "wire_topology": dict(wire_topology(wire_index)),
-                    },
-                    "polarity": polarity,
-                },
+                evidence=route_evidence,
             )
         )
 
+    wire_by_index = {wire_index: wire for wire_index, wire, _ in valid}
+    sequence_by_wire = {wire_index: sequence for wire_index, _, sequence in valid}
     for wire_index, wire, sequence in valid:
         if wire_index in selected_labels:
             continue
         wire_evidence = sorted(evidence_by_wire.get(wire_index, []), key=lambda item: item.label_index)
+        if (
+            _is_simple_straight_stroke(wire)
+            and wire_evidence
+            and all(
+                item.label_index in selected_label_wires
+                and _is_filled_route(wire_by_index[selected_label_wires[item.label_index]])
+                and len(sequence.panels)
+                < len(sequence_by_wire[selected_label_wires[item.label_index]].panels)
+                for item in wire_evidence
+            )
+        ):
+            continue
         ambiguous = ambiguity_by_wire.get(wire_index)
         if ambiguous is not None:
             reason = "ambiguous_label"
@@ -1673,14 +1831,20 @@ def inspect_record(record: dict[str, Any], page_number: int, *, identified_only:
         labels_here = [labels[item.label_index] for item in wire_evidence]
         codes = {label.code for label in labels_here}
         if identified_only and len(codes) != 1:
-            continue
+            strong = {
+                labels[item.label_index].code
+                for item in wire_evidence
+                if {"fold_enclosure", "centered_axis_span"} <= set(item.evidence)
+            }
+            if len(sequence.panels) < 2 or len(strong) != 1:
+                continue
         details: dict[str, Any] = {
             "label_candidates": [label_payload(item) for item in wire_evidence],
             "competing_routes": [],
             "geometry": {
                 **_wire_geometry(wire, outlines),
                 "contention": list(contention_by_wire.get(wire_index, [])),
-                "wire_topology": dict(wire_topology(wire_index)),
+                "wire_topology": wire_topology(wire_index),
             },
         }
         if ambiguous is not None:
@@ -1730,6 +1894,7 @@ def inspect_record(record: dict[str, Any], page_number: int, *, identified_only:
                     "label_candidates": [
                         {
                             "code": label.code,
+                            "text": label.text,
                             "bbox": list(label.bbox),
                             "seqnos": list(label.seqnos),
                             "distance": round(distance, 6),
@@ -1743,6 +1908,7 @@ def inspect_record(record: dict[str, Any], page_number: int, *, identified_only:
             )
         )
 
+    _add_wire_relations(components, topology_by_wire)
     routes.sort(key=lambda route: (min(route.seqnos, default=-1), route.bbox[1], route.bbox[0], route.code))
     unresolved.sort(
         key=lambda item: (min(item.seqnos, default=-1), item.bbox[1], item.bbox[0], item.reason)

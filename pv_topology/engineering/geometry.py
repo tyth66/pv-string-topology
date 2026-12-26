@@ -85,7 +85,6 @@ def continuity_issue(path: Sequence[Sequence[float]] | Any) -> str | None:
     if len(points) < 3:
         return None
 
-    segments = [LineString((a, b)) for a, b in zip(points, points[1:])]
     for index, (a, b, c) in enumerate(zip(points, points[1:], points[2:])):
         ab = (b[0] - a[0], b[1] - a[1])
         bc = (c[0] - b[0], c[1] - b[1])
@@ -95,6 +94,7 @@ def continuity_issue(path: Sequence[Sequence[float]] | Any) -> str | None:
             return "collinear_overlap"
 
     if not LineString(points).is_simple:
+        segments = [LineString((a, b)) for a, b in zip(points, points[1:])]
         for left in range(len(segments)):
             for right in range(left + 1, len(segments)):
                 overlap = segments[left].intersection(segments[right])
@@ -209,9 +209,16 @@ class PanelIndex:
             seen.add(hit.panel_index)
 
         for index, left in enumerate(hits):
+            ax, ay, bx, by = left.panel
             left_box = self.full_boxes[left.panel_index]
             for right in hits[index + 1 :]:
-                if left_box.intersection(self.full_boxes[right.panel_index]).area > 1e-6:
+                cx, cy, dx, dy = right.panel
+                if bx <= cx or dx <= ax or by <= cy or dy <= ay:
+                    continue
+                right_box = self.full_boxes[right.panel_index]
+                overlap = left_box.intersection(right_box).area
+                tolerance = max(1e-6, 1e-4 * min(left_box.area, right_box.area))
+                if overlap > tolerance:
                     return PanelSequence(ordered, hits, "overlapping_panels")
 
         for left, right in zip(hits, hits[1:]):
