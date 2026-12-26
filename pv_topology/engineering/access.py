@@ -245,6 +245,11 @@ def _detect_region(record: Mapping[str, Any], *,
                      > 3 * (path["bbox_pt"][2] - path["bbox_pt"][0])]
 
     specific_headers = {"mppt", "terminal", "string", "count"} & set(headers)
+    if title_indices and not specific_headers and not mppt_values:
+        text = compact_text("".join(word["text"] for word in words))
+        if all(marker in text for marker in ("图纸目录", "图号", "图名")):
+            # A table of contents lists the sheet title in its own ruled grid.
+            return None
     signals = []
     if title_indices:
         signals.append("access_title")

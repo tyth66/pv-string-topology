@@ -29,6 +29,20 @@ def _centered_text(page, center, y, value, size=6):
     _text(page, center - width / 2, y, value, size)
 
 
+def test_directory_entry_is_not_a_second_access_table():
+    with pymupdf.open() as document:
+        page = document.new_page(width=300, height=240)
+        _text(page, 20, 15, "卷 册 图 纸 目 录")
+        _text(page, 10, 30, "图 号")
+        _text(page, 65, 30, "图 名")
+        _text(page, 65, 45, "逆变器接入表格")
+        for x in (5, 40, 160):
+            page.draw_rect((x, 22, x + 0.2, 57), color=None, fill=(0, 0, 0))
+        assert detect(page) == []
+        _text(page, 65, 100, "MPPT编号")
+        assert detect(page)[0].missing
+
+
 def _table_section(page, top, group, columns, *, title=True, omit=(), notes=()):
     if title:
         _text(page, 115, top, "逆变器接入表格")

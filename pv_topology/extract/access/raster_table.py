@@ -476,6 +476,15 @@ def _read_table_region(
         score, _, index = max(choices)
         return index, score
 
+    def reread_codes(indices, whitelist):
+        # A free-text probe can turn digit glyphs into punctuation. Retry
+        # just the candidate columns with the same alphabet as the final read.
+        frames = [(key, image) for key, image in frame_entries if key[0] in indices]
+        text, error = _ocr_frames(frames, language="eng", whitelist=whitelist, psm="7", timeout=30)
+        if not error:
+            for index in indices:
+                column_texts[index] = [text.get((index, i), "") for i in range(len(column_cells[index]))]
+
     terminal_column = header_inverse.get("terminal")
     terminal_pv_style = True
     if terminal_column is None:
@@ -503,6 +512,11 @@ def _read_table_region(
     string_column = header_inverse.get("string")
     if string_column is None:
         string_column, string_score = best_column("string", {terminal_column, mppt_column})
+        if string_score < 0.60:
+            reread_codes({i for i, cells in enumerate(column_cells)
+                          if i not in (terminal_column, mppt_column) and len(cells) == physical_rows},
+                         _STRING_WHITELIST)
+            string_column, string_score = best_column("string", {terminal_column, mppt_column})
     else:
         string_score, _ = _column_score(column_texts[string_column], "string", physical_rows)
     if string_column is None or string_score < 0.60:
@@ -521,6 +535,10 @@ def _read_table_region(
 
     group_column = header_inverse.get("inverter")
     if group_column is None:
+        if not any(_column_score(texts, "group", physical_rows)[0] >= 0.65
+                   for texts in column_texts[:mppt_column]):
+            reread_codes({i for i in range(mppt_column) if len(column_cells[i]) <= max(3, physical_rows // 2)},
+                         _CODE_WHITELIST)
         group_candidates: list[tuple[int, int, float, int]] = []
         for column_index in range(0, mppt_column):
             score, matched = _column_score(column_texts[column_index], "group", physical_rows)
@@ -670,6 +688,12 @@ def _read_table_region(
         terminal_raw7 = terminal_psm7[terminal_index] if terminal_index is not None else ""
         terminal8 = _normalize_terminal(terminal_raw8, pv_style=terminal_pv_style)
         terminal7 = _normalize_terminal(terminal_raw7, pv_style=terminal_pv_style)
+        if terminal8 is None and terminal7 is None and terminal_index is not None and (terminal_raw8 or terminal_raw7):
+            padded = read_column(terminal_column, _TERMINAL_WHITELIST, psm="7",
+                                 indices=[terminal_index], extra_pad=10)
+            if padded:
+                terminal_raw7 = padded[terminal_index]
+                terminal7 = _normalize_terminal(terminal_raw7, pv_style=terminal_pv_style)
         mppt_text = mppt_texts[mppt_index] if mppt_index is not None else ""
         group_text = group_texts[group_index] if group_index is not None else ""
         mppt = _normalize_mppt(mppt_text)
