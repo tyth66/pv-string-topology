@@ -191,6 +191,8 @@ def test_eligible_finding_reuses_run_and_clones_original_into_revision_job(
     assert association["inputs"]["plant_id"] == "819"
     assert association["inputs"]["drawing_job_id"] == revision_job_id
     assert association["inputs"]["revision_depth"] == 1
+    assert repo.waiting_associations("drawing-1") == []
+    assert repo.waiting_associations(revision_job_id) == ["run-1"]
     assert repo.get_association_devices("run-1", owner="alice") == {"plant_id": "819"}
     revision = repo.get(revision_job_id, owner="alice")
     original = repo.get("drawing-1", owner="alice")

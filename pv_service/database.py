@@ -392,6 +392,17 @@ class Repository:
             )
             return [self._job_dict(job) for job in jobs]
 
+    def waiting_associations(self, drawing_id: str) -> list[str]:
+        """Only wake runs still waiting for this drawing, including a newly queued revision."""
+        with self._guard(), Session(self.engine) as session:
+            return list(session.scalars(
+                select(Job.id).where(
+                    Job.status.in_(("waiting_inputs", "queued")),
+                    Job.inputs["kind"].as_string() == "association",
+                    Job.inputs["drawing_job_id"].as_string() == drawing_id,
+                )
+            ))
+
     def stale_queued_jobs(self, stale_before: datetime, limit: int = 50) -> list[dict[str, Any]]:
         """Return queued or waiting-input runs whose dispatch has gone stale."""
         if not isinstance(stale_before, datetime):

@@ -1735,7 +1735,18 @@ def _execute_task(task: Any, job_id: str) -> dict[str, Any]:
 )
 def extract_booklet(self: Any, job_id: str) -> dict[str, Any]:
     """Run or resume one booklet job. API routes enqueue this task with ``delay(job_id)``."""
-    return _execute_task(self, job_id)
+    result = _execute_task(self, job_id)
+    if result.get("status") in TERMINAL_STATUSES and not self.request.is_eager:
+        deps = DEFAULT_DEPENDENCIES
+        try:
+            repository = deps.repository_factory(deps.settings_factory())
+            for run_id in repository.waiting_associations(job_id):
+                associate_plant.delay(run_id)
+        except API_BOUNDARY_ERRORS as exc:
+            # A failed wake-up must not undo a published drawing. The pending
+            # run still has its delayed check and the queue reconciler.
+            logger.warning("Association wake-up failed for drawing %s: %s", job_id, type(exc).__name__)
+    return result
 
 
 @celery_app.task(
@@ -1744,11 +1755,37 @@ def extract_booklet(self: Any, job_id: str) -> dict[str, Any]:
     acks_late=True,
     reject_on_worker_lost=True,
 )
-def associate_plant(self: Any, run_id: str) -> dict[str, Any]:
-    """Run or resume one association job, polling only while inputs are pending."""
+def associate_plant(self: Any, run_id: str, waiting_for: str | None = None) -> dict[str, Any]:
+    """Completion wakes the run. Delayed checks cover lost wake-ups and cancellation."""
+    deps = DEFAULT_DEPENDENCIES
+    interval = _env_float("PV_ASSOCIATION_POLL_SECONDS", 60.0)
+    if waiting_for is not None:
+        try:
+            repository = deps.repository_factory(deps.settings_factory())
+            run = repository.get(run_id)
+            if (not run or run["status"] not in {"waiting_inputs", "queued"}
+                    or run["inputs"]["drawing_job_id"] != waiting_for):
+                return _summary(run_id, run)
+            drawing = repository.get(waiting_for)
+        except SERVICE_BOUNDARY_ERRORS as exc:
+            # Fall through to normal job retry handling when the database is unavailable.
+            logger.warning("Association input check failed for %s: %s", run_id, type(exc).__name__)
+        else:
+            if drawing and drawing["status"] not in TERMINAL_STATUSES:
+                self.apply_async(args=[run_id, waiting_for], countdown=interval)
+                return {"job_id": run_id, "status": "waiting_inputs", "drawing_job_id": waiting_for}
+
     result = _execute_task(self, run_id)
-    if result.get("status") == "waiting_inputs" and not getattr(self.request, "is_eager", False):
-        self.apply_async(args=[run_id], countdown=_env_float("PV_ASSOCIATION_POLL_SECONDS", 1.0))
+    if result["status"] == "waiting_inputs" and not self.request.is_eager:
+        drawing_id = result["drawing_job_id"]
+        # Completion could have occurred between reading the drawing and persisting the wait.
+        try:
+            repository = deps.repository_factory(deps.settings_factory())
+            if _job_summary(repository, drawing_id)["status"] in TERMINAL_STATUSES:
+                interval = 0
+        except SERVICE_BOUNDARY_ERRORS as exc:
+            logger.warning("Drawing completion check failed for %s: %s", drawing_id, type(exc).__name__)
+        self.apply_async(args=[run_id, drawing_id], countdown=interval)
     return result
 
 
