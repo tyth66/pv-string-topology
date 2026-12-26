@@ -87,6 +87,40 @@ def test_source_checks_gate_drawing_ownership_without_breaking_legacy_snapshots(
     assert supported["strings"]["INV06-1"]["device_string_id"] == "A-s1"
 
 
+def test_device_name_with_own_serial_requires_closed_equipment_scope_and_preserves_policy2():
+    snapshot, _ = drawing({"N06": [["S01"]], "N07": [["S01"]]}, access=False)
+    devices = [
+        _inverter("B", "N7号逆变器-SN-B", [[(1, "B-s1")]]),
+        _inverter("A", "N06逆变器-SN-A", [[(1, "A-s1")]]),
+    ]
+    inventory = _devices(devices)
+    previous = _associate(snapshot, inventory, drawing_version="v1", policy_version=2)
+    assert previous["summary"]["confirmed_strings"] == 0
+    validate_mapping(previous, snapshot, inventory)
+
+    mapping = associate(snapshot, inventory, drawing_version="v1")
+    assert mapping["summary"]["attached_modules"] == 2
+    assert mapping["strings"]["N06-1"]["device_string_id"] == "A-s1"
+    assert mapping["strings"]["N07-1"]["device_string_id"] == "B-s1"
+    assert mapping["inverters"]["N07"]["method"] == "inferred"
+    validate_mapping(mapping, snapshot, inventory)
+    assert associate(snapshot, _devices(list(reversed(devices))), drawing_version="v1") == mapping
+
+    for other in [
+        dict(devices[1], sn="other"),
+        dict(devices[1], sn=""),
+        dict(devices[1], name="N06逆变器-unknown-SN-A"),
+        _inverter("A", "N06逆变器-SN-A", [[(1, "A-s1"), (2, "A-s2")]]),
+    ]:
+        result = associate(snapshot, _devices([devices[0], other]), drawing_version="v1")
+        assert result["strings"]["N06-1"]["module_uids"] is None
+    duplicate = _inverter("C", "N6逆变器-SN-C", [[(1, "C-s1")]])
+    result = associate(snapshot, _devices([*devices, duplicate]), drawing_version="v1")
+    assert result["inverters"]["N06"]["status"] == "candidate"
+    snapshot.topology["relations"]["string_connections"][0]["source_checks"] = {"inverter": "not_checked"}
+    assert associate(snapshot, inventory, drawing_version="v1")["strings"]["N06-1"]["module_uids"] is None
+
+
 def test_number_alias_closes_only_with_one_device_and_exact_active_count():
     snapshot, _ = drawing({"N13": [["S01", "S02"]]}, access=False)
     two = _devices([_inverter("A", "13号逆变器", [[(1, "A-s1"), (2, "A-s2")]] )])
@@ -362,7 +396,7 @@ def test_historical_policy1_mapping_recomputes_with_original_rules_and_rejects_r
     assert lookup_module(legacy, snapshot, "MINV06-1")["status"] == "confirmed"
 
     current = associate(snapshot, devices, drawing_version="v1", observations=observations)
-    assert current["policy_version"] == 2
+    assert current["policy_version"] == 3
     assert current["strings"]["INV06-1"]["status"] == "candidate"
 
     forged = deepcopy(legacy)

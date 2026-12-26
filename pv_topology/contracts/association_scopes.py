@@ -12,7 +12,7 @@ def equipment_number(code, *, device=False):
     return int(match[1] or match[2]) if match else None
 
 
-def inverter_scopes(inverters, devices, drawing, active, choices, fixed, *, topology=None):
+def inverter_scopes(inverters, devices, drawing, active, choices, fixed, *, topology=None, serial_suffix=False):
     """Close an equipment number by member closure or verified string ownership."""
     if topology is None:
         links = {}
@@ -23,7 +23,12 @@ def inverter_scopes(inverters, devices, drawing, active, choices, fixed, *, topo
     for inv in inverters:
         plans[equipment_number(inv["original_code"])].append(inv)
     for device in devices:
-        inventory[equipment_number(device.get("name"), device=True)].append(device["id"])
+        name = device.get("name", "")
+        if serial_suffix and (serial := device.get("sn")) and name.endswith("-" + serial):
+            # The suffix identifies this inventory record, not a serial observed in the drawing.
+            if match := re.fullmatch(r"((?:NB?|INV)\d+)号?逆变器", name.removesuffix("-" + serial), re.I):
+                name = match[1]
+        inventory[equipment_number(name, device=True)].append(device["id"])
     for number in sorted((plans.keys() & inventory.keys()) - {None}):
         left, right = plans[number], inventory[number]
         if len(left) != len(right) or any(inv["uid"] in fixed for inv in left):

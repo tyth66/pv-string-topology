@@ -16,7 +16,8 @@ from .issues import MODULE_COUNT_CONFLICTS
 from .snapshot import StationSnapshot
 
 
-ASSOCIATION_POLICY_VERSION = 2
+ASSOCIATION_POLICY_VERSION = 3
+_SUPPORTED_POLICIES = {1, 2, ASSOCIATION_POLICY_VERSION}
 
 
 def _require_current_policy(snapshot, policy_version):
@@ -78,7 +79,7 @@ def _resolve(snapshot, devices, bindings, observations, *, discover, policy_vers
     else:
         parents_scope = list(inverter_scopes(
             inverters, devices.inverters, drawing, active, choices, fixed,
-            topology=snapshot.topology,
+            topology=snapshot.topology, serial_suffix=policy_version >= 3,
         ))
         checked = any("source_checks" in edge
                       for edge in snapshot.topology["relations"]["string_connections"])
@@ -282,7 +283,7 @@ def associate(snapshot: StationSnapshot, devices: DeviceSnapshot, *, drawing_ver
 def _associate(snapshot: StationSnapshot, devices: DeviceSnapshot, *, drawing_version: str,
                component_ids: dict[str, str] | None = None, observations: dict | None = None,
                policy_version: int) -> dict:
-    if policy_version not in {1, ASSOCIATION_POLICY_VERSION}:
+    if policy_version not in _SUPPORTED_POLICIES:
         raise ValueError("Unsupported association policy version")
     _require_current_policy(snapshot, policy_version)
     if not drawing_version or snapshot.report["status"] not in {"completed", "completed_with_unresolved"}:
@@ -313,7 +314,7 @@ def _associate(snapshot: StationSnapshot, devices: DeviceSnapshot, *, drawing_ve
 def _validate_paths(mapping, snapshot, devices):
     """Check device paths against raw enabled ports independently of the matching algorithm."""
     policy_version = mapping.get("policy_version")
-    if policy_version not in {1, ASSOCIATION_POLICY_VERSION}:
+    if policy_version not in _SUPPORTED_POLICIES:
         raise ValueError("Association policy version is not supported")
     legacy = policy_version == 1
     if mapping["plant_id"] != devices.plant_id or mapping["device_version"] != devices.version:
@@ -424,7 +425,7 @@ def _check_version(mapping, snapshot):
 
 def _validate_membership_mapping(mapping, snapshot):
     policy_version = mapping.get("policy_version")
-    if policy_version not in {1, ASSOCIATION_POLICY_VERSION}:
+    if policy_version not in _SUPPORTED_POLICIES:
         raise ValueError("Association policy version is not supported")
     _require_current_policy(snapshot, policy_version)
     legacy = policy_version == 1
