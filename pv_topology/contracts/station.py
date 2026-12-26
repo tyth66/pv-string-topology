@@ -172,6 +172,10 @@ def _series(work, modules, strings, drawing, issue, reviews, unassigned, preview
     observations: defaultdict[Any, set[Any]] = defaultdict(set)
     member_observations: defaultdict[Any, set[Any]] = defaultdict(set)
     for path in work.get("original_paths", []):
+        if path.get("member_ids"):
+            evidence = drawing.observe(path["source_ref"], "原图线路与标注数量唯一确定组件集合，未判定顺序")
+            member_observations[frozenset(path["member_ids"])].add(evidence)
+            continue
         evidence = drawing.observe(path["source_ref"], "原图连续线路依次穿过组件轮廓")
         member_observations[frozenset(m for edge in path["edges"] for m in edge)].add(evidence)
         for a, b in path["edges"]:

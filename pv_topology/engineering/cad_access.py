@@ -63,6 +63,25 @@ class CadAccessTable:
     status: str
 
 
+def active_row_ranks(table: CadAccessTable) -> dict[str, int]:
+    """Relative order of the labelled connections, independent of physical terminal numbers."""
+    if table.status != "supported" or table.issues != ("no_terminal_column",):
+        return {}
+    ranks: dict[str, int] = {}
+    orphan = False
+    for index, row in enumerate(table.rows, 1):
+        if row.sequence != str(index) or row.issues or row.terminal or not row.mppt:
+            return {}
+        if not row.code:
+            orphan |= row.count is not None
+            continue
+        rank = len(ranks) + 1
+        if orphan or not row.count or row.code != f"{table.inverter}-{rank:02d}":
+            return {}
+        ranks[row.code] = rank
+    return ranks
+
+
 @dataclass(frozen=True)
 class CadAccessObservation:
     tables: list[CadAccessTable]

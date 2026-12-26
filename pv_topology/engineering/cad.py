@@ -384,7 +384,7 @@ def scene_from_document(
         bounds = [0.0, 0.0, 1.0, 1.0]
     return CadScene(
         layout,
-        normalize_unit(unit if unit is not None else document.units),
+        normalize_unit(document.units if unit is None or unit == "drawing_unit" else unit),
         bounds,
         primitives,
         source_id=source_id,

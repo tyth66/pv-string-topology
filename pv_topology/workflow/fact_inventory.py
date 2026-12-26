@@ -1,5 +1,6 @@
 """Objective source inventory for drawing review, replay and publication."""
 from dataclasses import dataclass, field
+from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -26,11 +27,12 @@ def layout_bounds(layout):
     return bounds
 
 
-def _layouts(path):
+@lru_cache(maxsize=16)
+def _layouts(path, converted_sha256):
+    """Only immutable layout metadata is reusable. The caller hashes the current file on every pass."""
     with open_dxf_document(path) as (document, _):
         unit = {1: "in", 2: "ft", 4: "mm", 5: "cm", 6: "m"}.get(document.units, "drawing_unit")
-        for layout in document.layouts:
-            yield dict(layout=layout.name, drawing_unit=unit, bbox=layout_bounds(layout))
+        return tuple((layout.name, unit, tuple(layout_bounds(layout))) for layout in document.layouts)
 
 
 @dataclass(frozen=True)
@@ -80,9 +82,9 @@ class DrawingInventory:
             if cad_path is not None:
                 layouts[key] = cad_path
                 converted[key] = sha256(cad_path.read_bytes()).hexdigest()
-                for index, row in enumerate(_layouts(cad_path), 1):
+                for index, (layout, unit, bounds) in enumerate(_layouts(cad_path, converted[key]), 1):
                     name = f"{prefix}L{index}"
-                    units[name] = dict(unit_id=name, source_id=key, **row)
+                    units[name] = dict(unit_id=name, source_id=key, layout=layout, drawing_unit=unit, bbox=list(bounds))
                     engine_ids[name] = name
             else:
                 with pymupdf.open(stream=data, filetype="pdf") as pdf:

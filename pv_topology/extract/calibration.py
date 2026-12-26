@@ -404,6 +404,11 @@ def _cad_candidates(drawing, region, mode):
     document, _ = load_dxf_document(drawing)
     layout = document.layout(layout_name)
     bounds = [float(value) for value in (region.get("bounds") or _cad_extents(layout))]
+    from pv_topology.extract.cad import inline
+    if region.get("mode") != "cad_segmented" and (sheet := inline.frame(layout, bounds)):
+        layer = next(iter(sheet.labels.values()))["layer"]
+        return [dict(mode="cad_polyline", layout=layout_name, module_layer=sheet.modules[0]["layer"],
+                     wire_layer=layer, label_layer=[layer])]
     modules, blocks, wires, labels, counted_labels = _cad_scan(layout, bounds)
     module_layer, module_size, module_block = _pick_modules(modules, blocks, document)
     module_shapes = _module_shapes(modules, blocks, module_layer, module_block)

@@ -140,6 +140,26 @@ def _sequence_groups(raw_rows, row_inverter):
     return blocks, explicit, unblocked
 
 
+def _numbered_cad_rows(rows, row_strings):
+    """A physical grid and contiguous printed IDs can establish active rank, never terminal ID."""
+    connected: list[dict[str, Any]] = []
+    for row in sorted(rows, key=lambda item: item["seq"]):
+        if (not row["source_ref"].get("layout") or row.get("terminal") or not row.get("mppt")
+                or row.get("corrected") or not row.get("mppt_source_ref")):
+            return []
+        if row.get("blank"):
+            if row.get("count") or row.get("string_id"):
+                return []
+            continue
+        code = row["string_id"]
+        if (not code or not row.get("label_source_ref") or not row.get("count_source_ref")
+                or code != f"{row['inverter_id']}-{len(connected)+1:02d}"
+                or row_strings.get(row["row_id"]) != code):
+            return []
+        connected.append(row)
+    return connected
+
+
 def _ordered_rows(rows, inverter_uid, row_strings, string_uid_by_id, links_by_uid):
     ordered: list[tuple[str, int, dict[str, Any]]] = []
     seen = set()
@@ -321,9 +341,11 @@ def _attach_access_evidence(manifest, source, drawing, inventory, by_code, links
         reliable = _sequence_block_reliable(rows) if from_block else _explicit_pdf_block_reliable(rows)
         if not reliable:
             continue
-        for string_uid, position, row in _ordered_rows(
-            rows, inverter_uid, row_strings, string_uid_by_id, links_by_uid,
-        ):
+        connected = _numbered_cad_rows(rows, row_strings) if from_block else []
+        ordered = _ordered_rows(connected or rows, inverter_uid, row_strings, string_uid_by_id, links_by_uid)
+        if connected and len(ordered) != len(connected):
+            continue
+        for string_uid, position, row in ordered:
             refs = [row.get(name) for name in sequence_refs]
             refs.append(row.get("source_ref"))
             evidence = _reference_evidence(drawing, refs, "原图接入表行位置证据")
@@ -331,7 +353,10 @@ def _attach_access_evidence(manifest, source, drawing, inventory, by_code, links
                 ordered_by_string[string_uid].append({
                     "inverter_uid": inverter_uid,
                     "value": position,
-                    "basis": f"按原图接入表物理行序号 {row['seq']} 读取，跳过明确预留位后为第 {position} 个接线位置",
+                    "basis": (f"接入表第 {row['seq']} 行，逐机连续串号与有接线的行序吻合，有效排名 {position}，不推断端子"
+                              if connected else
+                              f"按原图接入表物理行序号 {row['seq']} 读取，跳过明确预留位后为第 {position} 个接线位置"),
+                    "method": "reasoned" if connected else "computed",
                     "evidence_uids": evidence,
                 })
 
@@ -459,6 +484,7 @@ def _attach_access_evidence(manifest, source, drawing, inventory, by_code, links
         links_by_uid[string_uid]["connection_order"] = {
             "status": "confirmed",
             "value": position,
+            **({"method": "reasoned"} if any(i.get("method") == "reasoned" for i in items) else {}),
             "basis": basis,
             "evidence_uids": sorted(
                 evidence for item in items for evidence in item["evidence_uids"]
@@ -608,7 +634,10 @@ def build_devices(work, manifest, strings, drawing, issue, reviews):
             capacity_refs[code] = drawing.observe(capacity["source_ref"], f"{code} 汇总表组件数量 {capacity['module_count']}")
             inventory[(code,)]["evidence_uids"].append(capacity_refs[code])
         if "cad_polygon" in row:
-            inventory[(row["inverter_id"],)]["geometry"] = drawing.device_geometry(row["source_refs"][0], row["cad_polygon"])
+            device = inventory[(row["inverter_id"],)]
+            device["geometry"] = drawing.device_geometry(row["source_refs"][0], row["cad_polygon"])
+            if "name" in row:
+                device["name"] = row["name"]
         for track in row.get("tracks", []):
             path = (row["inverter_id"], track["code"])
             note_tracks.add(path)
@@ -690,6 +719,10 @@ def build_devices(work, manifest, strings, drawing, issue, reviews):
                 for path in by_code[level, value]
                 if not parent_path or path[: len(parent_path)] == parent_path
             ]
+            if (level == "mppt" and not parent_path and not row.get("system_candidates")
+                    and (zone := row.get("partition")) and zone.get("inverters")):
+                zone_inverters = set(zone["inverters"])
+                paths = [path for path in paths if len(path) == 2 and path[0] in zone_inverters]
             if level != "terminal" and row.get("system_candidates"):
                 # MPPT numbers are local. Never combine one inverter with another inverter's input.
                 depth = LEVELS.index(level) + 1
@@ -729,6 +762,8 @@ def build_devices(work, manifest, strings, drawing, issue, reviews):
                         basis = "已核对组串确定两个分区与逆变器的一一对应，接入说明确定 MPPT"
                 elif "system_anchors" in zone:
                     basis = "系统图逐串块数区分同容量分区，接入说明确定 MPPT"
+                elif "conflicting_codes" in zone and row.get("string_id", "").partition("@")[0] in zone["conflicting_codes"]:
+                    basis = "分区串数及组件总数唯一对应逆变器，重号未能区分 MPPT 和接入顺序"
                 elif "conflicting_codes" in zone:
                     basis = "分区串数与组件总数唯一匹配，本串编号唯一且未涉及重号冲突"
                 elif confirmed:

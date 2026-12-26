@@ -148,7 +148,10 @@ def _read_layout_region(drawing, region, semantics=None):
         headings = {header_field(name, semantics) for name in table.get("column_headers", [])}
         if (frequency[group] == 1 and is_device_value(group, semantics)
                 and {"string", "mppt"} <= headings
-                and table.get("physical_row_count") and any(r["string_id"] for r in table["rows"])):
+                and any(r["string_id"] for r in table["rows"])
+                and (table.get("physical_row_count") or all(
+                    r.get("seq") == i and r["string_id"] == f"{group}-{i:02d}"
+                    for i, r in enumerate(table["rows"], 1)))):
             groups.setdefault(group, group)
     source_id, region_id = region.get("source_id"), region.get("region_id")
     table_bounds_review = [

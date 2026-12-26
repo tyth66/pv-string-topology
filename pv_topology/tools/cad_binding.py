@@ -9,29 +9,35 @@ def _unique_row(plan, topology, observed, access_rows, report, outcomes, passage
     unit_id = target["source_ref"]["unit_id"]
     unit = next(u for u in plan.ledger["units"] if u["unit_id"] == unit_id)
     signals = unit["signals"]
-    grids = report.get("cad_grids", [])
-    strings = topology["strings"]
-    modules = topology["modules"]
+    # Capacity, empty slots and neighbouring cables are properties of one layout.
+    grids = [g for g in report.get("cad_grids", []) if g["unit_id"] == unit_id]
+    strings = [s for s in topology["strings"] if s["source_ref"]["unit_id"] == unit_id]
+    modules = {key for key, item in topology["modules"].items() if item["source_ref"]["unit_id"] == unit_id}
+    local_rows = [r for r in access_rows if r["source_ref"]["unit_id"] == unit_id]
+    passages = {group: routes for group, routes in passages.items() if not modules.isdisjoint(group)}
     if (len(signals.get("wiring_frames", [])) != 1 or not grids or plan.pending
-            or len(grids) != signals["access_headings"] or any(g["unit_id"] != unit_id or not g["totals"] for g in grids)
-            or sum(g["slots"] for g in grids) != len(access_rows)
+            or len(grids) != signals["access_headings"] or any(not g["totals"] for g in grids)
+            or sum(g["slots"] for g in grids) != len(local_rows)
             or sum(g["modules"] for g in grids) != len(modules)
             or report["access_fields_unverified"] or report["access_conflicts"]
             or len(passages) != len(strings) or any(len(v) != 1 for v in passages.values())
-            or Counter(m for s in strings for m in s["member_ids"]) != Counter(modules.keys())):
+            or Counter(m for s in strings for m in s["member_ids"]) != Counter(modules)):
         return
     frame, = signals["wiring_frames"]
     copies = signals.get("repeated_arrays", [])
     if (frame["component_like"] != len(modules) or frame["label_count"] != len(strings) - 1
             or len(modules) + sum(r["matched_modules"] for r in copies) != signals["module_like"]):
         return
-    rows = {r["string_id"]: r for r in access_rows if r.get("string_id")}
+    rows = {r["string_id"]: r for r in local_rows if r.get("string_id")}
     if len(rows) != len(strings) or len(rows) != sum(g["rows"] for g in grids):
+        return
+    if (any(r.get("string_id") in rows and r["source_ref"]["unit_id"] != unit_id for r in access_rows)
+            or any(s["string_id"] in rows and s["source_ref"]["unit_id"] != unit_id for s in topology["strings"])):
         return
     named = {}
     for s in strings:
         status = outcomes[s["string_uid"]]
-        if status["membership_reverse_status"] != "supported" or s["source_ref"]["unit_id"] != unit_id:
+        if status["membership_reverse_status"] != "supported":
             return
         if s is target:
             continue
@@ -46,7 +52,8 @@ def _unique_row(plan, topology, observed, access_rows, report, outcomes, passage
         return
     # Extra printed identifiers, even on another layer, defeat the elimination argument.
     data = observed[unit_id]
-    if (any(l["code"] == missing for l in data["labels"])
+    if (any(l["code"] == missing for original in observed.values() for l in original["labels"])
+            or any(v["text"] == missing for key, obj in observed.items() if key != unit_id for v in obj.get("values", []))
             or [v["handle"] for v in data["values"] if v["text"] == missing] != row["label_source_ref"]["entity_handles"]):
         return
     peers = {code for code in named if rows[code]["inverter_id"] == row["inverter_id"]
@@ -97,9 +104,13 @@ def check_missing_label(plan, topology, observed, rows, report, outcomes, passag
     inferred = [s for s in topology["strings"] if (s.get("label_match_evidence") or {}).get("method") == "cad_access_row"]
     missing = [s for s in topology["strings"] if not s.get("label_text")]
     proof = None
-    if len(inferred) + len(missing) == 1 and not issues:
+    if len(inferred) + len(missing) == 1:
         target, = inferred + missing
-        proof = _unique_row(plan, topology, observed, rows, report, outcomes, passages, target)
+        # An issue without an explicit independent source may affect the elimination.
+        source = target["source_ref"]["source_id"]
+        if all(ref.get("source_id") and ref["source_id"] != source for issue in issues
+               for ref in [issue.get("source_ref") or {}, *issue.get("source_refs", [])]):
+            proof = _unique_row(plan, topology, observed, rows, report, outcomes, passages, target)
     if proof and missing:
         report["cad_label_candidate"] = proof
     for s in inferred:

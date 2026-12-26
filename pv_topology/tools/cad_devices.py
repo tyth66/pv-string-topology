@@ -14,8 +14,8 @@ from shapely.ops import polygonize
 def _design(text):
     count = re.search(r"组件数量:(\d+)(?:组)?串:(\d+(?:×\d+)?(?:\+\d+(?:×\d+)?)*)[·•]", text)
     capacity = re.search(r"装机容量:(\d+)×(\d+)Wp=([\d.]+)kWp", text, re.I)
-    number = re.search(r"逆变器:[·•]?编号:(\d+)#", text)
-    if not (count and capacity and number):
+    numbers = re.findall(r"逆变器:[·•]?编号:(\d+)#", text)
+    if not (count and capacity and len(numbers) == 1):
         return
     lengths: Any = Counter()
     for term in count[2].split("+"):
@@ -25,7 +25,7 @@ def _design(text):
     watts = total * int(capacity[2])
     if (total == int(capacity[1]) == sum(n * k for n, k in lengths.items())
             and re.fullmatch(r"\d+(?:\.\d+)?", capacity[3]) and watts == Decimal(capacity[3]) * 1000):
-        return dict(number=int(number[1]), module_count=total, configuration=sorted(lengths.items()), watts=watts)
+        return dict(number=int(numbers[0]), module_count=total, configuration=sorted(lengths.items()), watts=watts)
 
 
 def _frame(point, height, tree, handles):
@@ -141,6 +141,7 @@ def cad_inverters(plan, observed, topology, verified, issues):
                                           system_kwp=system["watts"] / 1000, design_ref=design,
                                           system_refs=[locate(other, r) for r in system["refs"]]))
             yield dict(inverter_id=code, source_refs=refs, cad_polygon=tag["frame"]["polygon"],
+                       name=f"{note['number']}#逆变器",
                        capacity=dict(module_count=note["module_count"], source_ref=design),
                        cad_strings=[s["string_uid"] for _, s in group])
         if conflicts:

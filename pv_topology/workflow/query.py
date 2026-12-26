@@ -68,7 +68,7 @@ def filter_topology(topology, string_id):
         selected["original_paths"] = []
         for path in topology["original_paths"]:
             edges = [edge for edge in path["edges"] if module_ids.intersection(edge)]
-            if edges:
+            if edges or module_ids.intersection(path.get("member_ids", ())):
                 selected["original_paths"].append({**path, "edges": edges})
     related = set()
     if "relations" in topology:

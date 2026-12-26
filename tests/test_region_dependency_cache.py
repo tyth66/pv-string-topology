@@ -138,7 +138,7 @@ def test_region_settings_use_current_keys_and_add_drawing_digest_when_distinct(t
     cad_geometry = {key: value for key, value in cad_wiring.items()
                     if key not in ("physical_id", "transform", "reason")}
     assert region_settings(cad, cad_wiring, {}, "digest")[0] == fingerprint(
-        ["digest", cad_geometry, {"options": None}, "cad-regional-calibration-v9"])
+        ["digest", cad_geometry, {"options": None}, "cad-regional-calibration-v10"])
 
     pdf_wiring = {"source_id": "main", "unit_id": "P1", "region_id": "P1-R1", "role": "wiring",
                   "page": 1, "bounds": [0, 0, 140, 90]}

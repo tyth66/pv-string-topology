@@ -239,7 +239,7 @@ def test_cad_wiring_cache_invalidates_old_unstructured_binding_only(tmp_path):
                                cache_root=tmp_path / "cache", use_cache=True)
         assert first["reused"] is False
         assert first["key"] == fingerprint(["digest", geometry, {"options": None},
-                                            "cad-regional-calibration-v9"])
+                                            "cad-regional-calibration-v10"])
         assert select.call_count == 1
         second = extract_region(tmp_path / "cache", drawing, region, {}, "digest",
                                 cache_root=tmp_path / "cache", use_cache=True)
@@ -299,7 +299,7 @@ def test_pdf_wiring_cache_ignores_old_versions_without_changing_cad_domain(tmp_p
         assert select.call_count == 1
     cad = tmp_path / "model.dxf"
     assert region_settings(cad, region, {}, "digest")[0] == fingerprint(
-        ["digest", geometry, {"options": None}, "cad-regional-calibration-v9"])
+        ["digest", geometry, {"options": None}, "cad-regional-calibration-v10"])
 
 
 def test_terminal_conflict_copies_final_connection_status_per_field():

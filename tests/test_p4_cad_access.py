@@ -1,3 +1,4 @@
+from dataclasses import replace
 from pathlib import Path
 
 import ezdxf
@@ -98,6 +99,19 @@ def test_native_table_verifies_fields_without_turning_business_sequence_into_ter
     assert all(row.order is None and row.order_status != "supported" for row in rows.values())
     assert "no_terminal_column" in table.issues
     assert table.evidence["entity_ids"]
+    assert cad_access.active_row_ranks(table) == {code: rank for rank, code in enumerate(rows, 1)}
+
+
+def test_active_ranks_require_a_complete_numbered_grid_and_skip_only_unlabelled_rows(tmp_path):
+    table, = cad_access.observe_access(_scene(tmp_path, _access_table)).tables
+    a, b, c, d = table.rows
+    blank = replace(b, code="", count=None)
+    table = replace(table, rows=[a, blank, replace(c, code=b.code), replace(d, code=c.code)])
+    assert cad_access.active_row_ranks(table) == {a.code: 1, b.code: 2, c.code: 3}
+    for invalid in [replace(blank, count=3), replace(blank, sequence="1"), replace(blank, code=a.code)]:
+        assert not cad_access.active_row_ranks(replace(table, rows=[a, invalid, *table.rows[2:]]))
+    assert not cad_access.active_row_ranks(replace(table, rows=[a, blank, c, d]))
+    assert not cad_access.active_row_ranks(replace(table, rows=[a, replace(b, terminal="2")]))
 
 
 def test_missing_required_header_prevents_any_row_observation(tmp_path: Path):

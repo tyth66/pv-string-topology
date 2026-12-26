@@ -42,7 +42,7 @@ def grid(doc, *, hidden=None, group="INV3"):
     return model
 
 
-def run_document(root, doc):
+def run_document(root, doc, reference=None):
     pytest.importorskip("opensandbox")
     import pi_script
     from pv_agent.settings import AgentSettings
@@ -51,9 +51,13 @@ def run_document(root, doc):
     sheet = list(doc.layouts)[1]
     sheet.add_viewport(center=(50, 50), size=(30, 20), view_center_point=(90, 40), view_height=100)
     doc.saveas(root / "main.dxf")
+    references = {}
+    if reference is not None:
+        reference.saveas(root / "ref1.dxf")
+        references["ref1"] = "ref1.dxf"
     spy = RecordingModel(responses=[pi_script.run_engine(), httpx.ReadTimeout("after engine request")])
     settings = AgentSettings(_env_file=None, vlm_api_key=None, otel_enabled=False, model_retries=0)
-    result = asyncio.run(pi_script.booklet(root, "main.dxf", {}, settings, None, "cold", lambda *_: None, model=spy))
+    result = asyncio.run(pi_script.booklet(root, "main.dxf", references, settings, None, "cold", lambda *_: None, model=spy))
     return result, spy
 
 
@@ -206,6 +210,23 @@ def test_missing_wiring_number_reconciles_grid_and_neighboring_cables(tmp_path, 
     assert change["status"] == "adopted"
     assert change["diff"]["changed_strings"] == change["diff"]["changed_connection_strings"] == [inferred["string_uid"]]
     assert not change["diff"]["changed_device_uids"]
+
+
+@pytest.mark.parametrize("other", ["INV3", "INV7"])
+def test_missing_wiring_number_requires_a_unique_code_across_booklets(tmp_path, other):
+    main, reference = ezdxf.new(), ezdxf.new()
+    model = grid(main, group=other)
+    make_frame(model, 0, 10, "屋面组串接线图")
+    model.add_text(f"{other}-01(10)", dxfattribs=dict(insert=(52, 13), height=1, layer="labels"))
+    missing_wiring(reference)
+    run_document(tmp_path, main, reference)
+    check = json.loads(next(tmp_path.glob("runs/*/result/result.json")).read_text())["reverse_check"]
+    if other == "INV3":
+        assert check["cad_inferred_binding"]["string_id"] == "INV7-01"
+        assert check["cad_inferred_binding"]["label_ref"]["unit_id"] == "ref1-L1"
+        assert check["label_bindings_supported"] == 4
+    else:
+        assert "cad_label_candidate" not in check and "cad_inferred_binding" not in check
 
 
 @pytest.mark.parametrize("fault", ["double", "extra", "color", "count", "split", "close"])

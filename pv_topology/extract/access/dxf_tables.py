@@ -238,7 +238,7 @@ def _sequence_rows(texts, horizontal, vertical, left, right, top, labels, count_
         low, high, boundary_handles = band
         row_labels = [text for text in labels if low < text[3] < high]
         row_counts = [value for value in count_tokens if low < value[3] < high]
-        if len(row_labels) > 1 or (not row_labels and row_counts) or (row_labels and not row_counts):
+        if len(row_labels) > 1 or (row_labels and not row_counts):
             return None
         slots.append({
             "seq": int(sequence[0]),
@@ -246,6 +246,7 @@ def _sequence_rows(texts, horizontal, vertical, left, right, top, labels, count_
             "row_y_range": [low, high],
             "boundary_handles": boundary_handles,
             "label": row_labels[0] if row_labels else None,
+            "unlabelled_counts": row_counts if not row_labels else [],
         })
     label_handles = {text[4] for text in labels}
     if {slot["label"][4] for slot in slots if slot["label"] is not None} != label_handles:
@@ -306,7 +307,8 @@ def extract_tables(layout, table_layer, text_layers, tolerance, bounds=None, *, 
                 header_tops[handle] = anchor.y + height
             if cad_mppt(name, semantics):
                 text_centers[handle] = _text_center_y(entity, anchor.y)
-    tables, issues = [], []
+    tables = []
+    issues: list[dict[str, Any]] = []
     for name, raw_name, x, y, header, header_layer in texts:
         match = cad_access_header(name, semantics)
         if match is None:
@@ -385,6 +387,14 @@ def extract_tables(layout, table_layer, text_layers, tolerance, bounds=None, *, 
                 slot["label"] is not None and slot["label"][4] not in by_handle for slot in physical):
             physical = None
         if physical is not None:
+            orphaned = [token for slot in physical for token in slot["unlabelled_counts"]]
+            if orphaned:
+                issues.append({"description": f"{group} 接入表存在无串号的块数，未作为接线或空闲端子。",
+                               "entity_handles": [item[4] for item in orphaned]})
+                # Only the fully labelled prefix has a provable row position.
+                if not all(s["label"] for s in physical[:len(rows)]):
+                    physical = None
+        if physical is not None:
             ordered = []
             for slot in physical:
                 label = slot["label"]
@@ -396,6 +406,8 @@ def extract_tables(layout, table_layer, text_layers, tolerance, bounds=None, *, 
                     row["row_boundary_handles"] = slot["boundary_handles"]
                     ordered.append(row)
                     continue
+                if orphaned:
+                    break
                 mid = sum(slot["row_y_range"]) / 2
                 mppt_candidates, mppt_status, mppt_basis = _sequence_mppt_evidence(
                     mppt_cells, mid, slot["row_y_range"], tolerance)
@@ -417,6 +429,8 @@ def extract_tables(layout, table_layer, text_layers, tolerance, bounds=None, *, 
                     "blank_note": BLANK_ROW_NOTE,
                 })
             rows = ordered
+            if orphaned:
+                physical = None
         # Merged grid cells can contain several MPPT labels. Use the rows assigned
         # to each native label, including blank slots, without changing their status.
         for cell in mppt_cells:

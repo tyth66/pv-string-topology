@@ -77,6 +77,9 @@ def pdf_page(page, detailed, *, drawings=None):
     def display_point(point):
         return list(point) if identity else list(pymupdf.Point(point) * rotation)
 
+    def display_rect(rect):
+        return list(rect) if identity else list(pymupdf.Rect(rect) * rotation)
+
     def display_item(item):
         op = item[0]
         if op == "l":
@@ -91,7 +94,7 @@ def pdf_page(page, detailed, *, drawings=None):
         raise ValueError(f"Page {page.number + 1}: unsupported PDF path operation {op!r}")
 
     result["words"] = [
-        {"text": word[4], "bbox_pt": list(pymupdf.Rect(word[:4]) * rotation), "line": list(word[5:7])}
+        {"text": word[4], "bbox_pt": display_rect(word[:4]), "line": list(word[5:7])}
         for word in words
     ]
     result["paths"] = [
@@ -99,7 +102,7 @@ def pdf_page(page, detailed, *, drawings=None):
             "seqno": path["seqno"],
             **({"layer": path["layer"]} if path.get("layer") else {}),
             "type": path["type"],
-            "bbox_pt": list(pymupdf.Rect(path["rect"]) * rotation),
+            "bbox_pt": display_rect(path["rect"]),
             "stroke": path.get("color"),
             "fill": path.get("fill"),
             "width_pt": path.get("width"),
@@ -132,7 +135,7 @@ def load_pdf_page(path, number, detailed=True):
     return deepcopy(_load_pdf_page_readonly(path, number, detailed))
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=3)
 def _dxf_document_cached(resolved, identity):
     from ezdxf import recover
 
@@ -146,11 +149,16 @@ def load_dxf_document(path):
     return _dxf_document_cached(str(path.resolve()), _file_identity(stat))
 
 
+def clear_dxf_document_cache():
+    """Drop cached DXF documents without clearing unrelated source caches."""
+    _dxf_document_cached.cache_clear()
+
+
 def clear_source_caches():
     """Drop drawing-derived caches when a task no longer uses the source files."""
     _source_info_cached.cache_clear()
     _pdf_page_cached.cache_clear()
-    _dxf_document_cached.cache_clear()
+    clear_dxf_document_cache()
 
 
 def inspect_pdf(path, page_number):

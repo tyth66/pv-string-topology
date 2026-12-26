@@ -438,7 +438,7 @@ def _cad_wiring_frames(frames, rectangles, template, occurrences, titles, wiring
 def cad_candidates(drawing, pattern=None, semantics=None):
     from ezdxf import bbox
 
-    from pv_topology.extract.cad import views
+    from pv_topology.extract.cad import inline, views
     from pv_topology.extract.cad.strings import LABEL
     from pv_topology.extract.sources import load_dxf_document
 
@@ -623,6 +623,27 @@ def cad_candidates(drawing, pattern=None, semantics=None):
             if total > accounted and template[1] > 0:
                 repeats_of_wiring.extend(views.viewport_arrays(
                     doc, rectangles, template, wiring_frames, repeats_of_wiring, titles, occurrences))
+        if not wiring_frames and not occurrences and (sheets := inline.drawing(layout)[0]):
+            direct = {r["handle"]: r for r in rectangles}
+            for sheet in sheets:
+                for legend in sheet.legends:
+                    if marker := direct.get(legend["handle"]):
+                        modules[marker["layer"], marker["short"], marker["long"]] -= 1
+                wiring_frames.append(dict(bbox=sheet.bounds, handle=sheet.handle, title_hints=[sheet.title],
+                                          component_like=len(sheet.modules), label_count=len(sheet.labels),
+                                          legend_symbols=sheet.legends))
+                for code, label in sheet.labels.items():
+                    occurrences.setdefault(code, []).append(dict(text=label["text"], layer=label["layer"],
+                                                  handle=label["handle"], anchor_xy=label["points"][0]))
+                for other in sheet.copies:
+                    repeats_of_wiring.append(dict(bbox=other.bounds, title=other.title, wiring_handle=sheet.handle,
+                                                  matched_modules=len(other.modules)))
+                for p in sheet.modules:
+                    if not p["block_path"] and p["handle"] in direct:
+                        continue
+                    x, y, u, v = p["bbox"]
+                    short, long = sorted((round(u-x, 1), round(v-y, 1)))
+                    modules[p["layer"], short, long] += 1
         # Unused sheets still need a coordinate frame when compiling a trial
         # before any original views have been recorded.
         sheet_bounds = None

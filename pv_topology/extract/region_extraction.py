@@ -126,6 +126,15 @@ def _cad_manifest(drawing, region, options):
         label_layer=[layers] if isinstance(layers, str) else layers,
     )
     if options["mode"] == "cad_polyline":
+        from pv_topology.extract.cad import inline
+        from pv_topology.extract.sources import load_dxf_document
+
+        document, _ = load_dxf_document(drawing)
+        sheet = inline.frame(document.layout(region["layout"]), region["bounds"])
+        if (sheet and options["module_layer"] == sheet.modules[0]["layer"]
+                and options["wire_layer"] == next(iter(sheet.wires.values()))["layer"]
+                and arguments.label_layer == [options["wire_layer"]]):
+            return inline.manifest(drawing, region, sheet)
         arguments.terminal_blocks = options.get("terminal_blocks")
         arguments.label_distance = options.get("label_distance")
         arguments.label_margin = options.get("label_margin")
@@ -604,7 +613,7 @@ def region_settings(drawing, region, config, digest, *, drawing_digest=None):
         cache_scope = "access-table-source-v6"
     elif region["role"] == "wiring":
         cache_scope = ("pdf-regional-calibration-v16" if drawing.suffix.lower() == ".pdf"
-                       else "cad-regional-calibration-v9")
+                       else "cad-regional-calibration-v10")
     else:
         cache_scope = "pdf-access-table-v9"
     dependencies = [digest, geometry, settings, cache_scope]

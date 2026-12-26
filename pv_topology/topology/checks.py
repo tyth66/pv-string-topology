@@ -239,12 +239,25 @@ def _connection_electrical_issues(row):
                      "description": f"String {row['string_id']} has no confirmed {field}."}
             if field != "terminal" and "partition" in row:
                 zone = row["partition"]
-                pairs = "、".join(f"{inv}/{mppt}" for inv, mppt in row["system_candidates"])
-                if "inverter_choices" in zone:
-                    issue["inverter_choices"] = zone["inverter_choices"]
-                issue.update(reason="interchangeable_inverters", source_refs=zone.get("review_refs", [zone["source_ref"]]),
-                             description=f"分区内 {zone['string_count']} 串共 {zone['module_count']} 块，"
-                                         f"多台逆变器串号和组件总数相同，本串候选为 {pairs}。")
+                candidates = row.get("system_candidates")
+                conflict = bool(zone.get("conflicting_codes") and zone.get("conflict_mppts"))
+                if conflict:
+                    candidates = [[inv, mppt] for inv in zone["inverters"] for mppt in zone["conflict_mppts"]]
+                if candidates:
+                    pairs = "、".join(f"{inv}/{mppt}" for inv, mppt in candidates)
+                    if "inverter_choices" in zone:
+                        issue["inverter_choices"] = zone["inverter_choices"]
+                    if field == "inverter":
+                        issue["candidate_inverter_ids"] = sorted({inv for inv, _ in candidates})
+                    else:
+                        issue["candidate_mppts"] = list(dict.fromkeys(mppt for _, mppt in candidates))
+                    issue.update(source_refs=zone.get("review_refs", [zone["source_ref"]]),
+                                 description=(
+                                     f"{zone['inverters'][0]} 分区存在重号或缺号，候选为 {pairs}。" if conflict else
+                                     f"分区内 {zone['string_count']} 串共 {zone['module_count']} 块，"
+                                     f"多台逆变器串号和组件总数相同，本串候选为 {pairs}。"),)
+                    if not conflict:
+                        issue["reason"] = "interchangeable_inverters"
             issues.append(issue)
     return issues
 

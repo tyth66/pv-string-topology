@@ -248,6 +248,23 @@ def _cad_paths(layout, *, bands=None):
     lines.extend(_chains(segments))
     routes = _paths([r["bbox"] for r in rectangles], lines)
     mark_cad_paths(layout, rectangles, polylines, routes)
+    from pv_topology.extract.cad import inline
+    from pv_topology.engineering.cad_wiring import inline_routes
+
+    sheets, details = inline.drawing(layout)
+    if sheets:
+        for route in routes:
+            if len(route["outlines"]) > 3:
+                continue
+            for frame in details:
+                rect = box(*frame["bbox"])
+                if rect.covers(box(*route["bbox"])) and rect.covers(LineString(route["axis"])):
+                    route["schematic_frame"] = frame
+                    break
+        for wire in inline_routes(sheets) or ():
+            routes.append(dict(bbox=wire.bbox, outlines=wire.panels, axis=wire.polyline,
+                               member_set=True, handle=wire.evidence["wire"]["handles"][0],
+                               label_handle=wire.evidence["label"]["handle"]))
     return routes
 
 
@@ -354,7 +371,7 @@ def _original_observations(plan, cache):
             else:
                 build = lambda: _observe(path, [unit])[uid]
             observed[uid] = cache.compute("validation.original_paths", deps, build,
-                                          version=26 if ref.get("layout") else 41)
+                                          version=29 if ref.get("layout") else 41)
     return observed
 
 
@@ -712,6 +729,11 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
                     issues.append(dict(type="original_path_boundary", unit_id=uid, source_ref=ref,
                                        string_ids=affected, observed_order=sequence,
                                        description="Check a continuous path crossing ownership boundaries."))
+            if route.get("member_set"):
+                if paths is not None and None not in group and len(sequence) == len(group):
+                    paths.append(dict(source_ref=dict(ref, entity_handles=[route["handle"]]),
+                                      member_ids=sorted(group), edges=[]))
+                continue
             adjacent = [[a, b] for a, b in zip(sequence, sequence[1:]) if a and b]
             for edge in adjacent:
                 supported[frozenset(edge)].add(uid)
@@ -796,6 +818,11 @@ def reverse_check(plan, topology, cache=None, *, paths=None, outcomes=None, acce
             match_method = (string.get("label_match_evidence") or {}).get("method")
             path_evidence = label_paths_bbox if match_method == "unique_bbox" and unit_id in centered_units else label_paths
             nearby = path_evidence[unit_id, anchor]
+            # A long inline caption can straddle a gap between its own modules.
+            # Still require the original handle, count and a unique adjacent axis.
+            if (not nearby and label.get("handle") and label["count"] == len(member_ids)
+                    and any(p.get("label_handle") == label["handle"] for p in cad_passages.get(member_ids, ()))):
+                nearby = label_paths_bbox[unit_id, anchor]
             if key in verified_captions and (not nearby or (member_ids in nearby and all(
                     nearby[member_ids][0] < value[0] for group, value in nearby.items() if group != member_ids))):
                 binding = "supported"

@@ -127,6 +127,36 @@ def test_cad_access_table_and_wiring_count_conflict_is_exposed(tmp_path: Path):
     assert conflicts[0]["code"] == "INV7-01"
 
 
+def test_cad_inventory_reuses_only_layout_metadata_for_unchanged_content(tmp_path: Path, monkeypatch):
+    from pv_topology.workflow import fact_inventory
+
+    path = tmp_path / "converted.dxf"
+    doc = ezdxf.new()
+    doc.modelspace().add_line((0, 0), (40, 20))
+    doc.saveas(path)
+    calls = []
+    original = fact_inventory.open_dxf_document
+
+    def opened(source):
+        calls.append(source)
+        return original(source)
+
+    monkeypatch.setattr(fact_inventory, "open_dxf_document", opened)
+    sources = {"main": ("sheet.dwg", b"original", path)}
+    first = DrawingInventory.from_sources(sources)
+    initial = list(first.units()["L1"]["bbox"])
+    first.units()["L1"]["bbox"][0] = 999
+    again = DrawingInventory.from_sources(sources)
+    assert again.units()["L1"]["bbox"] == initial
+    assert len(calls) == 1
+    doc.modelspace().add_line((0, 0), (80, 40))
+    doc.saveas(path)
+    changed = DrawingInventory.from_sources(sources)
+    assert changed.inventory_id != again.inventory_id
+    assert changed.units()["L1"]["bbox"][2] > initial[2]
+    assert len(calls) == 2
+
+
 def test_cad_observation_loads_each_dxf_once_and_preloads_layout_cache(tmp_path: Path, monkeypatch):
     from pv_topology.workflow import fact_validation, source_cache
     from pv_topology.workflow.fact_validation import ValidationReport

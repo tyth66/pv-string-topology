@@ -68,10 +68,19 @@ def cad_auxiliary_locations(routes, matched, labels, unit, modules):
         original = box(*frames[reference["wiring_handle"]]["bbox"])
         if sum(original.covers(box(*r)) for _, r in modules) == reference["matched_modules"]:
             views.append((box(*reference["bbox"]), reference["title"]))
+    schematics = {}
     locations: dict[Any, Any] = {}
     for route, (sequence, bounds) in zip(routes, matched, strict=True):
         key = tuple(bounds)
         kind = route.get("cad_auxiliary", {}).get("kind")
+        if detail := route.get("schematic_frame"):
+            frame_key = tuple(detail["bbox"])
+            if frame_key not in schematics:
+                area = box(*frame_key)
+                schematics[frame_key] = bool(frames) and not len(labels.query(area)) and not any(
+                    area.intersects(box(*r)) for _, r in modules)
+            if schematics[frame_key]:
+                kind = "labelled_schematic"
         if mark := route.get("cad_reference"):
             for frame, title in views:
                 if (mark["token"] in title or mark["token"] in ("给水", "自来水") and "清洗" in title
