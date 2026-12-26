@@ -1,6 +1,7 @@
 """Reopen original drawings for missing positions, labels and candidate sets."""
 from base64 import b64encode
-from collections import defaultdict
+from collections import Counter, defaultdict
+from functools import cache
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -134,7 +135,7 @@ def _map_aliases(value, reverse, name, *, allow_empty):
     return [reverse[item] for item in value]
 
 
-def _requested_fields(rows):
+def _requested_fields(rows, verified_connections=()):
     requested = {}
     for row in rows:
         fields = []
@@ -144,15 +145,40 @@ def _requested_fields(rows):
         if (row["drawing_inverter_uid"] and row["connection_order"] is None
                 and row.get("method") != "drawing_string_no"):
             fields.append("order")
+        # A verified drawing rank and its MPPT can differ from the device
+        # configuration. Only a gap in the drawing warrants reading it again.
+        verified = (row["drawing_string_uid"] in verified_connections
+                    and row["membership_status"] == "confirmed"
+                    and row["drawing_inverter_uid"] and row["drawing_mppt_no"] is not None
+                    and row["drawing_string_no"] is not None and row["connection_order"] is not None)
         if row["status"] == "confirmed":
             if row["drawing_string_no"] is None and row["membership_status"] == "confirmed":
                 fields.append("label")
-            if row.get("count_basis") in ("conflict", "membership_unresolved") or row.get("mppt_check") == "different":
+            if (row.get("count_basis") in ("conflict", "membership_unresolved")
+                    or (row.get("mppt_check") == "different" and not verified)):
                 fields.append("revision")
-        elif row["status"] == "unmatched":
+        elif row["status"] == "unmatched" and not (verified and row.get("mppt_connection_order")):
             fields.append("revision")
         requested[row["drawing_string_uid"]] = fields
     return requested
+
+
+def _verified_label_surplus(rows, owned):
+    """An extra printed number cannot supply an order on a fully reviewed, plan-only inverter."""
+    matched = [r for r in rows if r["status"] == "confirmed"]
+    if not matched or len(matched) == len(rows):
+        return False
+    if any(r.get("method") != "drawing_string_no" or r["active_count"] != len(matched)
+           or r["count_basis"] == "conflict" for r in matched):
+        return False
+    numbers = {r["drawing_string_no"] for r in rows}
+    return numbers == set(range(1, len(rows) + 1)) and all(
+        r["drawing_string_uid"] in owned and r["membership_status"] == "confirmed"
+        and r["label_status"] == "observed" and r["drawing_mppt_no"] is None
+        and r["connection_order"] is None
+        and (r["status"] == "confirmed" or r["status"] == "unmatched" and r["drawing_string_no"] > len(matched))
+        for r in rows
+    )
 
 
 def _order_aliases(rows, key):
@@ -288,6 +314,10 @@ def _apply_order_result(result, rows, findings, key, checked, context, aliases, 
                 if sid is None:
                     raise _OrderAnswerMismatch("Association finding uses an unknown or unrequested string identifier")
                 if (sid, name) not in requested_pairs:
+                    if requested[sid] == ["revision"]:
+                        raise _OrderAnswerMismatch(
+                            f'{item["string_uid"]} 只需复核原图差异。原图无需改判时须在 unresolved 使用 fields=["revision"]'
+                        )
                     raise ReviewIncomplete("Unknown, duplicated or unrequested association finding")
                 if (sid, name) not in pending:
                     raise _OrderAnswerMismatch("Association finding repeats a requested field")
@@ -777,22 +807,79 @@ def _candidate_review_entries(result, batch, context, *, allowed_task_ids=None):
         item = retained.get(task["task_id"])
         if item is None:
             continue
-        inverter_uid = task["drawing_inverter_uids"][0] if len(task["drawing_inverter_uids"]) == 1 else None
-        entries.append(dict(
-            kind="candidate_set",
-            task_id=task["task_id"],
-            inverter_uid=inverter_uid,
-            group_id=task["group_id"],
-            drawing_uids=task["drawing_uids"],
-            drawing_inverter_uids=task["drawing_inverter_uids"],
-            candidate_device_strings=task["candidate_device_strings"],
-            unit_uids=task["unit_uids"],
-            decision=item["decision"],
-            evidence_uids=item["evidence_uids"],
-            basis=item["basis"],
-            reason="candidate_retained",
-        ))
+        entries.append(_retained_candidate(task, item["evidence_uids"], item["basis"]))
     return entries, incomplete
+
+
+def _retained_candidate(task, evidence, basis):
+    parents = task["drawing_inverter_uids"]
+    return dict(
+        kind="candidate_set", task_id=task["task_id"], group_id=task["group_id"],
+        inverter_uid=parents[0] if len(parents) == 1 else None,
+        drawing_uids=task["drawing_uids"], drawing_inverter_uids=parents,
+        candidate_device_strings=task["candidate_device_strings"], unit_uids=task["unit_uids"],
+        decision="retain", evidence_uids=evidence, basis=basis, reason="candidate_retained",
+    )
+
+
+def _repeated_labels(topology, refs, units, sources, originals):
+    """Re-read native labels. This check can retain a candidate set, never select a device."""
+    strings = {s["uid"]: s for s in topology["strings"]}
+
+    @cache
+    def words(unit_id):
+        unit = units[unit_id]
+        if unit.get("kind") != "pdf_page":
+            return {}
+        data = originals[sources[unit["source_uid"]]["sha256"]]
+        with pymupdf.open(stream=data, filetype="pdf") as document:
+            page = document[unit["page"] - 1]
+            locations = defaultdict(list)
+            for x, y, r, b, text, *_ in page.get_text("words"):
+                locations[tuple(pymupdf.Rect(x, y, r, b) * page.rotation_matrix)].append(text)
+            return locations
+
+    def verify(task):
+        repeated = Counter(row["original_code"] for row in task["rows"])
+        if not all(n > 1 for n in repeated.values()):
+            return None
+        evidence = []
+        locations = set()
+        for row in task["rows"]:
+            sid = row["drawing_string_uid"]
+            label = strings[sid]
+            code = label.get("original_code")
+            if (not code or code != row["original_code"] or row["label_status"] != "observed"
+                    or row["membership_status"] != "confirmed" or row["drawing_mppt_no"] is not None
+                    or row["connection_order"] is not None or row.get("mppt_connection_order") is not None):
+                return None
+            suffix = re.fullmatch(r"S(\d+)", code)
+            if not suffix or int(suffix[1]) != row["drawing_string_no"]:
+                return None
+            series = next(s for s in topology["relations"]["series"] if s["string_uid"] == sid)
+            count = label.get("declared_module_count")
+            if (not count or count != len(series["module_uids"])
+                    or series.get("source_checks", {}).get("membership") != "supported"
+                    or series.get("membership_reverse_status") != "supported"
+                    or any(p["configured_component_count"] not in (None, count) for p in row["candidates"])):
+                return None
+            anchors = [eid for eid in label["evidence_uids"]
+                       if eid in row["evidence_refs"] and not refs[eid].get("seqnos")]
+            if len(anchors) != 1:
+                return None
+            eid, = anchors
+            unit = refs[eid]["unit_uid"]
+            bounds = tuple(refs[eid]["bbox"])
+            if words(unit).get(bounds) != [f"{code}({count})"]:
+                return None
+            locations.add((unit, bounds))
+            evidence.append(eid)
+        if len(locations) == len(evidence) and len({u for u, _ in locations}) == 1:
+            found = "、".join(f"{code} × {n}" for code, n in sorted(repeated.items()))
+            return _retained_candidate(task, evidence, f"原始 PDF 文字层逐处核对 {found}，块数与独立走线一致。"
+                                       "原图重号，未唯一定位接入位置，保留候选。")
+
+    return verify
 
 
 _ORDER_PROMPT = (
@@ -805,8 +892,9 @@ _ORDER_PROMPT = (
     "每项引用该串给定的 E 别名，在 basis 写明原图定位、方向和依据。"
     '每条记录的requested_fields必须逐项回答一次。仅输出 JSON 对象，含三个数组 orders、labels、unresolved。'
     '前两者分别回答order和label，每项形如{"string_uid":"S1","number":1,"evidence_uids":["E1"],"basis":"依据"}。'
-    '不能唯一确定或原图无需修订时列入unresolved，每项形如{"string_uid":"S2","fields":["order"],'
-    '"evidence_uids":["E2"],"basis":"具体依据"}，fields从该行requested_fields选取，空数组不可省略。'
+    '未能确定的字段按该行 requested_fields 原样填入 unresolved，空数组不可省略。'
+    '若只请求 revision 且无需改判，返回 {"orders":[],"labels":[],"unresolved":[{"string_uid":"S2",'
+    '"fields":["revision"],"evidence_uids":["E2"],"basis":"原图与提取值的核对依据"}]}。'
     '仅当已验收值与原图明确不同时（须以原图文字层核对，不得凭模糊字形推断），单独返回{"revision":{"drawing_uids":["S1"],"field":"drawing_mppt_no",'
     '"observed":2,"evidence_uids":["E1"],"reason":"原图位置和差异"}}。field限original_code、drawing_mppt_no、'
     'drawing_string_no、connection_order。图纸与设备配置不符本身不能证明原图读错。'
@@ -979,13 +1067,24 @@ async def investigate(context, model, *, max_calls, model_identity=None):
     findings: dict[str, list] = {"orders": [], "labels": [], "reviews": []}
     session = _ReviewSession(context, model, max_calls, model_identity)
 
+    topology = context.snapshot.topology
+    links = topology["relations"]["string_connections"]
+    verified = {
+        link["string_uid"] for link in links
+        if "source_checks" in link and all(link["source_checks"].get(field) == "supported"
+                                           for field in ("inverter", "mppt", "connection_order"))
+    }
+    plan_only = {i["uid"] for i in topology["inverters"] if i.get("access_diagram", {}).get("status") == "absent"}
+    owned = {link["string_uid"] for link in links if link.get("source_checks", {}).get("inverter") == "supported"}
     grouped = defaultdict(list)
     for row in _local_rows(context, refs):
         key = row["drawing_inverter_uid"] or row.get("declared_drawing_inverter_uid")
         if key:
             grouped[key].append(row)
     for key, rows in sorted(grouped.items()):
-        requested = _requested_fields(rows)
+        if key in plan_only and _verified_label_surplus(rows, owned):
+            continue
+        requested = _requested_fields(rows, verified)
         if not any(requested.values()):
             continue
         aliases = _order_aliases(rows, key)
@@ -1032,9 +1131,18 @@ async def investigate(context, model, *, max_calls, model_identity=None):
             reason="new_evidence" if len(findings["orders"]) > before_orders or len(findings["labels"]) > before_labels else "sources_exhausted",
         ))
 
+    verify_labels = _repeated_labels(topology, refs, units, sources, originals)
     for batch in _candidate_batches(context, refs):
+        tasks = []
+        for task in batch["tasks"]:
+            if entry := verify_labels(task):
+                findings["reviews"].append(entry)
+            else:
+                tasks.append(task)
+        if not tasks:
+            continue
         entries, incomplete = await _candidate_call(
-            session, batch, batch["tasks"], context, units, sources, refs, originals,
+            session, batch, tasks, context, units, sources, refs, originals,
         )
         if incomplete:
             pending_ids = set(incomplete)

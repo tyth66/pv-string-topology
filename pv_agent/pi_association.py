@@ -299,6 +299,15 @@ async def review(context, settings):
 
 async def investigate(context, settings):
     suffix, drawing, refs, verifiers, case = _inputs(context)
+    models = case["model_candidates"]
+    # A complete set of anchored, non-overlapping model cells has no locator choices left for Pi.
+    if (models and not context.review_checkpoint
+            and not any(case[s.targets] for name, s in SOURCES.items() if name != "models")
+            and len({r["code"] for r in models}) == len(models) == len(context.snapshot.topology["inverters"])):
+        locators = [row["locator"] for row in models]
+        words = [(r["unit_uid"], index) for r in locators for index in r["model_words"]]
+        if len(set(words)) == len(words):
+            return verifiers["models"](locators)
     scope = sha256(encode([context.run_id, context.drawing_version, context.devices.version,
                            settings.vlm_base_url, settings.vlm_model, settings.vlm_max_tokens, settings.sandbox_image,
                            PROMPT, case["evidence_types"]])).hexdigest()

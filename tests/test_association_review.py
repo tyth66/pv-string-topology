@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 from types import SimpleNamespace
 
+import pymupdf
 import pytest
 
 from pv_agent import association_review as review
@@ -196,6 +197,7 @@ def _snapshot(
             ],
             "mppts": [],
             "terminals": [],
+            "relations": {"string_connections": []},
             "strings": list(strings or []),
         },
         report={"claims": list(claims or [])},
@@ -303,6 +305,60 @@ def test_pi_association_model_failure_leaves_review_incomplete(monkeypatch):
     with pytest.raises(review.ReviewIncomplete, match="model_authentication_failed") as error:
         asyncio.run(pi_association.review(context, AgentSettings(_env_file=None)))
     assert "secret" not in str(error.value)
+
+
+@pytest.mark.parametrize("change", [
+    None, "text", "count", "device_count", "moved", "same_anchor", "order", "unchecked",
+])
+def test_repeated_native_label_check_only_retains_distinct_fully_verified_occurrences(change):
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((60, 60), "S01(15)")
+        page.insert_text((80, 110), "S02(15)" if change == "text" else "S01(15)")
+        page.set_rotation(90)
+        data = doc.tobytes()
+    with pymupdf.open(stream=data, filetype="pdf") as doc:
+        page = doc[0]
+        boxes = [list(pymupdf.Rect(w[:4]) * page.rotation_matrix) for w in page.get_text("words")]
+    if change == "moved":
+        boxes[1][0] += 1
+    elif change == "same_anchor":
+        boxes[1] = boxes[0]
+    refs = [dict(uid=f"e{i}", unit_uid="unit-1", bbox=b) for i, b in enumerate(boxes)]
+    paths = [_path("d", "one"), _path("d", "two", string_no=2)]
+    if change == "device_count":
+        paths[1]["configured_component_count"] = 14
+    rows = [dict(_row(f"s{i}", paths, drawing_string_no=1, original_code="S01",
+                      evidence_refs=(f"e{i}",)), drawing_mppt_no=None) for i in range(2)]
+    if change == "order":
+        rows[0]["connection_order"] = 1
+    device = _device_inverter("d", [("one", 1, True, 15), ("two", 2, True, 15)])
+    context = _context(rows, [device], evidence=refs)
+    context.original_files = {"drawing.pdf": data}
+    context.snapshot.evidence["sources"][0]["sha256"] = sha256(data).hexdigest()
+    top = context.snapshot.topology
+    for s in top["strings"]:
+        s.update(original_code="S01", declared_module_count=14 if change == "count" else 15)
+    top["relations"]["series"] = [
+        dict(string_uid=s["uid"], module_uids=list(range(15)), source_checks=dict(membership="supported"),
+             membership_reverse_status="insufficient" if change == "unchecked" else "supported")
+        for s in top["strings"]
+    ]
+    calls = []
+
+    async def model(blocks):
+        calls.append(blocks)
+        facts, _ = _candidate_facts(blocks)
+        return json.dumps(_retain_reviews(facts))
+
+    result = _investigate(context, model, max_calls=1)
+    entry, = result["reviews"]
+    assert entry["decision"] == "retain"
+    assert entry["candidate_device_strings"] == ["one", "two"]
+    assert len(calls) == int(change is not None)
+    if change is None:
+        assert entry["evidence_uids"] == ["e0", "e1"]
+        assert "PDF" in entry["basis"]
 
 
 def test_candidate_retain_keeps_set_and_idle_string_is_only_context() -> None:
@@ -1106,6 +1162,37 @@ def test_order_review_resolves_unique_printed_code_with_matching_evidence():
     assert all(item["fields"] == ["revision"] for item in unresolved)
 
 
+@pytest.mark.parametrize("corrected", [True, False])
+def test_revision_only_review_rechecks_wrong_field_and_never_replaces_verified_position(corrected):
+    row = _row("s1", [], drawing_inverter_uid="inv", status="confirmed",
+               drawing_string_no=3, connection_order=3)
+    row["mppt_check"] = "different"
+    context = _context([row], [])
+    context.save_review = lambda state: setattr(context, "review_checkpoint", json.loads(json.dumps(state)))
+
+    def handler(blocks):
+        item, = _order_facts(blocks)
+        assert item["requested_fields"] == ["revision"]
+        retry = context.review_checkpoint["model_calls"] == 2
+        if retry:
+            assert 'fields=["revision"]' in blocks[1]["text"]
+        return _Response(dict(orders=[], labels=[], unresolved=[
+            dict(string_uid=item["drawing_string_uid"], fields=["revision" if corrected and retry else "order"],
+                 evidence_uids=item["evidence_refs"], basis="接入表和走线标注一致")
+        ]))
+
+    model = _Model(handler)
+    if corrected:
+        findings = _investigate(context, model, max_calls=2)
+        assert not findings["orders"]
+        assert findings["reviews"][0]["unresolved"][0]["fields"] == ["revision"]
+    else:
+        with pytest.raises(review.ReviewIncomplete, match="revision"):
+            _investigate(context, model, max_calls=2)
+    assert len(model.calls) == context.review_checkpoint["model_calls"] == 2
+    assert len(context.review_checkpoint["responses"]) == int(corrected)
+
+
 def test_order_review_rejects_ambiguous_printed_code():
     rows = []
     for sid in ("s1", "s2"):
@@ -1364,3 +1451,61 @@ def test_candidate_budget_counts_complete_answers_not_rows():
     result = _investigate(context, _Model(handler), max_calls=2)
     assert len(result["reviews"]) == 7 and batches == [7]
     assert {sid for item in result["reviews"] for sid in item["drawing_uids"]} == set(context.mapping["strings"])
+
+@pytest.mark.parametrize("status", ["confirmed", "unmatched"])
+def test_source_checked_access_keeps_device_differences_without_redrawing(status):
+    row = _row("s", [], drawing_inverter_uid="inv", status=status, drawing_string_no=7, connection_order=7)
+    row.update(mppt_check="different", mppt_connection_order=2)
+    context = _context([row], [])
+    checks = dict(inverter="supported", mppt="supported", connection_order="supported")
+    context.snapshot.topology["relations"]["string_connections"] = [dict(string_uid="s", source_checks=checks)]
+    model = _Model(lambda _: pytest.fail("independently verified drawing must be preserved"))
+    assert _investigate(context, model, max_calls=1) is None
+    assert not model.calls and row["mppt_check"] == "different" and row["status"] == status
+
+    def handler(blocks):
+        item, = _order_facts(blocks)
+        assert item["requested_fields"] == ["revision"]
+        return _Response(dict(orders=[], labels=[], unresolved=[
+            dict(string_uid=item["drawing_string_uid"], fields=["revision"],
+                 evidence_uids=item["evidence_refs"], basis="核验尚未完成")
+        ]))
+
+    for field in checks:
+        checks[field] = "not_checked"
+        assert _investigate(context, _Model(handler), max_calls=1)["reviews"]
+        checks[field] = "supported"
+    if status == "confirmed":
+        row["count_basis"] = "conflict"
+    else:
+        row["mppt_connection_order"] = None
+    assert _investigate(context, _Model(handler), max_calls=1)["reviews"]
+
+
+def test_no_access_plan_surplus_stays_unmatched_when_every_active_rank_is_attached():
+    first = _row("s1", [], drawing_inverter_uid="inv", status="confirmed", drawing_string_no=1)
+    first.update(method="drawing_string_no", active_count=1, drawing_mppt_no=None)
+    extra = _row("s2", [], drawing_inverter_uid="inv", status="unmatched", drawing_string_no=2)
+    extra["drawing_mppt_no"] = None
+    context = _context([first, extra], [], inverters=[dict(uid="inv", access_diagram=dict(status="absent"))])
+    checks = dict(inverter="supported")
+    context.snapshot.topology["relations"]["string_connections"] = [
+        dict(string_uid=sid, source_checks=checks) for sid in ("s1", "s2")]
+    assert _investigate(context, _Model(lambda _: pytest.fail("no access sheet to reopen")), max_calls=1) is None
+    assert extra["status"] == "unmatched" and extra["connection_order"] is None
+
+    def handler(blocks):
+        focus, = [r for r in _order_facts(blocks) if r.get("requested_fields")]
+        assert focus["requested_fields"] == ["order", "revision"]
+        return _Response(dict(orders=[], labels=[], unresolved=[
+            dict(string_uid=focus["drawing_string_uid"], fields=focus["requested_fields"],
+                 evidence_uids=focus["evidence_refs"], basis="需核对缺号与有效串")]))
+
+    diagram = context.snapshot.topology["inverters"][0]["access_diagram"]
+    for row, field, value in [(diagram, "status", "pending"), (checks, "inverter", "not_checked"),
+                              (first, "active_count", 2), (extra, "label_status", "inferred"),
+                              (extra, "drawing_string_no", 3), (extra, "membership_status", "unresolved")]:
+        before = row[field]
+        row[field] = value
+        assert _investigate(context, _Model(handler), max_calls=1)["reviews"]
+        row[field] = before

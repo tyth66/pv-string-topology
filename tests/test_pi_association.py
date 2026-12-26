@@ -36,6 +36,30 @@ def investigation():
     )
 
 
+def test_complete_native_model_table_requires_original_verifier_without_an_experiment(investigation, monkeypatch):
+    locator = dict(unit_uid="u1", code_word=3, model_words=[4, 5])
+    candidate = dict(code="A", text="model", locator=locator)
+    verified = {"A": dict(locator, model="verified model", evidence_uid="A")}
+    monkeypatch.setattr(pi_association, "model_candidates", lambda *_: [candidate])
+    verifier = Mock(return_value=verified)
+    monkeypatch.setattr(pi_association, "verify_models", verifier)
+    settings = AgentSettings(_env_file=None)
+    assert asyncio.run(pi_association.investigate(investigation, settings)) == {"inverter_models": verified}
+    verifier.assert_called_once_with(investigation.snapshot, investigation.original_files, [locator])
+    investigation.save_experiment.assert_not_called()
+    verifier.side_effect = ValueError("Original PDF digest mismatch")
+    with pytest.raises(ValueError, match="digest mismatch"):
+        asyncio.run(pi_association.investigate(investigation, settings))
+    investigation.snapshot.topology["inverters"].append(dict(investigation.snapshot.topology["inverters"][0], uid="B"))
+    second = dict(candidate, code="B", locator=dict(locator, code_word=6, model_words=[5, 7]))
+    monkeypatch.setattr(pi_association, "model_candidates", lambda *_: [candidate, second])
+    runner = AsyncMock(side_effect=ReviewIncomplete("requires investigation"))
+    monkeypatch.setattr(pi_association, "run_experiment", runner)
+    with pytest.raises(ReviewIncomplete, match="requires investigation"):
+        asyncio.run(pi_association.investigate(investigation, settings))
+    runner.assert_awaited_once()
+
+
 def test_pi_replays_only_frozen_inputs_and_rechecks_original_on_resume(investigation, monkeypatch):
     settings = AgentSettings(_env_file=None)
 
