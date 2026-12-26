@@ -125,6 +125,7 @@ def _pdf_shapes(page, paths, *, bands=None, symbol_ink=()):
     import pymupdf
 
     matrix = page.rotation_matrix
+    identity = matrix == pymupdf.Identity
     borders: Any = defaultdict(set)
     axes, turns = defaultdict(list), defaultdict(list)
     packed_ends: set[Any] = set()
@@ -171,7 +172,10 @@ def _pdf_shapes(page, paths, *, bands=None, symbol_ink=()):
                 strokes.update(tuple(sorted(pair)) for pair in zip(vertices, vertices[1:]))
             if item[0] != "l":
                 continue
-            a, b = (tuple(point * matrix) for point in item[1:3])
+            if identity:
+                a, b = tuple(item[1]), tuple(item[2])
+            else:
+                a, b = (tuple(point * matrix) for point in item[1:3])
             if a[0] == b[0] or a[1] == b[1]:
                 strokes.add(tuple(sorted((a, b))))
             if points and a != points[-1]:
@@ -276,6 +280,25 @@ def _paths(rectangles, lines):
     return paths
 
 
+def _drawing_paths(page):
+    """Only stroke geometry needs MuPDF objects. Filled vector glyphs can use numeric tuples."""
+    import pymupdf
+
+    paths = page.get_cdrawings()
+    for path in paths:
+        path["rect"] = pymupdf.Rect(path["rect"])
+        if path["type"] != "s":
+            continue
+        for index, item in enumerate(path["items"]):
+            if item[0] == "l":
+                path["items"][index] = ("l", pymupdf.Point(item[1]), pymupdf.Point(item[2]))
+            elif item[0] == "qu":
+                path["items"][index] = ("qu", pymupdf.Quad(item[1]))
+            elif item[0] == "re":
+                path["items"][index] = ("re", pymupdf.Rect(item[1]).normalize(), item[2])
+    return paths
+
+
 def _observe(path, units, semantics=None):
     semantics = resolve_profile(semantics)
     found = {}
@@ -285,7 +308,7 @@ def _observe(path, units, semantics=None):
         with pymupdf.open(path) as doc:
             for unit in units:
                 page = doc[unit["source_ref"]["page"] - 1]
-                drawings = page.get_drawings()
+                drawings = _drawing_paths(page)
                 original = pdf_page(page, True, drawings=drawings)
                 data = pdf_text(original, semantics)
                 data["printed_rows"] = list(printed_rows(data, drawings, page.rotation_matrix, semantics))

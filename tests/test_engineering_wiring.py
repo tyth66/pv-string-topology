@@ -254,6 +254,25 @@ def test_inspect_record_reuses_one_page_parse_and_rejects_invalid_page_number(mo
         wiring.inspect_record(record, 1)
 
 
+def test_verifier_retains_all_identifiable_panel_paths_including_conflicts():
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=260, height=250)
+        for i, code in enumerate(("S01(2)", "S02(3)", "")):
+            y = 45 + i * 85
+            for x in (70, 132):
+                add_panel(page, x, y)
+            page.draw_line((60, y), (140, y), color=WIRE_COLOR, width=0.8)
+            if code:
+                page.insert_text((70, y - 4), code, fontsize=9)
+        record = pdf_page(page, True)
+        full = wiring.inspect_record(record, 1)
+        identified = wiring.inspect_record(record, 1, identified_only=True)
+        assert identified.routes == full.routes and len(full.routes) == 1
+        assert identified.unresolved == [u for u in full.unresolved if u.code and u.panels]
+        assert [u.code for u in identified.unresolved] == ["S02"]
+        assert any(not u.code for u in full.unresolved)
+
+
 def test_self_intersecting_wire_is_exposed_instead_of_claiming_a_route():
     doc = pymupdf.open()
     page = doc.new_page(width=90, height=80)

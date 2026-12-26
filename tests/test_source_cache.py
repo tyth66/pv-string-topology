@@ -50,6 +50,19 @@ class SourceCacheTests(unittest.TestCase):
                                 for path in page.get_drawings() for op, *points in path["items"]]
                     self.assertEqual(items, expected)
 
+    def test_compact_paths_match_supplied_drawings_including_quad_and_fills(self):
+        with pymupdf.open() as document:
+            page = document.new_page(width=200, height=150)
+            page.draw_quad(pymupdf.Quad((5, 6), (32, 8), (4, 27), (31, 29)))
+            page.draw_rect((17, 19, 45, 65), color=None, fill=(1, 0, 0))
+            page.draw_bezier((1, 3), (50, 13), (50, 55), (0, 130))
+            page.draw_line((10, 20), (35, 78))
+            for rotation in (0, 90, 180, 270):
+                page.set_rotation(rotation)
+                for detailed in (False, True):
+                    expected = inspect_source.pdf_page(page, detailed, drawings=page.get_drawings())
+                    self.assertEqual(inspect_source.pdf_page(page, detailed), expected)
+
     def test_pdf_page_cache_reuses_result_and_returns_isolated_copy(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "page.pdf"

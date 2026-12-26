@@ -7,7 +7,7 @@ from .devices import LEVELS, entity, number
 from .drawing import Drawing, assessment, uid
 from .snapshot import StationSnapshot, delivery_quality, series_edges, topology_summary
 
-FACT_RULES = "drawing-facts/station-5"
+FACT_RULES = "drawing-facts/station-6"
 
 
 def _segments(edges):
@@ -19,7 +19,7 @@ def _segments(edges):
         yield path
 
 
-def _relations(doc, identifiers, refs, gaps, verification):
+def _relations(doc, identifiers, refs, gaps, verification, undirected):
     result: dict[str, list[dict]] = {key: [] for key in ("series", "string_connections", "mppt_inverters", "terminal_mppts")}
 
     def decision(item):
@@ -45,6 +45,17 @@ def _relations(doc, identifiers, refs, gaps, verification):
                         confirmed_segments=[] if order else list(_segments(edges)))
             link["edge_observations"] = [dict(module_uids=list(pair), evidence_uids=edges[pair])
                                          for pair in series_edges(link)]
+            if path := undirected.get(row["id"]):
+                # The only authority for these pairs is the server's independent
+                # traversal. Their order must not imply a positive terminal.
+                modules = [identifiers[m] for m in path["modules"]]
+                if (checked != "supported" or order or edges or sorted(modules) != link["module_uids"]
+                        or not path["refs"] or not set(path["refs"]) <= set(row["membership"]["refs"])):
+                    raise ValueError("Unbound undirected path")
+                link["unresolved_edges"] = [
+                    dict(module_uids=sorted(pair), evidence_uids=refs(path))
+                    for pair in zip(modules, modules[1:])
+                ]
             continue
         if kind == "string_connections":
             link["string_uid"] = subject
@@ -142,7 +153,8 @@ def compile_facts(inputs, units, doc, receipt, *, namespace=None):
         unit.update(roles=sorted(survey[key]["roles"]), evidence_uids=refs(survey[key]))
     identifiers = {r["id"]: uid(r["kind"], namespace or job, r["id"]) for r in doc["objects"] + doc["relations"]}
     gaps = {(g["target"], g["field"]): g for g in doc["gaps"]}
-    relations = _relations(doc, identifiers, refs, gaps, receipt.get("verification", {}))
+    relations = _relations(doc, identifiers, refs, gaps, receipt.get("verification", {}),
+                           receipt.get("undirected_paths", {}))
     issues = []
 
     def issue(kind, target, field, reason):

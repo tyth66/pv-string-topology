@@ -13,6 +13,20 @@ from pv_topology.extract.sources import pdf_page
 from pv_topology.extract.access.pdf_tables import attach_pdf_access, parse_access_page
 from pv_topology.extract.glyph.runs import fragmented_runs, glyph_runs, record_fragments, record_glyph
 from pv_topology.extract.pdf.split_shapes import rectangle_outlines
+from pv_topology.extract.linework_chains import endpoint_chains
+
+
+def test_chains_join_across_query_batches_and_keep_ambiguous_branches():
+    segments = [[(i, 0), (i + 1, 0)] for i in range(520)]
+    path, = endpoint_chains(segments, .01)
+    assert path == ([(i, 0) for i in range(521)], list(range(520)))
+    split = list(endpoint_chains(segments, .01, joinable=lambda i, j: {i, j} != {1023, 1024}))
+    assert [part[1] for part in split] == [list(range(512)), list(range(512, 520))]
+    segments.append([(512, 0), (512, 2)])
+    assert list(endpoint_chains(segments, .01)) == [(None, list(range(521)))]
+    assert list(endpoint_chains([], .01)) == []
+    point = [(2, 3), (2, 3)]
+    assert list(endpoint_chains([point], .01)) == [(point, [0])]
 
 
 def strip(start, end):

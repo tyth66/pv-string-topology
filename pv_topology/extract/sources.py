@@ -57,7 +57,7 @@ def source_info(path):
 def pdf_page(page, detailed, *, drawings=None):
     rotation = page.rotation_matrix
     words = page.get_text("words")
-    paths = page.get_drawings() if drawings is None else drawings
+    paths = page.get_cdrawings() if drawings is None else drawings
     result = {
         "page": page.number + 1,
         "display_bbox_pt": list(page.rect),
@@ -75,18 +75,19 @@ def pdf_page(page, detailed, *, drawings=None):
     identity = rotation == pymupdf.Identity
 
     def display_point(point):
-        return list(point if identity else point * rotation)
+        return list(point) if identity else list(pymupdf.Point(point) * rotation)
 
     def display_item(item):
-        op, *args = item
-        if op in ("l", "c"):
-            return [op, *(display_point(point) for point in args)]
+        op = item[0]
+        if op == "l":
+            return [op, display_point(item[1]), display_point(item[2])]
+        if op == "c":
+            return [op, *(display_point(point) for point in item[1:])]
         if op == "qu":
-            quad = args[0]
+            quad = pymupdf.Quad(item[1])
             return [op, *(display_point(point) for point in (quad.ul, quad.ur, quad.lr, quad.ll))]
         if op == "re":
-            rect, orientation = args
-            return [op, list(rect * rotation), orientation]
+            return [op, list(pymupdf.Rect(item[1]).normalize() * rotation), item[2]]
         raise ValueError(f"Page {page.number + 1}: unsupported PDF path operation {op!r}")
 
     result["words"] = [
@@ -98,7 +99,7 @@ def pdf_page(page, detailed, *, drawings=None):
             "seqno": path["seqno"],
             **({"layer": path["layer"]} if path.get("layer") else {}),
             "type": path["type"],
-            "bbox_pt": list(path["rect"] * rotation),
+            "bbox_pt": list(pymupdf.Rect(path["rect"]) * rotation),
             "stroke": path.get("color"),
             "fill": path.get("fill"),
             "width_pt": path.get("width"),

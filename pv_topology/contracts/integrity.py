@@ -12,7 +12,8 @@ from .station_registry import validate_station_entity_registry
 
 def _check_source_reviews(topology, evidence):
     proofs = [p for p in evidence.get("source_reviews", [])
-              if p["rules"] in {"drawing-facts/station-2", "drawing-facts/station-3", "drawing-facts/station-4", FACT_RULES}]
+              if p["rules"] in {"drawing-facts/station-2", "drawing-facts/station-3", "drawing-facts/station-4",
+                                "drawing-facts/station-5", FACT_RULES}]
     rows = [r for group in topology["relations"].values() for r in group]
     if not proofs:
         if any("source_checks" in row for row in rows):

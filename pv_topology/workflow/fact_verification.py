@@ -8,12 +8,14 @@ import pymupdf
 from shapely import LineString, Polygon, box
 from shapely.strtree import STRtree
 
-from pv_topology.engineering import access, cad_wiring, occurrences, wiring, wiring_geometry
+from pv_topology.engineering import access, cad_wiring, occurrences, ribbon_array, wiring, wiring_geometry
+from pv_topology.engineering.plan_references import identify_references
 from pv_topology.extract.sources import pdf_page
 from pv_topology.contracts.geometry import clamp_bbox
 from pv_topology.contracts.fact_snapshot import requirement_counts
 from . import cad_corroboration, fact_ownership
 from .fact_replay import check_program_identity
+from .raster_verification import resolve_tables, unused_port_parents
 
 
 def _code(obj):
@@ -39,6 +41,8 @@ class Observations:
     words: dict = factory_field(default_factory=dict)
     routes: dict = factory_field(default_factory=dict)
     tables: dict = factory_field(default_factory=dict)
+    raster: dict = factory_field(default_factory=dict)
+    plan_references: list = factory_field(default_factory=list)
     signals: dict = factory_field(default_factory=dict)
     ambiguous: dict = factory_field(default_factory=dict)
     cad: dict = factory_field(default_factory=dict)
@@ -84,6 +88,7 @@ def observe_sources(context, evidence, *, task_id=None, cache=None, rules=None):
             converted_sha256=context.converted.get(source_id),
         )
     blocks = {}
+    arrays = {}
     wanted: dict[str, set[int]] = defaultdict(set)
     for row in evidence.values():
         wanted[row["unit_id"]].update(row.get("seqnos") or [])
@@ -104,7 +109,7 @@ def observe_sources(context, evidence, *, task_id=None, cache=None, rules=None):
                         pymupdf.open(stream=context.originals[source_id], filetype="pdf")
                     )
                 page = files[source_id][source["page"] - 1]
-                observation = build_page_observation(pdf_page(page, True), source["page"])
+                observation = build_page_observation(pdf_page(page, True), source["page"], page=page, unit_id=unit)
                 if cache is not None:
                     cache.put(key, observation)
             result.shapes[unit] = observation.shapes.select(wanted[unit])
@@ -113,6 +118,10 @@ def observe_sources(context, evidence, *, task_id=None, cache=None, rules=None):
             result.ambiguous[unit] = observation.ambiguous
             blocks[unit] = observation.blocks
             result.signals[unit] = observation.signals
+            if observation.raster and observation.raster.slots:
+                result.raster[unit] = observation.raster
+            if observation.array_sheet:
+                arrays[unit] = observation.array_sheet
             result.ownership_loaders[unit] = _ownership_loader(
                 context, unit, dict(source), tuple(observation.routes), tuple(observation.ambiguous),
             )
@@ -152,6 +161,32 @@ def observe_sources(context, evidence, *, task_id=None, cache=None, rules=None):
                 ))
             result.signals[unit] = signals
     result.tables = access.resolve_blocks(blocks)
+    labels = (route.code for sheet in arrays.values() for route in sheet.routes)
+    for cell in resolve_tables(result.raster, labels):
+        result.tables.setdefault(cell.unit_id, []).append(cell)
+    cells_by_code = defaultdict(list)
+    for table_rows in result.tables.values():
+        for cell in table_rows:
+            cells_by_code[cell.code.upper()].append(cell)
+    counts = {key: rows[0].count for key, rows in cells_by_code.items()
+              if len(rows) == 1 and rows[0].count and rows[0].order_status == "supported"}
+    resolved_arrays = {}
+    for unit, sheet in arrays.items():
+        resolved = ribbon_array.resolve_array(sheet, counts)
+        if not resolved:
+            continue
+        resolved_arrays[unit] = resolved
+        covered = {seq for route in resolved for seq in route.seqnos}
+        result.routes[unit] = resolved + [route for route in result.routes[unit]
+                                          if not covered.intersection(route.seqnos)]
+        result.ambiguous[unit] = [item for item in result.ambiguous[unit]
+                                  if not covered.intersection(item.seqnos)]
+    if resolved_arrays:
+        owners = {row.inverter for code in counts for row in cells_by_code[code]}
+        references = list(identify_references(result.routes, result.words, resolved_arrays, owners))
+        for unit, route, reference in references:
+            result.routes[unit].remove(route)
+            result.plan_references.append(reference)
     for unit, observation in result.cad.items():
         rows = result.tables.setdefault(unit, [])
         for table in observation.access.tables:
@@ -437,6 +472,16 @@ def _verify_series(row, obj, objects, evidence, candidates, match, report, check
         by_member.update({mid: (unit, route) for mid in outlines})
     identity = frames[0] if len(frames) == 1 else dict(continuation=frames)
     if not order and not edges:
+        if len(parts) == 1:
+            unit, route = parts[0]
+            proof = route.evidence.get("counted_array")
+            if proof and proof.get("traversal") and not route.directed:
+                refs = [ref for ref in row["membership"]["refs"]
+                        if _points_to([ref], evidence, unit, route)]
+                report.diagnostics.setdefault("undirected_paths", {})[row["id"]] = dict(
+                    modules=[ordered[i] for i in proof["traversal"]], refs=sorted(refs),
+                    unit_id=unit, seqnos=list(route.seqnos),
+                )
         return identity
     if ((order and not all(_points_to(row["order"]["refs"], evidence, u, part) for u, part in parts))
             or any(mid not in by_member or not _points_to(edge["refs"], evidence, *by_member[mid])
@@ -636,6 +681,8 @@ def _verify_access(row, objects, evidence, candidates, scope, report, checks, me
 
 def verify_relations(sources, doc, objects, evidence, report, replay):
     focus = report.focus
+    if sources.plan_references:
+        report.diagnostics["plan_references"] = sources.plan_references
     station = not focus and "fragment" not in report.diagnostics
     survey = {row["unit_id"]: row for row in doc["survey"]}
     strings = {k: o for k, o in objects.items() if o["kind"] == "string"}
@@ -706,7 +753,7 @@ def verify_relations(sources, doc, objects, evidence, report, replay):
                      if r["kind"] == "series"}
     fields = {"series": ("membership", "order"),
               "string_connections": ("inverter", "mppt", "terminal", "connection_order")}
-    parents = set()
+    parents = set(unused_port_parents(sources, doc, objects, evidence)) if sources.raster else set()
     from .branch_labels import branch_index
 
     branches = branch_index(sources.words, objects)

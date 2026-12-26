@@ -159,14 +159,17 @@ def pdf_candidates(source, out, semantics=None):
             strip_widths: Any = defaultdict(list)
             strokes = multisegment = 0
             min_span = max(8, min(page.rect.width, page.rect.height) * .018)
-            paths = page.get_drawings()
+            # Native text pages only need path extents and occasional quadrilateral dimensions.
+            paths = page.get_cdrawings() if words else page.get_drawings()
             for path in paths:
+                if words:
+                    path["rect"] = pymupdf.Rect(path["rect"])
                 items = path["items"]
                 if path["type"] == "s":
                     if len(items) == 1 and items[0][0] in ("qu", "re"):
                         rect = path["rect"] * page.rotation_matrix
                         if items[0][0] == "qu":
-                            quad = items[0][1]
+                            quad = pymupdf.Quad(items[0][1])
                             dimensions = (round(dist(quad.ul, quad.ur), 1), round(dist(quad.ul, quad.ll), 1))
                         else:
                             dimensions = (round(rect.width, 1), round(rect.height, 1))

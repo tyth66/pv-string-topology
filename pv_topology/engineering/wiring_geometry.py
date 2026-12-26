@@ -419,6 +419,17 @@ def _route_parts(
         contours = route.evidence.get("panel_outlines")
         shapes = STRtree([Polygon(p) for p in contours]) if contours else panels
         analysis = analyze_route(route.polyline, shapes)
+        # Only the original-page observer can supply the result of a forced array cover.
+        # Recheck the passages here. An unsigned cover never supplies polarity.
+        cover = route.evidence.get("counted_array")
+        if cover and not route.directed and cover["count"] == len(panels):
+            walk = list(dict.fromkeys(hit["panel_index"] for hit in analysis["passages"]))
+            if walk == list(range(len(panels))):
+                analysis["counted_array"] = cover
+                analysis["interpretations"] = [dict(
+                    id="counted_array", panels=panels, panel_indices=walk,
+                    basis=["interior passages, complete array and independently observed per-string counts"],
+                )]
         normalized.append(
             {
                 "unit_id": str(unit_id),
@@ -455,6 +466,9 @@ def _combined_interpretations(parts: Sequence[dict[str, Any]]) -> list[dict[str,
     seen: set[tuple[Any, ...]] = set()
     # Each through set is a subset of its interior set. Comparing the two
     # extremes proves consensus without enumerating 2**len(parts) choices.
+    for variants in options:
+        if len(variants) == 1:
+            variants.append(variants[0])
     for choice in zip(*options, strict=True):
         panels = [panel for item in choice for panel in item["panels"]]
         panel_ids = [panel_id for item in choice for panel_id in item["panel_ids"]]

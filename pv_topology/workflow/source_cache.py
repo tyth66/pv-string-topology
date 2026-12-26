@@ -13,7 +13,7 @@ from typing import Any
 
 from pv_topology.contracts.fact_snapshot import FACT_RULES
 
-PDF_OBSERVER_VERSION = "pdf-page-observer/1"
+PDF_OBSERVER_VERSION = "pdf-page-observer/2"
 DXF_OBSERVER_VERSION = "dxf-layout-observer/2"
 DEFAULT_MAX_BYTES = 64 * 1024 * 1024
 _KNOWN_LIMIT = 4096
@@ -111,6 +111,8 @@ class PageObservation:
     ambiguous: list[Any]
     blocks: list[Any]
     signals: list[Any]
+    raster: Any = None
+    array_sheet: Any = None
 
 
 @dataclass(frozen=True)
@@ -180,17 +182,25 @@ def estimate_nbytes(value: Any) -> int:
     return total
 
 
-def build_page_observation(record: Mapping[str, Any], page_number: int) -> PageObservation:
-    from pv_topology.engineering import access, wiring
+def build_page_observation(record: Mapping[str, Any], page_number: int, *, page=None, unit_id=None) -> PageObservation:
+    from pv_topology.engineering import access, plan_references, ribbon_array, wiring
 
-    wiring_observation = wiring.inspect_record(dict(record), page_number)
+    wiring_observation = wiring.inspect_record(dict(record), page_number, identified_only=True)
+    plan_references.mark_styles(record, wiring_observation.routes)
+    raster = None
+    if page is not None and page.get_images():
+        from pv_topology.engineering.raster_access import inspect_raster
+
+        raster = inspect_raster(page, unit_id)
     return PageObservation(
         shapes=ShapeIndex.from_paths(record["paths"]),
         words=record["words"],
         routes=list(wiring_observation.routes),
-        ambiguous=[item for item in wiring_observation.unresolved if item.code and item.panels],
+        ambiguous=wiring_observation.unresolved,
         blocks=access.observe_blocks(record),
         signals=list(access.detect_record(record)),
+        raster=raster,
+        array_sheet=ribbon_array.inspect_array(record),
     )
 
 

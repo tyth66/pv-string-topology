@@ -52,6 +52,10 @@ def _verify(raw: str | bytes, *, context: DrawingInventory, task_id: str, review
                    rules=report.rules, review=observation, review_id=review.stem,
                    verification=report.verification, requirements=report.requirements,
                    checked=report.checked, not_checked=report.not_checked)
+    if paths := report.diagnostics.get("undirected_paths"):
+        receipt["undirected_paths"] = paths
+    if references := report.diagnostics.get("plan_references"):
+        receipt["plan_references"] = json.loads(encode(references))
     if replay:
         receipt["replay_id"] = replay.replay_id
     return dict(receipt=receipt, facts=facts), replay, scripts

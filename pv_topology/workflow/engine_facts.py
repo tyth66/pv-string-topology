@@ -5,11 +5,13 @@ from collections import defaultdict
 from copy import deepcopy
 from math import isfinite
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 from typing import Any, TypeGuard
 
 from pv_topology.contracts.artifacts import fingerprint
 from pv_topology.contracts.units import UNIT_DECISIONS, UNIT_ROLES
+from pv_topology.engineering.access_prefix import copied_prefixes
 from .engine_proofs import build_engine_proof
 
 
@@ -246,6 +248,72 @@ def _judgment(value, status, method, basis, refs):
     return {"value": value, "status": status, "method": method, "basis": basis, "refs": refs}
 
 
+def _remaining_trace(row, route, members, cells, assigned, tables):
+    """Propose the final unassigned set only if the original line crosses every cell."""
+    from shapely import LineString, Polygon
+
+    if not members or row.get("membership_reverse_status") != "insufficient" or route.get("status") != "traced":
+        return None
+    rows = [item for item in tables if "".join(item["string_id"].split()) == row["string_id"]]
+    if (len(rows) != 1 or rows[0].get("count") != len(members)
+            or row.get("declared_module_count") != len(members)):
+        return None
+    free = {obj["id"]: obj["polygon"] for obj in cells if obj["id"] not in assigned}
+    if len(free) == len(cells) or set(free) != set(members):
+        return None
+    line = LineString(route["source_polyline_pt"])
+    if line.is_simple and all(Polygon(points).buffer(-.05).intersects(line) for points in free.values()):
+        return rows[0]
+    return None
+
+
+def _copied_access_rows(manifest, strings, device_code, parent_uid):
+    """Propose a copied-prefix correction only for a complete, uniquely identified port grid."""
+    suspects = {
+        (row.get("group_id"), row.get("terminal"), row.get("observed_text"))
+        for row in manifest.get("unresolved", ())
+        if row.get("reason") == "raster_access_string_unresolved"
+        and row.get("observed_candidates") and set(row["observed_candidates"]) == {row.get("observed_text")}
+    }
+    if not suspects:
+        return {}
+    slots = defaultdict(list)
+    for row in manifest["source"]["terminal_inventory"]:
+        slots[row["inverter_id"]].append(row)
+    blocks = {owner: [(row["mppt"], row["terminal"], row.get("usage_marker"))
+                      for row in rows if row["usage_status"] != "unused"]
+              for owner, rows in slots.items()}
+    labels = [item["string_id"] for item in strings if item.get("label_status") != "inferred"]
+    corrections = copied_prefixes(blocks, labels)
+    terminals = defaultdict(list)
+    for uid, parent in parent_uid.items():
+        if parent in parent_uid:
+            terminals[device_code[parent_uid[parent]], device_code[parent], device_code[uid]].append(uid)
+    result = {}
+    for owner, replacements in corrections.items():
+        rows = slots[owner]
+        numbered = [(int(m[1]), row) for row in rows
+                    if (m := re.fullmatch(r"(?:PV|DC)0*([1-9]\d*)", row["terminal"]))]
+        if sorted(i for i, _ in numbered) != list(range(1, len(rows) + 1)):
+            continue
+        pending: dict[str, dict] = {}
+        for _, row in sorted(numbered):
+            if row["usage_status"] == "unused":
+                continue
+            printed = row["usage_marker"]
+            candidates = terminals[owner, row["mppt"], row["terminal"]]
+            if (owner, row["terminal"], printed) not in suspects or len(candidates) != 1:
+                break
+            terminal, = candidates
+            mppt = parent_uid[terminal]
+            code = replacements[printed]
+            pending[code] = dict(inverter=parent_uid[mppt], mppt=mppt, terminal=terminal,
+                                 rank=len(pending) + 1, original=printed, ref=row["usage_source_ref"])
+        else:
+            result.update(pending)
+    return result
+
+
 def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
     topology = artifacts.get("topology")
     manifest = artifacts.get("manifest")
@@ -362,7 +430,8 @@ def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
             if shape_key not in pdf_shapes:
                 page = pdf_cache[source_id][unit_row["page"] - 1]
                 rotation = page.rotation_matrix
-                pdf_shapes[shape_key] = {row["seqno"]: row["rect"] * rotation for row in page.get_drawings()}
+                pdf_shapes[shape_key] = {row["seqno"]: pymupdf.Rect(row["rect"]) * rotation
+                                         for row in page.get_cdrawings()}
             shapes = pdf_shapes[shape_key]
             kept = []
             for seqno in seqnos:
@@ -582,7 +651,7 @@ def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
             conversion_issues.append(f"组串 {raw_id} 的声明块数 {count!r} 不是正整数，未导出")
         object_rows.append(obj)
         string_id_to_local[raw_id] = local
-        string_metadata.append((row, local))
+        string_metadata.append((row, obj))
 
     devices_doc: dict = _mapping(topology.get("devices"))
     device_rows = []
@@ -606,6 +675,7 @@ def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
 
     manifest_source: dict = _mapping(manifest.get("source"))
     access_rows: list = _list(manifest.get("access_rows"))
+    copied = _copied_access_rows(manifest, strings, device_code, parent_uid)
 
     def equipment_refs(kind, device, code, parent_code, grandparent_code):
         codes = {str(value) for value in (device.get("original_code"), device.get("code"), code)
@@ -743,15 +813,90 @@ def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
         if isinstance(link, dict)}
     connection_rows: dict[Any, dict] = {
         row.get("string_id"): row for row in topology.get("connection_observations") or [] if isinstance(row, dict)}
+    routes = {r["route_id"]: r for r in _list(manifest.get("routes")) if isinstance(r, dict) and r.get("route_id")}
+    page_routes = defaultdict(list)
+    for route in routes.values():
+        unit = resolve_unit(route.get("source_ref"))
+        if unit in units and "page" in units[unit] and route.get("source_polyline_pt"):
+            page_routes[unit].append(route)
+    directions = {}
+    for unit, paths in page_routes.items():
+        from pv_topology.engineering.wiring import endpoint_polarity
+        from pv_topology.extract.sources import pdf_page
 
-    for row, local in string_metadata:
+        source = units[unit]
+        if source["source_id"] not in pdf_cache or not any(r.get("direction_basis") == "canonical" for r in paths):
+            continue
+        page = pdf_cache[source["source_id"]][source["page"] - 1]
+        signs = endpoint_polarity(pdf_page(page, True, drawings=[]), [r["source_polyline_pt"] for r in paths])
+        for i, r in enumerate(paths):
+            directions[r["route_id"]] = signs[i]["direction"]
+    count_conflicts = {issue["string_id"]: issue for issue in issue_rows
+                       if issue.get("type") == "access_table_count_conflict" and issue.get("string_id")}
+    claimed = {module_id_to_local[mid] for row in strings for mid in row.get("member_ids") or []
+               if mid in module_id_to_local}
+    supported = {module_id_to_local[mid] for row in strings if row.get("membership_reverse_status") == "supported"
+                 for mid in row.get("member_ids") or [] if mid in module_id_to_local}
+    by_unit = defaultdict(list)
+    for obj in object_rows:
+        if obj["kind"] == "module":
+            by_unit[evidence_by_id[obj["refs"][0]]["unit_id"]].append(obj)
+
+    for row, string_object in string_metadata:
+        local = string_object["id"]
         raw_id = row["string_id"]
+        route = routes.get(row.get("route_id"), {})
+        unit = resolve_unit(route.get("source_ref"))
+        canonical = route.get("direction_basis") == "canonical" and unit in units and "page" in units[unit]
+        direction = directions.get(row.get("route_id")) if canonical else None
+        # With signed endpoints a mismatched traversal must reach the independent edge check.
+        unsigned = canonical and not direction
         string_refs = object_refs[local]
         member_ids = [module_id_to_local[mid] for mid in row.get("member_ids") or [] if mid in module_id_to_local]
         members = sorted(set(member_ids))
         relation = series_by_uid.get(row.get("string_uid")) or {}
         membership = _mapping(relation.get("membership"))
         membership_ok = membership.get("status") == "confirmed" and bool(members)
+        registration = None
+        conflict = count_conflicts.get(raw_id)
+        if unsigned and not membership_ok and not conflict:
+            table = _remaining_trace(row, route, members, by_unit[unit], supported, access_rows)
+            if table:
+                basis = (f"同页其余已核组件扣除后，唯一剩余的 {len(members)} 块均有原图走线穿过内部，"
+                         "与接入表块数和提取成员一致。原先逐线反查未能单独判定归属。")
+                membership_ok = True
+                membership = dict(method="computed", basis=basis)
+                string_refs = evidence_union(string_refs, refs_from(table, basis, unit))
+        if (membership_ok and unsigned and conflict and len(conflict["candidate_counts"]) == 1
+                and conflict.get("declared_count") in (None, conflict["candidate_counts"][0])):
+            from shapely import Polygon
+            from pv_topology.engineering.route_registration import register_serpentine
+
+            cells = by_unit[unit]
+            registration = register_serpentine(route["source_polyline_pt"], [Polygon(c["polygon"]) for c in cells],
+                                               conflict["candidate_counts"][0])
+            if registration:
+                trace = [cells[i]["id"] for i in registration.indices]
+                if not set(members) < set(trace) or (set(trace) - set(members)) & claimed:
+                    registration = None
+                else:
+                    members = sorted(trace)
+                    claimed.update(members)
+                    dx, dy = registration.offset
+                    basis = (f"接入表 {len(trace)} 块，原线直接穿过 {len(member_ids)} 块。"
+                             f"端点及全部折点按组件中心唯一平移 ({dx:.3f}, {dy:.3f}) pt，"
+                             f"校正后各组件中心至线最大距离 {registration.max_residual:.3f} pt")
+                    membership = dict(membership, method="computed", basis=basis)
+                    string_refs = evidence_union(string_refs, refs_from(conflict, basis, unit))
+                    # Restore only the count printed in the uniquely located access row.
+                    cells_by_id = [cell for cell in access_rows if "".join(cell["string_id"].split()) == raw_id]
+                    if (len(cells_by_id) == 1 and cells_by_id[0].get("count") == len(trace)
+                            and cells_by_id[0].get("count_source_ref") and "declared_module_count" not in string_object):
+                        cell = cells_by_id[0]
+                        count_ref = add_ref(cell["count_source_ref"], f"接入表 {raw_id} 的组件数量 {cell['count']}")
+                        if count_ref:
+                            string_object["declared_module_count"] = cell["count"]
+                            string_object["refs"] = evidence_union(string_refs, [count_ref])
         member_refs = evidence_union(string_refs, *(object_refs[module] for module in members))
         member_basis = membership.get("basis") or "引擎组串成员"
         series_id = claim(f"series:{local}", "series")
@@ -767,26 +912,37 @@ def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
         ordered = [module_id_to_local[mid] for mid in row.get("ordered_module_ids") or []
                    if mid in module_id_to_local]
         order = _mapping(relation.get("order"))
-        order_ok = (order.get("status") == "confirmed" and ordered
+        if registration:
+            ordered = trace
+        if direction == "reverse" and not unsigned:
+            ordered.reverse()
+        order_ok = (not unsigned and order.get("status") == "confirmed" and ordered
                     and set(ordered) == set(members) and len(ordered) == len(members))
         edges = []
-        if membership_ok:
+        if membership_ok and not unsigned:
             for pair in row.get("edges") or []:
                 if not isinstance(pair, (list, tuple)) or len(pair) != 2:
                     continue
                 start, end = module_id_to_local.get(pair[0]), module_id_to_local.get(pair[1])
                 if start is None or end is None:
                     continue
+                if direction == "reverse":
+                    start, end = end, start
                 edges.append({"from": start, "to": end,
                               "refs": evidence_union(string_refs, object_refs[start], object_refs[end])})
         if order_ok and sorted((edge["from"], edge["to"]) for edge in edges) != sorted(zip(ordered, ordered[1:])):
             order_ok = False
         if order_ok:
+            order_basis = order.get("basis") or "引擎组串走线顺序"
+            if direction:
+                order_basis = "依据原图走线两端唯一匹配的正、负极标记，按正极至负极排列"
             order_row = _judgment(ordered, "confirmed", _method(order.get("method"), "computed"),
-                                  order.get("basis") or "引擎组串走线顺序", member_refs)
+                                  order_basis, member_refs)
         else:
             order_basis = issue_reason(string_id=raw_id, fields=("order", "sequence", "route"),
                                        fallback=order.get("basis") or "引擎未能确认完整串联顺序")
+            if unsigned:
+                order_basis = "原线的几何遍历方向未获端点正负极证实，保留无向候选路径"
             order_row = _judgment(None, "unresolved", _method(order.get("method"), "reasoned"),
                                   order_basis, member_refs)
             add_gap(series_id, "order", member_refs, ordered or members,
@@ -796,6 +952,16 @@ def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
 
         link = connection_by_uid.get(row.get("string_uid")) or {}
         connection_row = connection_rows.get(raw_id, {})
+        if (correction := copied.get(raw_id)) and all(
+                _mapping(link.get(level)).get("target_uid") in (None, correction[level])
+                for level in ("inverter", "mppt", "terminal")) and not _mapping(link.get("connection_order")).get("value"):
+            basis = (f"接入表原印 {correction['original']}，整组前缀与其他逆变器重复。依据独立逆变器栏、"
+                     f"接线图完整串号 {raw_id}、同组后缀及有效端子读序推断，原印差异保留。")
+            ref = add_ref(correction["ref"], basis)
+            string_refs = evidence_union(string_refs, [ref])
+            link = {level: dict(target_uid=correction[level], status="confirmed", method="reasoned", basis=basis)
+                    for level in ("inverter", "mppt", "terminal")}
+            link["connection_order"] = dict(value=correction["rank"], status="confirmed", method="reasoned", basis=basis)
         conn_id = claim(f"connection:{local}", "connection")
         judgments = {}
         for level, target_kind in (("inverter", "inverter"), ("mppt", "mppt"), ("terminal", "terminal")):
@@ -861,6 +1027,13 @@ def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
                         ["引擎提取与接入表核对"], reason)
         relation_rows.append(connection_payload)
 
+    if copied:
+        ports = {row["terminal"]["value"] for row in relation_rows
+                 if row["kind"] == "string_connections" and row["subject"] in copied}
+        for obj in object_rows:
+            if obj["id"] in ports:
+                obj["usage_status"] = "used"
+
     parent_links: dict[tuple[str, str], dict] = {}
     for name in ("mppt_inverters", "terminal_mppts"):
         for link in engine_relations.get(name) or []:
@@ -901,10 +1074,10 @@ def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
 
     owned: set[str] = set()
     member_strings = defaultdict(list)
-    for row, local in string_metadata:
+    for row, string_object in string_metadata:
         for module_id in row.get("member_ids") or []:
             if module_id in module_id_to_local:
-                member_strings[module_id_to_local[module_id]].append(local)
+                member_strings[module_id_to_local[module_id]].append(string_object["id"])
     for relation in relation_rows:
         if relation["kind"] == "series" and relation["membership"]["status"] == "confirmed":
             owned.update(relation["membership"]["value"] or [])

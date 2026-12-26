@@ -110,6 +110,10 @@ def extract(store: TaskStore, task_id: str, config: dict | None = None, *,
         with TemporaryDirectory(dir=directory) as work:
             staging = Path(work)
             cache = ArtifactCache(directory, staging=staging) if use_cache else None
+            if not use_cache and not disabled:
+                # Cold replay reads the originals afresh. Corrections within this
+                # extraction can share these measurements, never a prior task's.
+                plan.trial_observation_root = staging / "measurements"
             roots = task_cache_roots(directory) if use_cache else ()
             records: dict[Any, Any] | None = {} if plan.revisions else None
             observations = run_regions(staging, plan.task, plan.ledger, plan.regions, plan.config,

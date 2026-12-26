@@ -33,6 +33,36 @@ def rows(doc, kind):
     return [r for r in doc["relations"] if r["kind"] == kind]
 
 
+def test_undirected_proof_binds_to_exact_members_and_route_evidence():
+    from pv_topology.contracts.fact_snapshot import _relations
+    from pv_topology.contracts.snapshot import series_edges
+
+    doc = candidate()
+    first, second = rows(doc, "series")
+    first["order"].update(value=None, status="unresolved")
+    first["edges"] = []
+    ids = {o["id"]: o["id"] for o in doc["objects"] + doc["relations"]}
+    key = first["id"]
+    proof = dict(modules=first["membership"]["value"], refs=first["membership"]["refs"])
+
+    def compile_path(item, membership="supported"):
+        checked = {key: dict(membership=membership, order="unresolved")}
+        result = _relations(doc, ids, lambda r: r["refs"], {}, checked, {key: item})
+        return next(r for r in result["series"] if r["uid"] == key)
+
+    series = compile_path(proof)
+    assert not list(series_edges(series)) and not series["edge_observations"]
+    assert [e["module_uids"] for e in series["unresolved_edges"]] == [
+        sorted(pair) for pair in zip(proof["modules"], proof["modules"][1:])
+    ]
+    for bad in (dict(proof, refs=[]), dict(proof, refs=["foreign"]),
+                dict(proof, modules=second["membership"]["value"]), dict(proof, modules=proof["modules"][:-1])):
+        with pytest.raises(ValueError, match="Unbound undirected path"):
+            compile_path(bad)
+    with pytest.raises(ValueError, match="Unbound undirected path"):
+        compile_path(proof, "unresolved")
+
+
 def corrupt(doc, mode):
     first, second = rows(doc, "series")
     if mode == "owners":
@@ -131,6 +161,19 @@ def test_unresolved_positions_do_not_disappear(tmp_path):
     accepted = submit(tmp_path, path, doc).delivery
     assert accepted.acceptance()["confirmed_fields"] == 14
     assert accepted.acceptance()["unresolved_fields"] == 2
+    assert accepted.acceptance()["affected_strings"] == 2
+
+
+def test_accepted_inference_is_counted_separately_from_gaps(tmp_path):
+    from test_fact_delivery import submit
+    doc = candidate()
+    rows(doc, "string_connections")[0]["inverter"]["method"] = "reasoned"
+    path = tmp_path / "main.pdf"
+    path.write_bytes(PDF)
+    receipt = submit(tmp_path, path, doc).delivery.acceptance()
+    assert receipt["review_complete"] and receipt["reviewed_fields"] == receipt["confirmed_fields"] == 16
+    assert receipt["inferred_fields"] == 1 and receipt["inferred_labels"] == 0
+    assert receipt["affected_strings"] == 0
 
 
 def test_holdout_keeps_physical_labels_and_direction(tmp_path):
@@ -333,6 +376,8 @@ def test_unreadable_bitmap_is_reported_and_cannot_supply_members(tmp_path):
     score = score_engineering(accepted.snapshot.topology, dict(TRUTH, category="unsupported"))
     assert score["source_status"] == {"supported": 8, "not_checked": 4}
     assert accepted.acceptance()["not_checked_fields"] == 4
+    assert accepted.acceptance()["source_checked_fields"] == 12
+    assert accepted.acceptance()["reviewed_fields"] == 16 and accepted.acceptance()["review_complete"]
     assert accepted.acceptance()["confirmed_fields"] == 12
     mapping = associate(accepted.snapshot, devices(), drawing_version=accepted.version)
     assert all(not row["module_uids"] for row in mapping["strings"].values())

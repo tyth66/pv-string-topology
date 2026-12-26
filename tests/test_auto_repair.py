@@ -123,6 +123,20 @@ class AutoRepairTests(unittest.TestCase):
         self.assertEqual(tools.read_artifact(self.store, self.task, "manifest")["routes"][0]["ordered_module_ids"],
                          ["M1", "M2", "M3"])
 
+    def test_cold_replay_reuses_only_its_own_observations_across_repair(self):
+        from pv_topology.tools import reverse, validation
+
+        config = {"mode": "manual_pdf", "manifest": manual_manifest()}
+        tools.extract(self.store, self.task, dict(config, auto_repair={"disable": True}))
+        with (patch.object(reverse, "_observe", wraps=reverse._observe) as observe,
+              patch.object(validation, "reverse_check", wraps=reverse.reverse_check) as recheck):
+            result = tools.extract(self.store, self.task, config, use_cache=False)
+            self.assertEqual(result["automatic_repairs"]["accepted"], 1)
+            self.assertEqual(observe.call_count, 1)
+            self.assertGreaterEqual(recheck.call_count, 2)
+            tools.extract(self.store, self.task, config, use_cache=False)
+            self.assertEqual(observe.call_count, 2)
+
     def test_agent_rejection_removes_repair_and_prevents_readoption(self):
         repaired = tools.extract(self.store, self.task, {"mode": "manual_pdf", "manifest": manual_manifest()})
         repair_id = repaired["automatic_repairs"]["records"][0]["repair_id"]

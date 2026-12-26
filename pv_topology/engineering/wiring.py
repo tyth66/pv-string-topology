@@ -10,6 +10,7 @@ from typing import Any, Iterable, Sequence
 from unicodedata import normalize
 
 import pymupdf
+from shapely import linestrings
 from shapely.geometry import LineString, MultiPoint, Point, box
 from shapely.strtree import STRtree
 
@@ -27,6 +28,7 @@ __all__ = [
     "UnresolvedRoute",
     "WiringObservation",
     "contour_roles",
+    "endpoint_polarity",
     "inspect",
     "inspect_record",
     "observe",
@@ -406,14 +408,22 @@ def _partition_contours(
     components = _wire_components(fragments)
     if active:
         panel_index = geometry.PanelIndex([contour.bbox for contour in active])
-        for wire in components:
-            polylines = wire.polylines or ([wire.points] if wire.points else [])
-            for points in polylines:
-                if len(points) < 2:
+        paths = [path for wire in components for path in (wire.polylines or [wire.points]) if len(path) >= 2]
+        # Contour classification needs one passage per panel. Check the original
+        # segments until a passage is proved, even when the first hit only touches.
+        if paths and panel_index.tree is not None:
+            lines = linestrings([p for path in paths for p in path],
+                                indices=[i for i, path in enumerate(paths) for _ in path])
+            rows, cells = panel_index.tree.query(lines, predicate="intersects")
+            checked: set[int] = set()
+            crossed: set[int] = set()
+            for i, cell in zip(rows.tolist(), cells.tolist()):
+                if i in checked or cell in crossed:
                     continue
-                for hit in panel_index.intersections(points):
-                    if "wire_passage" not in active[hit.panel_index].evidence:
-                        active[hit.panel_index].evidence.append("wire_passage")
+                checked.add(i)
+                crossed.update(hit.panel_index for hit in panel_index.intersections(paths[i]))
+            for cell in crossed:
+                active[cell].evidence.append("wire_passage")
 
     group_has_wire = {
         (group["short"], group["long"]): any("wire_passage" in item.evidence for item in group["contours"])
@@ -715,6 +725,8 @@ def _parse_label(text: str) -> tuple[str, int | None] | None:
         return None
     if upper.startswith("INV") and "-" not in normalized:
         return None
+    if re.fullmatch(r"\d*QF\d+|SC\(?B\)?\d+-\d+KVA", upper):
+        return None
     return normalized, count
 
 
@@ -797,10 +809,18 @@ def _text_direction_details(
     record: dict[str, Any],
     wires: list[_Wire],
 ) -> dict[int, dict[str, Any]]:
+    return endpoint_polarity(record, [wire.points for wire in wires])
+
+
+def endpoint_polarity(
+    record: dict[str, Any],
+    polylines: Sequence[Sequence[Point2]],
+) -> dict[int, dict[str, Any]]:
+    """Assign printed signs to unique endpoints, including competing paths on this page."""
     endpoints = []
-    for wire_index, wire in enumerate(wires):
-        endpoints.append((wire_index, 0, wire.points[0]))
-        endpoints.append((wire_index, 1, wire.points[-1]))
+    for wire_index, points in enumerate(polylines):
+        endpoints.append((wire_index, 0, points[0]))
+        endpoints.append((wire_index, 1, points[-1]))
     assigned: dict[int, dict[int, set[str]]] = defaultdict(lambda: defaultdict(set))
     signs_by_endpoint: dict[int, dict[int, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
     ambiguous_signs: dict[int, list[dict[str, Any]]] = defaultdict(list)
@@ -841,7 +861,7 @@ def _text_direction_details(
         )
 
     details: dict[int, dict[str, Any]] = {}
-    for wire_index in range(len(wires)):
+    for wire_index in range(len(polylines)):
         left = assigned[wire_index].get(0, set())
         right = assigned[wire_index].get(1, set())
         ambiguous = list(ambiguous_signs[wire_index])
@@ -1363,17 +1383,25 @@ def _wire_contention(
     return result
 
 
-def inspect_record(record: dict[str, Any], page_number: int) -> WiringObservation:
-    """Return unique routes and unresolved candidates from an already parsed PDF page record."""
+def inspect_record(record: dict[str, Any], page_number: int, *, identified_only: bool = False) -> WiringObservation:
+    """The verifier only consumes unresolved candidates with both a code and panel geometry."""
     if isinstance(page_number, bool) or not isinstance(page_number, int) or page_number < 1:
         raise ValueError("page_number must be a positive 1-based integer")
     panels, _, components = _partition_contours(record)
+    if identified_only and not panels:
+        return WiringObservation([], [])
     panel_rects = [panel.rect for panel in panels]
     panel_index = geometry.PanelIndex(panel_rects)
     panel_seqnos = {seqno for panel in panels for seqno in panel.seqnos}
     labels = _labels(record)
     outlines = STRtree(panel_index.full_boxes)
-    topology_by_wire = _wire_topologies(components)
+    topology_by_wire = None
+
+    def wire_topology(index):
+        nonlocal topology_by_wire
+        if topology_by_wire is None:
+            topology_by_wire = _wire_topologies(components)
+        return topology_by_wire[index]
 
     captions = [box(*label.bbox) for label in labels]
     label_index_tree = STRtree(captions)
@@ -1398,6 +1426,8 @@ def inspect_record(record: dict[str, Any], page_number: int) -> WiringObservatio
         )
         if wire.reason is not None:
             close = nearby_labels(wire.points)
+            if identified_only and (not sequence.panels or len(close) != 1):
+                continue
             unresolved.append(
                 _unresolved(
                     wire.reason,
@@ -1407,13 +1437,15 @@ def inspect_record(record: dict[str, Any], page_number: int) -> WiringObservatio
                     code=close[0][1].code if len(close) == 1 else None,
                     details={
                         "geometry": _wire_geometry(wire, outlines),
-                        "wire_topology": topology_by_wire[wire_index],
+                        "wire_topology": wire_topology(wire_index),
                     },
                 )
             )
             continue
         if sequence.reason is not None and sequence.reason != "no_panels":
             close = nearby_labels(wire.points)
+            if identified_only and (not sequence.panels or len(close) != 1):
+                continue
             unresolved.append(
                 _unresolved(
                     sequence.reason,
@@ -1424,7 +1456,7 @@ def inspect_record(record: dict[str, Any], page_number: int) -> WiringObservatio
                     details={
                         **{f"order_{index}": hit.order for index, hit in enumerate(sequence.hits)},
                         "geometry": _wire_geometry(wire, outlines),
-                        "wire_topology": topology_by_wire[wire_index],
+                        "wire_topology": wire_topology(wire_index),
                     },
                 )
             )
@@ -1616,7 +1648,7 @@ def inspect_record(record: dict[str, Any], page_number: int) -> WiringObservatio
                     "geometry": {
                         **route_geometry,
                         "contention": list(contention_by_wire.get(wire_index, [])),
-                        "wire_topology": dict(topology_by_wire.get(wire_index, {})),
+                        "wire_topology": dict(wire_topology(wire_index)),
                     },
                     "polarity": polarity,
                 },
@@ -1640,13 +1672,15 @@ def inspect_record(record: dict[str, Any], page_number: int) -> WiringObservatio
             reason = "missing_label"
         labels_here = [labels[item.label_index] for item in wire_evidence]
         codes = {label.code for label in labels_here}
+        if identified_only and len(codes) != 1:
+            continue
         details: dict[str, Any] = {
             "label_candidates": [label_payload(item) for item in wire_evidence],
             "competing_routes": [],
             "geometry": {
                 **_wire_geometry(wire, outlines),
                 "contention": list(contention_by_wire.get(wire_index, [])),
-                "wire_topology": dict(topology_by_wire.get(wire_index, {})),
+                "wire_topology": dict(wire_topology(wire_index)),
             },
         }
         if ambiguous is not None:
@@ -1674,8 +1708,12 @@ def inspect_record(record: dict[str, Any], page_number: int) -> WiringObservatio
 
     endpoints = [MultiPoint([part.points[0], part.points[-1]]) for _, part, _ in incomplete]
     endpoint_tree = STRtree(endpoints)
-    for slot, (_, wire, sequence) in enumerate(incomplete):
+    for slot, (wire_index, wire, sequence) in enumerate(incomplete):
+        if identified_only and not sequence.panels:
+            continue
         near_labels = nearby_labels(wire.points)
+        if identified_only and not near_labels:
+            continue
         neighbours = endpoint_tree.query(endpoints[slot], predicate="dwithin", distance=20.0)
         paired_routes = [list(incomplete[i][1].seqnos) for i in sorted(neighbours)
                          if i != slot and incomplete[i][1].style == wire.style]
@@ -1700,7 +1738,7 @@ def inspect_record(record: dict[str, Any], page_number: int) -> WiringObservatio
                     ],
                     "competing_routes": paired_routes,
                     "geometry": _wire_geometry(wire, outlines),
-                    "wire_topology": topology_by_wire.get(wire_index, {}),
+                    "wire_topology": wire_topology(wire_index),
                 },
             )
         )

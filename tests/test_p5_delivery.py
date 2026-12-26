@@ -113,7 +113,7 @@ def test_trial_distinguishes_open_order_from_member_loss_and_lists_revocations()
         association_trial(snapshot, inventory, before, dict(after, drawing_version="stale"))
 
 
-@pytest.mark.parametrize("old", ["drawing-facts/station-3", "drawing-facts/station-4"])
+@pytest.mark.parametrize("old", ["drawing-facts/station-3", "drawing-facts/station-4", "drawing-facts/station-5"])
 def test_previous_source_rules_are_readable_but_cannot_authorize_new_submission(published, tmp_path, old):
     import json
     from pv_topology.contracts.artifacts import fingerprint

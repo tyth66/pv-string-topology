@@ -1,6 +1,6 @@
 """Join segment endpoints while keeping geometric crossings separate."""
 
-from shapely.geometry import Point
+from shapely import points
 from shapely.strtree import STRtree
 
 from pv_topology.contracts.geometry import interior_passages as interior_passages
@@ -8,11 +8,20 @@ from pv_topology.contracts.geometry import interior_passages as interior_passage
 
 def endpoint_chains(segments, tolerance, *, joinable=None):
     ends = [point for segment in segments for point in segment]
-    points = [Point(end) for end in ends]
-    tree = STRtree(points)
-    joins = [[int(j) for j in tree.query(point, predicate="dwithin", distance=tolerance)
-              if j // 2 != i // 2 and (joinable is None or joinable(i, int(j)))]
-             for i, point in enumerate(points)]
+    if not ends:
+        return
+    if len(ends) == 2:
+        yield ends, [0]
+        return
+    vertices = points(ends)
+    tree = STRtree(vertices)
+    joins: list[list[int]] = [[] for _ in ends]
+    for start in range(0, len(ends), 1024):
+        rows, matches = tree.query(vertices[start:start + 1024], predicate="dwithin", distance=tolerance)
+        for row, match in zip(rows.tolist(), matches.tolist()):
+            i = row + start
+            if match // 2 != i // 2 and (joinable is None or joinable(i, match)):
+                joins[i].append(match)
     remaining = set(range(len(ends)))
     for start in range(len(ends)):
         if start not in remaining:
