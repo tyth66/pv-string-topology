@@ -21,7 +21,10 @@ from fastapi.testclient import TestClient
 from pv_service import worker
 from pv_service.api import create_app
 from pv_service.database import Repository
+from pv_topology.contracts.association import associate
 from pv_topology.contracts.bundle import build_bundle, read_bundle
+from pv_topology.contracts.device_snapshot import read_devices
+from pv_topology.contracts.electrical_tree import project_topology
 from pv_topology.contracts.snapshot import StationSnapshot
 from test_association_api import (
     ALICE_HEADERS,
@@ -250,6 +253,138 @@ def _string_views(tree: dict[str, Any]) -> dict[str, dict[str, Any]]:
     }
 
 
+def test_electrical_tree_keeps_confirmed_path_without_attaching_disputed_members():
+    drawing = _drawing_snapshot()
+    drawing.topology["relations"]["series"][0]["membership"]["status"] = "unresolved"
+    devices = read_devices(_devices("device-string-a"), "819")
+    mapping = associate(drawing, devices, drawing_version="v1")
+    tree = project_topology(mapping, drawing, devices)
+    active = _string_views(tree)["device-string-a"]
+    assert active["association"]["status"] == "confirmed"
+    assert active["association"]["membership_status"] == "unresolved"
+    assert active["components"] == []
+    assert [m["module_uid"] for m in tree["unassigned_components"]] == ["module-1"]
+    assert tree["unassociated_drawing_strings"] == []
+    assert not tree["coverage"]["four_level_complete"]
+    assert not tree["coverage"]["drawing_paths_complete"]
+    assert tree["coverage"]["active_strings_with_modules"] == 0
+    assert tree["coverage"]["count_basis"] == {"membership_unresolved": 1}
+
+
+def test_electrical_tree_separates_possible_devices_and_rejects_tampered_mapping():
+    drawing = _drawing_snapshot()
+    devices = read_devices(_payload([
+        _inverter(key, [_mppt(key + "-m", 1, [_string(key + "-s", 1)])]) for key in ("one", "two")
+    ]), "819")
+    mapping = associate(drawing, devices, drawing_version="v1", component_ids={"module-1": "c1"})
+    tree = project_topology(mapping, drawing, devices)
+    for inv in tree["inverters"]:
+        slot = inv["mppts"][0]["strings"][0]
+        assert slot["association"]["status"] == "candidate"
+        assert not slot["components"] and "drawing" not in slot
+    pending, = tree["unassociated_drawing_strings"]
+    assert [m["component_id"] for m in pending["components"]] == ["c1"]
+    assert pending["association"]["status"] == "candidate"
+    assert tree["unassigned_components"] == []
+    assert tree["coverage"]["drawing_paths_complete"]
+    assert not tree["coverage"]["four_level_complete"]
+    assert tree["coverage"]["active_strings_with_modules"] == 0
+    mapping["strings"]["string-1"]["device_string_id"] = "one-s"
+    with pytest.raises(ValueError, match="Unconfirmed paths"):
+        project_topology(mapping, drawing, devices)
+
+
+def test_drawing_tree_never_promotes_unverified_parent_or_device_mppt():
+    drawing = _drawing_snapshot()
+    devices = read_devices(_devices("device-string-a"), "819")
+    edges = drawing.topology["relations"]
+    edges["mppt_inverters"][0]["source_checks"] = {"target": "not_checked"}
+    edges["string_connections"][0]["source_checks"] = dict(inverter="supported", mppt="not_checked",
+                                                           terminal="unresolved", connection_order="supported")
+    mapping = associate(drawing, devices, drawing_version="v1")
+    tree = project_topology(mapping, drawing, devices)
+    inverter, = tree["drawing_inverters"]
+    assert inverter["mppts"] == []
+    assert inverter["string_uids_without_mppt"] == ["string-1"]
+    unplaced, = tree["unparented_drawing_mppts"]
+    assert (unplaced["uid"], unplaced["parent_check"]) == ("mppt-1", "not_checked")
+    assert tree["coverage"]["drawing_strings_with_mppt"] == 0
+    assert not tree["coverage"]["drawing_paths_complete"]
+    edges["string_connections"][0]["source_checks"]["inverter"] = "unresolved"
+    mapping = associate(drawing, devices, drawing_version="v2")
+    tree = project_topology(mapping, drawing, devices)
+    assert tree["unparented_drawing_string_uids"] == ["string-1"]
+    assert tree["drawing_inverters"][0]["string_uids_without_mppt"] == []
+    pending, = tree["unassociated_drawing_strings"]
+    assert pending["drawing"]["inverter_uid"] is None
+    assert pending["drawing"]["mppt_uid"] is None
+
+
+def test_unparented_track_keeps_string_index_without_a_complete_drawing_path():
+    drawing = _drawing_snapshot()
+    relations = drawing.topology["relations"]
+    relations["mppt_inverters"][0]["source_checks"] = {"target": "not_checked"}
+    relations["string_connections"][0]["source_checks"] = {
+        "inverter": "unresolved", "mppt": "supported", "connection_order": "unresolved"}
+    devices = read_devices(_devices("device-string-a"), "819")
+    mapping = associate(drawing, devices, drawing_version="v1")
+    tree = project_topology(mapping, drawing, devices)
+    track, = tree["unparented_drawing_mppts"]
+    assert track["string_uids"] == ["string-1"]
+    assert not tree["coverage"]["drawing_paths_complete"]
+    assert tree["coverage"]["drawing_strings_with_mppt"] == 0
+
+
+def test_device_path_uses_json_mppt_and_drawing_count_without_inventing_access():
+    drawing = _drawing_snapshot()
+    relations = drawing.topology["relations"]
+    relations["string_connections"][0]["source_checks"] = {
+        "inverter": "supported", "mppt": "unresolved", "terminal": "unresolved", "connection_order": "supported"}
+    raw = _devices("device-string-a")
+    raw["result"]["data"]["electrical_structure"]["inverters"][0]["mppts"][0]["strings"][0]["componentCount"] = None
+    devices = read_devices(raw, "819")
+    mapping = associate(drawing, devices, drawing_version="v1")
+    assert not project_topology(mapping, drawing, devices)["coverage"]["four_level_complete"]
+    mapping = associate(drawing, devices, drawing_version="v1", component_ids={"module-1": "c1"})
+    tree = project_topology(mapping, drawing, devices)
+    coverage = tree["coverage"]
+    assert coverage["four_level_complete"] and not coverage["drawing_paths_complete"]
+    assert coverage["mppt_check"] == {"unobserved": 1}
+    assert coverage["configured_active_strings"] == 0 and coverage["count_basis"] == {"drawing": 1}
+    assert _string_views(tree)["device-string-a"]["drawing"]["mppt_uid"] is None
+
+
+def test_electrical_tree_keeps_the_located_model_separate_from_both_snapshots():
+    drawing = _drawing_snapshot()
+    drawing.topology["terminals"][0]["usage_status"] = "used"
+    devices = read_devices(_devices("device-string-a"), "819")
+    located = dict(model="MAX 110KTL3-X LV", evidence_uid="ev-original", unit_uid="unit-1",
+                   code_word=8, model_words=[11, 12])
+    mapping = associate(drawing, devices, drawing_version="v1", observations={"inverter_models": {"inv-1": located}})
+    tree = project_topology(mapping, drawing, devices)
+    original, = tree["drawing_inverters"]
+    assert original["model"] is None
+    assert original["model_observation"] == dict(located, coordinate_frame_uid="frame-1")
+    assert tree["inverters"][0].get("model") == devices.inverters[0].get("model")
+
+
+def test_electrical_tree_preserves_device_mppt_and_drawing_discrepancy():
+    drawing = _drawing_snapshot()
+    drawing.topology["mppts"][0]["original_code"] = "MPPT3"
+    devices = read_devices(_devices("device-string-a"), "819")
+    mapping = associate(drawing, devices, drawing_version="v1")
+    tree = project_topology(mapping, drawing, devices)
+    track = tree["inverters"][0]["mppts"][0]
+    assert track["mpptNo"] == 1
+    original, = tree["drawing_inverters"][0]["mppts"]
+    assert original["original_code"] == "MPPT3" and original["string_uids"] == ["string-1"]
+    assert original["source_frame_uids"] == ["frame-1"]
+    assert tree["coverage"]["mppt_check"] == {"different": 1}
+    assert tree["coverage"]["idle_strings"] == 1
+    row = track["strings"][0]["association"]
+    assert (row["drawing_mppt_no"], row["device_mppt_no"], row["mppt_check"]) == (3, 1, "different")
+
+
 def test_component_tree_lookup_and_rematch_use_real_contracts(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     repo = Repository(settings)
@@ -313,6 +448,30 @@ def test_component_tree_lookup_and_rematch_use_real_contracts(tmp_path: Path) ->
         assert attached["component_ids_by_module_uid"] == {"module-1": component_id}
         assert strings["device-string-b"]["association"]["status"] == "idle"
 
+        topology = client.get(f"/mappings/{first_mapping_id}/topology", headers=ALICE_HEADERS)
+        assert topology.status_code == 200
+        body = topology.json()
+        assert body["mapping_id"] == first_mapping_id
+        assert body["drawing_version"] == drawing_version
+        assert body["device_version"] == first_device_version
+        assert body["unassociated_drawing_strings"] == body["unassigned_components"] == []
+        assert body["coverage"]["four_level_complete"] and body["coverage"]["drawing_paths_complete"]
+        assert body["coverage"]["active_strings_with_modules"] == body["coverage"]["configured_active_strings"] == 1
+        assert body["coverage"]["count_basis"] == {"matched": 1}
+        assert body["coordinate_frames"][0]["page"] == 1
+        assert body["coordinate_frames"][0]["source_uid"] == body["sources"][0]["uid"]
+        active = _string_views(body)["device-string-a"]
+        assert active["association"]["mppt_check"] == "matched"
+        assert active["drawing"]["original_code"] == "S01"
+        assert active["drawing"]["source_frame_uids"] == ["frame-1"]
+        assert active["drawing"]["mppt_uid"] == body["drawing_inverters"][0]["mppts"][0]["uid"]
+        assert active["drawing"]["inverter_uid"] == body["drawing_inverters"][0]["uid"]
+        assert active["components"] == [dict(
+            module_uid="module-1", component_id=component_id, original_code="M01",
+            geometry=_drawing_snapshot().topology["modules"][0]["geometry"],
+        )]
+        assert _string_views(body)["device-string-b"]["components"] == []
+
         module = client.get(
             f"/mappings/{first_mapping_id}/modules/module-1", headers=ALICE_HEADERS,
         )
@@ -345,6 +504,7 @@ def test_component_tree_lookup_and_rematch_use_real_contracts(tmp_path: Path) ->
             f"/associations/{first_run}",
             f"/mappings/{first_mapping_id}",
             f"/mappings/{first_mapping_id}/devices",
+            f"/mappings/{first_mapping_id}/topology",
             f"/mappings/{first_mapping_id}/space",
             f"/mappings/{first_mapping_id}/modules/module-1",
             f"/plants/819/components/{component_id}",
@@ -390,6 +550,12 @@ def test_component_tree_lookup_and_rematch_use_real_contracts(tmp_path: Path) ->
         rebound = second_strings["device-string-b"]["association"]
         assert rebound["status"] == "confirmed"
         assert rebound["component_ids_by_module_uid"] == {"module-1": component_id}
+        for version, target in ((first_mapping_id, "device-string-a"), (second_mapping_id, "device-string-b")):
+            current = client.get(f"/mappings/{version}/topology", headers=ALICE_HEADERS).json()
+            assert current["mapping_id"] == version
+            slots = _string_views(current)
+            assert [key for key, slot in slots.items() if slot["components"]] == [target]
+            assert slots[target]["components"][0]["component_id"] == component_id
 
         rematched_component = client.get(
             f"/plants/819/components/{component_id}",

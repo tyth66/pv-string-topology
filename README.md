@@ -11,9 +11,9 @@ uv sync --frozen --extra service --no-install-project
 .venv/bin/python -B -m uvicorn pv_service.api:app --host 0.0.0.0 --port 8000
 ```
 
-Worker 需配置 Pi、沙箱与 `PV_DEVICE_DIR`（设备 JSON 目录）。配置字段见 [pv_service/settings.py](pv_service/settings.py) 与 [pv_agent/settings.py](pv_agent/settings.py)，HTTP 路由见 [pv_service/api.py](pv_service/api.py)。
+Worker 配置见 [服务设置](pv_service/settings.py) 与 [Pi 设置](pv_agent/settings.py)。将 `PV_DEVICE_DIR` 指向设备 JSON 目录。
 
-`POST /plants/{plant_id}/associations` 自动绑定电站。通过 `POST /jobs` 或 `POST /station-jobs` 上传时，后续要关联设备才需提供 `plant_id`。
+一次提交 `POST /plants/{plant_id}/associations`。发布后用 `GET /mappings/{mapping_id}/topology` 获取逆变器 → MPPT → 组串 → 组件。组件无正负方向。返回结果保留空闲槽、未关联串、未归串组件和 MPPT 差异。其他上传入口需提供 `plant_id` 才能关联。
 
 ## 开发校验
 
@@ -25,17 +25,17 @@ Worker 需配置 Pi、沙箱与 `PV_DEVICE_DIR`（设备 JSON 目录）。配置
 
 ## 图纸回归
 
-每个文件独立提取一册。使用新目录，无需模型和设备 JSON。
+每个文件独立提取一册，无需模型和设备 JSON。
 
 ```bash
 .venv/bin/python -m pv_agent.drawing_regression --output /tmp/pv-run drawing.pdf plan.dwg
 ```
 
-`matrix.json` 记录输入摘要、任务 ID、未分类页和提取状态。`relation_blockers` 非空时，工作稿中的成员反查结果仍可统计，正式关系尚未编译。`confirmed_series_orders` 统计串内组件顺序，`confirmed_connection_orders` 统计逆变器接入顺序。正式验收和设备映射通过 [HTTP 接口](ARCHITECTURE.md) 单独验证。
+`matrix.json` 记录输入摘要、任务 ID、未分类页和提取状态。`relation_blockers` 非空时尚未编译正式关系。图纸验收和设备映射通过 [HTTP 接口](ARCHITECTURE.md) 验证。
 
 ## Pi 调查与整册验收
 
-使用 Node.js 24、服务依赖和已启用网络隔离的 OpenSandbox。配置 `PV_VLM_BASE_URL`、`PV_VLM_MODEL`、`PV_VLM_API_KEY`（支持图片与工具调用的 OpenAI Chat Completions 接口），以及 `PV_SANDBOX_DOMAIN`、`PV_SANDBOX_KEY`、`PV_SANDBOX_IMAGE`。以下镜像支持 PDF 和 DXF。读取 DWG 另需在沙箱内安装 LibreDWG 的 `dwg2dxf`。
+使用 Node.js 24、服务依赖和已启用网络隔离的 OpenSandbox。配置 `PV_VLM_BASE_URL`、`PV_VLM_MODEL`、`PV_VLM_API_KEY`（支持图片与工具调用的 OpenAI Chat Completions 接口），以及 `PV_SANDBOX_DOMAIN`、`PV_SANDBOX_KEY`、`PV_SANDBOX_IMAGE`。读取 DWG 还需在沙箱内安装 `dwg2dxf`。
 
 ```bash
 docker build -t pv-pi-lab:tools - <<'DOCKER'
@@ -53,7 +53,7 @@ export PATH="$PWD/.local/pi/node_modules/.bin:$PATH"
 
 只读 Pi 模拟 HTTP 回归见 `tests/test_model_failure.py`，无需沙箱。
 
-整站 HTTP 回归使用真实 Pi、OpenSandbox 和模拟模型，覆盖跨册取证、引擎按需调用、双 Worker 并发、故障恢复和设备差异修订。
+整站 HTTP 回归使用真实 Pi、OpenSandbox 和模拟模型。
 
 ```bash
 PV_TEST_PI_SANDBOX_DOMAIN="$PV_SANDBOX_DOMAIN" .venv/bin/python -m pytest -q tests/test_pi_http.py

@@ -127,25 +127,12 @@ def _observations(snapshot, observations):
     return result
 
 
-def drawing_rows(snapshot, observations, *, enforce_source_checks=True):
-    findings = _observations(snapshot, observations)
-    orders = verified_connection_orders(snapshot) if enforce_source_checks else connection_orders(snapshot)
-    access = access_inverters(snapshot)
-    topology = snapshot.topology
-    relations = topology["relations"]
+def drawing_paths(relations, *, enforce_source_checks=True):
+    """Resolve original parent IDs before applying any association observations."""
     terminals = _parents(relations, "terminal_mppts", verified=enforce_source_checks)
     parents = _parents(relations, "mppt_inverters", verified=enforce_source_checks)
-    inverters = {row["uid"]: row for row in topology["inverters"]}
-    mppts = {row["uid"]: _number(row["original_code"], "MPPT") for row in topology["mppts"]}
-    strings = {row["uid"]: row for row in topology["strings"]}
-    series = {row["string_uid"]: row for row in relations["series"]}
-    by_inverter: dict[str | None, dict] = defaultdict(dict)
+    paths = {}
     for link in relations["string_connections"]:
-        sid = link["string_uid"]
-        string = strings[sid]
-        declared_inverter = link["inverter"].get("target_uid")
-        declared_mppt = link["mppt"].get("target_uid")
-        declared_mppt_no = mppts.get(declared_mppt) if declared_mppt else None
         if enforce_source_checks:
             mppt_target = link["mppt"]["target_uid"] if _confirmed(link, "mppt") else None
             terminal_target = link["terminal"]["target_uid"] if _confirmed(link, "terminal") else None
@@ -158,6 +145,29 @@ def drawing_rows(snapshot, observations, *, enforce_source_checks=True):
             inverter = _target(link["inverter"]) or parents.get(track)
         if inverter and parents.get(track) not in (None, inverter):
             track = None
+        paths[link["string_uid"]] = (inverter, track)
+    return parents, paths
+
+
+def drawing_rows(snapshot, observations, *, enforce_source_checks=True):
+    findings = _observations(snapshot, observations)
+    orders = verified_connection_orders(snapshot) if enforce_source_checks else connection_orders(snapshot)
+    access = access_inverters(snapshot)
+    topology = snapshot.topology
+    relations = topology["relations"]
+    parents, paths = drawing_paths(relations, enforce_source_checks=enforce_source_checks)
+    inverters = {row["uid"]: row for row in topology["inverters"]}
+    mppts = {row["uid"]: _number(row["original_code"], "MPPT") for row in topology["mppts"]}
+    strings = {row["uid"]: row for row in topology["strings"]}
+    series = {row["string_uid"]: row for row in relations["series"]}
+    by_inverter: dict[str | None, dict] = defaultdict(dict)
+    for link in relations["string_connections"]:
+        sid = link["string_uid"]
+        string = strings[sid]
+        declared_inverter = link["inverter"].get("target_uid")
+        declared_mppt = link["mppt"].get("target_uid")
+        declared_mppt_no = mppts.get(declared_mppt) if declared_mppt else None
+        inverter, track = paths[sid]
         refs = set(string["evidence_uids"])
         for level in ("inverter", "mppt", "terminal"):
             refs.update(link[level]["evidence_uids"])
@@ -222,9 +232,8 @@ def drawing_rows(snapshot, observations, *, enforce_source_checks=True):
         if inverter is None:
             candidates = []
             if inv_candidates:
-                mppt_target = mppt_target or track
-                if mppt_target is not None:
-                    mppt_options = {mppt_target}
+                if track is not None:
+                    mppt_options = {track}
                     raw_mppts = []
                 else:
                     raw_mppts = list(link["mppt"].get("candidates", []))

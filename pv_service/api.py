@@ -1205,6 +1205,34 @@ def create_app(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Mapping not found")
         return dict(record["payload"])
 
+    def mapping_projection(
+        mapping_id: str, request: Request, owner: str, project: Callable[..., dict[str, Any]],
+    ) -> dict[str, Any]:
+        services = _services(request)
+        record = services.repository_instance().get_mapping(mapping_id, owner=owner)
+        if record is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Mapping not found")
+        try:
+            from .association import read_device_snapshot
+
+            snapshot = services.storage_instance().published_snapshot(
+                record["drawing_job_id"], record["drawing_index"]
+            )
+            devices = read_device_snapshot(record["device_payload"], record["plant_id"])
+            return project(record["payload"], snapshot, devices)
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Mapping projection item not found") from exc
+        except API_BOUNDARY_ERRORS as exc:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Mapping projection is unavailable") from exc
+
+    @app.get("/mappings/{mapping_id}/topology")
+    def get_mapping_topology(
+        mapping_id: str, request: Request, owner: str = Depends(_current_user),
+    ) -> dict[str, Any]:
+        from pv_topology.contracts.electrical_tree import project_topology
+
+        return mapping_projection(mapping_id, request, owner, project_topology)
+
     @app.get("/mappings/{mapping_id}/devices")
     def get_mapping_devices(
         mapping_id: str,
@@ -1212,22 +1240,9 @@ def create_app(
         inverter_id: str | None = Query(default=None),
         owner: str = Depends(_current_user),
     ) -> dict[str, Any]:
-        services = _services(request)
-        record = services.repository_instance().get_mapping(mapping_id, owner=owner)
-        if record is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Mapping not found")
-        try:
-            from .association import project_mapping, read_device_snapshot
+        from .association import project_mapping
 
-            snapshot = services.storage_instance().published_snapshot(
-                record["drawing_job_id"], record["drawing_index"]
-            )
-            devices = read_device_snapshot(record["device_payload"], record["plant_id"])
-            tree = project_mapping(record["payload"], snapshot, devices)
-        except KeyError as exc:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Mapping projection item not found") from exc
-        except API_BOUNDARY_ERRORS as exc:
-            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Mapping projection is unavailable") from exc
+        tree = mapping_projection(mapping_id, request, owner, project_mapping)
         if inverter_id:
             inverters = tree.get("inverters")
             selected: Any

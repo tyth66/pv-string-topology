@@ -373,10 +373,15 @@ Pi 关联调查在模型请求和工具执行前登记用量。每个完整工�
 | `POST /associations/{run_id}/cancel` | 取消当前执行和它独占的未完成子任务 |
 | `GET /mappings/{mapping_id}` | 查映射、证据、未决、差异及版本 |
 | `GET /mappings/{mapping_id}/devices` | 返回关联后的设备树，可按 `inverter_id` 查询。图纸独有对象可按映射的 `unmatched` 状态查询 |
+| `GET /mappings/{mapping_id}/topology` | 一次返回设备侧四级树、图纸侧归属、原图定位、未决候选和覆盖统计，版本为 `electrical-topology/1` |
 | `GET /mappings/{mapping_id}/modules/{module_uid}` | 按图纸组件查询电站组件 ID、图纸串、最深确认层级及条件候选路径 |
 | `GET /mappings/{mapping_id}/space` | 按图纸组件 UID 查询多边形、中心、坐标系、组件身份和电气关联。未配准时保留局部坐标，`coordinate_space_uid` 为空。只有所有组件共用一个已确认坐标空间时才返回 `complete` |
 | `GET /plants/{plant_id}/components/{component_id}` | 查询组件的版本化图纸、影像与缺陷引用。指定 `mapping_id` 时按该版本反查电气归属 |
 | `POST /plants/{plant_id}/components/{component_id}/links` | 为组件登记影像或巡检缺陷来源关联（`kind`、`version`、`reference_id`、`evidence`），同一来源版本不可变 |
+
+四级树按设备 JSON 的 `inverters → mppts → strings → components` 展开。空闲槽保留 `isMain=false`，不参与有效接入排名。组件列表不表示串内正负方向。串的 `drawing` 保留原印编号、采用的编号、归属依据和图纸坐标系引用。接入表块数与实际穿线数量不一致时，查验收报告中的 `count_discrepancies` 和数量冲突项。
+
+`coverage.four_level_complete` 要求映射完成、每条启用串均挂有组件且全部图纸组件都有设备侧组件 ID。`coverage.drawing_paths_complete` 单独表示所有图纸串都有确定的组件、MPPT 和逆变器路径。设备提供的 MPPT 不回填图纸。按 `coverage.mppt_check` 核对父级差异，用 `unassociated_drawing_strings` 和 `unassigned_components` 查未挂接的图纸对象。
 
 `POST /jobs`、`POST /station-jobs` 和关联创建/重匹配支持 `Idempotency-Key`。相同主体、操作和键的重复请求返回原任务并带 `Idempotency-Replayed`，请求摘要不同返回 409；显式刷新设备时使用新键。
 
