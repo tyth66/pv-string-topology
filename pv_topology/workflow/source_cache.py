@@ -197,13 +197,14 @@ def build_page_observation(record: Mapping[str, Any], page_number: int, *, page=
         from pv_topology.engineering.raster_access import inspect_raster
 
         raster = inspect_raster(page, unit_id)
+    blocks, signals = access.inspect_tables(record)
     return PageObservation(
         shapes=ShapeIndex.from_paths(record["paths"]),
         words=record["words"],
         routes=list(wiring_observation.routes),
         ambiguous=wiring_observation.unresolved,
-        blocks=access.observe_blocks(record),
-        signals=list(access.detect_record(record)),
+        blocks=blocks,
+        signals=signals,
         raster=raster,
         array_sheet=ribbon_array.inspect_array(record),
         connections=connections,

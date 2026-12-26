@@ -55,6 +55,8 @@ def _pdf_wiring_scope(pages):
     for page in pages:
         if page["directory_page"]:
             continue
+        if page.get("stroked_access_table_count"):
+            continue
         outlines = sum(item["count"] for item in page["outline_signatures"])
         lines = page["linework_signatures"]
         title = page["topology_title_hints"]
@@ -69,7 +71,10 @@ def _pdf_wiring_scope(pages):
             # distinguish string runs from the individual strips on auxiliary plans.
             triangles = sum(item["count"] for item in lines if item["encoding"] == "filled-triangles")
             repeated_runs = ribbons >= 2 and page["multisegment_ribbon_candidates"] * 2 >= ribbons
-            if (not page["word_count"] and page["raster_coverage_fraction"] < LARGE_RASTER_FRACTION
+            if (page["word_count"] and page.get("vector_title", {}).get("kind") == "wiring" and outlines >= 8
+                    and page["raster_coverage_fraction"] < LARGE_RASTER_FRACTION):
+                primary.add(page["page"])
+            elif (not page["word_count"] and page["raster_coverage_fraction"] < LARGE_RASTER_FRACTION
                     and outlines >= 8 and (repeated_runs or triangles >= outlines)):
                 primary.add(page["page"])
             elif (outlines > 1 or page.get("vector_title", {}).get("kind")
@@ -122,13 +127,13 @@ def pdf_candidates(source, out, semantics=None):
     from pv_topology.extract.pdf.strings import region_labels
     from pv_topology.extract.access.outline_words import outline_access_words
     from pv_topology.extract.sources import pdf_page
-    from pv_topology.extract.pdf.vector_titles import array_geometry, match_auxiliary_arrays, title_evidence
+    from pv_topology.extract.pdf.vector_titles import array_geometry, match_auxiliary_arrays, title_evidence, _title_cell
 
     semantics = resolve_profile(semantics)
     headings_aliases = tuple(alias for aliases in semantics.headers.values() for alias in aliases)
     aliases = {normalize_key(alias): (field, alias)
                for field, names in semantics.headers.items() for alias in names}
-    pages, arrays = [], {}
+    pages, arrays, oblique = [], {}, {}
     with pymupdf.open(source) as doc:
         for page in doc:
             number = page.number + 1
@@ -157,7 +162,7 @@ def pdf_candidates(source, out, semantics=None):
             stroke_counts: Counter[Any] = Counter()
             bbox_sides: Any = defaultdict(list)
             strip_widths: Any = defaultdict(list)
-            strokes = multisegment = 0
+            strokes = multisegment = horizontal = vertical = 0
             min_span = max(8, min(page.rect.width, page.rect.height) * .018)
             # Native text pages only need path extents and occasional quadrilateral dimensions.
             paths = page.get_cdrawings() if words else page.get_drawings()
@@ -178,6 +183,10 @@ def pdf_candidates(source, out, semantics=None):
                         examples.setdefault(key, {"seqno": path["seqno"], "bbox_pt": list(rect)})
                     elif any(item[0] == "l" for item in items):
                         strokes += 1
+                        if len(items) == 1 and (horizontal < 4 or vertical < 4):
+                            rect = path["rect"]
+                            horizontal += rect.width >= 20 and rect.height <= 1
+                            vertical += rect.height >= 20 and rect.width <= 1
                         stroke_counts[path.get("color"), path.get("width")] += 1
                 elif max(path["rect"].width, path["rect"].height) >= min_span and all(item[0] == "l" for item in items):
                     if path["type"] == "f" and len(items) == 3:
@@ -248,9 +257,9 @@ def pdf_candidates(source, out, semantics=None):
                     label = dict(style="native_text", id_pattern=legend["id_pattern"], max_words_per_label=3)
                     record["string_label_count"] = len(region_labels(
                         dict(page=number, words=info), dict(region_id=None, label=label), record["bounds_pt"]))
-            if not words and raster_coverage < LARGE_RASTER_FRACTION:
-                if any(p["type"] == "f" and len(p["items"]) == 1 and p["items"][0][0] == "re"
-                       and min(p["rect"].width, p["rect"].height) < 1 for p in paths):
+            if raster_coverage < LARGE_RASTER_FRACTION:
+                if not words and any(p["type"] == "f" and len(p["items"]) == 1 and p["items"][0][0] == "re"
+                                    and min(p["rect"].width, p["rect"].height) < 1 for p in paths):
                     cells = outline_access_words(pdf_page(page, True, drawings=paths)["paths"])
                     if cells:
                         tokens = {w["text"] for w in cells}
@@ -258,15 +267,41 @@ def pdf_candidates(source, out, semantics=None):
                         record["mppt_port_mentions"] = sum(cad_mppt(w["text"], semantics) is not None
                                                            for w in cells)
                 template = next((o for o in outline if module_size_like(o["size_pt"])), None)
-                if evidence := title_evidence(page, paths, record, template):
+                evidence = None
+                cell = _title_cell(paths, page) if words and strokes >= 100 else None
+                if not words or cell:
+                    evidence = title_evidence(page, paths, record, template, cell=cell)
+                if evidence:
                     record["vector_title"] = evidence
                     if template and evidence["kind"] in ("wiring", "auxiliary"):
                         if geometry := array_geometry(paths, template):
                             arrays[number] = geometry
+            title = record.get("vector_title", {}).get("kind")
+            grid_candidate = horizontal >= 4 and vertical >= 4
+            if (raster_coverage < LARGE_RASTER_FRACTION and strokes >= 100 and not ports
+                    and (grid_candidate or (title in ("wiring", "auxiliary") and template))
+                    and any(count >= 100 for count in stroke_counts.values())):
+                from pv_topology.extract.access.stroked_tables import read_stroked_access_tables
+
+                detailed_page = pdf_page(page, True, drawings=paths, readonly=True)
+                if (title in ("wiring", "auxiliary") and template and not record["string_label_count"]
+                        and not fills):
+                    from .pdf.vector_titles import oblique_geometry
+
+                    layout = oblique_geometry(detailed_page, template, auxiliary=title == "auxiliary")
+                    if layout is not None:
+                        centers, record["string_label_count"] = layout
+                        oblique[number] = min(template["size_pt"]), centers
+                tables = read_stroked_access_tables(detailed_page, semantics=semantics) if grid_candidate else []
+                if tables:
+                    record["access_headings"] = [table["inverters"][0]["group_id"] for table in tables]
+                    record["mppt_port_mentions"] = sum(len(t["mppt_inventory"]) for t in tables)
+                    record["stroked_access_table_count"] = len(tables)
+                del detailed_page
             del paths
 
     selected = _pdf_wiring_scope(pages)
-    match_auxiliary_arrays(pages, arrays)
+    match_auxiliary_arrays(pages, arrays, oblique)
     review = [p["page"] for p in pages if p.get("wiring_review")]
     return {"mode": "pdf", "coordinate_frame": "pdf_display_pt", "pages": pages,
             "semantic_profile": semantics.as_dict(),

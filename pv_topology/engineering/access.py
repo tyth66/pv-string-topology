@@ -447,8 +447,11 @@ def _assign_orders_detailed(
 
     numbered: dict[int, int] = {}
     numeric_slots = True
+    pv_terminals = all(str(slot["item"].get("terminal")).startswith("PV") for slot in slots)
     for index, slot in enumerate(slots):
         terminal = slot["item"].get("terminal")
+        if pv_terminals:
+            terminal = terminal[2:]
         if not isinstance(terminal, str) or not terminal.isdecimal() or len(terminal) > 8:
             issues.append("explicit_terminal_number_required")
             numeric_slots = False
@@ -774,6 +777,44 @@ def _observe_blocks(
 ) -> list[dict[str, Any]]:
     profile = resolve_profile(semantics)
     page = access_page(dict(record))
+    outlined = _outlined_tables(page, profile, unit_id)
+    return outlined[0] if outlined else _native_blocks(page, profile, unit_id)
+
+
+def _outlined_tables(page, profile, unit_id=None):
+    from pv_topology.extract.access.stroked_tables import read_stroked_access_tables
+
+    tables = read_stroked_access_tables(page, semantics=profile)
+    if not tables:
+        return None
+    blocks, signals = [], []
+    for table in tables:
+        bounds = tuple(table["bounds"])
+        inverter = table["inverters"][0]["group_id"]
+        headers = {"inverter", "mppt", "terminal", "string"}
+        if any(row["count"] is not None for row in table["rows"]):
+            headers.add("count")
+        blocks.append({
+            "unit_id": unit_id, "page": _page_number(page), "rows": table["rows"],
+            "terminals": table["terminal_inventory"], "mppts": table["mppt_inventory"],
+            "continuation": False, "heading": bounds, "bbox": bounds, "headers": frozenset(headers),
+            "inverter": inverter, "incomplete": bool(table["unresolved"]),
+        })
+        signals.append(Detection(
+            inverter=inverter, bbox=bounds, rows=len(table["rows"]), missing=(),
+            signals=("stroked_access_table", *(f"header:{name}" for name in sorted(headers - {"inverter"}))),
+        ))
+    return blocks, signals
+
+
+def inspect_tables(record: Mapping[str, Any]):
+    """Share one reading of the current page between row and header observations."""
+    profile = resolve_profile(None)
+    page = access_page(dict(record))
+    return _outlined_tables(page, profile) or (_native_blocks(page, profile, None), _native_signals(page, profile))
+
+
+def _native_blocks(page, profile, unit_id):
     words = list(page.get("words", ()))
     if not words:
         return []
@@ -1127,6 +1168,11 @@ def detect_record(record: Mapping[str, Any], *,
 
     profile = resolve_profile(semantics)
     page = access_page(dict(record))
+    outlined = _outlined_tables(page, profile)
+    return outlined[1] if outlined else _native_signals(page, profile)
+
+
+def _native_signals(page, profile):
     words = list(page["words"])
     if not words:
         return []

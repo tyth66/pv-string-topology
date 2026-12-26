@@ -1003,6 +1003,23 @@ def _verified_wiring_pair(geometry, members, cell):
     return sorted(v["unit_id"] for v in views)
 
 
+def _cited_pdf_wires(routes, string, membership, evidence):
+    """Bind a repeated printed code to its own label and cable on the original sheet."""
+    for unit, route in routes:
+        if not isinstance(route, wiring.Route) or not route.label_bbox:
+            continue
+        if route.code != _original_code(string) or route.evidence.get("label_text") != route.code:
+            continue
+        if not any(evidence[ref]["unit_id"] == unit and evidence[ref].get("bbox")
+                   and all(abs(a-b) < 1e-5 for a, b in zip(route.label_bbox, evidence[ref]["bbox"], strict=True))
+                   for ref in string["refs"]):
+            continue
+        cited = {seq for ref in membership["refs"] if evidence[ref]["unit_id"] == unit
+                 for seq in evidence[ref].get("seqnos") or ()}
+        if route.seqnos and cited.issuperset(route.seqnos):
+            yield unit, route
+
+
 def _verify_counts(doc, strings, cells, wires, evidence, report):
     series = {r["subject"]: r for r in doc["relations"] if r["kind"] == "series"}
     connections = {r["subject"]: r for r in doc["relations"] if r["kind"] == "string_connections"
@@ -1036,11 +1053,24 @@ def _verify_counts(doc, strings, cells, wires, evidence, report):
             geometry = report.diagnostics.get("series_geometry", {}).get(row["id"])
             if views := _verified_wiring_pair(geometry, row["membership"]["value"], cell):
                 item.update(reason="aligned_wiring_views", views=views)
+            elif not (geometry and geometry.get("corroborating")):
+                cited = list(_cited_pdf_wires(routes, strings[sid], row["membership"], evidence))
+                if len(cited) == 1 and len(cited[0][1].panels) == count:
+                    source, route = cited[0]
+                    item.update(reason="verified_wiring_count", unit_id=source, seqnos=list(route.seqnos))
         groups[unit, cell.inverter, cell.mppt].append(item)
     for group in groups.values():
-        balanced = (len(group) == 2 and all(i.get("reason") == "aligned_wiring_views" for i in group)
-                    and group[0]["views"] == group[1]["views"]
-                    and sum(i["table"] - i["traced"] for i in group) == 0)
+        balanced = (
+            len(group) == 2
+            and sum(i["table"] - i["traced"] for i in group) == 0
+            and (
+                (all(i.get("reason") == "aligned_wiring_views" for i in group)
+                 and group[0]["views"] == group[1]["views"])
+                or (all(i.get("reason") == "verified_wiring_count" for i in group)
+                    and group[0]["unit_id"] == group[1]["unit_id"]
+                    and set(group[0]["seqnos"]).isdisjoint(group[1]["seqnos"]))
+            )
+        )
         for item in group:
             if balanced or item.get("reason") == "printed_wiring_count_and_verified_members":
                 report.diagnostics.setdefault("count_discrepancies", []).append(item)

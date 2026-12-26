@@ -1,4 +1,4 @@
-from math import dist
+from math import cos, dist, radians, sin
 
 import pymupdf
 import pytest
@@ -202,6 +202,30 @@ def test_component_legend_is_excluded_from_panel_members():
     route, = wiring.observe(page)
 
     assert [panel[0] for panel in route.panels] == [80.0, 140.0]
+
+
+def test_rotated_quadrilateral_panels_keep_true_panel_outlines():
+    def rotated(cx, cy, width, height, degrees):
+        angle = radians(degrees)
+        cosine, sine = cos(angle), sin(angle)
+        return [(cx + dx * cosine - dy * sine, cy + dx * sine + dy * cosine)
+                for dx, dy in ((-width / 2, -height / 2), (width / 2, -height / 2),
+                               (width / 2, height / 2), (-width / 2, height / 2))]
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=220, height=120)
+    for cx in (60, 130):
+        points = rotated(cx, 60, 40, 20, 20)
+        page.draw_polyline(points + [points[0]], color=(0.2, 0.2, 0.2), width=0.8, closePath=True)
+    page.draw_line((30, 60), (160, 60), color=WIRE_COLOR, width=1.0)
+    page.insert_text((50, 50), "Q1-01(2)", fontsize=8)
+
+    route, = wiring.observe(page)
+
+    outlines = route.evidence["panel_outlines"]
+    assert len(outlines) == len(route.panels) == 2
+    assert all(len(outline) == 4 for outline in outlines)
+    assert all(abs(outline[0][1] - outline[1][1]) > 1.0 for outline in outlines)
 
 
 @pytest.mark.parametrize("rotation", [0, 90, 270])

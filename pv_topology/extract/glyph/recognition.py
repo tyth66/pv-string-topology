@@ -213,7 +213,7 @@ def boxed_groups(paths):
                 yield dict(code=code, bbox=frame["bbox_pt"], fill=frame["fill"], frame_index=i)
 
 
-def original_labels(page):
+def _known_labels(page):
     """Re-measure every occurrence, without consulting the selected crop or the forward atlas."""
     from pv_topology.extract.calibration import _fragmented_label_config
 
@@ -252,3 +252,18 @@ def original_labels(page):
                 x, y, u, v = zip(*(part["bbox_pt"] for part in parts))
                 yield dict(code=code, mppt="MPPT" + mppt, count=int(count), text=token,
                            bbox=[min(x), min(y), max(u), max(v)], seqnos=[p["seqno"] for p in parts])
+
+
+def original_labels(page):
+    from pv_topology.extract.pdf.rotated_stroked_labels import discover_rotated_stroked_labels, oblique_array
+
+    found = False
+    for label in _known_labels(page):
+        found = True
+        yield label
+    if found or not oblique_array(page["paths"]):
+        return
+    for item in discover_rotated_stroked_labels(
+            page["paths"], page["display_bbox_pt"], {"page": page["page"]}, require_routes=True):
+        yield dict(code=item["parsed_id"], text=item["label_text"], count=None, rotated=True,
+                   bbox=item["source_ref"]["bbox"], seqnos=item["source_ref"]["seqnos"])

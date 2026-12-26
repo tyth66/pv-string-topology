@@ -74,8 +74,14 @@ def _multi_group_issue_fields(rows):
     return {"region_id": _region_id_for(rows), "group_ids": group_ids, "rows": _row_identity(rows)}
 
 
+def _access_string_id(label):
+    if label.get("equipment_zone"):
+        return label["string_id"]
+    return label.get("original_string_id") or label["string_id"]
+
+
 def _label_base(label):
-    return _base_string_id(label.get("original_string_id") or label["string_id"])
+    return _base_string_id(_access_string_id(label))
 
 
 def _region_ref(region):
@@ -313,7 +319,7 @@ def apply_region_access(manifest, tables):
         by_string[_match_key(row["string_id"])].append(row)
     claimed = defaultdict(list)
     for label in manifest["labels"]:
-        claimed[_match_key(label.get("original_string_id") or label["string_id"])].append(label)
+        claimed[_match_key(_access_string_id(label))].append(label)
     route_counts = {route["string_id"]: len(route.get("ordered_module_ids") or route.get("member_ids") or [])
                     for route in manifest.get("routes") or []}
     def narrowed(label):

@@ -311,6 +311,29 @@ def test_geometry_hook_supports_unique_membership_and_blocks_ambiguous_or_conten
     assert contested.reason == "competing_route"
 
 
+def test_rotated_rectangles_use_local_frame_for_membership():
+    outlines = [
+        [(0.0, 0.0), (10.0, 1.0), (9.0, 11.0), (-1.0, 10.0)],
+        [(12.0, 0.0), (22.0, 1.0), (21.0, 11.0), (11.0, 10.0)],
+    ]
+    panels = [
+        (min(x for x, _ in outline), min(y for _, y in outline),
+         max(x for x, _ in outline), max(y for _, y in outline))
+        for outline in outlines
+    ]
+    route = _route([(4.5, 5.5), (16.5, 5.5)], panels, code="P1")
+    route.evidence["panel_outlines"] = outlines
+
+    verdict = wiring_geometry.verify_series_geometry(
+        [("U1", route, ["m1", "m2"])],
+        ["m1", "m2"],
+    )
+
+    assert verdict.membership == "supported"
+    assert len(verdict.interpretations) == 1
+    assert verdict.interpretations[0]["panel_ids"] == ["m1", "m2"]
+
+
 def test_counted_array_proof_supports_complete_fold_and_rejects_incomplete_or_bent_gaps():
     panels = _fold_panels()
     path = [(8.0, 8.0), (55.5, 8.0), (55.5, 26.0), (8.0, 26.0)]
@@ -769,3 +792,17 @@ def test_focused_relations_retain_first_contact_with_unlabelled_wires_on_either_
     for focus in ({"array"}, {"tap", "lead"}, set(), {"spare"}):
         expected = [r for r in complete if r["left"] in focus or r["right"] in focus]
         assert wiring_geometry.wire_relations(lines, groups=groups, tolerance=.25, focus=focus) == expected
+
+
+def test_perspective_frame_only_corrects_small_corner_distortion():
+    from shapely import Polygon, STRtree
+
+    panels = STRtree([
+        Polygon([(0, 0), (10, 0), (10.6, 22), (0.7, 21.9)]),
+        Polygon([(14, 0), (24, 0), (22, 20), (16, 20)]),
+    ])
+    passages = wiring_geometry.analyze_route([(-1, 10), (25, 10)], panels)["passages"]
+    assert len(passages) == 2
+    assert (passages[0]["entry_side"], passages[0]["exit_side"]) == ("left", "right")
+    assert passages[0]["kind"] != "nonrectangular"
+    assert passages[1]["kind"] == "nonrectangular"

@@ -27,7 +27,7 @@ from pv_topology.extract.glyph.binding import (
 
 
 _CACHE_SCHEMA = 4
-_PDF_PREPROCESS_VERSION = "pdf-preprocess-v8"
+_PDF_PREPROCESS_VERSION = "pdf-preprocess-v9"
 _PREPARED_CACHE_PREFIX = "prepared-cache-"
 
 

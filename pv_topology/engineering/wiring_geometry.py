@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from math import hypot, isclose
 from typing import Any, Mapping, Sequence
 
+import numpy as np
 from shapely import get_parts
 from shapely.geometry import LineString, Point, Polygon, box
 from shapely.strtree import STRtree
@@ -150,9 +151,12 @@ def _segment_bounds(
     distances: Sequence[float],
     low: float,
     high: float,
+    transform=None,
 ) -> tuple[float, float, float, float]:
     samples = [_point_at(points, distances, low), _point_at(points, distances, high)]
     samples.extend(point for point, distance in zip(points, distances) if low < distance < high)
+    if transform is not None:
+        samples = [transform(*point) for point in samples]
     return (
         min(point[0] for point in samples),
         min(point[1] for point in samples),
@@ -195,17 +199,44 @@ def _passage_kind(
 
 
 def _panel_frame(outline, points):
-    """A rigid change of axes preserves path distances and the original entry/exit coordinates."""
-    x0, y0 = outline.exterior.coords[0]
-    x1, y1 = outline.exterior.coords[1]
+    """Measure entries on the original path before projecting a skewed panel."""
+    vertices = list(outline.exterior.coords)[:-1]
+    x0, y0 = vertices[0]
+    x1, y1 = vertices[1]
     length = hypot(x1-x0, y1-y0)
     ux, uy = (x1-x0) / length, (y1-y0) / length
 
     def local(x, y):
         return ((x-x0)*ux + (y-y0)*uy, (y-y0)*ux - (x-x0)*uy)
 
-    native = Polygon([local(x, y) for x, y in outline.exterior.coords])
-    return [local(x, y) for x, y in points], native
+    native = Polygon([local(x, y) for x, y in vertices])
+    if len(vertices) == 4 and native.equals(native.convex_hull) and not native.equals(native.envelope):
+        width, height = native.bounds[2] - native.bounds[0], native.bounds[3] - native.bounds[1]
+        # Only correct small drafting distortion. A trapezoid or a sliver must
+        # not become a rectangular module simply because it has four corners.
+        corners = np.asarray(vertices)
+        edges = np.roll(corners, -1, axis=0) - corners
+        lengths = np.linalg.norm(edges, axis=1)
+        unit = edges / lengths[:, None]
+        skew = np.abs((unit * np.roll(unit, 1, axis=0)).sum(axis=1)).max()
+        mismatch = np.abs(lengths / np.roll(lengths, 2) - 1).max()
+        if native.area >= .9 * width * height and skew <= .05 and mismatch <= .05:
+            target = [(0, 0), (width, 0), (width, height), (0, height)]
+            matrix = []
+            for (x, y), (u, v) in zip(vertices, target, strict=True):
+                x, y = x - x0, y - y0
+                matrix.extend([[x, y, 1, 0, 0, 0, -x*u, -y*u], [0, 0, 0, x, y, 1, -x*v, -y*v]])
+            a, b, c, d, e, f, g, h = np.linalg.solve(matrix, np.ravel(target)).tolist()
+
+            def project(x, y):
+                x, y = x - x0, y - y0
+                divisor = g*x + h*y + 1
+                if abs(divisor) < 1e-12:
+                    return local(x + x0, y + y0)
+                return ((a*x + b*y + c) / divisor, (d*x + e*y + f) / divisor)
+
+            return [project(x, y) for x, y in points], box(0, 0, width, height), project
+    return [local(x, y) for x, y in points], native, local
 
 
 def analyze_route(
@@ -226,10 +257,11 @@ def analyze_route(
         if x1 <= x0 or y1 <= y0:
             continue
         local, bounds = points, rectangle
+        transform = None
         rectangular = True
         rotated = full_box.area < (x1-x0)*(y1-y0) * (1 - 1e-10)
         if rotated:
-            local, native = _panel_frame(full_box, points)
+            local, native, transform = _panel_frame(full_box, points)
             bounds = native.bounds
             x0, y0, x1, y1 = bounds
             rectangular = native.area >= (x1-x0)*(y1-y0) * (1 - 1e-8)
@@ -245,9 +277,13 @@ def analyze_route(
             tolerance = max(1e-5, min(x1 - x0, y1 - y0) * 1e-4)
             entry_point = _point_at(points, distances, low)
             exit_point = _point_at(points, distances, high)
-            entry_side = _side(_point_at(local, distances, low) if rotated else entry_point, bounds, tolerance)
-            exit_side = _side(_point_at(local, distances, high) if rotated else exit_point, bounds, tolerance)
-            left, top, right, bottom = _segment_bounds(local, distances, low, high)
+            local_entry = transform(*entry_point) if transform else entry_point
+            local_exit = transform(*exit_point) if transform else exit_point
+            entry_side = _side(local_entry, bounds, tolerance)
+            exit_side = _side(local_exit, bounds, tolerance)
+            left, top, right, bottom = _segment_bounds(
+                points, distances, low, high, transform if rotated else None,
+            )
             width, height = x1 - x0, y1 - y0
             turn_points = _turn_points(local, distances, low, high, bounds)
             turn_count = len(turn_points)
@@ -256,8 +292,6 @@ def analyze_route(
             if rotated:
                 center_x, center_y = full_box.centroid.coords[0]
             local_center_x, local_center_y = (x0 + x1) / 2, (y0 + y1) / 2
-            local_entry = _point_at(local, distances, low) if rotated else entry_point
-            local_exit = _point_at(local, distances, high) if rotated else exit_point
             endpoint_center_distance = min(
                 hypot(point[0] - local_center_x, point[1] - local_center_y)
                 for point in (local_entry, local_exit)
@@ -291,8 +325,8 @@ def analyze_route(
                     "turn_center_ratio": (
                         _clean(turn_center_distance / minor_size) if turn_center_distance is not None else None
                     ),
-                    "x_center_crossed": left <= center_x <= right,
-                    "y_center_crossed": top <= center_y <= bottom,
+                    "x_center_crossed": left <= local_center_x <= right,
+                    "y_center_crossed": top <= local_center_y <= bottom,
                     "turns": turn_count,
                     "kind": (_passage_kind(
                         entry_side, exit_side, x_ratio, y_ratio, turn_count,

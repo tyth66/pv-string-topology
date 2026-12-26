@@ -235,6 +235,32 @@ def test_pdf_terminal_geometry_orders_used_terminals_and_skips_explicit_unused()
     assert access_inverters(snapshot) == {snapshot.topology["inverters"][0]["uid"]}
 
 
+def test_pdf_terminal_numbers_order_used_positions_when_display_rows_differ():
+    strings = [
+        {"string_id": "s1", "original_code": "S01", "terminal": "PV01"},
+        {"string_id": "s2", "original_code": "S02", "terminal": "PV02"},
+        {"string_id": "s3", "original_code": "S03", "terminal": "PV05", "mppt": "MPPT2"},
+        {"string_id": "s4", "original_code": "S04", "terminal": "PV03", "mppt": "MPPT3"},
+    ]
+    terminals = [
+        _terminal("PV01", 15, "used", mppt="MPPT1"),
+        _terminal("PV02", 30, "used", mppt="MPPT1"),
+        _terminal("PV05", 45, "used", mppt="MPPT2"),
+        _terminal("PV03", 60, "used", mppt="MPPT3"),
+        _terminal("PV04", 75, "unused", mppt="MPPT3"),
+    ]
+
+    snapshot = _compiled_snapshot("pdf-terminal-order", strings, terminals=terminals)
+    by_code = {row["original_code"]: row["uid"] for row in snapshot.topology["strings"]}
+
+    assert connection_orders(snapshot) == {
+        by_code["S01"]: 1,
+        by_code["S02"]: 2,
+        by_code["S04"]: 3,
+        by_code["S03"]: 4,
+    }
+
+
 def test_raster_terminal_missed_by_ocr_does_not_shift_subsequent_positions():
     strings = [
         {"string_id": "known", "original_code": "S99", "terminal": "PV01"},
@@ -259,6 +285,18 @@ def test_raster_terminal_missed_by_ocr_does_not_shift_subsequent_positions():
         uid("string", "raster-gap", "known"): 1,
         uid("string", "raster-gap", "after_gap"): 3,
     }
+
+
+def test_zero_padded_pdf_terminal_grid_missing_slot_keeps_later_order_unknown():
+    strings = [
+        {"string_id": "known", "original_code": "S99", "terminal": "PV01"},
+        {"string_id": "after_gap", "original_code": "S01", "terminal": "PV03"},
+    ]
+    terminals = [_terminal("PV01", 15, "used"), _terminal("PV03", 70, "used")]
+
+    snapshot = _compiled_snapshot("pdf-padded-gap", strings, terminals=terminals, preview=True)
+
+    assert connection_orders(snapshot) == {}
 
 
 def test_pdf_unknown_terminal_usage_stops_later_positions():

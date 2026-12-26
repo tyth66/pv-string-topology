@@ -104,6 +104,8 @@ def _pdf_scope(unit, task):
                 found = None
             if found and found["summary"]["status"] in {"parsed", "parsed_with_gaps"}:
                 kind = "图片" if found["access"].get("raster_table") else ("原生文字" if s["word_count"] else "矢量轮廓")
+                if found["access"].get("stroked_table"):
+                    kind = "矢量描边"
                 return dict(decision="extract", roles=["access"], access=found["access"],
                             reason=kind + f'接入表解析到 {found["summary"]["rows"]} 行')
     if access_titles and access_titles <= {"光伏发电侧电气连接图", "直流侧系统图"} \
@@ -146,8 +148,10 @@ def _pdf_scope(unit, task):
         if kind == "auxiliary":
             if not title.get("matched_wiring_page"):
                 return dict(reason="辅助图阵列未匹配接线页")
+            extra = len(title.get("additional_centers_pt", []))
+            detail = f"，辅助图另有 {extra} 个接线图外的位置，不并入接线图" if extra else ""
             return dict(decision="reference", roles=["drawing"],
-                        reason=f'矢量图名 {title["text"]}，与本册第 {title["matched_wiring_page"]} 页匹配 {title["matched_modules"]} 个组件位置')
+                        reason=f'矢量图名 {title["text"]}，与本册第 {title["matched_wiring_page"]} 页匹配 {title["matched_modules"]} 个组件位置{detail}')
         if kind in ("notes", "drawing", "system"):
             if "wiring" in unit["suggested"]["roles"] and s.get("wiring_review"):
                 return dict(reason=f'图名含“{title["text"]}”，核对重复轮廓是否为组件')
@@ -180,6 +184,8 @@ def _pdf_scope(unit, task):
             except (ValueError, OSError):
                 return dict(reason="接入表校准失败")
             if found["summary"]["status"] in {"parsed", "parsed_with_gaps"}:
+                if found["access"].get("stroked_table"):
+                    kind = "矢量描边"
                 return dict(decision="extract", roles=["access"], access=found["access"],
                             reason=("原生文字" if s["word_count"] else "矢量轮廓") + f'接入表解析到 {found["summary"]["rows"]} 行')
         return dict(reason="核对接入表")

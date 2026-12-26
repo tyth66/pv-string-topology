@@ -458,6 +458,23 @@ class RegionAccessTests(unittest.TestCase):
                           ("N218ZC01", "N220", "confirmed")})
         self.assertFalse([item for item in manifest["unresolved"] if item["reason"] == "shared_access_row"])
 
+    def test_equipment_zone_inferred_string_matches_its_inferred_access_row(self):
+        rows = [
+            access_row("3#NB01-01", "3#NB01", 17, "MPPT1", "PV01"),
+            access_row("2#NB01-01", "2#NB01", 17, "MPPT1", "PV01"),
+        ]
+        label = access_label("2#NB01-01", None, "2#NB01", label_text="3#NB01-01")
+        label.update(original_string_id="3#NB01-01", equipment_zone={"inferred_group_id": "2#NB01"})
+        manifest = {"source": {}, "unresolved": [], "labels": [label], "routes": [
+            {"string_id": "2#NB01-01", "ordered_module_ids": [f"m{i}" for i in range(17)]},
+        ]}
+        apply_region_access(manifest, [access_table(rows)])
+        self.assertEqual((label["inverter_id"], label["mppt"], label["terminal"], label["expected_count"]),
+                         ("2#NB01", "MPPT1", "PV01", 17))
+        self.assertFalse(any(item["reason"] == "access_table_conflict" for item in manifest["unresolved"]))
+        unmatched = [item for item in manifest["unresolved"] if item["reason"] == "access_row_unmatched"]
+        self.assertEqual([item["string_id"] for item in unmatched], ["3#NB01-01"])
+
     def test_shared_printed_id_reports_the_group_candidates(self):
         rows = [access_row("A 01", "G1", 10, "MPPT1", "PV02"), access_row("A 01", "G2", 10, "MPPT2", "PV04")]
         manifest = {"source": {}, "unresolved": [], "routes": [],

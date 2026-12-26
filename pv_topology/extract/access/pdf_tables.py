@@ -54,7 +54,7 @@ def region_spec(region):
     if "page" in spec and spec["page"] != region["page"]:
         raise ValueError("The table must be on the classified page.")
     spec["page"] = region["page"]
-    if spec.get("raster_table") is True:
+    if spec.get("raster_table") is True or spec.get("stroked_table") is True:
         return spec
     if "data_x_bounds_pt" not in spec:
         bounds = region.get("bounds")
@@ -321,6 +321,17 @@ def read_page_access(drawing, spec, source_id=None, region_id=None, bounds=None,
         raster = raster_region_fraction(target, region)
     if bounds is not None:
         page = clip_to_bounds(page, bounds)
+    if spec.get("stroked_table") is True:
+        from .stroked_tables import combine_stroked_tables, read_stroked_access_tables
+
+        if unit_id is not None:
+            source["unit_id"] = unit_id
+        tables = read_stroked_access_tables(page, bounds=region, semantics=semantics, source=source)
+        table = combine_stroked_tables(tables, number, source)
+        if table is None:
+            raise ValueError(f"No readable outlined access table on page {number}")
+        table.update(source_id=source_id, region_id=region_id)
+        return table
     table = parse_access_page(page, spec["data_x_bounds_pt"], spec["row_tolerance_pt"],
                               spec["column_tolerance_pt"], spec.get("inverter_id_pattern"),
                               spec.get("title", "逆变器接入表格"), source, spec.get("divider_fill"),
@@ -541,6 +552,17 @@ def native_access_search(page, bounds, *, include_mppt_gap_candidates=False, sem
 
     semantics = resolve_profile(semantics)
     clipped = clip_to_bounds(access_page(page), bounds)
+    from .stroked_tables import combine_stroked_tables, read_stroked_access_tables
+
+    stroked_tables = read_stroked_access_tables(clipped, bounds=bounds, semantics=semantics)
+    stroked = combine_stroked_tables(stroked_tables, clipped["page"])
+    if stroked is not None and stroked["rows"]:
+        return {
+            "access": {"stroked_table": True, "title": None, "data_x_bounds_pt": [bounds[0], bounds[2]],
+                       "row_tolerance_pt": 1.0, "column_tolerance_pt": 1.0},
+            "parsed": stroked, "rows": stroked["rows"], "title_found": False,
+            "word_count": len(clipped["words"]), "titles_searched": 0, "tolerances_searched": 0,
+        }
     data_x_bounds = [bounds[0], bounds[2]]
     best = None
     best_gap = None

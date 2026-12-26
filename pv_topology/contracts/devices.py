@@ -411,6 +411,15 @@ def _attach_access_evidence(manifest, source, drawing, inventory, by_code, links
         terminal_observations = []
         unlinked_refs = []
         ordered_terminals = sorted(unique_rows.items(), key=lambda item: item[1][0])
+        basis = "按 PDF 显示坐标自上而下、自左向右核对端子占用，明确空闲位不计入顺序"
+        if all("raster_xref" not in row["source_ref"] for _, (_, row) in ordered_terminals):
+            codes = [row["terminal"] for _, (_, row) in ordered_terminals]
+            if any(code.startswith("PV") for code in codes):
+                slot_numbers = range(1, len(codes) + 1)
+                if set(codes) not in ({f"PV{n:02d}" for n in slot_numbers}, {f"PV{n}" for n in slot_numbers}):
+                    continue
+                ordered_terminals.sort(key=lambda item: int(item[1][1]["terminal"][2:]))
+                basis = "按接入表完整的 PV 端子编号递增核对占用，明确空闲位不计入顺序"
         for physical_row, (terminal_uid, (_point, row)) in enumerate(ordered_terminals, 1):
             # An OCR gap can remove the entire terminal row, including its occupancy.
             if "raster_xref" in row["source_ref"] and row["terminal"] not in (
@@ -447,7 +456,7 @@ def _attach_access_evidence(manifest, source, drawing, inventory, by_code, links
                 terminal_observations.append((string_uid, {
                     "inverter_uid": inverter_uid,
                     "value": position,
-                    "basis": "按 PDF 显示坐标自上而下、自左向右核对端子占用，明确空闲位不计入顺序",
+                    "basis": basis,
                     "evidence_uids": evidence,
                 }))
         if consistent:

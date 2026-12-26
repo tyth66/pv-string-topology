@@ -18,6 +18,7 @@ from shapely.strtree import STRtree
 
 from pv_topology.workspace.io import write_json_atomic as write_json
 from pv_topology.extract.pdf.inverter_symbols import inverter_symbols
+from pv_topology.extract.pdf.equipment_zones import equipment_captions, infer_equipment_zone_labels
 from pv_topology.extract.pdf.string_legend import string_legend
 from pv_topology.extract.pdf.linework import extract, triangle_chains, triangle_width_bands
 from pv_topology.extract.sources import _load_pdf_page_readonly, source_info
@@ -212,6 +213,11 @@ def region_labels(page, region, bounds, atlas=None, glyph_tolerance=None):
             sample = box(*legend["example"])
             words = [w for w in words if not sample.covers(box(*w["bbox_pt"]))]
         return native_labels(words, config, config.get("group_id") or region.get("group_id"), box(*bounds), source_ref)
+    if style == "rotated_stroked_labels":
+        from pv_topology.extract.pdf.rotated_stroked_labels import rotated_stroked_labels
+
+        return [dict(label, rotated=True)
+                for label in rotated_stroked_labels(page["paths"], bounds, config, source_ref)]
 
     paths = page["paths"]
     label_fills = config.get("fills")
@@ -472,11 +478,17 @@ def prepare_region(page, source, region, x_offset, atlas, glyph_tolerance, multi
         issues.append({"description": f"Page {number} has no {detail} in the calibrated crop.", "reason": "no_labels",
                        "source_ref": {"page": number, "region_id": region_id, "bounds_pt": bounds}})
 
+    captions = equipment_captions(page.get("words", []), bounds)
+    for caption in captions:
+        caption["source_ref"] = {"page": number, "region_id": region_id,
+                                  "coordinate_frame": "pdf_display_pt", "bbox": caption["bbox"]}
+
     return {
         "page": number, "region_id": region_id, "roof": region.get("roof"), "bounds_pt": bounds,
         "unrotated_to_display": page["unrotated_to_display"],
         "offset_x_pt": x_offset, "page_height_pt": height, "calibration": region,
         "source_module_count": expected, "modules": modules, "routes": routes, "labels": labels,
+        "equipment_captions": captions,
         "drawing_frames": axes.get("drawing_frames", []),
         "closed_rectangles": axes.get("closed_rectangles", []),
         "crosshatched_component_candidates": crosshatched_outlines(page["paths"], modules, outlines, small),
@@ -639,7 +651,12 @@ def associate_labels(region, glyph_map, issues):
         rank = sorted((lines[i].distance(point), int(i))
                       for i in index.query(point, predicate="dwithin", distance=reach + margin))
         close = [(d, i) for d, i in rank if d == rank[0][0] or d - rank[0][0] < margin]
-        fits = len(close) == 1 and close[0][0] <= reach
+        box_hits = [(lines[i].intersection(bounds).length, i) for _, i in rank
+                    if label.get("rotated") and lines[i].intersects(bounds)]
+        unique_box = box_hits[0][1] if len(box_hits) == 1 and box_hits[0][0] > 0 else None
+        if unique_box is not None:
+            rank = sorted(rank, key=lambda item: item[1] != unique_box)
+        fits = (len(close) == 1 and close[0][0] <= reach) or unique_box is not None
         parsed = None if label.get("native") else pattern.fullmatch(token)
         label_id = label.get("parsed_id") if label.get("native") else parsed[1] if parsed else None
         label["parsed_id"] = label_id
@@ -899,21 +916,27 @@ def build_manifest(prepared, glyph_map):
         )})
         if "region_id" in region:
             source_regions[-1]["region_id"] = region["region_id"]
+        if region.get("equipment_captions"):
+            source_regions[-1]["equipment_captions"] = region["equipment_captions"]
         if "raster_wiring" in region:
             geometry_verified = False
             add_raster_manifest_rows(region, glyph_map, labels, routes, issues)
             continue
         matched = associate_labels(region, glyph_map, issues)
         extended = _terminal_members(region, matched)
+        adjusted_routes = []
         for i, route in enumerate(region["routes"]):
+            if i in extended:
+                route = {**route, "ordered_module_ids": extended[i],
+                         "terminal_module_ids": [mid for mid in extended[i] if mid not in route["ordered_module_ids"]]}
+            adjusted_routes.append(route)
+        infer_equipment_zone_labels({**region, "routes": adjusted_routes}, matched)
+        for i, route in enumerate(adjusted_routes):
             chosen = matched.get(i, [])
             label = chosen[0] if len(chosen) == 1 else None
             if label is None:
                 issues.append({"description": "A PDF cable has no uniquely matched string label.", "reason": "missing_label",
                                "source_ref": route["source_ref"], "candidate_labels": chosen})
-            if i in extended:
-                route = {**route, "ordered_module_ids": extended[i],
-                         "terminal_module_ids": [mid for mid in extended[i] if mid not in route["ordered_module_ids"]]}
             linked.append((route, label))
 
     names = Counter(label["parsed_id"] for _, label in linked if label is not None)
@@ -952,15 +975,24 @@ def build_manifest(prepared, glyph_map):
             evidence = f"PDF page {page}, drawing sequences {ref['seqnos']}."
         else:
             evidence = f"PDF page {page}, label bbox {ref.get('bbox')}."
+        if reading is not None and reading.get("basis"):
+            evidence = f"{reading['basis']} {evidence}"
         label = {"string_id": sid, "group_id": group, "expected_count": None, "source_ref": ref,
                  "evidence": evidence}
         if reading is not None and reading.get("inverter_claims"):
             label["inverter_claims"] = reading["inverter_claims"]
         if raw is not None:
             label["label_text"] = raw
-            if reading is not None and sid != reading["parsed_id"]:
-                label["original_string_id"] = reading["parsed_id"]
+            original = reading.get("original_parsed_id") if reading is not None else None
+            if original is None and reading is not None and sid != reading["parsed_id"]:
+                original = reading["parsed_id"]
+            if original is not None:
+                label["original_string_id"] = original
         if reading is not None:
+            if reading.get("status"):
+                label["status"] = reading["status"]
+            if reading.get("equipment_zone"):
+                label["equipment_zone"] = reading["equipment_zone"]
             apply_plan_claims(label, path, issues, reading.get("plan_count"), reading.get("plan_mppt"))
         labels.append(label)
         if ambiguous := path.get("ambiguous_crossings"):

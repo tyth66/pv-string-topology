@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 import math
+from statistics import median
 import re
 from typing import Any, Iterable, Sequence
 from unicodedata import normalize
 
 import pymupdf
 from shapely import linestrings, points as point_array
-from shapely.geometry import LineString, MultiPoint, Point, box
+from shapely.geometry import LineString, MultiPoint, Point, Polygon, box
 from shapely.strtree import STRtree
 
 from pv_topology.engineering import geometry, wiring_geometry
@@ -118,6 +119,7 @@ class _Wire:
 class _Panel:
     rect: Rect
     seqnos: list[int]
+    outline: Polygon | None = None
 
 
 @dataclass
@@ -128,6 +130,7 @@ class _Contour:
     role: str = "candidate"
     reason: str | None = None
     support_seqnos: list[int] = field(default_factory=list)
+    outline: Polygon | None = None
 
 
 @dataclass(frozen=True)
@@ -231,31 +234,39 @@ def _legend_rectangles(panels: list[_Panel], words: list[dict[str, Any]]) -> set
     return excluded
 
 
-def _direct_rectangles(path: dict[str, Any]) -> list[tuple[Rect, int]]:
+def _direct_rectangles(path: dict[str, Any], oblique: bool) -> list[tuple[Rect, Polygon | None, int]]:
     items = path.get("items") or []
     if len(items) != 1 or path.get("type") not in ("s", "f", "fs"):
         return []
     operation, *args = items[0]
     if operation == "re" and args:
-        return [(_rect(args[0]), path["seqno"])]
+        rectangle = _rect(args[0])
+        return [(rectangle, None, path["seqno"])]
     if operation == "qu" and len(args) == 4:
         xs = [point[0] for point in args]
         ys = [point[1] for point in args]
-        return [(_rect((min(xs), min(ys), max(xs), max(ys))), path["seqno"])]
+        rectangle = _rect((min(xs), min(ys), max(xs), max(ys)))
+        if (not oblique or min(rectangle[2]-rectangle[0], rectangle[3]-rectangle[1]) < 3
+                or len(set(xs)) == len(set(ys)) == 2):
+            return [(rectangle, None, path["seqno"])]
+        outline = Polygon(args)
+        return [(rectangle, outline if outline.is_valid else None, path["seqno"])]
     return []
 
 
-def _collect_contours(record: dict[str, Any]) -> list[_Contour]:
+def _collect_contours(record: dict[str, Any], oblique: bool) -> list[_Contour]:
     bounds = _rect(record["display_bbox_pt"])
     page_area = _area(bounds)
     paths = {path["seqno"]: path for path in record["paths"]}
     contours: dict[tuple[float, float, float, float], _Contour] = {}
     for path in record["paths"]:
-        for rectangle, seqno in _direct_rectangles(path):
+        for rectangle, outline, seqno in _direct_rectangles(path, oblique):
             key = _rect_key(rectangle)
             contour = contours.get(key)
             if contour is None:
-                contour = contours[key] = _Contour(rectangle, [], evidence=["direct_rectangle"])
+                contour = contours[key] = _Contour(
+                    rectangle, [], evidence=["direct_rectangle"], outline=outline
+                )
             if seqno not in contour.seqnos:
                 contour.seqnos.append(seqno)
             if path.get("type") == "f":
@@ -377,9 +388,13 @@ def _shape_group_id(contour: _Contour) -> tuple[float, float]:
 
 def _partition_contours(
     record: dict[str, Any],
+    *,
+    labels: Sequence[_Label] | None = None,
 ) -> tuple[list[_Panel], list[_Contour], list[_Wire]]:
     """Classify raw contours once and retain handles for excluded source shapes."""
-    raw = _collect_contours(record)
+    if labels is None:
+        labels = ()
+    raw = _collect_contours(record, any(label.source == "rotated" or label.count for label in labels))
     excluded = [item for item in raw if item.role != "candidate"]
     active = [item for item in raw if item.role == "candidate"]
 
@@ -406,9 +421,10 @@ def _partition_contours(
                 contour.evidence.append("repeated_shape")
 
     protected = {seqno for contour in active for seqno in contour.seqnos}
+    protected.update(seqno for label in labels if label.source == "rotated" for seqno in label.seqnos)
     components = _wire_components(_wire_fragments(record, protected))
     if active:
-        panel_index = geometry.PanelIndex([contour.bbox for contour in active])
+        panel_index = geometry.PanelIndex([contour.outline or contour.bbox for contour in active])
         paths = [path for wire in components for path in (wire.polylines or (wire.points,)) if len(path) >= 2]
         # Contour classification needs one passage per panel. Check the original
         # segments until a passage is proved, even when the first hit only touches.
@@ -542,7 +558,7 @@ def _partition_contours(
                 break
 
     candidates = [
-        _Panel(contour.bbox, list(contour.seqnos))
+        _Panel(contour.bbox, list(contour.seqnos), contour.outline)
         for contour, _ in supported
         if contour.reason is None
     ]
@@ -558,7 +574,7 @@ def _partition_contours(
             contour.role, contour.reason = "unproven", "insufficient_structure"
 
     selected = [
-        _Panel(contour.bbox, list(contour.seqnos))
+        _Panel(contour.bbox, list(contour.seqnos), contour.outline)
         for contour in active
         if contour.role == "component"
     ]
@@ -750,6 +766,8 @@ def _parse_label(text: str) -> tuple[str, int | None] | None:
     normalized = normalize("NFKC", text).strip()
     if normalized in _POSITIVE or normalized in _NEGATIVE:
         return None
+    if re.search(r"\(\s*[0-9]+(?:\.[0-9]+)?\s*kW\s*\)$", normalized, re.IGNORECASE):
+        return None
     count_match = _TRAILING_COUNT.search(normalized)
     count = int(count_match.group(1)) if count_match is not None else None
     normalized = _TRAILING_COUNT.sub("", normalized)
@@ -813,7 +831,7 @@ def _labels(record: dict[str, Any]) -> list[_Label]:
                 _rect(item["bbox"]),
                 tuple(item.get("seqnos") or ()),
                 int(count) if count is not None else None,
-                "vector",
+                "rotated" if item.get("rotated") else "vector",
             )
         )
 
@@ -1491,6 +1509,34 @@ def _is_simple_straight_stroke(wire: _Wire) -> bool:
     return len(wire.points) == 2 and bool(wire.style) and wire.style[0] != "fill"
 
 
+def _mostly_outside_panels(wire: _Wire, sequence: geometry.PanelSequence) -> bool:
+    if len(sequence.panels) < 2 or not sequence.hits:
+        return False
+    length = geometry.path_length(wire.points)
+    covered = sum(max(0.0, hit.exit - hit.entry) for hit in sequence.hits)
+    uncovered = max(0.0, length - covered)
+    longest_side = max(max(rect[2] - rect[0], rect[3] - rect[1]) for rect in sequence.panels)
+    return uncovered > covered and uncovered > 8.0 * longest_side
+
+
+def _centered_panel_passages(
+    wire: _Wire,
+    sequence: geometry.PanelSequence,
+    outlines: STRtree,
+) -> bool:
+    line = LineString(wire.points)
+    centered = 0
+    for hit in sequence.hits:
+        shape = outlines.geometries[hit.panel_index]
+        if shape.geom_type != "Polygon":
+            continue
+        exterior = list(shape.exterior.coords)
+        minor = min(Point(left).distance(Point(right)) for left, right in zip(exterior, exterior[1:]))
+        if line.distance(shape.centroid) <= max(0.5, 0.3 * minor):
+            centered += 1
+    return centered >= min(2, len(sequence.hits))
+
+
 def inspect_record(record: dict[str, Any], page_number: int, *, identified_only: bool = False) -> WiringObservation:
     """The verifier only consumes unresolved candidates with both a code and panel geometry."""
     if isinstance(page_number, bool) or not isinstance(page_number, int) or page_number < 1:
@@ -1503,11 +1549,31 @@ def inspect_record(record: dict[str, Any], page_number: int, *, identified_only:
         observation = original_grid(record, labels)
         if observation is not None:
             return observation
-    panels, _, components = _partition_contours(record)
+    tilted = any(label.source == "rotated" for label in labels)
+    panels, _, components = _partition_contours(record, labels=labels)
     if identified_only and not panels:
         return WiringObservation([], [])
+    if tilted and panels:
+        areas = [panel.outline.area if panel.outline is not None else _area(panel.rect) for panel in panels]
+        typical = median(areas)
+        panels = [panel for panel, area in zip(panels, areas) if typical * .75 <= area <= typical * 1.25]
     panel_rects = [panel.rect for panel in panels]
-    panel_index = geometry.PanelIndex(panel_rects)
+    panel_index = geometry.PanelIndex([panel.outline or panel.rect for panel in panels])
+    has_oblique = any(p.outline is not None for p in panels)
+    panel_by_bounds = {
+        bounds: panel for bounds, panel in zip(panel_index.panels, panels, strict=True)
+    }
+
+    def panel_outlines(members: Sequence[Rect]) -> list[list[list[float]]] | None:
+        result = []
+        for member in members:
+            panel = panel_by_bounds[member]
+            outline = panel.outline
+            if outline is None:
+                return None
+            result.append([[float(x), float(y)] for x, y in outline.exterior.coords[:-1]])
+        return result
+
     panel_seqnos = {seqno for panel in panels for seqno in panel.seqnos}
     outlines = STRtree(panel_index.full_boxes)
     topology_by_wire: dict[int, dict[str, Any]] = {}
@@ -1540,6 +1606,14 @@ def inspect_record(record: dict[str, Any], page_number: int, *, identified_only:
             if wire.points
             else geometry.PanelSequence([], [], "no_panels")
         )
+        if tilted and wire.reason is None and sequence.reason is None and _mostly_outside_panels(wire, sequence):
+            continue
+        if (
+            tilted and wire.reason is None
+            and sequence.reason is None
+            and not _centered_panel_passages(wire, sequence, outlines)
+        ):
+            continue
         if wire.reason is not None:
             close = nearby_labels(wire.points)
             if identified_only and (not sequence.panels or len(close) != 1):
@@ -1590,6 +1664,12 @@ def inspect_record(record: dict[str, Any], page_number: int, *, identified_only:
     leader_tree = STRtree([MultiPoint([a, b]) for _, a, b in leader_paths])
     maximum_side = max([12.0, *(2.0 * label.text_size for label in labels)])
     markers = _connector_markers(record, excluded_paths, maximum_side) if valid and labels else []
+    if tilted:
+        # A narrow filled dash surrounded by a retraced outline is a mark on the
+        # cable, not two independent endpoint symbols beside a different label.
+        multiplicity = Counter(b for _, b in markers)
+        markers = [(seqs, b) for seqs, b in markers
+                   if not seqs or multiplicity[b] == 1 or min(b[2] - b[0], b[3] - b[1]) >= 1]
     marker_tree = STRtree([box(*bounds) for _, bounds in markers])
     wire_lines = {wire_index: LineString(wire.points) for wire_index, wire, _ in valid}
 
@@ -1646,6 +1726,10 @@ def inspect_record(record: dict[str, Any], page_number: int, *, identified_only:
             continue
         best_tier = min(item.tier for item in tiered if item.tier is not None)
         best = [item for item in tiered if item.tier == best_tier]
+        if len(best) > 1 and labels[label_index].source == "rotated" and best_tier in (1, 2):
+            crossing = [item for item in best if item.distance == 0 and "centered_axis_span" in item.evidence]
+            if len(crossing) == 1:
+                best = crossing
         if len(best) > 1 and best_tier == 2 and all("centered_axis_span" in item.evidence for item in best):
             best_distance = min(item.distance for item in best)
             tolerance = max(0.1, 0.1 * best_distance)
@@ -1775,7 +1859,7 @@ def inspect_record(record: dict[str, Any], page_number: int, *, identified_only:
                 proof_geometry, members, panel_rects, points
             )
         bbox = _union_rects([label.bbox, _path_bbox(points), *members])
-        route_evidence = {
+        route_evidence: dict[str, Any] = {
             "label_text": label.text,
             "geometry": {
                 **route_geometry,
@@ -1784,6 +1868,9 @@ def inspect_record(record: dict[str, Any], page_number: int, *, identified_only:
             },
             "polarity": polarity,
         }
+        outlines_payload = panel_outlines(members) if has_oblique else None
+        if outlines_payload is not None:
+            route_evidence["panel_outlines"] = outlines_payload
         if counted_array is not None:
             route_evidence["counted_array"] = counted_array
         routes.append(

@@ -407,6 +407,9 @@ def stroke_axes(page, args):
 
     for path in page["paths"]:
         color, width = tuple(path.get("stroke") or ()), path["width_pt"]
+        eligible = getattr(args, "eligible_seqnos", None)
+        if eligible is not None and path.get("seqno") not in eligible:
+            continue
         if not color_in(color, palette) or not args.width_range[0] <= width <= args.width_range[1]:
             continue
         for points, ref in stroked_subpaths(path):

@@ -9,7 +9,7 @@ import re
 from statistics import median
 from unicodedata import normalize
 
-from shapely import LineString, Polygon, STRtree, box
+from shapely import LineString, Point, Polygon, STRtree, box
 
 from pv_topology.extract.pdf.linework import cable_widths, ribbon_axes, triangle_strips
 from pv_topology.extract.pdf.strings import module_outlines, native_labels
@@ -160,7 +160,9 @@ def _pdf_candidates(drawing, region):
     page = _load_pdf_page_readonly(drawing, number, detailed=True)
     bounds = [float(value) for value in
               (region.get("bounds_pt") or region.get("bounds") or page["display_bbox_pt"])]
-    modules = _pdf_modules(page["paths"], bounds)
+    from pv_topology.extract.pdf.rotated_stroked_labels import oblique_array
+    tilted = oblique_array(page["paths"])
+    modules = _pdf_modules(page["paths"], bounds, tilted=tilted)
     if not modules:
         if page["image_resource_count"] and bounds != page["display_bbox_pt"]:
             import pymupdf
@@ -184,7 +186,6 @@ def _pdf_candidates(drawing, region):
     if "size_bands_pt" in modules[0]:
         edges = {seq for _, seqs, _ in outlines for seq in seqs}
         paths = [path for path in paths if path["seqno"] not in edges]
-    cables = _pdf_cables(paths, bounds, modules[0]["short"], index)
     legend = string_legend(page["words"])
     native = native_labels(page["words"], {"id_pattern": legend["id_pattern"] if legend else NATIVE_LABEL_PATTERN,
                                          "max_words_per_label": 3 if legend else 2},
@@ -192,11 +193,13 @@ def _pdf_candidates(drawing, region):
     anchors = [] if native else fragmented_dash_candidates(page["paths"], bounds, number)
     counted = not native and not anchors and any(
         _covers(bounds, label["bbox"]) for label in counted_labels(page["paths"]))
+    tilted = tilted and not native and not counted and not anchors and not legend
+    cables = _pdf_cables(paths, bounds, modules[0]["short"], index, tilted=tilted)
     if native and cables and cables[0]["encoding"] == "filled-stroked-ribbons":
         cables.insert(1, {**cables[0], "ribbon_join_tolerance": cables[0]["join_tolerance"]})
     return [{"module": _module_config(module), "cable": cable,
              "label": _pdf_label(module["short"], not native and cable["encoding"] == "filled-stroked-ribbons",
-                                 anchors, counted, legend),
+                                 anchors, counted, legend, cable),
              "outline_count": modules[0]["count"]}
             for module in modules[:2] for cable in cables[:2]]
 
@@ -237,7 +240,7 @@ def exclude_hatched_openings(drawing, region, candidate, manifest):
             "outline_count": len(remaining)}
 
 
-def _pdf_modules(paths, bounds):
+def _pdf_modules(paths, bounds, *, tilted=False):
     sizes: Counter[Any] = Counter()
     opposite_sides: dict[Any, Any] = {}
     for path in paths:
@@ -264,10 +267,13 @@ def _pdf_modules(paths, bounds):
         if edges[1] - short <= .1 and edges[3] - long <= .1:
             other[0], other[1] = max(other[0], edges[1]), max(other[1], edges[3])
     clusters: list[Any] = []
+    # A projected roof can have different scales on either side. Bound both
+    # dimensions against one observed size, avoiding transitive size drift.
+    tolerance = .10 if tilted else .004
     for (color, short, long), count in sizes.most_common():
         match = next((entry for entry in clusters if entry["color"] == color
-                      and math.isclose(short, entry["short"], rel_tol=.004, abs_tol=.1)
-                      and math.isclose(long, entry["long"], rel_tol=.004, abs_tol=.1)), None)
+                      and math.isclose(short, entry["short"], rel_tol=tolerance, abs_tol=.1)
+                      and math.isclose(long, entry["long"], rel_tol=tolerance, abs_tol=.1)), None)
         if match is None:
             match = {"color": color, "short": short, "long": long, "count": 0, "spread": 0}
             clusters.append(match)
@@ -300,7 +306,8 @@ def _module_config(entry):
             "size_tolerance_pt": tolerance}
 
 
-def _pdf_cables(paths, bounds, module_span, index):
+def _pdf_cables(paths, bounds, module_span, index, *, tilted=False):
+    crossings = []
     stroked: dict[Any, Any] = {}
     filled: dict[Any, Any] = {}
     for path in paths:
@@ -312,6 +319,12 @@ def _pdf_cables(paths, bounds, module_span, index):
         rectangle = len(items) == 1 and items[0][0] in ("qu", "re")
         if path["stroke"] is not None and path["width_pt"] and not rectangle and any(item[0] == "l" for item in items):
             key = (tuple(round(channel, 4) for channel in path["stroke"]), round(path["width_pt"], 3))
+            if (tilted and span >= module_span * 1.5 and all(q[0] == "l" for q in items)
+                    and all(len(index.query(Point(end), predicate="intersects")) == 1
+                            for end in (items[0][1], items[-1][2]))
+                    and len(index.query(LineString([items[0][1], *(q[2] for q in items)]),
+                                        predicate="intersects")) >= 2):
+                crossings.append((key, span, path["seqno"]))
             entry = stroked.setdefault(key, {"color": list(path["stroke"]), "width": path["width_pt"],
                                              "count": 0, "min_span": span})
             entry["count"] += 1
@@ -341,6 +354,14 @@ def _pdf_cables(paths, bounds, module_span, index):
         entry["max_width"] = max(entry["max_width"], *widths)
         entry["min_span"] = min(entry["min_span"], span)
     configs = []
+    if crossings:
+        for color in dict.fromkeys(key[0] for key, _, _ in crossings):
+            runs = [(key[1], span, seq) for key, span, seq in crossings if key[0] == color]
+            widths, spans, seqnos = zip(*runs)
+            configs.append({"encoding": "stroked-polylines", "stroke": [list(color)],
+                            "width_range": [round(min(widths)*.95, 3), round(max(widths)*1.05, 3)],
+                            "min_span": max(module_span, round(min(spans)*.8, 3)),
+                            "join_tolerance": max(.05, max(widths)), "eligible_seqnos": sorted(seqnos)})
     for entry in sorted(stroked.values(), key=lambda item: -item["count"]):
         width = entry["width"]
         delta = max(0.02, width * 0.05)
@@ -381,8 +402,13 @@ def _pdf_cables(paths, bounds, module_span, index):
     return configs
 
 
-def _pdf_label(scale, outlined, anchors, counted, legend=None):
+def _pdf_label(scale, outlined, anchors, counted, legend=None, cable=None):
     reach = max(12.0, round(scale, 3))
+    if cable and cable.get("eligible_seqnos"):
+        return {"style": "rotated_stroked_labels", "stroke": cable["stroke"][0],
+                "width_range": cable["width_range"], "eligible_seqnos": cable["eligible_seqnos"],
+                "glyph_max_span_pt": round(scale * 1.5, 3),
+                "match_distance_pt": reach, "match_margin_pt": max(2.0, round(scale * .2, 3))}
     if anchors:
         return {**_fragmented_label_config(anchors), "match_distance_pt": reach}
     if outlined and not counted:
