@@ -117,6 +117,17 @@ def test_self_consistent_wrong_answers_cannot_be_reviewed(tmp_path, mode, code):
     assert "review_id" not in result and not (tmp_path / "fact-reviews").exists()
 
 
+def test_inferred_string_keeps_printed_source_label_covered():
+    context = DrawingInventory.from_bytes(PDF)
+    doc = candidate()
+    string = next(obj for obj in doc["objects"] if obj["kind"] == "string")
+    printed = string["original_code"]
+    string.update(label_status="inferred", original_code=printed,
+                  inferred_code="S99", label_basis="duplicate")
+    report = validate(json.dumps(doc), context=context)
+    assert "MISSING_SOURCE_STRING" not in report.blocking
+
+
 def devices():
     mppts = [dict(id=f"mppt{i}", mpptNo=i, strings=[
         dict(id=f"str{i}", stringNo=i+1, isMain=True, componentCount=6)]) for i in (2, 1)]

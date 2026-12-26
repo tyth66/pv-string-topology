@@ -288,6 +288,64 @@ def test_reexported_tampered_engine_artifacts_fail_independent_replay(tmp_path):
         fact_delivery(store, task, None, raw, review["review_id"], None, settings=_settings())
 
 
+def test_prepare_engine_facts_clears_dxf_document_cache(tmp_path):
+    import ezdxf
+    from pv_topology.extract.sources import _dxf_document_cached, load_dxf_document
+    from pv_topology.workflow.engine_facts import prepare_engine_facts
+
+    store, task, *_ = _engine_export(tmp_path)
+    drawing = tmp_path / "cache.dxf"
+    document = ezdxf.new()
+    document.modelspace().add_line((0, 0), (1, 0))
+    document.saveas(drawing)
+    load_dxf_document(drawing)
+    assert _dxf_document_cached.cache_info().currsize == 1
+    prepare_engine_facts(store, task)
+    assert _dxf_document_cached.cache_info().currsize == 0
+
+
+def test_independent_replay_clears_dxf_cache_before_work(tmp_path, monkeypatch):
+    import pv_topology.extract.sources as sources
+    import pv_topology.tools.extraction as extraction
+    from pv_topology.workflow.engine_facts import _independent_engine_facts
+
+    store, task, *_ = _engine_export(tmp_path)
+    calls = []
+    monkeypatch.setattr(sources, "clear_dxf_document_cache", lambda: calls.append("clear"))
+
+    def stop(*args, **kwargs):
+        raise RuntimeError("stop after cache clear")
+
+    monkeypatch.setattr(extraction, "extract", stop)
+    with pytest.raises(RuntimeError, match="stop after cache clear"):
+        _independent_engine_facts(store, task, None, None)
+    assert calls == ["clear", "clear"]
+
+
+def test_replay_reuses_only_its_own_cold_observations(tmp_path, monkeypatch):
+    from pv_topology.extract import region_extraction
+    from test_minimal_pipeline import unlabeled_pdf, view_and_classify
+
+    unlabeled_pdf(tmp_path / "book.pdf")
+    store = tools.TaskStore(tmp_path)
+    task = tools.discover(store, "book.pdf")["task_id"]
+    view_and_classify(store, task, {"P1": {"roles": ["wiring"], "decision": "extract"}})
+    tools.extract(store, task, wiring_config())
+    issue, = [i for i in store.read_artifact(task, "issues")["issues"] if i["type"] == "missing_label"]
+    change = dict(type="label", route_id=issue["route_id"], region_id=issue["region_id"],
+                  string_id="INV-A-03", count=2, bbox=[35, 36, 65, 40])
+    tools.extract(store, task, {"corrections": [change]})
+    exported = export_engine_facts(store, task)
+    proof, = load_engine_proofs(store.root / "facts", exported["facts"]).values()
+    observed = Mock(wraps=region_extraction.prepare_pdf)
+    monkeypatch.setattr(region_extraction, "prepare_pdf", observed)
+    assert verify_engine_proof_state(store, task, proof) is None
+    assert observed.call_count == 1
+    store.write_artifact(task, "corrections", {"corrections": [dict(change, string_id="INV-A-04")]})
+    assert verify_engine_proof_state(store, task, proof) == "Independent engine recomputation differs"
+    assert observed.call_count == 2
+
+
 def test_engine_proof_state_replays_relocated_workspace(tmp_path):
     import shutil
     from pv_topology.workspace.io import write_json_atomic

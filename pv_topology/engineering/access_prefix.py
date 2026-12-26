@@ -2,8 +2,34 @@
 from collections import Counter, defaultdict
 import re
 
+from pv_topology.extract.glyph.recognition import PLAN_LABEL
+
 
 _LABEL = re.compile(r"([A-Z]+\d+)\s*(ZC\d+)")
+
+
+def reconcile_duplicate(owner, ports, annotations):
+    """Resolve a single repeated number only if the wiring independently identifies both inputs."""
+    if len(ports) < 3:
+        return []
+    codes = [f"{owner}-{i:02d}" for i in range(1, len(ports) + 1)]
+    mismatch = [i for i, ((code, _, _), expected) in enumerate(zip(ports, codes)) if code != expected]
+    if len(mismatch) != 1 or set(annotations) != set(codes):
+        return []
+    index, = mismatch
+    duplicate = ports[index][0]
+    if duplicate not in codes or ports[index][1] == ports[codes.index(duplicate)][1]:
+        return []
+    for code, (_, mppt, count) in zip(codes, ports):
+        readings = annotations[code]
+        if not readings:
+            return []
+        for text, members in readings:
+            match = PLAN_LABEL.fullmatch(text)
+            if (not match or match[1] != code or "MPPT" + match[2] != mppt
+                    or int(match[3]) != count or members != count):
+                return []
+    return codes
 
 
 def copied_prefixes(blocks, labels):

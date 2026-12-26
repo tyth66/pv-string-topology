@@ -1,25 +1,39 @@
 """Independent field checks. Only original pages supply expected routes and access rows."""
 from collections import Counter, defaultdict
 from contextlib import ExitStack
-from dataclasses import dataclass, field as factory_field
+from dataclasses import dataclass, field as factory_field, replace
 import re
 
 import pymupdf
 from shapely import LineString, Polygon, box
+from shapely.affinity import affine_transform
 from shapely.strtree import STRtree
 
-from pv_topology.engineering import access, cad_wiring, occurrences, ribbon_array, wiring, wiring_geometry
+from pv_topology.engineering import access, cad_access, cad_wiring, occurrences, ribbon_array, wiring, wiring_geometry
+from pv_topology.engineering.access_prefix import reconcile_duplicate
+from pv_topology.extract.glyph.recognition import PLAN_LABEL
 from pv_topology.engineering.plan_references import identify_references
 from pv_topology.extract.sources import pdf_page
 from pv_topology.contracts.geometry import clamp_bbox
 from pv_topology.contracts.fact_snapshot import requirement_counts
 from . import cad_corroboration, fact_ownership
+from .diagram_verification import DiagramRow, diagram_rows, note_parents
 from .fact_replay import check_program_identity
 from .raster_verification import resolve_tables, unused_port_parents
 
 
 def _code(obj):
     return (obj.get("inferred_code") or obj.get("original_code") or "").strip().upper()
+
+
+def _source_codes(obj):
+    codes = {_code(obj)}
+    if obj.get("label_status") == "inferred":
+        original = str(obj.get("original_code") or "").strip().upper()
+        if original:
+            codes.add(original)
+    codes.discard("")
+    return codes
 
 
 def _device_code(kind, value):
@@ -41,11 +55,17 @@ class Observations:
     words: dict = factory_field(default_factory=dict)
     routes: dict = factory_field(default_factory=dict)
     tables: dict = factory_field(default_factory=dict)
+    diagrams: dict = factory_field(default_factory=dict)
+    diagram_units: dict = factory_field(default_factory=dict)
+    note_tracks: dict = factory_field(default_factory=dict)
+    native_blocks: dict = factory_field(default_factory=dict)
     raster: dict = factory_field(default_factory=dict)
     plan_references: list = factory_field(default_factory=list)
     signals: dict = factory_field(default_factory=dict)
     ambiguous: dict = factory_field(default_factory=dict)
     cad: dict = factory_field(default_factory=dict)
+    cad_owners: dict = factory_field(default_factory=dict)
+    access_corrections: list = factory_field(default_factory=list)
     provenance: dict = factory_field(default_factory=dict)
     ownership: dict = factory_field(default_factory=dict)
     ownership_loaders: dict = factory_field(default_factory=dict, repr=False, compare=False)
@@ -63,7 +83,7 @@ def _ownership_loader(context, unit, source, routes, ambiguous):
             )
         with pymupdf.open(stream=origin, filetype="pdf") as pdf:
             page = pdf[source["page"] - 1]
-            record = pdf_page(page, True)
+            record = pdf_page(page, True, readonly=True)
             captions = fact_ownership.legend_caption_observations(page, record)
             return fact_ownership.observe_page_ownership(
                 record, unit, source["page"], routes=routes, ambiguous=ambiguous,
@@ -72,6 +92,32 @@ def _ownership_loader(context, unit, source, routes, ambiguous):
             )
 
     return load
+
+
+def _reconcile_access_rows(sources):
+    positions = defaultdict(list)
+    for unit, rows in sources.tables.items():
+        for index, row in enumerate(rows):
+            positions[row.inverter].append((unit, index, row))
+    for owner, group in positions.items():
+        if (not owner or len({r.code for _, _, r in group}) == len(group)
+                or any(r.order_status != "supported" or not r.order for _, _, r in group)):
+            continue
+        group.sort(key=lambda item: item[2].order)
+        if [r.order for _, _, r in group] != list(range(1, len(group) + 1)):
+            continue
+        labels = defaultdict(list)
+        for routes in sources.routes.values():
+            for route in routes:
+                if route.code.startswith(owner + "-"):
+                    labels[route.code].append((route.evidence.get("label_text", ""), len(route.panels)))
+        ports = [(r.code, r.mppt, r.count) for _, _, r in group]
+        for code, (unit, index, row) in zip(reconcile_duplicate(owner, ports, labels), group):
+            if code == row.code:
+                continue
+            sources.access_corrections.append(dict(original=row.code, inferred=code, location=_location(unit, row),
+                                                   mppt=row.mppt, terminal=row.terminal))
+            sources.tables[unit][index] = replace(row, code=code)
 
 
 def observe_sources(context, evidence, *, task_id=None, cache=None, rules=None):
@@ -88,6 +134,7 @@ def observe_sources(context, evidence, *, task_id=None, cache=None, rules=None):
             converted_sha256=context.converted.get(source_id),
         )
     blocks = {}
+    connections: dict = defaultdict(dict)
     arrays = {}
     wanted: dict[str, set[int]] = defaultdict(set)
     for row in evidence.values():
@@ -109,7 +156,7 @@ def observe_sources(context, evidence, *, task_id=None, cache=None, rules=None):
                         pymupdf.open(stream=context.originals[source_id], filetype="pdf")
                     )
                 page = files[source_id][source["page"] - 1]
-                observation = build_page_observation(pdf_page(page, True), source["page"], page=page, unit_id=unit)
+                observation = build_page_observation(pdf_page(page, True, readonly=True), source["page"], page=page, unit_id=unit)
                 if cache is not None:
                     cache.put(key, observation)
             result.shapes[unit] = observation.shapes.select(wanted[unit])
@@ -117,6 +164,13 @@ def observe_sources(context, evidence, *, task_id=None, cache=None, rules=None):
             result.routes[unit] = list(observation.routes)
             result.ambiguous[unit] = observation.ambiguous
             blocks[unit] = observation.blocks
+            if observation.connections:
+                connections[source["source_id"]][unit] = observation.connections
+                for inv, tracks in observation.connections["connection_notes"].items():
+                    for track in tracks:
+                        result.note_tracks.setdefault((inv, track["code"]), []).append((unit, track["heading"], track["bbox"]))
+                for block in observation.connections["diagram_blocks"]:
+                    result.diagram_units.setdefault(block["code"], set()).add(unit)
             result.signals[unit] = observation.signals
             if observation.raster and observation.raster.slots:
                 result.raster[unit] = observation.raster
@@ -125,6 +179,8 @@ def observe_sources(context, evidence, *, task_id=None, cache=None, rules=None):
             result.ownership_loaders[unit] = _ownership_loader(
                 context, unit, dict(source), tuple(observation.routes), tuple(observation.ambiguous),
             )
+    for observed in connections.values():
+        result.diagrams.update(diagram_rows(context.units(), observed, result.routes))
     cad_units = {
         unit: source for unit, source in context.units().items()
         if "layout" in source
@@ -133,6 +189,7 @@ def observe_sources(context, evidence, *, task_id=None, cache=None, rules=None):
         cad_observations = observe_cad_units(
             context, cad_units, task_id=task_id, cache=cache, rules=rules,
         )
+        result.cad_owners = fact_ownership.cad_owners(cad_observations)
         for unit, observation in cad_observations.items():
             result.cad[unit] = observation
             result.routes.setdefault(unit, []).extend(observation.wiring.routes)
@@ -161,6 +218,11 @@ def observe_sources(context, evidence, *, task_id=None, cache=None, rules=None):
                 ))
             result.signals[unit] = signals
     result.tables = access.resolve_blocks(blocks)
+    for unit, table_blocks in blocks.items():
+        complete = {r.inverter for r in result.tables[unit] if r.order_status == "supported"}
+        if complete:
+            result.native_blocks[unit] = [block for block in table_blocks if block["inverter"] in complete]
+    _reconcile_access_rows(result)
     labels = (route.code for sheet in arrays.values() for route in sheet.routes)
     for cell in resolve_tables(result.raster, labels):
         result.tables.setdefault(cell.unit_id, []).append(cell)
@@ -187,11 +249,20 @@ def observe_sources(context, evidence, *, task_id=None, cache=None, rules=None):
         for unit, route, reference in references:
             result.routes[unit].remove(route)
             result.plan_references.append(reference)
+    table_counts = Counter(t.inverter for item in result.cad.values() for t in item.access.tables)
     for unit, observation in result.cad.items():
         rows = result.tables.setdefault(unit, [])
+        for route in observation.wiring.routes:
+            if inline := route.evidence.get("inline_access"):
+                label = route.evidence["label"]
+                rows.append(access.Row(
+                    **inline, code=route.code, terminal="", count=label["count"], order=None,
+                    bbox=tuple(label["bbox"]), unit_id=unit,
+                ))
         for table in observation.access.tables:
             if table.status == "conflict":
                 continue
+            ranks = cad_access.active_row_ranks(table) if table_counts[table.inverter] == 1 else {}
             for row in table.rows:
                 if not row.code:
                     continue
@@ -201,12 +272,12 @@ def observe_sources(context, evidence, *, task_id=None, cache=None, rules=None):
                     mppt=row.mppt,
                     terminal=row.terminal,
                     count=row.count,
-                    order=row.order,
+                    order=ranks[row.code] if ranks else row.order,
                     bbox=row.bbox,
                     unit_id=unit,
                     page=None,
-                    order_status=row.order_status,
-                    order_scope=tuple(
+                    order_status="supported" if ranks else row.order_status,
+                    order_scope=((unit, None, table.bbox),) if ranks else tuple(
                         (unit, page, bounds) for _, page, bounds in row.order_scope
                     ),
                     order_issues=tuple(dict.fromkeys((*row.order_issues, *row.issues))),
@@ -214,7 +285,7 @@ def observe_sources(context, evidence, *, task_id=None, cache=None, rules=None):
     return result
 
 
-def _panel_ids(objects, evidence):
+def _panel_ids(objects, evidence, transforms=()):
     by_unit = defaultdict(list)
     for key, obj in objects.items():
         if obj["kind"] == "module":
@@ -223,6 +294,9 @@ def _panel_ids(objects, evidence):
             if poly.is_valid and poly.area:
                 by_unit[unit].append((key, poly))
     indexes = {unit: STRtree([p for _, p in items]) for unit, items in by_unit.items()}
+    outgoing = defaultdict(list)
+    for (source, target), (scale, offset) in (transforms or {}).items():
+        outgoing[source].append((target, [scale, 0.0, 0.0, scale, offset[0], offset[1]]))
 
     def match(unit, outline):
         if unit not in indexes:
@@ -238,10 +312,139 @@ def _panel_ids(objects, evidence):
     def members(unit, route):
         details = route.details if isinstance(route, (wiring.UnresolvedRoute, cad_wiring.CadUnresolvedRoute)) else route.evidence
         if polygons := details.get("panel_outlines"):
-            return [match(unit, Polygon(points)) for points in polygons]
-        return [match(unit, box(*bounds)) for bounds in route.panels]
+            outlines = [Polygon(points) for points in polygons]
+        else:
+            outlines = [box(*bounds) for bounds in route.panels]
+        if unit in indexes:
+            return [match(unit, outline) for outline in outlines]
+        cross_view = []
+        for target, parameters in outgoing.get(unit, ()):
+            if target not in indexes:
+                continue
+            identifiers = [match(target, affine_transform(outline, parameters)) for outline in outlines]
+            if all(identifier is not None for identifier in identifiers):
+                cross_view.append(identifiers)
+        if len(cross_view) == 1:
+            return cross_view[0]
+        return [None for _ in outlines]
 
-    return members
+    return members, frozenset(indexes)
+
+
+def _route_like(route):
+    return len({tuple(panel) for panel in route.panels}) >= 2
+
+
+def _same_cross_view(left, left_unit, right, right_unit, transforms):
+    transform = transforms.get((left_unit, right_unit))
+    return transform is not None and occurrences.same_view_geometry(left, right, transform)
+
+
+def _same_or_fragment(item, item_unit, accepted, accepted_unit, transforms):
+    if item_unit == accepted_unit:
+        return (occurrences.same_view_route(item, accepted)
+                or occurrences.route_fragment_of(item, accepted))
+    return _same_cross_view(item, item_unit, accepted, accepted_unit, transforms)
+
+
+def _dedupe_same_view(candidates):
+    kept: list[tuple] = []
+    for unit, route in candidates:
+        if any(kept_unit == unit and occurrences.same_view_route(route, kept_route)
+               for kept_unit, kept_route in kept):
+            continue
+        kept.append((unit, route))
+    return kept
+
+
+def _cross_view_groups(candidates, transforms):
+    groups: list[list[tuple]] = []
+    for item in candidates:
+        unit, route = item
+        group = next((
+            existing for existing in groups
+            if any(_same_cross_view(route, unit, other, other_unit, transforms)
+                   for other_unit, other in existing)
+        ), None)
+        if group is None:
+            groups.append([item])
+        else:
+            group.append(item)
+    return groups
+
+
+def _series_candidates(wires, ambiguous, transforms):
+    if wires:
+        return _dedupe_same_view(list(wires))
+    route_like = _dedupe_same_view([(unit, route) for unit, route in ambiguous if _route_like(route)])
+    corroborated = [
+        item
+        for group in _cross_view_groups(route_like, transforms)
+        if len(group) >= 2
+        for item in group
+    ]
+    return [
+        (unit, route)
+        for index, (unit, route) in enumerate(corroborated)
+        if not any(
+            other_unit == unit and occurrences.route_fragment_of(route, other)
+            for other_index, (other_unit, other) in enumerate(corroborated)
+            if other_index != index
+        )
+    ]
+
+
+def _ambiguous_competitors(ambiguous, candidates, transforms):
+    result = []
+    for unit, item in ambiguous:
+        # A labelled stub is insufficient evidence on its own, even when
+        # it crosses just one module. A complete trace can disambiguate it.
+        if candidates and not _route_like(item):
+            continue
+        if any(_same_or_fragment(item, unit, candidate, candidate_unit, transforms)
+               for candidate_unit, candidate in candidates):
+            continue
+        result.append((unit, item))
+    return result
+
+
+def _ambiguous_index(ambiguous_routes, wires, transforms):
+    index = defaultdict(list)
+    multi = []
+    preferred = {}
+    for unit, routes in ambiguous_routes.items():
+        for route in routes:
+            if route.code:
+                index[route.code.upper()].append((unit, route))
+                continue
+            candidates = route.details.get("label_candidates", ())
+            strong = {c["code"].upper() for c in candidates
+                      if {"fold_enclosure", "centered_axis_span"} <= set(c.get("evidence", ()))}
+            if len({c["code"] for c in candidates}) < 2 or len(strong) != 1:
+                continue
+            key = (unit, id(route))
+            preferred[key] = next(iter(strong))
+            multi.append((unit, route))
+    multi = _dedupe_same_view(multi)
+    groups = []
+    for group in _cross_view_groups(multi, transforms):
+        codes = {preferred[(unit, id(route))] for unit, route in group}
+        if len(codes) == 1 and len({unit for unit, _ in group}) >= 2:
+            groups.append((next(iter(codes)), group))
+    counts = Counter(code for code, _ in groups)
+    for code, group in groups:
+        if counts[code] != 1:
+            continue
+        wire_routes = wires.get(code, ())
+        if wire_routes and not all(
+            any(_same_or_fragment(route, unit, wire, wire_unit, transforms)
+                for wire_unit, wire in wire_routes)
+            for unit, route in group
+        ):
+            continue
+        for unit, route in group:
+            index[code].append((unit, route))
+    return index
 
 
 def _points_to(refs, evidence, unit, route, *, allow_label=False):
@@ -384,7 +587,8 @@ def _mixed_corroboration(sources, doc, objects, focus):
     return result, {record["evidence_id"]: record for record in records}
 
 
-def _verify_series(row, obj, objects, evidence, candidates, match, report, checks, sources, aligned):
+def _verify_series(row, obj, objects, evidence, candidates, match, report, checks, sources, aligned,
+                   module_units, transforms=(), extra_corroborating=()):
     sid = row["subject"]
     code = _code(obj)
     locations = [_location(u, route) for u, route in candidates]
@@ -392,20 +596,50 @@ def _verify_series(row, obj, objects, evidence, candidates, match, report, check
     if not candidates or members is None:
         return
 
-    def geometry(parts, submitted_order):
+    def geometry(parts, submitted_order, corroborating=()):
         payload = [
             (unit, route, match(unit, route))
             for unit, route in parts
         ]
-        verdict = wiring_geometry.verify_series_geometry(payload, members, submitted_order)
-        if verdict.membership != "supported" or verdict.order in ("contradicted", "insufficient"):
+        corroborating_payload = [
+            (unit, route, match(unit, route))
+            for unit, route in corroborating
+        ]
+        verdict = wiring_geometry.verify_series_geometry(
+            payload, members, submitted_order, corroborating=corroborating_payload,
+        )
+        has_unresolved = any(
+            isinstance(route, (wiring.UnresolvedRoute, cad_wiring.CadUnresolvedRoute))
+            for _, route in list(parts) + list(corroborating)
+        )
+        has_multiple_labels = any(
+            len(part.get("label_texts", ())) > 1
+            for part in verdict.evidence["parts"] + verdict.evidence["corroborating"]
+        )
+        if (verdict.membership != "supported"
+                or verdict.order in ("contradicted", "insufficient")
+                or has_unresolved or has_multiple_labels):
             report.diagnostics.setdefault("series_geometry", {})[row["id"]] = dict(
                 membership=verdict.membership, order=verdict.order, reason=verdict.reason,
                 interpretations=verdict.interpretations, **verdict.evidence,
             )
         return verdict
 
-    selected = [(u, route) for u, route in candidates if _points_to(obj["refs"], evidence, u, route, allow_label=True)]
+    selected = _dedupe_same_view([
+        (u, route) for u, route in candidates
+        if _points_to(obj["refs"], evidence, u, route, allow_label=True)
+    ])
+    corroborating = _dedupe_same_view(list(extra_corroborating))
+    if len(selected) > 1:
+        groups = _cross_view_groups(selected, transforms)
+        selected = []
+        for group in groups:
+            complete = [item for item in group if all(mid is not None for mid in match(*item))]
+            direct = [item for item in complete if item[0] in module_units]
+            chosen = (direct or complete or group)[0]
+            selected.append(chosen)
+            corroborating.extend(item for item in group if item is not chosen)
+        corroborating = _dedupe_same_view(corroborating)
     if len(selected) > 1 and row["order"]["value"] is None and row["edges"]:
         # Separately labelled fragments can prove local edges without proving a join.
         paths = [match(u, part) for u, part in selected]
@@ -428,6 +662,9 @@ def _verify_series(row, obj, objects, evidence, candidates, match, report, check
             # Only the physical frame that owns the actual submitted contours survives.
             selected = [(u, part) for u, part in selected
                         if all(mid is not None for mid in match(u, part))]
+            direct = [(u, part) for u, part in selected if u in module_units]
+            if direct:
+                selected = direct
         else:
             joined = occurrences.continuation(selected, sources.routes, sources.words)
     if len(selected) != 1 and not joined:
@@ -438,9 +675,9 @@ def _verify_series(row, obj, objects, evidence, candidates, match, report, check
         return
     parts = joined or selected
     locations = [_location(u, route) for u, route in parts]
-    ordered = [mid for u, route in parts for mid in match(u, route)]
+    ordered = list(dict.fromkeys(mid for u, route in parts for mid in match(u, route)))
     submitted_order = row["order"]["value"]
-    verdict = geometry(parts, submitted_order)
+    verdict = geometry(parts, submitted_order, corroborating)
     if None in ordered or (set(members) != set(ordered) and verdict.reason != "membership_ambiguous"):
         checks["membership"] = "contradicted" if None not in ordered else "insufficient"
         report.issue("SERIES_OWNER_CONFLICT" if None not in ordered else "MODULE_OUTLINE_UNRESOLVED",
@@ -474,7 +711,17 @@ def _verify_series(row, obj, objects, evidence, candidates, match, report, check
     if not order and not edges:
         if len(parts) == 1:
             unit, route = parts[0]
-            proof = route.evidence.get("counted_array")
+            container = (
+                route.details
+                if isinstance(route, (wiring.UnresolvedRoute, cad_wiring.CadUnresolvedRoute))
+                else route.evidence
+            )
+            proof = container.get("counted_array")
+            if proof and container.get("printed_count") and container["printed_count"] != len(members):
+                report.issue("PRINTED_MODULE_COUNT_CONFLICT", sid, severity="unresolved",
+                             locations=locations, refs=row["membership"]["refs"],
+                             expected=container["printed_count"], observed=len(members),
+                             reason="串号标注块数与独立验算的走线穿越块数不一致，保留原图实际穿越的组件")
             if proof and proof.get("traversal") and not route.directed:
                 refs = [ref for ref in row["membership"]["refs"]
                         if _points_to([ref], evidence, unit, route)]
@@ -540,14 +787,15 @@ def _one_ownership_location_covered(judgment, evidence, locations):
     return False
 
 
-def _verify_owner_claim(row, objects, evidence, pages, report, checks):
+def _verify_owner_claim(row, objects, evidence, pages, report, checks, cad_owner=None):
     sid = row["subject"]
     judgment = row.get("inverter")
     if not judgment or judgment.get("value") is None:
         return
     claimed_key = judgment["value"]
-    claimed = _original_code(objects.get(claimed_key))
-    subject = _original_code(objects.get(sid))
+    claimed = _code(objects.get(claimed_key))
+    subject = _code(objects.get(sid))
+    subject_object = objects.get(sid) or {}
 
     diag = report.diagnostics.setdefault("ownership", {})
     if not claimed or not subject:
@@ -558,7 +806,7 @@ def _verify_owner_claim(row, objects, evidence, pages, report, checks):
         return
     same_code = [
         key for key, obj in objects.items()
-        if obj.get("kind") == "inverter" and _original_code(obj) == claimed
+        if obj.get("kind") == "inverter" and _code(obj) == claimed
     ]
     if same_code != [claimed_key]:
         diag[row["id"]] = dict(
@@ -567,7 +815,64 @@ def _verify_owner_claim(row, objects, evidence, pages, report, checks):
         )
         return
 
-    verdict = fact_ownership.verify_sheet_ownership(subject, claimed, pages)
+    if cad_owner:
+        locations = cad_owner["locations"]
+        refs = [evidence[key] for key in judgment["refs"]]
+        located = all(any(ref["unit_id"] == loc["unit_id"] and
+                          set(loc["entity_handles"]) <= set(ref.get("entity_handles") or ())
+                          for ref in refs) for loc in locations)
+        # Cable evidence can be smaller than the axis-aligned envelope of rotated modules.
+        subject_ref = cad_owner["subject"]
+        local = [ref for ref in refs if ref["unit_id"] == subject_ref["unit_id"]]
+        labelled = any(subject_ref["label"] in (ref.get("entity_handles") or ())
+                       and _rect_covers(ref["bbox"], subject_ref["bbox"]) for ref in local)
+        handles = {handle for ref in local for handle in ref.get("entity_handles") or ()}
+        if not located or not labelled or not subject_ref["wire"] or not set(subject_ref["wire"]) <= handles:
+            diag[row["id"]] = dict(state="insufficient", reason="submitted_evidence_does_not_locate_proof")
+            return
+        name = objects[claimed_key].get("name")
+        if claimed != cad_owner["inverter"] or name and name != cad_owner["name"]:
+            checks["inverter"] = "contradicted"
+            report.issue("ACCESS_VALUE_CONFLICT", sid, "inverter", fields=[_field(row, "inverter")],
+                         refs=judgment["refs"], locations=locations,
+                         expected=[cad_owner["inverter"], cad_owner["name"]], observed=[claimed, name])
+        else:
+            checks["inverter"] = "supported"
+        diag[row["id"]] = dict(state=checks["inverter"], reason="cad_tag_and_design", evidence=cad_owner)
+        return
+    inferred_labels = []
+    for obj in objects.values():
+        if obj.get("kind") != "string" or obj.get("label_status") != "inferred":
+            continue
+        inferred = _code(obj)
+        printed = _original_code(obj)
+        if not inferred or not printed:
+            continue
+        refs = [ref for ref in obj.get("refs") or () if ref in evidence]
+        units = {evidence[ref]["unit_id"] for ref in refs}
+        inferred_labels.append(dict(
+            printed_code=printed,
+            inferred_code=inferred,
+            bboxes=[tuple(evidence[ref]["bbox"]) for ref in refs],
+            unit_id=next(iter(units)) if len(units) == 1 else None,
+        ))
+    subject_bboxes = [
+        tuple(evidence[ref]["bbox"])
+        for ref in judgment.get("refs") or ()
+        if ref in evidence
+    ]
+    verdict = fact_ownership.verify_sheet_ownership(
+        subject,
+        claimed,
+        pages,
+        printed_code=(
+            _original_code(subject_object)
+            if subject_object.get("label_status") == "inferred"
+            else None
+        ),
+        subject_bboxes=subject_bboxes,
+        inferred_labels=inferred_labels,
+    )
     diagnostic = dict(state=verdict.state, reason=verdict.reason, evidence=verdict.evidence)
     diag[row["id"]] = diagnostic
     if verdict.state == "supported":
@@ -620,8 +925,8 @@ def verify_branch_label(branches, row, objects, evidence, checks, report):
         return
 
 
-def _verify_access(row, objects, evidence, candidates, scope, report, checks, member_count,
-                   *, ownership_pages=None):
+def _verify_access(row, objects, evidence, candidates, scope, report, checks,
+                   *, ownership_pages=None, cad_owner=None):
     sid = row["subject"]
     locations = [_location(u, cell) for u, cell in candidates]
     position = row.get("connection_order")
@@ -637,7 +942,7 @@ def _verify_access(row, objects, evidence, candidates, scope, report, checks, me
             checks["connection_order"] = "insufficient"
             report.issue("ACCESS_ORDER_UNRESOLVED", sid, refs=position["refs"])
         if scope == "absent" and ownership_pages is not None:
-            _verify_owner_claim(row, objects, evidence, ownership_pages(), report, checks)
+            _verify_owner_claim(row, objects, evidence, [] if cad_owner else ownership_pages(), report, checks, cad_owner)
         return
     for name in ("inverter", "mppt", "terminal", "connection_order"):
         judgment = row.get(name)
@@ -648,8 +953,15 @@ def _verify_access(row, objects, evidence, candidates, scope, report, checks, me
         expected = {cell.order if name == "connection_order" else _device_code(name, getattr(cell, name))
                     for _, cell in candidates}
         refs = judgment["refs"]
-        located = any(evidence[r]["unit_id"] == u and box(*evidence[r]["bbox"]).intersection(box(*cell.bbox)).area > 0
-                      for r in refs for u, cell in candidates)
+        def located_at(unit, cell):
+            bounds = cell.bbox
+            if isinstance(cell, DiagramRow) and name in ("inverter", "mppt"):
+                unit = cell.wiring_unit
+                bounds = cell.heading if name == "inverter" else cell.note
+            return any(evidence[r]["unit_id"] == unit
+                       and box(*evidence[r]["bbox"]).intersection(box(*bounds)).area > 0 for r in refs)
+
+        located = any(located_at(u, cell) for u, cell in candidates)
         conflict = False
         if name == "connection_order":
             conflict = any(cell.order_status == "conflict" for _, cell in candidates)
@@ -673,20 +985,90 @@ def _verify_access(row, objects, evidence, candidates, scope, report, checks, me
             continue
         report.issue(code, sid, name, fields=[_field(row, name)], refs=refs, locations=locations,
                      expected=sorted(expected, key=str), observed=observed)
-    counts = {cell.count for _, cell in candidates}
-    declared = member_count or objects[sid].get("declared_module_count")
-    if declared and len(counts) == 1 and None not in counts and declared not in counts:
-        report.issue("ACCESS_COUNT_CONFLICT", sid, locations=locations, expected=list(counts), observed=declared)
+
+
+def _verified_wiring_pair(geometry, members, cell):
+    if not geometry or len(geometry["parts"]) != 1 or len(geometry.get("corroborating", [])) != 1:
+        return
+    views = geometry["parts"] + geometry["corroborating"]
+    if views[0]["unit_id"] == views[1]["unit_id"]:
+        return
+    for view in views:
+        labels = [text for text in view["label_texts"] if text.startswith(cell.code + "-")]
+        if view["code"] != cell.code or Counter(view["panel_ids"]) != Counter(members) or len(labels) != 1:
+            return
+        match = PLAN_LABEL.fullmatch(labels[0])
+        if not match or (match[1], "MPPT" + match[2], int(match[3])) != (cell.code, cell.mppt, cell.count):
+            return
+    return sorted(v["unit_id"] for v in views)
+
+
+def _verify_counts(doc, strings, cells, wires, evidence, report):
+    series = {r["subject"]: r for r in doc["relations"] if r["kind"] == "series"}
+    connections = {r["subject"]: r for r in doc["relations"] if r["kind"] == "string_connections"
+                   and r["id"] in report.verification}
+    groups = defaultdict(list)
+    for sid, link in connections.items():
+        code = _code(strings[sid])
+        counts = {cell.count for _, cell in cells[code]}
+        if not counts or len(counts) != 1 or None in counts:
+            continue
+        row = series.get(sid)
+        count = len(row["membership"]["value"] or []) if row else 0
+        actual = count or strings[sid].get("declared_module_count")
+        if not actual or actual in counts:
+            continue
+        unit, cell = cells[code][0]
+        item = dict(subject=sid, table=cell.count, traced=actual, locations=[_location(u, c) for u, c in cells[code]])
+        state = report.verification[link["id"]]
+        supported = (len(cells[code]) == 1 and row is not None and count
+                     and report.verification[row["id"]]["membership"] == "supported"
+                     and state["inverter"] == state["mppt"] == "supported")
+        routes = wires[code]
+        if row and supported and len(routes) == 1 and isinstance(routes[0][1], cad_wiring.CadWiringRoute):
+            source, route = routes[0]
+            label = route.evidence.get("label")
+            if (source == unit and label and label["count"] == count == len(route.panels)
+                    and any(label["handle"] in (evidence[k].get("entity_handles") or ())
+                            for k in row["membership"]["refs"] if evidence[k]["unit_id"] == source)):
+                item.update(reason="printed_wiring_count_and_verified_members", label=label["handle"])
+        elif row and supported and cell.order_status == "supported" and state.get("connection_order") == "supported":
+            geometry = report.diagnostics.get("series_geometry", {}).get(row["id"])
+            if views := _verified_wiring_pair(geometry, row["membership"]["value"], cell):
+                item.update(reason="aligned_wiring_views", views=views)
+        groups[unit, cell.inverter, cell.mppt].append(item)
+    for group in groups.values():
+        balanced = (len(group) == 2 and all(i.get("reason") == "aligned_wiring_views" for i in group)
+                    and group[0]["views"] == group[1]["views"]
+                    and sum(i["table"] - i["traced"] for i in group) == 0)
+        for item in group:
+            if balanced or item.get("reason") == "printed_wiring_count_and_verified_members":
+                report.diagnostics.setdefault("count_discrepancies", []).append(item)
+            else:
+                report.issue("ACCESS_COUNT_CONFLICT", item["subject"], locations=item["locations"],
+                             expected=[item["table"]], observed=item["traced"])
 
 
 def verify_relations(sources, doc, objects, evidence, report, replay):
     focus = report.focus
+    if sources.cad_owners:
+        designs = {(sources.cad[unit].source_id, row["inverter"]): row["watts"]
+                   for (unit, _), row in sources.cad_owners.items()}
+        for unit, observation in sources.cad.items():
+            for system in observation.devices["single_line"]:
+                design = designs.get((observation.source_id, system["code"]))
+                if design is not None and design != system["watts"]:
+                    report.diagnostics.setdefault("capacity_discrepancies", []).append(dict(
+                        inverter=system["code"], design_w=design, system_w=system["watts"], unit_id=unit,
+                    ))
+    if sources.access_corrections:
+        report.diagnostics["access_corrections"] = sources.access_corrections
     if sources.plan_references:
         report.diagnostics["plan_references"] = sources.plan_references
     station = not focus and "fragment" not in report.diagnostics
     survey = {row["unit_id"]: row for row in doc["survey"]}
     strings = {k: o for k, o in objects.items() if o["kind"] == "string"}
-    labels = {_code(o) for o in strings.values()}
+    labels = set().union(*(_source_codes(o) for o in strings.values()))
     claims = {c.get("inverter_id"): c for c in doc["claims"]}
     summary = claims.get(None, {}).get("value")
     wires: dict[str, list] = defaultdict(list)
@@ -701,10 +1083,6 @@ def verify_relations(sources, doc, objects, evidence, report, replay):
                     summary == "absent" or "access" not in decision.get("roles", ()) or decision.get("decision") == "ignore"):
                 report.issue("ACCESS_SOURCE_CONFLICT", unit, signal.inverter, locations=[_location(unit, signal)],
                              observed=signal.signals, expected=signal.missing)
-    ambiguous: dict[str, list] = defaultdict(list)
-    for unit, routes in sources.ambiguous.items():
-        for route in routes:
-            ambiguous[route.code.upper()].append((unit, route))
     for pages, index in ((sources.routes, wires), (sources.tables, cells)):
         for unit, items in pages.items():
             decision = survey.get(unit, {})
@@ -727,11 +1105,46 @@ def verify_relations(sources, doc, objects, evidence, report, replay):
                     report.issue("WIRING_SOURCE_CONFLICT", unit, label, locations=[_location(unit, item)])
                 if label not in labels:
                     report.issue("MISSING_SOURCE_STRING", unit, label, locations=[_location(unit, item)])
+    for obj in strings.values():
+        if obj.get("label_status") != "inferred":
+            continue
+        inferred = _code(obj)
+        printed = _original_code(obj)
+        if not inferred or not printed or inferred == printed:
+            continue
+        matches = [
+            (unit, route)
+            for unit, route in wires.get(printed, ())
+            if _points_to(obj["refs"], evidence, unit, route, allow_label=True)
+        ]
+        existing = {(unit, id(route)) for unit, route in wires.get(inferred, ())}
+        for unit, route in matches:
+            if (unit, id(route)) not in existing:
+                wires[inferred].append((unit, route))
+                existing.add((unit, id(route)))
     table_units: dict[str, set[str]] = defaultdict(set)
+    for inverter, units in sources.diagram_units.items():
+        table_units[inverter].update(units)
+        for unit in units:
+            if station and ("access" not in survey[unit]["roles"] or survey[unit]["decision"] == "ignore"):
+                report.issue("ACCESS_SOURCE_CONFLICT", unit, inverter)
     for group in cells.values():
         for unit, cell in group:
             table_units[cell.inverter].add(unit)
     if station:
+        # These are original observations after verified duplicate sheets were removed.
+        observations: dict[str, Counter] = defaultdict(Counter)
+        for label, routes in wires.items():
+            for unit, route in routes:
+                if label != route.code.upper():
+                    continue  # An inferred label is an alias of this same physical route.
+                observations[unit].update(routes=1, members=len(route.panels))
+        for rows in cells.values():
+            for unit, entry in rows:
+                observations[unit]["access_rows"] += 1
+                if entry.count is not None:
+                    observations[unit]["declared_modules"] += entry.count
+        report.diagnostics["source_counts"] = {unit: dict(values) for unit, values in observations.items()}
         for key, claim in claims.items():
             if key is None or key not in objects:
                 continue
@@ -742,18 +1155,20 @@ def verify_relations(sources, doc, objects, evidence, report, replay):
         for label, group in wires.items():
             if len(group) > 1:
                 for unit, route in group:
-                    if not any(_code(o) == label and _points_to(o["refs"], evidence, unit, route, allow_label=True)
+                    if not any(label in _source_codes(o)
+                               and _points_to(o["refs"], evidence, unit, route, allow_label=True)
                                for o in strings.values()):
                         report.issue("MISSING_SOURCE_STRING", unit, label, identity=route.bbox,
                                      locations=[_location(unit, route)])
-    aligned = occurrences.aligned_details(wires, cells)
-    match = _panel_ids(objects, evidence)
+    aligned, transforms = occurrences.aligned_views(wires, cells)
+    ambiguous = _ambiguous_index(sources.ambiguous, wires, transforms)
+    match, module_units = _panel_ids(objects, evidence, transforms)
     gaps = {(g["target"], g["field"]): g for g in doc["gaps"]}
-    member_counts = {r["subject"]: len(r["membership"]["value"] or []) for r in doc["relations"]
-                     if r["kind"] == "series"}
     fields = {"series": ("membership", "order"),
               "string_connections": ("inverter", "mppt", "terminal", "connection_order")}
-    parents = set(unused_port_parents(sources, doc, objects, evidence)) if sources.raster else set()
+    parents = set(unused_port_parents(sources, doc, objects, evidence)) if sources.raster or sources.native_blocks else set()
+    if sources.note_tracks:
+        parents.update(note_parents(sources.note_tracks, doc, objects, evidence))
     from .branch_labels import branch_index
 
     branches = branch_index(sources.words, objects)
@@ -806,10 +1221,31 @@ def verify_relations(sources, doc, objects, evidence, report, replay):
                 if missing_refs or missing_candidates:
                     report.issue("GAP_COVERAGE_INCOMPLETE", subject, refs=gap["refs"], locations=missing_refs,
                                  expected=sorted(missing_candidates), fields=[_field(row, "membership")])
-            identity = _verify_series(row, obj, objects, evidence, wires[label], match, report, checks, sources, aligned)
-            competitors = [(u, item) for u, item in ambiguous[label]
-                           if not wires[label] or item.details.get("constraint")
-                           or isinstance(item, cad_wiring.CadUnresolvedRoute)]
+            series_candidates = _series_candidates(wires[label], ambiguous[label], transforms)
+            # Multi-label folds keep the complete candidate list and the cross-view identification.
+            series_candidates = [(u, part if part.code else replace(part, code=label))
+                                 for u, part in series_candidates]
+            extra_corroborating = []
+            if wires[label]:
+                extra_corroborating = [
+                    (unit, item) for unit, item in ambiguous[label]
+                    if any(_same_cross_view(item, unit, candidate, candidate_unit, transforms)
+                           for candidate_unit, candidate in series_candidates)
+                ]
+            identity = _verify_series(row, obj, objects, evidence, series_candidates, match, report, checks,
+                                      sources, aligned, module_units, transforms, extra_corroborating)
+            if wires[label]:
+                raw_competitors = [
+                    (unit, item) for unit, item in ambiguous[label]
+                    if item.details.get("constraint") or isinstance(item, cad_wiring.CadUnresolvedRoute)
+                ]
+                competitors = [
+                    (unit, item) for unit, item in raw_competitors
+                    if not any(_same_or_fragment(item, unit, candidate, candidate_unit, transforms)
+                               for candidate_unit, candidate in series_candidates)
+                ]
+            else:
+                competitors = _ambiguous_competitors(ambiguous[label], series_candidates, transforms)
             if row["membership"]["value"] and competitors:
                 checks["membership"] = "insufficient"
                 if checks["order"] == "supported":
@@ -825,14 +1261,25 @@ def verify_relations(sources, doc, objects, evidence, report, replay):
             inv = row["inverter"]["value"]
             scope = claims.get(inv, {}).get("value", summary)
             inverter = _code(objects.get(inv, {}))
-            candidates = cells[_code(strings[subject])]
+            label = _code(strings[subject])
+            candidates = cells[label]
+            original = wires[label]
+            if sources.diagrams:
+                hits = [(unit, route) for unit, route in original
+                        if _points_to(strings[subject]["refs"], evidence, unit, route, allow_label=True)]
+                if len(hits) == 1:
+                    unit, route = hits[0]
+                    diagram = sources.diagrams.get((unit, tuple(route.seqnos)))
+                    if diagram is not None:
+                        candidates = [*candidates, (diagram.unit_id, diagram)]
+            cad_owner = sources.cad_owners.get((original[0][0], label)) if len(original) == 1 and not ambiguous[label] else None
             if not candidates and (None in incomplete or inverter in incomplete or inverter in table_units):
                 if scope == "absent":
                     report.issue("ACCESS_SOURCE_CONFLICT", subject, refs=row["inverter"]["refs"])
                 scope = "pending"
             _verify_access(
                 row, objects, evidence, candidates, scope, report, checks,
-                member_counts.get(subject), ownership_pages=ownership_pages,
+                ownership_pages=ownership_pages, cad_owner=cad_owner,
             )
             if not candidates and scope == "present":
                 verify_branch_label(branches, row, objects, evidence, checks, report)
@@ -846,6 +1293,7 @@ def verify_relations(sources, doc, objects, evidence, report, replay):
                     location = dict(_location(unit, cell), code=cell.code, inverter=cell.inverter,
                                     mppt=cell.mppt, terminal=cell.terminal)
                 check_program_identity(report, replay, _field(row, field), location)
+    _verify_counts(doc, strings, cells, wires, evidence, report)
     for row in doc["relations"]:
         if row["kind"] not in ("mppt_inverters", "terminal_mppts") or row["id"] not in report.verification:
             continue

@@ -1,6 +1,7 @@
 """Cross-sheet identity using native callouts, route shape and a common drawing scale."""
 from collections import defaultdict
 import re
+from statistics import median
 
 from shapely import LineString, Point, box
 
@@ -27,6 +28,94 @@ def _matches(left, right, a, b):
         return False
     return LineString(normalized(left.polyline, a)).hausdorff_distance(
         LineString(normalized(right.polyline, b))) <= .2
+
+
+def _route_polyline(route):
+    polyline = getattr(route, "polyline", None)
+    if polyline:
+        return [(float(point[0]), float(point[1])) for point in polyline]
+    paths = [
+        [(float(point[0]), float(point[1])) for point in path]
+        for path in (getattr(route, "polylines", None) or ())
+        if len(path) >= 2
+    ]
+    return paths[0] if len(paths) == 1 else None
+
+
+def _unique_panels(route):
+    panels = []
+    seen = set()
+    for panel in getattr(route, "panels", ()):
+        rect = tuple(float(value) for value in panel)
+        key = tuple(round(value, 4) for value in rect)
+        if key in seen:
+            continue
+        seen.add(key)
+        panels.append(rect)
+    return panels
+
+
+def same_view_geometry(left, right, transform):
+    """Compare two route observations after one independently established transform."""
+    scale, offset = transform
+    if scale <= 0:
+        return False
+    left_panels = _unique_panels(left)
+    right_panels = _unique_panels(right)
+    left_polyline = _route_polyline(left)
+    right_polyline = _route_polyline(right)
+    if not left_panels or len(left_panels) != len(right_panels) or left_polyline is None or right_polyline is None:
+        return False
+    sizes = [min(panel[2] - panel[0], panel[3] - panel[1]) for panel in right_panels]
+    tolerance = 0.2 * median(sizes)
+    transformed = [
+        (scale * panel[0] + offset[0], scale * panel[1] + offset[1],
+         scale * panel[2] + offset[0], scale * panel[3] + offset[1])
+        for panel in left_panels
+    ]
+    remaining = list(range(len(right_panels)))
+    for panel in transformed:
+        if not remaining:
+            return False
+        index = min(
+            remaining,
+            key=lambda candidate: max(
+                abs(panel[corner] - right_panels[candidate][corner]) for corner in range(4)
+            ),
+        )
+        if max(abs(panel[corner] - right_panels[index][corner]) for corner in range(4)) > tolerance:
+            return False
+        remaining.remove(index)
+    transformed_line = LineString([
+        (scale * point[0] + offset[0], scale * point[1] + offset[1])
+        for point in left_polyline
+    ])
+    return transformed_line.hausdorff_distance(LineString(right_polyline)) <= tolerance
+
+
+def same_view_route(left, right):
+    return same_view_geometry(left, right, (1.0, (0.0, 0.0)))
+
+
+def route_fragment_of(fragment, container):
+    """Return whether a same-view route is a geometric subpath of a larger route."""
+    fragment_panels = _unique_panels(fragment)
+    container_panels = _unique_panels(container)
+    fragment_line = _route_polyline(fragment)
+    container_line = _route_polyline(container)
+    if not fragment_panels or not container_panels or fragment_line is None or container_line is None:
+        return False
+    if len(fragment_panels) >= len(container_panels):
+        return False
+    sizes = [min(panel[2] - panel[0], panel[3] - panel[1]) for panel in container_panels]
+    tolerance = 0.2 * median(sizes)
+    for panel in fragment_panels:
+        if min(
+            max(abs(panel[corner] - candidate[corner]) for corner in range(4))
+            for candidate in container_panels
+        ) > tolerance:
+            return False
+    return LineString(fragment_line).difference(LineString(container_line).buffer(tolerance)).is_empty
 
 
 def duplicate_routes(details, originals):
@@ -104,14 +193,13 @@ def continuation(selected, routes, words):
     return pairs[0] if len(pairs) == 1 else None
 
 
-def aligned_details(wires, cells):
+def aligned_views(wires, cells):
     """Find repeated regions corroborated by a single access row per physical label.
 
     A common positive homothety needs three non-collinear labelled anchors. Only
     the routes that agree in *all* contours and bends are eligible, never a page.
+    Return both the aligned codes and reversible coordinate transforms.
     """
-    from statistics import median
-
     groups: dict[tuple[str, str], dict] = defaultdict(dict)
     for label, pairs in wires.items():
         if len(pairs) != 2 or len(cells.get(label, ())) != 1:
@@ -120,7 +208,8 @@ def aligned_details(wires, cells):
         if u != v and left.panels and right.panels and left.directed == right.directed:
             groups[u, v][label] = left, right
     matched: set[str] = set()
-    for group in groups.values():
+    transforms: dict[tuple[str, str], tuple[float, tuple[float, float]]] = {}
+    for (source, target), group in groups.items():
         if len(group) < 3:
             continue
         pairs = list(group.values())
@@ -140,4 +229,15 @@ def aligned_details(wires, cells):
         a, b, *others = valid.values()
         if any(abs((b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0])) > size**2 for c in others):
             matched.update(valid)
-    return matched
+            scale_float = float(scale)
+            offset = (float(x), float(y))
+            transforms[source, target] = (scale_float, offset)
+            transforms[target, source] = (
+                1.0 / scale_float,
+                (-offset[0] / scale_float, -offset[1] / scale_float),
+            )
+    return matched, transforms
+
+
+def aligned_details(wires, cells):
+    return aligned_views(wires, cells)[0]

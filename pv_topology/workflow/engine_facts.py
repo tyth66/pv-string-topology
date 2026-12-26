@@ -11,7 +11,7 @@ from typing import Any, TypeGuard
 
 from pv_topology.contracts.artifacts import fingerprint
 from pv_topology.contracts.units import UNIT_DECISIONS, UNIT_ROLES
-from pv_topology.engineering.access_prefix import copied_prefixes
+from pv_topology.engineering.access_prefix import copied_prefixes, reconcile_duplicate
 from .engine_proofs import build_engine_proof
 
 
@@ -44,8 +44,13 @@ def export_engine_facts(store, task_id: str, candidate_id: str | None = None) ->
 
 
 def prepare_engine_facts(store, task_id: str, candidate_id: str | None = None) -> tuple[dict, dict]:
-    task, artifacts, decisions, inventory = _load_engine_inputs(store, task_id, candidate_id)
-    result = build_engine_facts(task=task, artifacts=artifacts, decisions=decisions, inventory=inventory)
+    from pv_topology.extract.sources import clear_source_caches
+
+    try:
+        task, artifacts, decisions, inventory = _load_engine_inputs(store, task_id, candidate_id)
+        result = build_engine_facts(task=task, artifacts=artifacts, decisions=decisions, inventory=inventory)
+    finally:
+        clear_source_caches()
     from .fact_replay import fact_bindings, fact_targets
 
     fields = fact_targets(result["facts"])
@@ -109,7 +114,8 @@ def _copy_task_inputs(store, task_id: str, target: Path):
     directory = temp_store.task_directory(task_id, create=True)
     source = store.task_directory(task_id)
     task = deepcopy(store.read_task(task_id))
-    task.pop("recorded_sources", None)
+    # Replay reads the copy, while access-table evidence and issue IDs retain the original locator.
+    task.setdefault("recorded_sources", deepcopy(task["sources"]))
     copied: dict[str, str] = {}
 
     def local(path_value):
@@ -139,6 +145,8 @@ def _copy_task_inputs(store, task_id: str, target: Path):
 
 
 def _independent_engine_facts(store, task_id: str, candidate_id, inventory, snapshot=None):
+    from contextlib import ExitStack
+    from pv_topology.extract.sources import clear_source_caches
     from pv_topology.tools.candidates import _plan_from_snapshot
     from pv_topology.tools.extraction import extract
     from pv_topology.tools.regions import run_regions
@@ -147,7 +155,9 @@ def _independent_engine_facts(store, task_id: str, candidate_id, inventory, snap
     from pv_topology.workspace.io import read_json
     from .fact_replay import fact_bindings, fact_targets
 
-    with TemporaryDirectory(prefix="pv-engine-replay-") as work_value:
+    clear_source_caches()
+    with TemporaryDirectory(prefix="pv-engine-replay-") as work_value, ExitStack() as cleanup:
+        cleanup.callback(clear_source_caches)
         work = Path(work_value)
         temp_store, task = _copy_task_inputs(store, task_id, work)
         directory = temp_store.task_directory(task_id)
@@ -159,7 +169,9 @@ def _independent_engine_facts(store, task_id: str, candidate_id, inventory, snap
             manual = [item for item in (original or []) if not (
                 isinstance(item, dict) and isinstance(item.get("auto_repair"), dict))]
             if manual:
-                extract(temp_store, task_id, {"corrections": deepcopy(manual)}, use_cache=False)
+                # Only the cold run above populated this isolated workspace. Reuse its
+                # unchanged region measurements while recomputing the corrected topology.
+                extract(temp_store, task_id, {"corrections": deepcopy(manual)}, use_cache=True)
             artifacts = {role: temp_store.read_artifact(task_id, role)
                          for role in ("topology", "manifest", "issues", "result")}
             decisions = dict(temp_store.read_artifact(task_id, "units").get("decisions") or {})
@@ -314,6 +326,51 @@ def _copied_access_rows(manifest, strings, device_code, parent_uid):
     return result
 
 
+def _duplicate_access_rows(manifest, strings, device_code, parent_uid):
+    tables = defaultdict(list)
+    for row in manifest.get("access_rows") or []:
+        if row.get("inverter_id") and row.get("string_id"):
+            tables[row["inverter_id"]].append(row)
+    result = {}
+    for owner, rows in tables.items():
+        if len({row["string_id"] for row in rows}) == len(rows):
+            continue
+        terminals = [r for r in manifest["source"].get("terminal_inventory", ()) if r["inverter_id"] == owner]
+        if (not terminals or any(not str(r["terminal"]).isdecimal() for r in terminals)
+                or sorted(int(r["terminal"]) for r in terminals) != list(range(1, len(terminals) + 1))
+                or any(r["usage_status"] != "used" and r.get("usage_marker") != "/" for r in terminals)):
+            continue
+        slots = {(r["mppt"], r["terminal"]) for r in terminals if r["usage_status"] == "used"}
+        if len(slots) != len(rows) or slots != {(r["mppt"], r["terminal"]) for r in rows}:
+            continue
+        rows.sort(key=lambda r: int(r["terminal"]))
+        annotations = defaultdict(list)
+        for string in strings:
+            if string["string_id"].startswith(owner + "-"):
+                if string.get("label_binding_status") != "supported" or string.get("label_status") == "inferred":
+                    break
+                annotations[string["string_id"]].append((string["label_text"], len(string["member_ids"])))
+        else:
+            ports = [(row["string_id"], row["mppt"], row["count"]) for row in rows]
+            codes = reconcile_duplicate(owner, ports, annotations)
+            if not codes or any(len(values) != 1 for values in annotations.values()):
+                continue
+            pending = {}
+            for rank, (row, code) in enumerate(zip(rows, codes), 1):
+                hits = [uid for uid, parent in parent_uid.items() if parent in parent_uid
+                        and (device_code[parent_uid[parent]], device_code[parent], device_code[uid])
+                        == (owner, row["mppt"], row["terminal"])]
+                if len(hits) != 1 or not row.get("label_source_ref"):
+                    break
+                terminal, = hits
+                mppt = parent_uid[terminal]
+                pending[code] = dict(inverter=parent_uid[mppt], mppt=mppt, terminal=terminal, rank=rank,
+                                     original=row["string_id"], ref=row["label_source_ref"], duplicate=True)
+            else:
+                result.update(pending)
+    return result
+
+
 def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
     topology = artifacts.get("topology")
     manifest = artifacts.get("manifest")
@@ -407,6 +464,10 @@ def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
             entities = dxf_entities[key]
             kept = []
             for handle in handles:
+                if handle.startswith("cad:"):
+                    # Nested occurrences are checked against the reloaded scene, not the top-level handle map.
+                    kept.append(handle)
+                    continue
                 entity = entities.get(handle)
                 if entity is None:
                     continue
@@ -518,6 +579,39 @@ def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
             return text.strip()
         return fallback
 
+    topology_system = [row for row in topology.get("system_inverters") or [] if isinstance(row, dict)]
+    inline_labels = [label for label in manifest.get("labels", ()) if label.get("mppt_basis") == "inline_label"]
+    diagram_access_units = {resolve_unit(label["source_ref"]) for label in inline_labels}
+    diagram_row_refs = defaultdict(list)
+    diagram_note_refs = defaultdict(list)
+    for row in topology_system:
+        inverter_code = str(row.get("inverter_id") or "").strip().upper()
+        for track in row.get("tracks") or []:
+            if not isinstance(track, dict):
+                continue
+            source_ref = track.get("source_ref")
+            if not isinstance(source_ref, dict):
+                continue
+            track_code = str(track.get("code") or "").strip().upper()
+            ref = add_ref(source_ref, f"接入说明 {inverter_code} 的 {track_code} 行")
+            if not ref:
+                continue
+            for label in track.get("strings") or []:
+                if inverter_code and label:
+                    diagram_note_refs[(inverter_code, str(label).strip().upper())].append(ref)
+        for diagram_row in row.get("diagram_rows") or []:
+            if not isinstance(diagram_row, dict):
+                continue
+            source_ref = diagram_row.get("source_ref")
+            unit = resolve_unit(source_ref)
+            if unit in units and "page" in units[unit]:
+                diagram_access_units.add(unit)
+            string_code = str(diagram_row.get("code") or "").strip().upper()
+            if inverter_code and string_code and isinstance(source_ref, dict):
+                ref = add_ref(source_ref, f"系统图 {inverter_code} 的 {string_code} 行")
+                if ref:
+                    diagram_row_refs[(inverter_code, string_code)].append(ref)
+
     survey = []
     for unit_id in sorted(units):
         engine_unit = next((engine for engine, unit in engine_units.items() if unit == unit_id), unit_id)
@@ -528,6 +622,8 @@ def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
         roles = [role for role in (decision.get("roles") or []) if role in UNIT_ROLES]
         if not roles:
             roles = ["drawing"]
+        if unit_id in diagram_access_units and "access" not in roles:
+            roles.append("access")
         value = decision.get("decision")
         if value not in UNIT_DECISIONS:
             value = "reference"
@@ -676,12 +772,14 @@ def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
     manifest_source: dict = _mapping(manifest.get("source"))
     access_rows: list = _list(manifest.get("access_rows"))
     copied = _copied_access_rows(manifest, strings, device_code, parent_uid)
+    copied.update(_duplicate_access_rows(manifest, strings, device_code, parent_uid))
 
     def equipment_refs(kind, device, code, parent_code, grandparent_code):
         codes = {str(value) for value in (device.get("original_code"), device.get("code"), code)
                  if isinstance(value, str) and value.strip()}
-        raw = []
+        raw: list = []
         if kind == "inverter":
+            raw.extend(r["source_ref"] for r in inline_labels if r["inverter_id"] in codes)
             for row in manifest_source.get("device_inventory") or []:
                 if isinstance(row, dict) and row.get("kind") == "inverter" and (
                         str(row.get("original_code")) in codes or str(row.get("key")) in codes):
@@ -692,6 +790,9 @@ def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
             for row in manifest_source.get("system_inverters") or []:
                 if isinstance(row, dict) and str(row.get("inverter_id")) in codes:
                     raw.extend(row.get("source_refs") or [])
+            for row in topology_system:
+                if str(row.get("inverter_id")) in codes:
+                    raw.extend(row.get("source_refs") or [])
             for row in access_rows:
                 if isinstance(row, dict) and str(row.get("inverter_id")) in codes:
                     raw.extend([row.get("source_ref"), row.get("inverter_source_ref"), row.get("block_source_ref")])
@@ -699,6 +800,7 @@ def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
                 if isinstance(row, dict) and str(row.get("inverter_id")) in codes:
                     raw.append(row.get("source_ref"))
         elif kind == "mppt":
+            raw.extend(r["source_ref"] for r in inline_labels if r["inverter_id"] == parent_code and r["mppt"] in codes)
             for row in manifest_source.get("device_inventory") or []:
                 if isinstance(row, dict) and row.get("kind") == "mppt" and str(row.get("original_code")) in codes:
                     if parent_code is None or parent_code in str(row.get("parent_key") or ""):
@@ -707,6 +809,12 @@ def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
                 if isinstance(row, dict) and str(row.get("mppt")) in codes and (
                         parent_code is None or str(row.get("inverter_id")) == parent_code):
                     raw.append(row.get("source_ref"))
+            for row in topology_system:
+                if parent_code is not None and str(row.get("inverter_id")) != parent_code:
+                    continue
+                for track in row.get("tracks") or []:
+                    if isinstance(track, dict) and str(track.get("code")) in codes:
+                        raw.extend([track.get("source_ref"), track.get("system_ref")])
             for row in access_rows:
                 if isinstance(row, dict) and str(row.get("mppt")) in codes and (
                         parent_code is None or str(row.get("inverter_id")) == parent_code):
@@ -786,6 +894,7 @@ def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
             code_local[kind, code].append(local)
 
     object_refs = {row["id"]: row["refs"] for row in object_rows}
+    object_by_id = {row["id"]: row for row in object_rows}
     relation_rows: list[dict] = []
     gap_rows = []
     gap_keys = set()
@@ -833,6 +942,8 @@ def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
             directions[r["route_id"]] = signs[i]["direction"]
     count_conflicts = {issue["string_id"]: issue for issue in issue_rows
                        if issue.get("type") == "access_table_count_conflict" and issue.get("string_id")}
+    capacity_conflicts = {entry["inverter_id"]: entry for issue in issue_rows
+                          if issue.get("reason") == "inverter_capacity_disagreement" for entry in issue["capacities"]}
     claimed = {module_id_to_local[mid] for row in strings for mid in row.get("member_ids") or []
                if mid in module_id_to_local}
     supported = {module_id_to_local[mid] for row in strings if row.get("membership_reverse_status") == "supported"
@@ -847,7 +958,7 @@ def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
         raw_id = row["string_id"]
         route = routes.get(row.get("route_id"), {})
         unit = resolve_unit(route.get("source_ref"))
-        canonical = route.get("direction_basis") == "canonical" and unit in units and "page" in units[unit]
+        canonical = route.get("direction_basis") == "canonical" and unit in units
         direction = directions.get(row.get("route_id")) if canonical else None
         # With signed endpoints a mismatched traversal must reach the independent edge check.
         unsigned = canonical and not direction
@@ -859,7 +970,7 @@ def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
         membership_ok = membership.get("status") == "confirmed" and bool(members)
         registration = None
         conflict = count_conflicts.get(raw_id)
-        if unsigned and not membership_ok and not conflict:
+        if unsigned and "page" in units[unit] and not membership_ok and not conflict:
             table = _remaining_trace(row, route, members, by_unit[unit], supported, access_rows)
             if table:
                 basis = (f"同页其余已核组件扣除后，唯一剩余的 {len(members)} 块均有原图走线穿过内部，"
@@ -867,7 +978,7 @@ def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
                 membership_ok = True
                 membership = dict(method="computed", basis=basis)
                 string_refs = evidence_union(string_refs, refs_from(table, basis, unit))
-        if (membership_ok and unsigned and conflict and len(conflict["candidate_counts"]) == 1
+        if (membership_ok and unsigned and "page" in units[unit] and conflict and len(conflict["candidate_counts"]) == 1
                 and conflict.get("declared_count") in (None, conflict["candidate_counts"][0])):
             from shapely import Polygon
             from pv_topology.engineering.route_registration import register_serpentine
@@ -897,6 +1008,13 @@ def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
                         if count_ref:
                             string_object["declared_module_count"] = cell["count"]
                             string_object["refs"] = evidence_union(string_refs, [count_ref])
+        if (membership_ok and not registration and conflict and len(conflict["candidate_counts"]) == 1
+                and conflict.get("traced_count") == len(members) != conflict["candidate_counts"][0]):
+            printed = f"接线图标注 {conflict['declared_count']} 块，" if conflict.get("declared_count") else ""
+            basis = (f"接入表标注 {conflict['candidate_counts'][0]} 块，{printed}"
+                     f"按连续走线实际穿越的 {len(members)} 块记录成员，保留数量差异。")
+            membership = dict(membership, basis=basis)
+            string_refs = evidence_union(string_refs, refs_from(conflict, basis, unit))
         member_refs = evidence_union(string_refs, *(object_refs[module] for module in members))
         member_basis = membership.get("basis") or "引擎组串成员"
         series_id = claim(f"series:{local}", "series")
@@ -957,6 +1075,9 @@ def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
                 for level in ("inverter", "mppt", "terminal")) and not _mapping(link.get("connection_order")).get("value"):
             basis = (f"接入表原印 {correction['original']}，整组前缀与其他逆变器重复。依据独立逆变器栏、"
                      f"接线图完整串号 {raw_id}、同组后缀及有效端子读序推断，原印差异保留。")
+            if correction.get("duplicate"):
+                basis = (f"接入表有重号，本行原印 {correction['original']}。按有效端子读序，逐行核对接线图"
+                         f"独立标注的串号、MPPT 和块数，唯一对应 {raw_id}，有效排名 {correction['rank']}。")
             ref = add_ref(correction["ref"], basis)
             string_refs = evidence_union(string_refs, [ref])
             link = {level: dict(target_uid=correction[level], status="confirmed", method="reasoned", basis=basis)
@@ -995,8 +1116,13 @@ def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
                 if isinstance(code, str):
                     candidates = list(code_local.get((target_kind, code), []))
             if confirmed_target is not None:
-                judgment = _judgment(confirmed_target, "confirmed", method, basis,
-                                     evidence_union(string_refs, object_refs.get(confirmed_target, [])))
+                relation_refs = evidence_union(string_refs, object_refs.get(confirmed_target, []))
+                if level == "inverter" and (discrepancy := capacity_conflicts.get(device_code.get(confirmed_target))):
+                    basis += (f"。设计配置 {discrepancy['design_kwp']} kWp，系统图 {discrepancy['system_kwp']} kWp。"
+                              "按接线图确认归属，容量差异保留。")
+                    sources = dict(source_ref=discrepancy["design_ref"], source_refs=discrepancy["system_refs"])
+                    relation_refs = evidence_union(relation_refs, refs_from(sources, basis))
+                judgment = _judgment(confirmed_target, "confirmed", method, basis, relation_refs)
                 candidates = []
             else:
                 reason = issue_reason(string_id=raw_id, fields=(level,), fallback=basis)
@@ -1010,6 +1136,22 @@ def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
         if position is None and access_units:
             position = {"basis": "接入图未确定有效接入顺序", "method": "observed"}
         if position is not None:
+            inverter_object = object_by_id.get(judgments["inverter"]["value"], {})
+            inverter_code = str(
+                inverter_object.get("original_code") or inverter_object.get("inferred_code") or ""
+            ).strip().upper()
+            string_code = str(
+                string_object.get("original_code") or string_object.get("inferred_code")
+                or raw_id.split("@", 1)[0]
+            ).strip().upper()
+            row_refs = diagram_row_refs.get((inverter_code, string_code), [])
+            row_ref = row_refs[0] if len(row_refs) == 1 else None
+            note_refs = diagram_note_refs.get((inverter_code, string_code), [])
+            note_ref = note_refs[0] if len(note_refs) == 1 else None
+            position_refs = evidence_union(
+                string_refs, claims[0]["refs"], [row_ref] if row_ref else [],
+                [note_ref] if note_ref else [],
+            )
             pos_basis = position.get("basis") or "原图接入端读序"
             pos_method = _method(position.get("method"), "computed")
             pos_value = position.get("value") if position.get("status") == "confirmed" else None
@@ -1017,12 +1159,12 @@ def build_engine_facts(*, task, artifacts, decisions, inventory) -> dict:
                     and judgments["inverter"]["status"] == "confirmed"):
                 connection_payload["connection_order"] = {
                     "value": pos_value, "status": "confirmed", "method": pos_method, "basis": pos_basis,
-                    "refs": evidence_union(string_refs, claims[0]["refs"]), "direction": "按原图接入端读序"}
+                    "refs": position_refs, "direction": "按原图接入端读序"}
             else:
                 reason = issue_reason(string_id=raw_id, fields=("connection_order", "access"), fallback=pos_basis)
                 connection_payload["connection_order"] = {
                     "value": None, "status": "unresolved", "method": pos_method, "basis": reason,
-                    "refs": evidence_union(string_refs, claims[0]["refs"])}
+                    "refs": position_refs}
                 add_gap(conn_id, "connection_order", connection_payload["connection_order"]["refs"], [],
                         ["引擎提取与接入表核对"], reason)
         relation_rows.append(connection_payload)

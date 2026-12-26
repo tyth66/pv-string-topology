@@ -5,6 +5,7 @@ import pytest
 
 from pv_topology.engineering import printed_array, wiring
 from pv_topology.engineering.wiring_geometry import verify_series_geometry
+from pv_topology.workflow import fact_ownership
 from test_inverter_symbols import drawing
 
 
@@ -71,6 +72,17 @@ def test_duplicate_or_non_unique_caption_and_missing_symbol_do_not_verify():
         assert printed_array.observe(record, [labels[0], rival]) is None
     record["paths"].pop(0)
     assert printed_array.observe(record, labels) is None
+
+
+def test_original_route_and_unrounded_label_must_be_co_located(monkeypatch):
+    record, labels = _plan()
+    route = printed_array.observe(record, labels).routes[0]
+    label = dict(code=route.code, bbox=list(route.label_bbox))
+    monkeypatch.setattr(fact_ownership, "original_labels", lambda _: [label])
+    for delta, expected in [(0.0000004, route.bbox), (0.04, None)]:
+        label["bbox"][0] = route.label_bbox[0] + delta
+        page = fact_ownership.observe_page_ownership(record, "U1", 1, routes=[route])
+        assert page.strings[0].traced_bbox == expected
 
 
 def test_certificate_filter_needs_both_date_and_review_cell():

@@ -128,6 +128,106 @@ def test_system_link_respects_path_label_colour_and_explicit_assignments():
     assert result["connection_observations"][2]["inverter_candidate"] == "K01"
 
 
+def test_complete_label_group_accepts_shared_outlier_colour():
+    from pv_topology.tools.system_links import apply_system_links
+
+    units = [dict(unit_id=uid, source_ref=dict(source_id="main", page=n))
+             for n, uid in enumerate(("overview", "wire"), 1)]
+    plan = SimpleNamespace(ledger=dict(units=units), pending=set())
+
+    def run(skip=()):
+        strings, links, routes, verified = [], [], [], set()
+        for group, reds, count in (("K01", {1, 2}, 12), ("K02", set(range(1, 13)), 12)):
+            for number in range(1, count + 1):
+                if group == "K01" and number in skip:
+                    continue
+                string_id = f"{group}-{number}"
+                uid = f"u-{string_id}"
+                verified.add(uid)
+                strings.append(dict(
+                    string_uid=uid, string_id=string_id, group_id=group, label_text=string_id,
+                    source_ref=dict(unit_id="wire", source_id="main"),
+                    evidence_status=dict(inverter_id="unresolved"),
+                    membership_reverse_status="supported",
+                ))
+                links.append(dict(
+                    string_uid=uid, string_id=string_id, inverter_id=None,
+                    inverter_status="unresolved", inverter_basis="inverter_unresolved",
+                    mppt=None, terminal=None,
+                ))
+                routes.append(dict(
+                    string_id=string_id,
+                    source_color=[1, 0, 0] if number in reds else [1, 1, 0],
+                ))
+        markers = [dict(
+            group=group, wiring="wire", reference="overview",
+            boxes=[[1, 1, 2, 2], [4, 4, 6, 6]], legend_bbox=[7, 8, 11, 10],
+        ) for group in ("K01", "K02")]
+        return apply_system_links(
+            plan, dict(strings=strings, connection_observations=links, summary={}),
+            dict(routes=routes), markers, verified, [],
+        )
+
+    result = run()
+    rows = {row["string_id"]: row for row in result["connection_observations"]}
+    assert rows["K01-1"]["inverter_id"] == "K01"
+    assert rows["K01-1"]["inverter_status"] == "confirmed"
+    assert rows["K01-1"]["inverter_basis_detail"] == "complete_label_group_shared_colour"
+    assert rows["K01-2"]["inverter_id"] == "K01"
+    assert rows["K02-1"]["inverter_id"] == "K02"
+
+    incomplete = run(skip={6})
+    rows = {row["string_id"]: row for row in incomplete["connection_observations"]}
+    assert rows["K01-1"]["inverter_id"] is None
+    assert rows["K01-1"]["inverter_status"] == "unresolved"
+    assert rows["K01-1"]["inverter_candidate"] == "K01"
+
+
+def test_system_link_uses_disambiguated_and_inferred_group_labels():
+    from pv_topology.tools.system_links import apply_system_links
+
+    units = [dict(unit_id=uid, source_ref=dict(source_id="main", page=n))
+             for n, uid in enumerate(("overview", "wire"), 1)]
+    plan = SimpleNamespace(ledger=dict(units=units), pending=set())
+    strings, links, routes, verified = [], [], [], set()
+    for number in range(1, 13):
+        string_id = f"K01-{number}"
+        uid = f"u-{number}"
+        verified.add(uid)
+        if number == 1:
+            stored_id, label_text = "K01-1@P8-1", "K01-1"
+        elif number == 2:
+            stored_id, label_text = "K01-2", "K01-9"
+        else:
+            stored_id, label_text = string_id, string_id
+        strings.append(dict(
+            string_uid=uid, string_id=stored_id, group_id="K01", label_text=label_text,
+            label_status="inferred" if number == 2 else None,
+            source_ref=dict(unit_id="wire", source_id="main"),
+            evidence_status=dict(inverter_id="unresolved"),
+            membership_reverse_status="supported",
+        ))
+        links.append(dict(
+            string_uid=uid, string_id=stored_id,
+            inverter_id="K01" if number == 2 else None,
+            inverter_status="inferred" if number == 2 else "unresolved",
+            inverter_basis="manual_label" if number == 2 else "inverter_unresolved",
+            mppt=None, terminal=None,
+        ))
+        routes.append(dict(string_id=stored_id, source_color=[1, 1, 0]))
+    marker = dict(group="K01", wiring="wire", reference="overview",
+                  boxes=[[1, 1, 2, 2], [4, 4, 6, 6]], legend_bbox=[7, 8, 11, 10])
+    result = apply_system_links(
+        plan, dict(strings=strings, connection_observations=links, summary={}),
+        dict(routes=routes), [marker], verified, [],
+    )
+    rows = {row["string_uid"]: row for row in result["connection_observations"]}
+    assert rows["u-1"]["inverter_id"] == "K01"
+    assert rows["u-1"]["inverter_status"] == "confirmed"
+    assert rows["u-2"]["inverter_id"] == "K01"
+    assert rows["u-2"]["inverter_status"] == "confirmed"
+
+
 def test_local_numbers_need_unique_note_and_unique_path_on_the_same_sheet():
     from pv_topology.tools.system_links import note_devices, apply_system_links
 

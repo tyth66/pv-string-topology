@@ -47,6 +47,18 @@ def unused_port_parents(sources, doc, objects, evidence):
     slots = defaultdict(list)
     tracks = defaultdict(set)
     occupied = set()
+    for unit, blocks in sources.native_blocks.items():
+        for block in blocks:
+            owner = block["inverter"]
+            for terminal in block["terminals"]:
+                mppt = terminal["mppt"]
+                if terminal["usage_status"] != "unused" or terminal.get("usage_marker") != "/":
+                    occupied.add((owner, mppt))
+                    continue
+                slots[owner, mppt, terminal["terminal"]].append((unit, terminal["source_ref"]["bbox"]))
+            for track in block["mppts"]:
+                if ref := track.get("source_ref"):
+                    tracks[owner, track["mppt"]].add((unit, tuple(ref["bbox"])))
     for unit, raster in sources.raster.items():
         for slot in raster.slots:
             key = slot.inverter, slot.mppt

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 import json
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import ezdxf
@@ -28,6 +29,20 @@ def _wiring_task(root):
     tools.classify_units(store, task, {"P1": {"roles": ["wiring"], "decision": "extract", "reason": "module array"}})
     tools.extract(store, task, wiring_config())
     return store, task, path
+
+
+def test_replay_copy_preserves_original_evidence_paths_across_worker_relocation(tmp_path):
+    from pv_topology.workflow.engine_facts import _copy_task_inputs
+
+    store, task, path = _wiring_task(tmp_path)
+    original = store.read_task(task)["sources"]
+    for name in ("first", "second"):
+        target = tmp_path / name
+        store, copied = _copy_task_inputs(store, task, target)
+        assert copied["recorded_sources"] == original == store.read_task(task)["recorded_sources"]
+        local = Path(copied["sources"]["main"]["drawing"])
+        assert local.is_relative_to(target)
+        assert local.read_bytes() == path.read_bytes()
 
 
 def test_final_unassigned_modules_require_one_table_row_and_original_passages():
@@ -132,6 +147,39 @@ def test_engine_facts_export_keeps_access_devices_and_parent_relations(tmp_path)
                       engine_proofs=proofs)
     assert not report.blocking
     assert [(issue["code"], issue["severity"]) for issue in report.issues] == [("UNRESOLVED", "unresolved")] * 2
+
+
+def test_engine_facts_export_uses_topology_system_inverter_refs(tmp_path):
+    path = tmp_path / "book.pdf"
+    wiring_pdf(path)
+    inventory = DrawingInventory.from_bytes(path.read_bytes())
+    source_ref = {
+        "source_id": "main", "unit_id": "P1", "page": 1,
+        "coordinate_frame": "pdf_display_pt", "bbox": [10, 10, 40, 20],
+    }
+    artifacts = {
+        "topology": {
+            "modules": {}, "strings": [],
+            "devices": {"inverters": [{
+                "uid": "inv1", "code": "INV1", "original_code": "INV1", "usage_status": "used",
+            }], "mppts": [], "terminals": []},
+            "relations": {}, "connection_observations": [],
+            "system_inverters": [{"inverter_id": "INV1", "source_refs": [source_ref]}],
+        },
+        "manifest": {}, "issues": {},
+    }
+    exported = build_engine_facts(
+        task={"sources": {"main": {}}}, artifacts=artifacts,
+        decisions={"P1": {"roles": ["wiring"], "decision": "extract", "reason": "module array"}},
+        inventory=inventory,
+    )
+    assert exported["conversion_issues"] == []
+    inverter, = [obj for obj in exported["facts"]["objects"] if obj["kind"] == "inverter"]
+    evidence = {row["id"]: row for row in exported["facts"]["evidence"]}
+    assert inverter["refs"] != ["EV1"]
+    assert any(evidence[ref]["bbox"] == [10.0, 10.0, 40.0, 20.0]
+               and evidence[ref]["observation"] == "inverter INV1"
+               for ref in inverter["refs"])
 
 
 def test_facts_contract_accepts_methods_inferred_labels_and_equipment_fields(tmp_path):

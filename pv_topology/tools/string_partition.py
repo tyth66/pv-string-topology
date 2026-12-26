@@ -66,14 +66,17 @@ def _isolate_conflict(zones, paths, devices, issue):
 
     labels = _bounds([s["source_ref"] for s in disputed])
     codes = excess.keys() | issue["extra_in_notes"].keys()
+    conflict_mppts = [t["code"] for t in owner["tracks"] if codes.intersection(t["strings"])]
     refs = [owner["source_refs"][1]]
     refs.extend(t["source_ref"] for t in owner["tracks"] if codes.intersection(t["strings"]))
     inv = owner["inverter_id"]
     zone["conflicting_codes"] = sorted(excess)
+    zone["conflict_mppts"] = conflict_mppts
     issue.update(inverter_id=inv, string_ids=[s["string_id"] for s in disputed],
                  source_ref=labels, source_refs=[labels, _bounds(refs)],
                  description=f"{inv} 分区内重复标注 {'、'.join(sorted(excess))}，"
                              f"缺少 {'、'.join(sorted(issue['extra_in_notes']))}，仅核对这些路径和接入说明。")
+    zone["review_refs"] = list(issue["source_refs"])
     return True
 
 

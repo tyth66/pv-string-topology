@@ -287,7 +287,8 @@ def test_scoped_validation_falls_back_when_dependency_boundary_is_unclear():
     next(obj for obj in shared["objects"] if obj["id"] == "S08")["original_code"] = "INV3-07"
     report = validate(json.dumps(shared), context=context, scope="Ser07")
     full = validate(json.dumps(shared), context=context)
-    assert report.diagnostics == {"mode": "full", "fallback_reason": "shared_string_label"}
+    counts = {"U1": {"routes": 2, "members": 12}, "U2": {"access_rows": 2, "declared_modules": 12}}
+    assert report.diagnostics == {"mode": "full", "fallback_reason": "shared_string_label", "source_counts": counts}
     assert report.focus is None
     assert _issue_pairs(report) == _issue_pairs(full)
 
@@ -295,7 +296,9 @@ def test_scoped_validation_falls_back_when_dependency_boundary_is_unclear():
     duplicate["survey"][1].update(decision="reference", duplicate_of="U1")
     report = validate(json.dumps(duplicate), context=context, scope="Ser07")
     full = validate(json.dumps(duplicate), context=context)
-    assert report.diagnostics == {"mode": "full", "fallback_reason": "duplicate_source_declared"}
+    assert report.diagnostics == {
+        "mode": "full", "fallback_reason": "duplicate_source_declared", "source_counts": counts,
+    }
     assert report.focus is None
     assert _issue_pairs(report) == _issue_pairs(full)
 

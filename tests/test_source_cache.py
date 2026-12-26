@@ -1,6 +1,7 @@
 """Verify cached PDF page records and source digests invalidate on file changes."""
 
 import hashlib
+import json
 import os
 import tempfile
 import unittest
@@ -41,6 +42,8 @@ class SourceCacheTests(unittest.TestCase):
             page = document.new_page(width=200, height=150)
             page.draw_line((10, 20), (35, 78))
             page.draw_bezier((1, 3), (50, 13), (50, 55), (0, 130))
+            page.draw_line((0.254, 19.165), (90.751, 19.165))
+            page.insert_text((6.83, 25), "PV-1")
             for rotation in (0, 90, 180, 270):
                 with self.subTest(rotation=rotation):
                     page.set_rotation(rotation)
@@ -49,6 +52,11 @@ class SourceCacheTests(unittest.TestCase):
                     expected = [[op, *(list(point * page.rotation_matrix) for point in points)]
                                 for path in page.get_drawings() for op, *points in path["items"]]
                     self.assertEqual(items, expected)
+                    self.assertEqual([p["bbox_pt"] for p in drawing["paths"]],
+                                     [list(p["rect"] * page.rotation_matrix) for p in page.get_drawings()])
+                    self.assertEqual([w["bbox_pt"] for w in drawing["words"]],
+                                     [list(pymupdf.Rect(w[:4]) * page.rotation_matrix)
+                                      for w in page.get_text("words")])
 
     def test_compact_paths_match_supplied_drawings_including_quad_and_fills(self):
         with pymupdf.open() as document:
@@ -62,6 +70,8 @@ class SourceCacheTests(unittest.TestCase):
                 for detailed in (False, True):
                     expected = inspect_source.pdf_page(page, detailed, drawings=page.get_drawings())
                     self.assertEqual(inspect_source.pdf_page(page, detailed), expected)
+                    readonly = inspect_source.pdf_page(page, detailed, readonly=True)
+                    self.assertEqual(json.dumps(readonly), json.dumps(expected))
 
     def test_pdf_page_cache_reuses_result_and_returns_isolated_copy(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -121,20 +131,22 @@ class SourceCacheTests(unittest.TestCase):
                 inspect_source._load_pdf_page_readonly(pdfs[0], 1, detailed=True)
                 self.assertEqual(parse.call_count, 1)
 
-            drawings = [root / f"drawing-{index}.dxf" for index in range(2)]
+            drawings = [root / f"drawing-{index}.dxf" for index in range(4)]
             for index, path in enumerate(drawings):
                 document = ezdxf.new()
                 document.modelspace().add_line((0, 0), (index + 1, 0))
                 document.saveas(path)
-            inspect_source.load_dxf_document(drawings[0])
-            inspect_source.load_dxf_document(drawings[1])
-            self.assertEqual(inspect_source._dxf_document_cached.cache_info().maxsize, 1)
-            self.assertEqual(inspect_source._dxf_document_cached.cache_info().currsize, 1)
+            for path in drawings[:3]:
+                inspect_source.load_dxf_document(path)
+            self.assertEqual(inspect_source._dxf_document_cached.cache_info().maxsize, 3)
+            self.assertEqual(inspect_source._dxf_document_cached.cache_info().currsize, 3)
             with patch("ezdxf.recover.readfile", wraps=ezdxf.recover.readfile) as readfile:
-                inspect_source.load_dxf_document(drawings[1])
+                inspect_source.load_dxf_document(drawings[2])
                 self.assertEqual(readfile.call_count, 0)
-                inspect_source.load_dxf_document(drawings[0])
+                inspect_source.load_dxf_document(drawings[3])
                 self.assertEqual(readfile.call_count, 1)
+                inspect_source.load_dxf_document(drawings[0])
+                self.assertEqual(readfile.call_count, 2)
 
     def test_source_info_cache_hashes_once_until_file_changes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -193,6 +205,23 @@ class SourceCacheTests(unittest.TestCase):
             self.assertEqual(inspect_source._pdf_page_cached.cache_info().currsize, 0)
             self.assertEqual(inspect_source._dxf_document_cached.cache_info().currsize, 0)
             self.assertEqual(inspect_source._source_info_cached.cache_info().currsize, 0)
+
+    def test_clear_dxf_document_cache_preserves_pdf_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pdf = root / "page.pdf"
+            dxf = root / "drawing.dxf"
+            write_pdf(pdf, "first")
+            document = ezdxf.new()
+            document.modelspace().add_line((0, 0), (10, 0))
+            document.saveas(dxf)
+            inspect_source._load_pdf_page_readonly(pdf, 1, detailed=True)
+            inspect_source.load_dxf_document(dxf)
+            self.assertEqual(inspect_source._pdf_page_cached.cache_info().currsize, 1)
+            self.assertEqual(inspect_source._dxf_document_cached.cache_info().currsize, 1)
+            inspect_source.clear_dxf_document_cache()
+            self.assertEqual(inspect_source._pdf_page_cached.cache_info().currsize, 1)
+            self.assertEqual(inspect_source._dxf_document_cached.cache_info().currsize, 0)
 
 
 if __name__ == "__main__":

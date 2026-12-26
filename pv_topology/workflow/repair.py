@@ -1479,6 +1479,100 @@ def _nearest_label_group(labels, source_reference, bbox, excluded):
     return {"group": group, "label": label, "gap": nearest_gap}
 
 
+def _duplicate_candidate(chosen, other, code, target_code, target_group, target_count, basis, issue_ids, evidence_refs):
+    raw_text = chosen["label"].get("label_text") or chosen["raw_code"] or code
+    correction = {
+        "type": "label", "region_id": chosen["region_id"],
+        "route_id": chosen["route"]["route_id"], "string_id": target_code,
+        "label_text": raw_text, "bbox": list(chosen["bbox"]), "status": "inferred",
+        "basis": basis, "count": target_count, "group_id": target_group,
+        "printed_string_id": chosen["label"].get("original_string_id") or code,
+        "resolves_duplicate": True,
+    }
+    target = {
+        "kind": "label", "region_id": chosen["region_id"],
+        "route_id": chosen["route"]["route_id"], "string_id": target_code,
+        "original_string_id": chosen["string_id"], "string_uid": chosen["string"]["string_uid"],
+    }
+    related_target = {
+        "kind": "label", "region_id": other["region_id"],
+        "route_id": other["route"]["route_id"], "string_id": other["string_id"],
+        "original_string_id": other["string_id"], "string_uid": other["string"]["string_uid"],
+    }
+    return {
+        "rule": DUPLICATE_LABEL_RULE, "rule_version": 1,
+        "targets": [target, related_target], "issue_ids": issue_ids,
+        "corrections": [correction], "basis": basis, "evidence_refs": evidence_refs,
+    }
+
+
+def _complete_sequences(pairs, labels, existing_codes, issues):
+    """Without an access table, require two complete groups and an internal numbering gap."""
+    pending: dict[tuple, list] = {}
+    for code, records in pairs:
+        assigned = [r for r in records if r["label"].get("group_id")]
+        if len(assigned) != 1:
+            continue
+        original, = assigned
+        extra = next(r for r in records if r is not original)
+        source, _, suffix = code.rpartition("-")
+        if (not suffix.isdecimal() or source != original["label"]["group_id"]
+                or source != original["string"].get("group_id") or original["groups"] != {source}
+                or extra["string"].get("group_id") or len(extra["groups"]) != 1
+                or original["region_id"] != extra["region_id"]
+                or not _same_label_surface(original["label"]["source_ref"], extra["label"]["source_ref"])
+                or any(r["route"].get("status") != "traced" or not _has_source_evidence(r["label"]["source_ref"])
+                       or any(_normalized_label_code(v) != code for v in (
+                           r["string_id"], r["label"].get("label_text"), r["string"].get("original_code")
+                       )) for r in records)):
+            continue
+        group, = extra["groups"]
+        if group == source or f"{group}-{suffix}" in existing_codes:
+            continue
+        pending.setdefault((extra["region_id"], source, group), []).append((suffix, extra, original))
+    candidates = []
+    for (region, source, group), duplicates in pending.items():
+        reference = duplicates[0][1]["label"]["source_ref"]
+        numbers: dict[str, dict[int, dict]] = {source: {}, group: {}}
+        for label in labels:
+            prefix = label.get("group_id")
+            if prefix not in numbers:
+                continue
+            ref = label.get("source_ref")
+            name, _, digits = _normalized_label_code(label.get("string_id")).rpartition("-")
+            if (name != prefix or not digits.isdecimal() or int(digits) in numbers[prefix]
+                    or not _has_source_evidence(ref) or not _same_label_surface(reference, ref)
+                    or ref.get("region_id") != region):
+                break
+            numbers[prefix][int(digits)] = ref
+        else:
+            current = numbers[group]
+            missing = {int(n) for n, _, _ in duplicates}
+            complete = current.keys() | missing
+            if (not current or len(missing) != len(duplicates) or missing.intersection(current)
+                    or min(missing) <= min(current) or max(missing) >= max(current)
+                    or sorted(complete) != list(range(1, len(complete) + 1))
+                    or not missing <= numbers[source].keys()
+                    or sorted(numbers[source]) != list(range(1, len(numbers[source]) + 1))):
+                continue
+            for suffix, chosen, other in duplicates:
+                code, target = chosen["code"], f"{group}-{suffix}"
+                issue_ids = sorted({issue["issue_id"] for issue in issues if issue.get("issue_id") and (
+                    issue.get("string_id") == chosen["string_id"]
+                    and issue.get("type") in {"duplicate_label", "missing_inverter", "missing_mppt"}
+                    or issue.get("string_id") == other["string_id"] and issue.get("type") == "duplicate_label"
+                )})
+                refs = [r[key]["source_ref"] for r in (chosen, other) for key in ("label", "route")]
+                refs.extend((current[max(i for i in current if i < int(suffix))],
+                             current[min(i for i in current if i > int(suffix))]))
+                basis = (f"同一区域两处印刷 {code}，一处已定位到 {source}，另一处仅有 {group} 候选。"
+                         f"{source} 编号完整，{group} 补齐缺号后连续 1–{len(complete)}，该处推断为 {target}。")
+                candidates.append(_duplicate_candidate(
+                    chosen, other, code, target, group, chosen["count"], basis, issue_ids, refs,
+                ))
+    return candidates
+
+
 def _diagnose_duplicate_labels(plan, artifacts):
     """Resolve an obvious printed duplicate when access counts and neighbors identify one path."""
     manifest = artifacts.get("manifest") or {}
@@ -1549,6 +1643,7 @@ def _diagnose_duplicate_labels(plan, artifacts):
     existing_codes.discard("")
     candidates = []
     used_targets: set[tuple[str, str]] = set()
+    sequence_pairs = []
     for code, entries in sorted(by_code.items()):
         if len(entries) != 2:
             continue
@@ -1581,6 +1676,9 @@ def _diagnose_duplicate_labels(plan, artifacts):
             records.append({**entry, "label": label, "route": route, "region_id": region_id,
                             "page": page, "bbox": bbox, "count": count, "string": string})
         if not usable or len(records) != 2:
+            continue
+        if not rows:
+            sequence_pairs.append((code, records))
             continue
         original_rows = [row for row in rows if _normalized_label_code(row.get("string_id")) == code]
         if len(original_rows) != 1:
@@ -1661,29 +1759,11 @@ def _diagnose_duplicate_labels(plan, artifacts):
                 f"{chosen_neighbor}（{near['group']} 组），另一条最近相邻标注为 {other_neighbor}（{other_near['group']} 组）。"
                 f"据此推断该处应为 {target_code}，并保留原图标注 {raw_text}。"
             )
-            correction = {
-                "type": "label", "region_id": chosen["region_id"],
-                "route_id": chosen["route"]["route_id"], "string_id": target_code,
-                "label_text": raw_text, "bbox": list(chosen["bbox"]), "status": "inferred",
-                "basis": basis, "count": target_count, "group_id": target_group,
-                "printed_string_id": chosen["label"].get("original_string_id") or code,
-                "resolves_duplicate": True,
-            }
-            target = {
-                "kind": "label", "region_id": chosen["region_id"],
-                "route_id": chosen["route"]["route_id"], "string_id": target_code,
-                "original_string_id": chosen["string_id"], "string_uid": chosen["string"]["string_uid"],
-            }
-            related_target = {
-                "kind": "label", "region_id": other["region_id"],
-                "route_id": other["route"]["route_id"], "string_id": other["string_id"],
-                "original_string_id": other["string_id"], "string_uid": other["string"]["string_uid"],
-            }
-            candidates.append({
-                "rule": DUPLICATE_LABEL_RULE, "rule_version": 1,
-                "targets": [target, related_target], "issue_ids": issue_ids,
-                "corrections": [correction], "basis": basis, "evidence_refs": evidence_refs,
-            })
+            candidates.append(_duplicate_candidate(
+                chosen, other, code, target_code, target_group, target_count, basis, issue_ids, evidence_refs,
+            ))
+    if sequence_pairs:
+        candidates.extend(_complete_sequences(sequence_pairs, labels, existing_codes, issues))
     return candidates
 
 def _looks_mppt(value):

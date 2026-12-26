@@ -177,6 +177,130 @@ def test_duplicate_label_repair_protects_unrelated_confirmed_connection_order():
     ) is None
 
 
+def _sequence_fixture():
+    def source_ref(bbox, page=8):
+        return {
+            "source_id": "main", "unit_id": "P8", "region_id": "P8-R1",
+            "page": page, "coordinate_frame": "pdf_display_pt", "bbox": bbox,
+        }
+
+    labels, routes, strings, issues, unresolved = [], [], [], [], []
+
+    def add(string_id, original, text, group, route_id, bbox, uid, groups=None):
+        reference = source_ref(bbox)
+        labels.append({
+            "string_id": string_id, "original_string_id": original, "label_text": text,
+            "group_id": group, "route_id": route_id, "source_ref": reference,
+        })
+        routes.append({
+            "route_id": route_id, "string_id": string_id, "status": "traced",
+            "source_ref": reference,
+            "ordered_module_ids": [f"{route_id}-{index}" for index in range(16)],
+        })
+        strings.append({
+            "string_uid": uid, "string_id": string_id, "original_code": original or string_id,
+            "group_id": group, "label_text": text, "route_id": route_id,
+            "source_ref": reference,
+        })
+        if groups is not None:
+            issues.append({
+                "issue_id": f"dup-{string_id}", "type": "duplicate_label", "status": "open",
+                "string_id": string_id, "original_string_id": original,
+                "candidate_group_ids": groups, "route_id": route_id, "source_ref": reference,
+            })
+            unresolved.append({
+                "reason": "duplicate_label", "original_string_id": original,
+                "string_id": string_id, "route_id": route_id, "source_ref": reference,
+            })
+
+    for number in range(1, 13):
+        if number not in (9, 10):
+            add(f"N04-{number}", None, f"N04-{number}", "N04", f"R-N04-{number}",
+                [100 + number, 100, 120 + number, 110], f"u-n04-{number}")
+    for number in range(1, 12):
+        if number not in (9, 10):
+            add(f"N03-{number}", None, f"N03-{number}", "N03", f"R-N03-{number}",
+                [100 + number, 200, 120 + number, 210], f"u-n03-{number}")
+    add("N03-9@P8-1", "N03-9", "N03-9", "N03", "R-N03-9",
+        [630, 598, 648, 604], "u-n03-9", ["N03"])
+    add("N03-9@P8-2", "N03-9", "N03-9", None, "R-DUP-9",
+        [559, 763, 576, 769], "u-dup-9", ["N04"])
+    add("N03-10@P8-1", "N03-10", "N03-10", "N03", "R-N03-10",
+        [684, 170, 705, 176], "u-n03-10", ["N03"])
+    add("N03-10@P8-2", "N03-10", "N03-10", None, "R-DUP-10",
+        [631, 763, 651, 769], "u-dup-10", ["N04"])
+    manifest = {"source": {"region_id": "P8-R1"}, "labels": labels,
+                "routes": routes, "unresolved": unresolved}
+    return manifest, {"strings": strings}, issues
+
+
+def test_duplicate_label_sequence_repair_without_access_rows():
+    manifest, topology, issues = _sequence_fixture()
+    artifacts = {"manifest": manifest, "topology": topology,
+                 "issues": {"issues": issues}, "result": {}}
+    plan = SimpleNamespace(revisions=[], changes=[])
+
+    candidates = repair.repair_candidates(plan, artifacts)
+    matches = [item for item in candidates if item["rule"] == repair.DUPLICATE_LABEL_RULE]
+    assert len(matches) == 2
+    by_string = {item["corrections"][0]["string_id"]: item for item in matches}
+    assert set(by_string) == {"N04-9", "N04-10"}
+    for target, printed in (("N04-9", "N03-9"), ("N04-10", "N03-10")):
+        correction = by_string[target]["corrections"][0]
+        assert correction["route_id"] == f"R-DUP-{printed.rsplit('-', 1)[1]}"
+        assert correction["label_text"] == printed
+        assert correction["printed_string_id"] == printed
+        assert correction["group_id"] == "N04"
+        assert correction["status"] == "inferred"
+        assert correction["resolves_duplicate"] is True
+        assert "连续 1–12" in correction["basis"]
+        assert by_string[target]["evidence_refs"]
+
+    updated = deepcopy(manifest)
+    assert corrections.apply_geometry([updated], [item["corrections"][0] for item in matches]) == []
+    for target, printed in (("N04-9", "N03-9"), ("N04-10", "N03-10")):
+        label = next(item for item in updated["labels"] if item["string_id"] == target)
+        assert label["label_text"] == printed
+        assert label["printed_string_id"] == printed
+        assert label["group_id"] == "N04"
+        assert label["status"] == "inferred"
+    assert not [item for item in updated["unresolved"] if item.get("reason") == "duplicate_label"]
+
+
+def test_duplicate_label_sequence_repair_rejects_ambiguous_or_incomplete_groups():
+    manifest, topology, issues = _sequence_fixture()
+    plan = SimpleNamespace(revisions=[], changes=[])
+
+    def candidates(manifest_value, topology_value, issues_value):
+        return repair._diagnose_duplicate_labels(
+            plan, {"manifest": manifest_value, "topology": topology_value,
+                   "issues": {"issues": issues_value}},
+        )
+
+    assert candidates(manifest, topology, issues)
+
+    ambiguous = deepcopy((manifest, topology, issues))
+    next(item for item in ambiguous[2] if item["string_id"] == "N03-9@P8-2")["candidate_group_ids"] = ["N04", "N05"]
+    assert candidates(*ambiguous) == []
+
+    gap = deepcopy((manifest, topology, issues))
+    gap[0]["labels"] = [item for item in gap[0]["labels"] if item["string_id"] != "N04-8"]
+    gap[0]["routes"] = [item for item in gap[0]["routes"] if item["route_id"] != "R-N04-8"]
+    gap[1]["strings"] = [item for item in gap[1]["strings"] if item["string_id"] != "N04-8"]
+    assert candidates(*gap) == []
+
+    other_page = deepcopy((manifest, topology, issues))
+    next(item for item in other_page[0]["labels"] if item["string_id"] == "N03-9@P8-2")["source_ref"]["page"] = 9
+    assert candidates(*other_page) == []
+
+    missing_original_suffix = deepcopy((manifest, topology, issues))
+    original_label = next(item for item in missing_original_suffix[0]["labels"] if item["string_id"] == "N03-9@P8-1")
+    original_label["string_id"] = "N03-8@P8-1"
+    original_string = next(item for item in missing_original_suffix[1]["strings"] if item["string_uid"] == "u-n03-9")
+    original_string["string_id"] = "N03-8@P8-1"
+    assert candidates(*missing_original_suffix) == []
+
+
 def test_connection_order_evidence_refresh_is_not_a_semantic_change():
     def topology(uid, value, evidence, status="confirmed"):
         return {"relations": {"string_connections": [{

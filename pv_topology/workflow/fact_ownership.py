@@ -6,12 +6,13 @@ without first establishing that the designation is printed on a typed symbol.
 """
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 import re
 from typing import Any, Mapping, Sequence
 from unicodedata import normalize
 
+from pv_topology.engineering.wiring import Route
 from pv_topology.extract.glyph.recognition import boxed_groups, original_labels
 from pv_topology.extract.pdf.inverter_symbols import inverter_symbols
 
@@ -45,6 +46,7 @@ class PrintedString:
     bbox: Rect
     seqnos: tuple[int, ...] = ()
     source: str = "route"
+    traced_bbox: Rect | None = None
 
 
 @dataclass(frozen=True)
@@ -238,11 +240,20 @@ def observe_page_ownership(
             caption=str(symbol.get("caption") or ""),
         ))
 
+    traced = {
+        _canonical_string_code(route.code): (route.label_bbox, route.bbox)
+        for route in routes
+        if isinstance(route, Route) and route.label_bbox and route.evidence.get("counted_array")
+        and route.evidence.get("printed_count") == len(route.panels)
+    }
     strings: list[PrintedString] = []
     for item in original_labels(dict(record)):
+        code = _canonical_string_code(item.get("code") or item.get("text"))
+        bounds = _rect(item["bbox"])
+        trace = traced.get(code)
         strings.append(PrintedString(
-            code=_canonical_string_code(item.get("code") or item.get("text")),
-            bbox=_rect(item["bbox"]),
+            code=code, bbox=bounds,
+            traced_bbox=trace[1] if trace and _same_bbox(bounds, trace[0], 1e-6) else None,
             seqnos=tuple(int(value) for value in item.get("seqnos") or ()),
             source="vector_label",
         ))
@@ -399,14 +410,62 @@ def _unique_strings(items: Sequence[PrintedString]) -> list[PrintedString]:
     return unique
 
 
+def cad_owners(cad):
+    """Match boxed equipment and design notes against independently traced CAD routes."""
+    owners = {}
+    for unit, observation in cad.items():
+        data = observation.devices
+        routes = observation.wiring.routes
+        if not routes or not data["rules"] or not data["tags"]:
+            continue
+        grouped = defaultdict(list)
+        for route in routes:
+            if match := re.fullmatch(r"(\d+)PV([1-9]\d*)", route.code):
+                grouped["N" + match[1]].append((int(match[2]), route))
+        if len(grouped) < 2:
+            continue
+        # Other translated sheets may repeat isolated tags outside the wiring area.
+        x0, y0, x1, y1 = [func(r.bbox[i] for r in routes)
+                          for i, func in enumerate((min, min, max, max))]
+        tags = defaultdict(list)
+        for tag in data["tags"]:
+            a, b, c, d = tag["frame"]["bbox"]
+            if x0 <= a < c <= x1 and y0 <= b < d <= y1:
+                tags[tag["code"]].append(tag)
+        if grouped.keys() != tags.keys():
+            continue
+        for owner, group in grouped.items():
+            notes = [n for n in data["designs"] if n["number"] == int(owner[1:])]
+            sizes = Counter(len(r.panels) for _, r in group)
+            if (len(tags[owner]) != 1 or not notes or sorted(i for i, _ in group) != list(range(1, len(group) + 1))
+                    or any(dict(n["configuration"]) != sizes or n["watts"] != notes[0]["watts"] for n in notes)):
+                continue
+            tag = tags[owner][0]
+            locations = [dict(ref, unit_id=unit) for ref in (tag["frame"], tag["ref"], notes[0]["ref"], data["rules"][0])]
+            for _, route in group:
+                label = route.evidence["label"]
+                if not label:
+                    continue
+                owners[unit, route.code] = dict(inverter=owner, name=f"{notes[0]['number']}#逆变器",
+                                                locations=locations, watts=notes[0]["watts"],
+                                                subject=dict(unit_id=unit, bbox=label["bbox"],
+                                                             label=label["handle"], wire=route.evidence["wire"]["handles"]))
+    return owners
+
+
 def verify_sheet_ownership(
     subject_code: str,
     inverter_code: str,
     pages: Sequence[PageOwnership],
+    *,
+    printed_code: str | None = None,
+    subject_bboxes: Sequence[Sequence[float]] = (),
+    inferred_labels: Sequence[Mapping[str, Any]] = (),
 ) -> OwnershipVerdict:
     """Verify that printed device and string identifiers form one typed sheet chain."""
     subject = _norm(subject_code)
     claimed = _norm(inverter_code)
+    printed = _norm(printed_code) if printed_code is not None else None
     base_evidence: dict[str, Any] = dict(
         subject_code=subject,
         claimed_inverter_code=claimed,
@@ -422,6 +481,12 @@ def verify_sheet_ownership(
     if parsed is None:
         return verdict("insufficient", "structured_string_code_required")
     device_code, subject_number = parsed
+    if printed is not None:
+        printed_parsed = _split_string_code(printed)
+        if printed_parsed is None:
+            return verdict("insufficient", "structured_printed_code_required")
+        if printed_parsed[1] != subject_number:
+            return verdict("insufficient", "printed_number_mismatch")
 
     candidates = [page for page in pages if page.available and not page.duplicate_of]
     if not candidates:
@@ -442,35 +507,137 @@ def verify_sheet_ownership(
         )
         selected_pages.append(page)
 
-    occurrences = []
-    for page in selected_pages:
+    def bbox_key(rectangle: Rect) -> tuple[float, float, float, float]:
+        return _rect([round(value, 6) for value in rectangle])
+
+    def page_plan(page: PageOwnership):
+        records = []
+        affected: set[str] = set()
+        for record in inferred_labels:
+            if record.get("unit_id") not in (None, page.unit_id):
+                continue
+            printed_value = _norm(record.get("printed_code"))
+            inferred_value = _norm(record.get("inferred_code"))
+            printed_parsed = _split_string_code(printed_value)
+            inferred_parsed = _split_string_code(inferred_value)
+            if (
+                printed_parsed is None
+                or inferred_parsed is None
+                or printed_parsed[1] != inferred_parsed[1]
+            ):
+                continue
+            bboxes = [_rect(bbox) for bbox in record.get("bboxes") or ()]
+            occurrences = [
+                item for item in page.strings
+                if _canonical_string_code(item.code) == printed_value
+            ]
+            if len(occurrences) != 2:
+                continue
+            matches = [
+                item for item in occurrences
+                if any(_same_bbox(item.bbox, bbox) for bbox in bboxes)
+            ]
+            if len(matches) != 1:
+                continue
+            affected.update((printed_parsed[0], inferred_parsed[0]))
+            records.append((printed_value, inferred_value, matches[0]))
+        claimed_keys = set()
+        valid = []
+        for printed_value, inferred_value, item in records:
+            key = (printed_value, bbox_key(item.bbox))
+            if key in claimed_keys:
+                continue
+            claimed_keys.add(key)
+            valid.append((printed_value, inferred_value, item))
+        effective: dict[str, dict[int, list[PrintedString]]] = defaultdict(lambda: defaultdict(list))
         for item in page.strings:
-            if _canonical_string_code(item.code) == subject:
+            parsed_item = _split_string_code(item.code)
+            if parsed_item is None:
+                continue
+            key = (_canonical_string_code(item.code), bbox_key(item.bbox))
+            if key in claimed_keys:
+                continue
+            effective[parsed_item[0]][parsed_item[1]].append(item)
+        for _, inferred_value, item in valid:
+            parsed_inferred = _split_string_code(inferred_value)
+            assert parsed_inferred is not None
+            effective[parsed_inferred[0]][parsed_inferred[1]].append(item)
+        for code in affected:
+            numbers = effective.get(code, {})
+            if any(len(items) > 1 for items in numbers.values()):
+                return [], claimed_keys, {}, "duplicate_string_label"
+            ordinals = sorted(numbers)
+            if not ordinals or ordinals != list(range(1, len(ordinals) + 1)):
+                return [], claimed_keys, {}, "non_contiguous_string_sequence"
+        return valid, claimed_keys, effective, None
+
+    page_plans = {_page_key(page): page_plan(page) for page in selected_pages}
+    if printed is not None:
+        matches = []
+        for page in selected_pages:
+            valid, claimed_keys, effective, error = page_plans[_page_key(page)]
+            for printed_value, inferred_value, item in valid:
+                if printed_value == printed and inferred_value == subject:
+                    matches.append((page, item, valid, claimed_keys, effective, error))
+        if len(matches) != 1:
+            return verdict(
+                "insufficient",
+                "inferred_label_not_resolved",
+                observed_locations=[
+                    _location(page.unit_id, page.page, item.bbox, item.seqnos)
+                    for page, item, *_ in matches
+                ],
+            )
+        subject_page, subject_item, valid, claimed_keys, effective, error = matches[0]
+        if error:
+            return verdict("insufficient", error)
+        if subject_bboxes and not any(
+            _inside(subject_item.bbox, _rect(bbox)) for bbox in subject_bboxes
+        ):
+            return verdict(
+                "insufficient",
+                "inferred_label_not_located_by_subject_refs",
+                observed_locations=[
+                    _location(subject_page.unit_id, subject_page.page, subject_item.bbox, subject_item.seqnos)
+                ],
+            )
+    else:
+        occurrences = []
+        for page in selected_pages:
+            valid, claimed_keys, effective, error = page_plans[_page_key(page)]
+            for item in page.strings:
+                if _canonical_string_code(item.code) != subject:
+                    continue
+                if (subject, bbox_key(item.bbox)) in claimed_keys:
+                    continue
                 occurrences.append((page, item))
-    if not occurrences:
-        return verdict("insufficient", "subject_label_not_observed")
-    occurrence_pages = {_page_key(page) for page, _ in occurrences}
-    if len(occurrence_pages) > 1:
-        return verdict(
-            "insufficient",
-            "cross_page_duplicate_string",
-            observed_locations=[
-                _location(page.unit_id, page.page, item.bbox, item.seqnos)
-                for page, item in occurrences
-            ],
-        )
-    subject_page, subject_item = occurrences[0]
-    local_subjects = _unique_strings([item for page, item in occurrences if page is subject_page])
-    if len(local_subjects) != 1:
-        return verdict(
-            "insufficient",
-            "duplicate_string_label",
-            observed_locations=[
-                _location(subject_page.unit_id, subject_page.page, item.bbox, item.seqnos)
-                for item in local_subjects
-            ],
-        )
-    subject_item = local_subjects[0]
+        if not occurrences:
+            return verdict("insufficient", "subject_label_not_observed")
+        occurrence_pages = {_page_key(page) for page, _ in occurrences}
+        if len(occurrence_pages) > 1:
+            return verdict(
+                "insufficient",
+                "cross_page_duplicate_string",
+                observed_locations=[
+                    _location(page.unit_id, page.page, item.bbox, item.seqnos)
+                    for page, item in occurrences
+                ],
+            )
+        subject_page = occurrences[0][0]
+        local_subjects = _unique_strings([item for page, item in occurrences if page is subject_page])
+        if len(local_subjects) != 1:
+            return verdict(
+                "insufficient",
+                "duplicate_string_label",
+                observed_locations=[
+                    _location(subject_page.unit_id, subject_page.page, item.bbox, item.seqnos)
+                    for item in local_subjects
+                ],
+            )
+        subject_item = local_subjects[0]
+        valid, claimed_keys, effective, error = page_plans[_page_key(subject_page)]
+        if error:
+            return verdict("insufficient", error)
 
     all_marks: list[tuple[PageOwnership, EquipmentMark]] = []
     for page in selected_pages:
@@ -540,15 +707,7 @@ def verify_sheet_ownership(
             ],
         )
 
-    device_strings = _unique_strings([
-        item for item in subject_page.strings
-        if (parsed_item := _split_string_code(item.code)) is not None and parsed_item[0] == device_code
-    ])
-    by_number: dict[int, list[PrintedString]] = defaultdict(list)
-    for item in device_strings:
-        parsed_item = _split_string_code(item.code)
-        if parsed_item is not None:
-            by_number[parsed_item[1]].append(item)
+    by_number = effective.get(device_code, {})
     duplicates = [item for items in by_number.values() if len(items) > 1 for item in items]
     if duplicates:
         return verdict(
@@ -560,14 +719,25 @@ def verify_sheet_ownership(
             ],
         )
     ordinals = sorted(by_number)
-    if not ordinals or ordinals != list(range(1, len(ordinals) + 1)) or subject_number not in by_number:
+    # Missing leading numbers are not inferred. The observed run can stand on its
+    # own only when every printed count has an independent trace at the device.
+    start = 1
+    if (ordinals and ordinals[0] > 1 and len(ordinals) > 1 and not valid
+            and mark.kind == "hatched_inverter"):
+        arrays = [items[0].traced_bbox for items in by_number.values() if items[0].traced_bbox]
+        if len(arrays) == len(ordinals):
+            left, top, right, bottom = zip(*arrays)
+            bounds = (min(left), min(top), max(right), max(bottom))
+            if _inside(mark.bbox, bounds, max(mark.bbox[2] - mark.bbox[0], mark.bbox[3] - mark.bbox[1])):
+                start = ordinals[0]
+    if not ordinals or ordinals != list(range(start, start + len(ordinals))) or subject_number not in by_number:
         return verdict(
             "insufficient",
             "non_contiguous_string_sequence",
             observed_numbers=ordinals,
             observed_locations=[
                 _location(subject_page.unit_id, subject_page.page, item.bbox, item.seqnos)
-                for item in device_strings
+                for items in by_number.values() for item in items
             ],
         )
 
@@ -598,8 +768,22 @@ def verify_sheet_ownership(
         },
         sequence=[f"{device_code}-{number}" for number in ordinals],
     )
+    if valid:
+        evidence["inferred_labels"] = [
+            {
+                "printed_code": printed_value,
+                "inferred_code": inferred_value,
+                "location": _location(
+                    subject_page.unit_id, subject_page.page, item.bbox, item.seqnos
+                ),
+            }
+            for printed_value, inferred_value, item in valid
+        ]
     if claimed != device_code:
         return verdict("contradicted", "inverter_code_mismatch", **evidence)
+    if start > 1:
+        return verdict("supported", "typed_symbol_and_traced_run", **evidence,
+                       first_observed=start, array_bbox=list(bounds))
     return verdict("supported", "typed_symbol_and_contiguous_labels", **evidence)
 
 

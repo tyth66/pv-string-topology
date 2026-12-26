@@ -2,8 +2,43 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 from pv_topology.engineering.access import Row
-from pv_topology.engineering.access_prefix import copied_prefixes
-from pv_topology.workflow.raster_verification import resolve_tables
+from pv_topology.engineering.access_prefix import copied_prefixes, reconcile_duplicate
+from pv_topology.workflow.fact_verification import Observations
+from pv_topology.workflow.raster_verification import resolve_tables, unused_port_parents
+
+
+def test_native_unused_input_requires_explicit_empty_mark_parent_and_unique_location():
+    terminal = dict(terminal="3", mppt="MPPT2", usage_status="unused", usage_marker="/",
+                    source_ref=dict(bbox=[1, 1, 2, 2]))
+    track = dict(mppt="MPPT2", source_ref=dict(bbox=[3, 1, 4, 2]))
+    block = dict(inverter="N1", terminals=[terminal], mppts=[track])
+    sources = Observations(native_blocks={"U2": [block]})
+    objects = {"T": dict(usage_status="unused", original_code="3", refs=["A"]),
+               "M": dict(original_code="MPPT2", refs=["B"]), "I": dict(original_code="N1")}
+    doc = dict(relations=[dict(kind="terminal_mppts", subject="T", target=dict(value="M", refs=["A"])),
+                          dict(kind="mppt_inverters", subject="M", target=dict(value="I", refs=["B"]))])
+    evidence = {"A": dict(unit_id="U2", bbox=[1, 1, 2, 2]), "B": dict(unit_id="U2", bbox=[3, 1, 4, 2])}
+    assert set(unused_port_parents(sources, doc, objects, evidence)) == {("T", "M"), ("M", "I")}
+    for change in (dict(usage_status="used"), dict(usage_marker="")):
+        block["terminals"] = [dict(terminal, **change)]
+        assert not list(unused_port_parents(sources, doc, objects, evidence))
+    block["terminals"] = [terminal]
+    sources.native_blocks["U3"] = [block]
+    assert not list(unused_port_parents(sources, doc, objects, evidence))
+    del sources.native_blocks["U3"]
+    objects["M"]["original_code"] = "MPPT3"
+    assert not list(unused_port_parents(sources, doc, objects, evidence))
+
+
+def test_duplicate_number_needs_independent_annotations_of_both_mppts_and_all_nonempty_rows():
+    ports = [("AB09-01", "MPPT1", 13), ("AB09-03", "MPPT2", 13), ("AB09-03", "MPPT3", 13)]
+    labels = {f"AB09-0{i}": [(f"AB09-0{i}-MTTP{i}-13", 13)] for i in (1, 2, 3)}
+    assert reconcile_duplicate("AB09", ports, labels) == list(labels)
+    assert not reconcile_duplicate("AB09", ports, dict(list(labels.items())[:2]))
+    assert not reconcile_duplicate("AB09", [ports[0], ports[2], ports[2]], labels)
+    assert not reconcile_duplicate("AB09", [ports[1], ports[1], ports[2]], labels)
+    for alternative in [("AB09-02-MTTP3-13", 13), ("AB09-02-MTTP2-13", 12), ("AB09-02", 13)]:
+        assert not reconcile_duplicate("AB09", ports, {**labels, "AB09-02": [*labels["AB09-02"], alternative]})
 
 
 def test_copied_prefix_requires_two_distinct_complete_plans_and_identical_occupied_rows():

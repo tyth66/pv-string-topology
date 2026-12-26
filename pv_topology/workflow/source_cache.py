@@ -13,7 +13,7 @@ from typing import Any
 
 from pv_topology.contracts.fact_snapshot import FACT_RULES
 
-PDF_OBSERVER_VERSION = "pdf-page-observer/2"
+PDF_OBSERVER_VERSION = "pdf-page-observer/3"
 DXF_OBSERVER_VERSION = "dxf-layout-observer/2"
 DEFAULT_MAX_BYTES = 64 * 1024 * 1024
 _KNOWN_LIMIT = 4096
@@ -113,6 +113,7 @@ class PageObservation:
     signals: list[Any]
     raster: Any = None
     array_sheet: Any = None
+    connections: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -183,9 +184,13 @@ def estimate_nbytes(value: Any) -> int:
 
 
 def build_page_observation(record: Mapping[str, Any], page_number: int, *, page=None, unit_id=None) -> PageObservation:
-    from pv_topology.engineering import access, plan_references, ribbon_array, wiring
+    from pv_topology.engineering import access, layered_wiring, plan_references, ribbon_array, wiring
+    from pv_topology.tools.system_links import pdf_connections
 
-    wiring_observation = wiring.inspect_record(dict(record), page_number, identified_only=True)
+    connections = pdf_connections(page, record)
+    wiring_observation = layered_wiring.observe(record, connections["connection_notes"])
+    if wiring_observation is None:
+        wiring_observation = wiring.inspect_record(dict(record), page_number, identified_only=True)
     plan_references.mark_styles(record, wiring_observation.routes)
     raster = None
     if page is not None and page.get_images():
@@ -201,6 +206,7 @@ def build_page_observation(record: Mapping[str, Any], page_number: int, *, page=
         signals=list(access.detect_record(record)),
         raster=raster,
         array_sheet=ribbon_array.inspect_array(record),
+        connections=connections,
     )
 
 

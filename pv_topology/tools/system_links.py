@@ -13,23 +13,33 @@ from pv_topology.extract.pdf.system_strings import first_string
 from pv_topology.extract.pdf.system_diagram import diagram_blocks
 from pv_topology.extract.pdf.vector_titles import _read
 
+from pv_topology.contracts.strings import base_string_id
 from pv_topology.workflow.evidence import _nonoverlay_view_matches
 from .string_partition import string_partitions
 
 
-def pdf_devices(page, original):
+def pdf_connections(page, original):
     paths = original["paths"]
     devices = list(native_devices(original["words"]))
     if devices and any(re.fullmatch(r"S[0-9]{2}[(][0-9]+[)]", w["text"]) for w in original["words"]):
         notes = connection_notes(paths, {d["code"] for d in devices})
     else:
         notes = {}
-    if any(d["tracks"] for d in devices) and not page.rotation:
+    has_tracks = page is not None and any(d["tracks"] for d in devices)
+    if has_tracks and not page.rotation:
         chars = sorted(((chr(c[0]), *c[2]) for span in page.get_texttrace() for c in span["chars"]
                         if not chr(c[0]).isspace()), key=lambda item: item[1])
         for device in devices:
             if device["tracks"] and (anchor := first_string(page, chars, device["bbox"])):
                 device["string_anchor"] = anchor
+    blocks = list(diagram_blocks(page)) if has_tracks and page.get_images() else []
+    return dict(native_devices=devices, connection_notes=notes, diagram_blocks=blocks,
+                inverter_totals=capacity_rows(original["words"]) if devices else [])
+
+
+def pdf_devices(page, original):
+    data = pdf_connections(page, original)
+    paths = original["paths"]
     markers, legends = [], []
     for mark in boxed_groups(paths):
         index = mark.pop("frame_index")
@@ -49,10 +59,7 @@ def pdf_devices(page, original):
         rect = pymupdf.Rect(left - pad, top - pad, end + pad, base + pad)
         if _read(page, rect).strip("|") == "光伏逆变器":
             legends.append(dict(prefix=mark["code"][0], fill=mark["fill"], bbox=[x, y, end, bottom]))
-    blocks = list(diagram_blocks(page)) if any(d["tracks"] for d in devices) and page.get_images() else []
-    return dict(group_markers=markers, inverter_legends=legends, native_devices=devices, connection_notes=notes,
-                diagram_blocks=blocks,
-                inverter_totals=capacity_rows(original["words"]) if devices else [])
+    return dict(group_markers=markers, inverter_legends=legends, **data)
 
 
 def native_devices(words):
@@ -399,6 +406,14 @@ def _note_assignments(plan, topology, devices, verified_labels, issues):
             if partitions and (conflict or len(candidates) > 1):
                 zone = partitions[uid]
                 if code in zone.get("conflicting_codes", ()):
+                    # An isolated label conflict does not change the physical zone.
+                    # The diagram must independently list the very same inputs in order.
+                    owner, = [d for d in by_unit[unit] if d["inverter_id"] in zone["inverters"]]
+                    expected = [label for track in owner["tracks"] for label in track["strings"]]
+                    if [r["code"] for r in owner.get("diagram_rows", ())] == expected and uid not in pins:
+                        row = dict(row, inverter_id=owner["inverter_id"], inverter_status="confirmed",
+                                   inverter_basis="wiring_note", inverter_source_ref=owner["source_refs"][0])
+                    yield uid, dict(row, partition=zone)
                     continue
                 row = dict(row, partition=zone)
                 candidates = [(d, t) for d, t in candidates if d["inverter_id"] in zone["inverters"]]
@@ -430,9 +445,27 @@ def apply_system_links(plan, topology, manifest, markers, verified_labels, issue
                if route.get("source_color")}
     groups = defaultdict(list)
     for s in topology["strings"]:
-        if (s["string_uid"] in verified_labels and s["string_id"] == s["label_text"]
-                and s["string_id"].partition("-")[0] == s["group_id"]):
+        base_id = base_string_id(s["string_id"])[0]
+        if (s["string_uid"] in verified_labels
+                and base_id.partition("-")[0] == s["group_id"]):
             groups[s["source_ref"]["unit_id"], s["group_id"]].append(s)
+    group_complete = {}
+    complete_colour_groups = defaultdict(set)
+    for (unit, group), rows in groups.items():
+        suffixes = []
+        for s in rows:
+            prefix, sep, suffix = base_string_id(s["string_id"])[0].rpartition("-")
+            if sep and prefix == group and suffix.isdigit():
+                suffixes.append(int(suffix))
+        complete = (len(rows) >= 2 and len(suffixes) == len(rows)
+                    and sorted(suffixes) == list(range(1, len(rows) + 1)))
+        group_complete[unit, group] = complete
+        counts = Counter(colours[s["string_id"]] for s in rows if s["string_id"] in colours)
+        if complete and counts:
+            dominant_colour, count = counts.most_common(1)[0]
+            if (count >= 2 and count * 2 > len(rows)
+                    and sum(value == count for value in counts.values()) == 1):
+                complete_colour_groups[unit, dominant_colour].add(group)
     identities.update(d["inverter_id"] for d in notes)
     identities.update(d["inverter_id"] for d in symbols)
     identities.update(d["inverter_id"] for d in direct)
@@ -467,18 +500,23 @@ def apply_system_links(plan, topology, manifest, markers, verified_labels, issue
         locations = [{**refs[uid], "unit_id": uid, "coordinate_frame": "pdf_display_pt", "bbox": bbox}
                      for uid, bbox in zip((wire, overview, wire), [*marker["boxes"], marker["legend_bbox"]])]
         devices.append(dict(inverter_id=code, source_refs=locations))
-        members = [s for s in groups[wire, code] if s["string_id"] not in marker.get("duplicate_labels", [])]
+        members = [s for s in groups[wire, code]
+                   if not (s["string_id"] == s.get("label_text")
+                           and s["string_id"] in marker.get("duplicate_labels", []))]
         counts = Counter(colours[s["string_id"]] for s in members if s["string_id"] in colours)
         for s in members:
             key, sid = s["string_uid"], s["string_id"]
             row = links[key]
-            if row["inverter_status"] == "confirmed" and row["inverter_id"] != code:
-                issues.append(dict(type="original_access_conflict", field="inverter_id", string_id=sid,
-                                   source_ref=s["source_ref"], source_refs=[s["source_ref"], *locations],
-                                   claimed_value=row["inverter_id"], observed_value=code,
-                                   description="接线图串标和跨页逆变器框号与已有设备归属冲突。"))
+            if row["inverter_status"] == "confirmed":
+                if row["inverter_id"] != code:
+                    issues.append(dict(type="original_access_conflict", field="inverter_id", string_id=sid,
+                                       source_ref=s["source_ref"], source_refs=[s["source_ref"], *locations],
+                                       claimed_value=row["inverter_id"], observed_value=code,
+                                       description="接线图串标和跨页逆变器框号与已有设备归属冲突。"))
                 continue
-            if row["inverter_basis"] != "inverter_unresolved" or row["inverter_id"] is not None:
+            if row["inverter_id"] is not None and row["inverter_id"] != code:
+                continue
+            if row["inverter_id"] is None and row["inverter_basis"] != "inverter_unresolved":
                 continue
             # A cable colour can veto an outlier. It never identifies a device on its own.
             colour = colours.get(sid)
@@ -486,6 +524,13 @@ def apply_system_links(plan, topology, manifest, markers, verified_labels, issue
             if s["membership_reverse_status"] == "supported" and count >= 2 and count * 2 > len(members):
                 updates[key] = dict(row, inverter_id=code, inverter_status="confirmed",
                                     inverter_basis="cross_page_inverter_legend", inverter_source_ref=locations[0])
+            elif (s["membership_reverse_status"] == "supported"
+                    and group_complete.get((wire, code))
+                    and colour is not None
+                    and complete_colour_groups.get((wire, colour), set()) - {code}):
+                updates[key] = dict(row, inverter_id=code, inverter_status="confirmed",
+                                    inverter_basis="cross_page_inverter_legend", inverter_source_ref=locations[0],
+                                    inverter_basis_detail="complete_label_group_shared_colour")
             else:
                 updates[key] = dict(row, inverter_candidate=code)
     if not devices:
